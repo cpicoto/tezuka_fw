@@ -1,0 +1,18 @@
+config BR2_PACKAGE_FMATV
+	bool "fmatv"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_ARM_CPU_HAS_NEON
+	select BR2_PACKAGE_LIBIIO
+	help
+	  Analogue FM-TV (FM ATV) transmitter and receiver for the
+	  AD936x, compatible with the Icom IC-905 FM-TV mode.
+
+	  fmatv tx turns raw video frames (or a colour-bar test pattern)
+	  and audio into PAL or NTSC composite video, frequency modulates
+	  it and sends it to the TX; fmatv rx demodulates the RX back into
+	  raw frames and 48 kHz audio.
+
+	  Built from app/fmatv in this tree.
+
+comment "fmatv needs a toolchain w/ threads and a NEON CPU"
+	depends on !BR2_TOOLCHAIN_HAS_THREADS || !BR2_ARM_CPU_HAS_NEON
