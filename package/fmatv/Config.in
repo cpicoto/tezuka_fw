@@ -1,0 +1,24 @@
+config BR2_PACKAGE_FMATV
+	bool "fmatv (experimental FM ATV with compressed AV transport)"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_PACKAGE_FFMPEG_ARCH_SUPPORTS
+	select BR2_PACKAGE_LIBIIO
+	select BR2_PACKAGE_FFMPEG
+	select BR2_PACKAGE_FFMPEG_SWSCALE
+	help
+	  PAL/NTSC analog FM-TV transmitter and receiver for AD936x boards.
+	  TX decodes multiplexed MPEG-TS from UDP or a file; RX encodes
+	  received video and mono audio as MPEG-2/MP2 in one MPEG-TS stream.
+
+	  Intended for interoperation with the Icom IC-905 ATV mode.
+	  RF deviation and audio subcarrier must match the other station.
+	  Experimental: RF compatibility and real-time Zynq throughput
+	  have not been validated on hardware. No automatic transmission.
+
+	  Keep FFmpeg encoders mpeg2video,mp2; decoders mpeg2video,mp2,
+	  h264,aac; parser equivalents; MPEG-TS muxer/demuxer; and
+	  file,udp,tcp,rtp protocols enabled (the defaults enable all).
+	  libswresample is built unconditionally by Buildroot's FFmpeg.
+
+comment "fmatv needs a toolchain w/ threads and a supported FFmpeg architecture"
+	depends on !BR2_TOOLCHAIN_HAS_THREADS || !BR2_PACKAGE_FFMPEG_ARCH_SUPPORTS

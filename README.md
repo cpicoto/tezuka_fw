@@ -22,6 +22,7 @@
 * **Integrated Apps:** Includes Maia-SDR transparently, fast sweep, and MQTT status publishing and more.
 * **Remote Access:** Built-in WireGuard VPN, configured from the Dashboard by pasting a `wg-quick` config — no SSH/CLI needed.
 * **Signal Classifier (experimental):** Onboard PSD spectral-shape matching identifies signal types live, overlaid right on the Dashboard's spectrum view. Work in progress — not yet validated on real hardware.
+* **FM ATV (opt-in, experimental):** PAL/NTSC analog FM-TV TX/RX with compressed, multiplexed audio/video over MPEG-TS/UDP. See [FM ATV operation and IC-905 settings](app/fmatv/README.md); hardware interoperability and real-time throughput are not yet verified.
 
 ---
 
