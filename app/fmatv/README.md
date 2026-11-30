@@ -38,6 +38,26 @@ In Buildroot enable `BR2_PACKAGE_FMATV` (selected by the `DATV` package).
     # receive; raw frames on stdout, 48 kHz s16le mono audio to a file
     fmatv rx -s pal -f 1255e6 -a /tmp/rx.pcm | ffplay -f rawvideo -pixel_format rgb24 -video_size 640x480 -
 
+### Compressed audio + video (MPEG-TS), like DATV
+
+With `BR2_PACKAGE_FMATV_TS` the board also gets ffmpeg and `fmatv-ts`, which
+carries one multiplexed stream over UDP instead of raw frames:
+
+    # PC: any H.264/AAC (or MPEG-2/MP2) transport stream to the board
+    ffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -b:v 2M -c:a aac -f mpegts udp://192.168.1.156:1234
+    # board: decode it and transmit FM-TV
+    fmatv-ts tx 1234 -f 1255e6
+
+    # board: receive FM-TV and stream it to the PC
+    fmatv-ts rx udp://PC-IP:1234 -f 1255e6
+    # PC
+    ffplay udp://@:1234
+
+The board only decodes (tx) or encodes (rx, MPEG-2 + MP2 by default, `VCODEC`,
+`VBITRATE`, `ACODEC`) at 640x480; keep the stream at or below that size. NTSC:
+`STD=ntsc`. Not tested on hardware; it needs a Cortex-A9 with CPU to spare next
+to the 20 MSPS FM demodulator.
+
 `-u ip:192.168.2.1` drives a remote radio. `-o file.cs16` / `-i file.cs16`
 write / read int16 IQ files instead of the radio. `fmatv -h` lists all options
 (`--size`, `--gray`, `--fields-out`, `--swap`, `--alevel`, `-g` gain, ...).
