@@ -16,3 +16,15 @@ config BR2_PACKAGE_FMATV
 
 comment "fmatv needs a toolchain w/ threads and a NEON CPU"
 	depends on !BR2_TOOLCHAIN_HAS_THREADS || !BR2_ARM_CPU_HAS_NEON
+
+config BR2_PACKAGE_FMATV_TS
+	bool "MPEG-TS bridge (fmatv-ts)"
+	depends on BR2_PACKAGE_FMATV
+	depends on BR2_PACKAGE_FFMPEG_ARCH_SUPPORTS
+	select BR2_PACKAGE_FFMPEG
+	select BR2_PACKAGE_FFMPEG_FFMPEG
+	select BR2_PACKAGE_FFMPEG_SWSCALE
+	help
+	  Installs fmatv-ts and ffmpeg: compressed audio+video as MPEG-TS
+	  over UDP to and from fmatv, like the DATV tools. Adds several MB
+	  to the root filesystem, so it is not selected by DATV.

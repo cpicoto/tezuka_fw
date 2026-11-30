@@ -1,0 +1,47 @@
+#!/bin/sh
+# MPEG-TS bridge for fmatv, the way DATV carries compressed video + audio.
+#
+#   fmatv-ts tx [PORT] [fmatv tx options]   MPEG-TS from UDP PORT (default 1234) -> FM-TV transmitter
+#   fmatv-ts rx DEST    [fmatv rx options]  FM-TV receiver -> MPEG-TS to DEST (udp://PC-IP:1234)
+#
+# The PC does the heavy compression for tx (any H.264/AAC TS, ffmpeg or OBS) and the
+# decoding for rx (ffplay udp://@:1234); the board only transcodes to and from the
+# raw frames and audio fmatv works on. Needs ffmpeg on the board.
+#
+# Environment: STD (pal|ntsc, default pal), VCODEC (rx, default mpeg2video), VBITRATE
+# (rx, default 2M), ACODEC (rx, default mp2), SIZE (default 640x480; must match
+# fmatv --size when given there).
+set -e
+STD=${STD:-pal}
+SIZE=${SIZE:-640x480}
+VCODEC=${VCODEC:-mpeg2video}
+VBITRATE=${VBITRATE:-2M}
+ACODEC=${ACODEC:-mp2}
+case $STD in pal) FPS=25 ;; ntsc) FPS=30000/1001 ;; *) echo "STD must be pal or ntsc" >&2; exit 1 ;; esac
+mode=$1
+[ -n "$mode" ] || { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+shift
+FIFO=$(mktemp -u /tmp/fmatv-audio.XXXXXX)
+mkfifo "$FIFO"
+trap 'rm -f "$FIFO"' EXIT
+# holding the FIFO open read/write keeps open() on either side from blocking
+exec 3<>"$FIFO"
+case $mode in
+tx)
+    port=1234
+    case ${1:-} in ''|-*) ;; *) port=$1; shift ;; esac
+    ffmpeg -nostdin -loglevel warning -fflags nobuffer -i "udp://0.0.0.0:$port?fifo_size=1000000&overrun_nonfatal=1" \
+        -map 0:v:0 -vf "scale=${SIZE%x*}:${SIZE#*x},fps=$FPS" -pix_fmt rgb24 -f rawvideo - \
+        -map 0:a:0 -ac 1 -ar 48000 -f s16le -y "$FIFO" |
+        fmatv tx -s "$STD" -v - -a "$FIFO" --size "$SIZE" "$@"
+    ;;
+rx)
+    dest=${1:?usage: fmatv-ts rx udp://PC-IP:1234}
+    shift
+    fmatv rx -s "$STD" -v - -a "$FIFO" --size "$SIZE" "$@" |
+        ffmpeg -loglevel warning -use_wallclock_as_timestamps 1 -f rawvideo -pixel_format rgb24 -video_size "$SIZE" -framerate "$FPS" -i - \
+            -use_wallclock_as_timestamps 1 -f s16le -ar 48000 -ac 1 -i "$FIFO" \
+            -c:v "$VCODEC" -b:v "$VBITRATE" -pix_fmt yuv420p -c:a "$ACODEC" -f mpegts "$dest"
+    ;;
+*) echo "usage: fmatv-ts tx|rx ..." >&2; exit 1 ;;
+esac
