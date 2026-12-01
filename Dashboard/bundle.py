@@ -74,6 +74,7 @@ SOURCES = [
     ('js',  'tsanalyzer-core.js'),
     ('jsx', 'tsanalyzer.jsx'),
     ('jsx', 'rftest.jsx'),
+    ('jsx', 'beacon.jsx'),
     ('jsx', 'app.jsx'),
 ]
 

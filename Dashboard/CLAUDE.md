@@ -37,6 +37,7 @@ python3 -m http.server 8080
 | `pages1.jsx` | Dashboard overview + RF Parameters page |
 | `pages2.jsx` | DATV Controller, Versions, Analysis, Network pages |
 | `pages3.jsx` | Architecture page (clickable AD9361 block diagram) |
+| `beacon.jsx` | Beacon page — periodic ID beacon (CW/RTTY/FT8/Q65/SSTV/FM-TV/AM-TV) driving `root/beacon.sh` over `cmd/beacon/*` |
 | `app.jsx` | App shell: `<Sidebar>`, `<Topbar>`, routing (hash-based), `<TweaksPanel>` wiring, operator profile |
 | `styles.css` | All CSS — dark theme, CSS custom properties for accent/density |
 
@@ -91,6 +92,10 @@ The on-device backend is `api_controller.sh` (polling script, 2 s interval, `boa
 | `state/operator/name` | Operator name (u-boot env `operator_name`) |
 | `state/operator/callsign` | Operator callsign (u-boot env `call`) |
 | `state/operator/locator` | Operator Maidenhead locator (u-boot env `locator`) |
+| `state/beacon/config` | Beacon configuration (retained JSON, see `app/tezuka_beacon/README.md`) |
+| `state/beacon/status` | Beacon status JSON: `state` (`disabled`/`waiting`/`tx`/`idle`), `mode`, `freq`, `next` (epoch s), `last` {`result`,`mode`,`msg`,`time`} |
+| `state/beacon/bands` | Amateur bands for the configured IARU region, JSON `[{name,lo,hi}]` (Hz) |
+| `state/beacon/caps` | FPGA/transmitter capabilities from `tezuka_beacon --info`: `{tx2, interp, rate}` |
 | `state/system/clkref/source` | Reference source: `10mhz`/`pps`/`none` (real, from `vctcxo_lock` reg `0x0C` `dac_ref_sel` bits `[1:0]` — this IP has no auto-classification bit, unlike the old `axi_vcxo_ctrl`) on boards with that IP (currently libre only, detected live from `/sys/firmware/devicetree/base/amba_pl@0/vcxoctrl@*`); else falls back to u-boot env `refclk_source` (`internal`/`external`) |
 | `state/system/clkref/lock` | Reference lock (0/1) — real (`vctcxo_lock` reg `0x10` bit `[0]`) where the IP exists; else derived from `refclk_source` |
 | `state/system/clkref/frequency` | Nominal reference frequency in Hz implied by the selected mode (`10000000` for `10mhz`, `1` for `pps`) — not a measured value; this IP has no frequency register. `n/a` where the IP doesn't exist |
@@ -110,6 +115,11 @@ The on-device backend is `api_controller.sh` (polling script, 2 s interval, `boa
 | `cmd/operator/name` | Set operator name |
 | `cmd/operator/callsign` | Set operator callsign (device reboot required) |
 | `cmd/operator/locator` | Set operator Maidenhead locator |
+| `cmd/beacon/config` | JSON object deep-merged into the beacon configuration (persisted in `/mnt/jffs2/beacon.json`) — handled by `root/beacon.sh`, not `api_controller.sh` |
+| `cmd/beacon/enable` | Enable (1) / disable (0) the periodic beacon |
+| `cmd/beacon/run` | Run one full beacon cycle (all modes marked "in cycle") now |
+| `cmd/beacon/test` | Transmit one mode once now (`cw`, `rtty`, `ft8`, `q65`, `sstv`, `fmtv`, `amtv`) |
+| `cmd/beacon/stop` | Abort the current beacon transmission / cycle |
 | `cmd/system/clkref/source` | Select reference clock mode (`10mhz`/`pps`/`none`) — writes `vctcxo_lock` reg `0x0C` `dac_ref_sel`; no-op on boards without that IP (no auto-detect, must be selected explicitly) |
 
 All payloads are plain text strings (numbers as decimal, flags as `0`/`1`). Messages are published with the retain flag (`-r`) so late-connecting clients get the last value immediately.

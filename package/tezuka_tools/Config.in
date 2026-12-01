@@ -38,6 +38,8 @@ select BR2_PACKAGE_SOAPY_SDR_APPS
 select BR2_PACKAGE_CLASSIFIER
 
 select BR2_PACKAGE_MEMTESTER
+#Beacon transmitter
+select BR2_PACKAGE_TEZUKA_BEACON
 	help
 	  "Tezuka common tools"
 

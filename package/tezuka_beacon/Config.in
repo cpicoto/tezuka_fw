@@ -1,0 +1,14 @@
+config BR2_PACKAGE_TEZUKA_BEACON
+	bool "tezuka_beacon"
+	select BR2_PACKAGE_LIBIIO
+	help
+	  Beacon transmitter: sends an identification (callsign, locator,
+	  time) in CW, RTTY, FT8, Q65, SSTV (Martin 1, Scottie 1, Robot 36),
+	  FM-TV or AM-TV, directly, through a transverter, or up to 10 GHz
+	  with the dual-TX doubler mixer plan.
+
+	  Uses the FPGA: DMA streaming/cyclic replay, the AXI-DDS tone
+	  generator for TX2 and, when present, the 8x TX FIR interpolator.
+
+	  Driven by /root/beacon.sh (MQTT cmd/beacon/#, Dashboard Beacon
+	  page). Built from app/tezuka_beacon in this tree.

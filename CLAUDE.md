@@ -205,6 +205,7 @@ Since this is live hardware (not disposable CI infra), confirm with the user bef
 | `tezuka_tools` | On-target shell utilities |
 | `sdr_usb_gadget` | USB gadget configuration (SDR + audio + mass storage) |
 | `civetwebws` | CivetWeb with WebSocket support |
+| `tezuka_beacon` | Periodic ID beacon generator (CW/RTTY/FT8/Q65/SSTV/FM-TV/AM-TV), driven by `root/beacon.sh` + Dashboard Beacon page; see `app/tezuka_beacon/README.md` |
 
 ### CI
 

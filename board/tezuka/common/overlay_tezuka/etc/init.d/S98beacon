@@ -1,0 +1,52 @@
+#!/bin/sh
+#
+# Starts the beacon scheduler (/root/beacon.sh), which drives
+# /usr/bin/tezuka_beacon from the configuration set on the Dashboard's
+# Beacon page (cmd/beacon/# over MQTT, persisted in /mnt/jffs2/beacon.json).
+# The scheduler only transmits when the beacon is enabled there.
+
+NAME=beacon
+DAEMON=/root/beacon.sh
+PIDFILE=/var/run/$NAME.pid
+
+[ -x /usr/bin/tezuka_beacon ] || exit 0
+[ -x "$DAEMON" ] || exit 0
+
+start() {
+	printf "Starting beacon: "
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" --exec "$DAEMON" && echo "OK"
+}
+
+stop() {
+	printf "Stopping beacon: "
+	if [ -f "$PIDFILE" ]; then
+		# -b runs the daemon in its own session: signal the whole group so
+		# its mosquitto_sub and any transmission in progress stop too.
+		kill -TERM -"$(cat "$PIDFILE")" 2>/dev/null && echo "OK" || echo "Failed"
+		rm -f "$PIDFILE"
+	else
+		echo "not running"
+	fi
+	sleep 1
+	killall tezuka_beacon 2>/dev/null
+	rm -f /tmp/ptt_hold
+}
+
+restart() {
+	stop
+	start
+}
+
+case "$1" in
+	start)
+		start;;
+	stop)
+		stop;;
+	restart)
+		restart;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+esac
+
+exit $?
