@@ -36,24 +36,26 @@ By default, Ethernet (`eth0`) uses **DHCP** (and USB uses `192.168.2.1`). To set
 ## 3. First-Time Web Setup
 
 1. Open **`http://<sdr-ip>/`** (or `http://192.168.2.1/` over USB).
-2. Enter your **Callsign** (and optional Name / Grid) on the first-boot screen and click **Save & Launch Dashboard** (or **Skip** for receive-only). Your callsign is saved to `/boot/dvbt/` and stamped into outgoing DVB-T SDT overlays automatically.
-3. Update station info anytime via **Operator** at the bottom-left of the sidebar.
+2. Enter your **Callsign** (and optional Name / Grid) on the first-boot screen.
+3. *(Optional)* Add your **RX** and **TX / Webcam** frequency preset pills right on the setup screen (or click **Import Browser Presets to This SDR** if re-flashing a card). Presets are stored on both the SDR (`/boot/dvbt/presets.json`) and your browser/app.
+4. Click **Save & Launch Dashboard** (or **Skip** for receive-only). Station identity and presets can be updated anytime via **Operator** at the bottom-left of the sidebar.
 
 ## 4. Receiving (RX)
 
 Open **Application → DVB-T Receiver** *(or `http://<sdr-ip>/DVB-T/`)*.
-- Boots tuned to **1255.000 MHz** (`6 MHz`, 2K QPSK, FEC `1/2`, GI `1/32`) with live browser playback.
-- Quick presets switch between `1255.000 MHz` (`6 MHz`), `435.250 MHz` (`2 MHz`), and `437.750 MHz` (`2 MHz`), plus custom presets and **RX1 / RX2** RF port selection.
+- Starts with no hardcoded default frequencies — enter any frequency (`70–6000 MHz`), bandwidth (`2 / 4 / 6 / 7 / 8 MHz`), FEC (`1/2` or `2/3`), guard interval (`1/32`–`1/4`), and **RX1 / RX2** RF port.
+- Click **`+ Add Preset`** to save one-click RX preset pills (persisted in both your browser and `/boot/dvbt/presets.json` on the SDR) with live browser playback.
 
 ## 5. Transmitting (TX)
 
-TX always boots safely muted (`-89 dB` on both TX1 & TX2, TX LO powered down).
+TX always boots safely muted (`-89 dB` on both TX1 & TX2, TX LO powered down) and requires a valid frequency (`70–6000 MHz`) before keying.
 
 ### Option A: Native Desktop Webcam App (Recommended — Rust, Zero External Dependencies)
-Download **`dvbt-cam-linux-x64`** (Linux, ~869 KB) or **`dvbt-cam-win-x64.exe`** (Windows, ~812 KB) from **[Releases](https://github.com/ne0phaze/tezuka_fw/releases/latest)** and double-click to run (requires `ffmpeg` on `PATH` or next to the `.exe`):
+Download **`dvbt-cam-linux-x64`** (Linux, ~878 KB) or **`dvbt-cam-win-x64.exe`** (Windows, ~820 KB) from **[Releases](https://github.com/ne0phaze/tezuka_fw/releases/latest)** and double-click to run (requires `ffmpeg` on `PATH` or next to the `.exe`):
 - Lightweight pure-Rust daemon (`~4 MiB` RAM) opening a standalone GPU-accelerated frameless app window via Chrome/Chromium/Edge/Brave with direct `1920×1080 @ 30 fps` GPU webcam preview (`0%` FFmpeg CPU while idle) and pre-granted local camera permission.
+- **User-Saved TX Preset Pills**: Enter any frequency (`70–6000 MHz`) and click **`+ Add Pill`**; presets are retained locally (`~/.config/dvbt_cam.json` / `%APPDATA%\dvbt_cam.json`) and synced automatically with `/boot/dvbt/presets.json` on your SDR.
 - **Multi-source TX**: **USB Webcam**, **Slideshow Folder** (mixed images & video clips, `2/5/7/10s` or full clips), **Screen / Window Share** with **Webcam PiP** (5 positions, 3 sizes, Swap), and live-switchable **Broadcast Test Cards** (USA SMPTE, USA 1950s Off-Air, UK BBC Test Card F, UK IBA, PM5544, Studio Dark) via 1-click **Pause / Release Cam**.
-- **Automated Repeater Color & Contrast Calibration**: Overlay-safe 65-patch BT.709 calibration card with 1-click **Auto Calibrate (435.25 → 437.75)** and **Export Cal Bundle (.zip)** packaging the measured JSON, `obs_color_calibrate.ps1` (`65×65×65` GPU `.cube` LUT solver with `-DryRun`, `-Fresh`, and `-Revert`), and Windows `.bat` launchers.
+- **Automated Repeater Color & Contrast Calibration**: Overlay-safe 65-patch BT.709 calibration card with user-configurable Lower/Upper frequencies, 1-click **Auto Calibrate (Lower → Upper)**, and **Export Cal Bundle (.zip)** packaging the measured JSON, `obs_color_calibrate.ps1` (`65×65×65` GPU `.cube` LUT solver with `-DryRun`, `-Fresh`, and `-Revert`), and Windows `.bat` launchers.
 - Hardware GPU encoding (**NVIDIA NVENC** / `x264` fallback), direct lowest-latency **UDP `:5000`** or **TCP `:9002`** ingest, **TX1/TX2 & RX1/RX2** port selectors, lock-gated RX Live Monitor (with **Pop Out** & **Fullscreen**), **SSDP LAN discovery**, and 1-click **Export Debug** + **Log Dir**.
 - Built-in **OBSBOT UVC XU** (V4L2 on Linux, pure-COM `IKsControl`/`DirectShow` on Windows), universal **USB UVC PTZ**, and **VISCA-over-IP** camera controls.
 - *(Python fallback from source: `python3 sw/dvbt_cam.py <sdr-ip>`.)*
@@ -72,13 +74,12 @@ Open **Application → DVB-T Webcam** in the dashboard — streams directly from
 - **Access Control & Reverse Proxy**: In **Operator → Access Control & Account Review**, enable password protection and point a Cloudflare Tunnel (or reverse proxy) with an empty path to `HTTP <sdr-ip>:8089`. Port `8089` serves the login gate, RBAC roles (`viewer`, `maia`, `operator`, `operator_maia`, `admin`), callsign lock, net-time RX lock, NTP config, and access log over HTTPS. Keep `:1935`, `:5000`, `:9002`, and `:22` private on LAN/VPN.
 - **External SDR Hardware Mode (Admin Arm / Disarm)**: Under **Operator → SDR Hardware Mode**, admins can disarm DVB-T RX/TX and put both FPGA cores into raw I/Q bypass (`0x43C30000 = 0`, `0x43C40000 = 0`) so external SDR apps can connect directly over `iiod`, then re-arm to restore `6.857143 MSPS` full-duplex DVB-T operation cleanly.
 
-## Default DVB-T Channel Presets
+## User-Saved Frequency Preset Pills
 
-| Channel | Bandwidth | Mode / FEC / GI | Typical Use |
-|---|---|---|---|
-| **1255.000 MHz** | 6 MHz (`1×`) | 2K QPSK, FEC `1/2`, GI `1/32` | 23 cm ATV repeater output (RX) |
-| **435.250 MHz** | 2 MHz (`3×` FIR) | 2K QPSK, FEC `2/3`, GI `1/32` | 70 cm ATV repeater input (TX / RX) |
-| **437.750 MHz** | 2 MHz (`3×` FIR) | 2K QPSK, FEC `2/3`, GI `1/32` | Auxiliary 2 MHz channel (TX / RX) |
+Fresh builds ship with **no hardcoded regional or repeater frequencies** — add your own RX and TX / Webcam frequency pills (`70–6000 MHz`, up to 24 RX + 24 TX):
+- **Where to add/remove pills:** Initial Station Setup wizard, **Operator**, **DVB-T Receiver**, **DVB-T Transmitter**, **Browser Webcam**, or the desktop **`dvbt-cam`** app.
+- **Dual persistence:** Pills are stored both on the SDR (`/boot/dvbt/presets.json` via `GET`/`POST /api/presets`) and locally in your browser (`localStorage`) / desktop app (`dvbt_cam.json`), syncing automatically across devices and surviving SD card reflashes.
+- **Optional SD build pre-seeding:** For personal SD builds, pass `--presets my_presets.json` to `scripts/build_sd_release.py` to bake `sdimg/dvbt/presets.json` directly onto the card.
 
 *(FPGA v7 executes **full Hardware RX FEC and Hardware TX FEC in the XC7Z020 PL** — freeing the Cortex-A9 cores to sustain **32 simultaneous viewers / 144.6 Mbps LAN HTTP & 139.2 Mbps Cloudflare TLS 1.3** — and adds **in-line RX scattered-pilot smoothing** plus **1× full-rate 3–8 MHz TX** alongside 1–8 MHz BW, FEC `1/2`–`7/8`, GI `1/32`–`1/4`, and **QPSK / 16-QAM / 64-QAM** TX.)*
 
@@ -151,7 +152,8 @@ python3 web/dashboard/bundle.py > web/tezuka_index.html
 ./scripts/build_bitstream.sh ../maia-sdr
 
 # Package bootable SD card release zip from an extracted upstream Tezuka release dir
-python3 scripts/build_sd_release.py <upstream-tezuka-libre-dir> tezuka-libre-v0.3.24-dvbt.zip
+# (supports --board libre|plutoskyr2 and optional --presets presets.json)
+python3 scripts/build_sd_release.py --board libre <upstream-tezuka-libre-dir> tezuka-libre-v0.3.24-dvbt.zip
 
 # On-board hardware verification (requires dummy loads for tx/loopback; add --rf-port 2 for TX2/RX2)
 python3 tools/board_test.py <sdr-ip> health|tx|loopback --dummy-loads
