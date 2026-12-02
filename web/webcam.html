@@ -1,0 +1,4289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tezuka · DVB-T Webcam</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: oklch(0.165 0.004 80);
+    --bg-2: oklch(0.185 0.004 80);
+    --panel: oklch(0.205 0.005 80);
+    --panel-2: oklch(0.235 0.006 80);
+    --inset: oklch(0.155 0.004 80);
+    --border: oklch(0.30 0.006 80);
+    --border-soft: oklch(0.26 0.005 80);
+    --text: oklch(0.94 0.004 85);
+    --muted: oklch(0.66 0.006 85);
+    --accent: #F5B301;
+    --accent-2: #5BB1F5;
+    --green: oklch(0.78 0.15 155);
+    --red: oklch(0.66 0.19 25);
+    --r: 12px;
+    --r-sm: 8px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.02) inset, 0 2px 16px rgba(0,0,0,0.3);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif; font-size: clamp(11.5px, 0.55vw + 0.45vh, 13.5px); background: var(--bg); color: var(--text); line-height: 1.35; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: clamp(6px, 0.8vh, 11px) clamp(10px, 1.2vw, 18px); background: var(--bg-2); border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; gap: 8px; flex-shrink: 0; }
+  header h1 { margin: 0; font-size: clamp(0.9rem, 0.85rem + 0.25vw, 1.04rem); font-weight: 600; display: flex; align-items: center; gap: 9px; }
+  header h1::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--accent); box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 60%, transparent); }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 600; background: var(--panel); border: 1px solid var(--border-soft); color: var(--muted); }
+  .badge.ok { background: color-mix(in oklab, var(--green) 16%, transparent); border-color: color-mix(in oklab, var(--green) 45%, transparent); color: var(--green); }
+  .badge.warn { background: color-mix(in oklab, var(--accent) 16%, transparent); border-color: color-mix(in oklab, var(--accent) 45%, transparent); color: var(--accent); }
+  .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
+
+  .container { width: 100%; max-width: min(1920px, 100vw); margin: 0 auto; padding: clamp(7px, 0.9vh, 12px) clamp(8px, 1vw, 14px); display: flex; flex-direction: column; gap: clamp(7px, 0.9vh, 11px); }
+  .previews { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(7px, 0.9vh, 11px); }
+  .previews > .card { display: flex; flex-direction: column; min-height: 0; }
+  @media (max-width: 960px) { .previews { grid-template-columns: 1fr; } }
+
+  .studio-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: clamp(7px, 0.9vh, 11px); align-items: stretch; }
+  .studio-grid.has-obsbot { grid-template-columns: minmax(260px, 0.72fr) 1.15fr 1fr; }
+  .studio-grid > .card { display: flex; flex-direction: column; min-height: 0; }
+  @media (max-width: 1120px) { .studio-grid.has-obsbot { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 820px) { .studio-grid, .studio-grid.has-obsbot { grid-template-columns: 1fr; } }
+
+  .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r); padding: clamp(8px, 1vh, 13px) clamp(10px, 1.1vw, 15px); box-shadow: var(--shadow); }
+  .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: clamp(5px, 0.75vh, 10px); gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+  .card h2 { margin: 0; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); }
+
+  .vid-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #0a0b0d; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border-soft); display: flex; align-items: center; justify-content: center; }
+  .vid-box img, .vid-box video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  .vid-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); font-size: 0.84rem; gap: 6px; pointer-events: none; text-align: center; padding: 14px; }
+  .rx-nosig-bg {
+    background:
+      radial-gradient(ellipse at 50% 45%, rgba(245, 179, 1, 0.07) 0%, rgba(10, 11, 13, 0.94) 72%),
+      repeating-linear-gradient(0deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 28px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 28px),
+      #0a0b0d;
+  }
+  .rx-testcard-bg { padding: 0; background: #000; }
+  .rx-testcard-wrap { width: 100%; height: 100%; display: none; align-items: center; justify-content: center; background: #000; }
+  .rx-testcard-wrap svg { width: 100%; height: 100%; display: block; }
+  select.rx-card-sel {
+    width: auto;
+    padding: 3px 22px 3px 7px;
+    font-size: 0.74rem;
+    font-family: inherit;
+    font-weight: 600;
+    background-color: var(--panel-2);
+    border-color: var(--border);
+    background-position: right 6px center;
+    background-size: 11px 11px;
+  }
+  .vid-pill { position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; background: rgba(0,0,0,0.68); border: 1px solid rgba(255,255,255,0.12); color: var(--text); }
+  .vid-pill.live { background: rgba(201,59,43,0.9); border-color: #ff6b5b; color: #fff; }
+
+  .row { margin-bottom: clamp(5px, 0.75vh, 9px); }
+  .row label { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--muted); margin-bottom: 3px; gap: 6px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(6px, 0.7vw, 9px); }
+  .four { display: grid; grid-template-columns: repeat(4, 1fr); gap: clamp(5px, 0.6vw, 8px); }
+  @media (max-width: 640px) { .four { grid-template-columns: 1fr 1fr; } }
+
+  input[type="text"], input[type="password"], input[type="number"], select {
+    width: 100%; background-color: #14161a; background-color: var(--inset); color: #eceff4; color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--r-sm); padding: clamp(4px, 0.55vh, 7px) 8px;
+    font-size: 0.84rem; font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  select {
+    -webkit-appearance: none;
+    appearance: none;
+    padding-right: 26px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23b6bcc6' d='M2.2 4.2L6 8l3.8-3.8-.9-.9L6 6.2 3.1 3.3z'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 12px 12px;
+    cursor: pointer;
+  }
+  select option, select optgroup {
+    background-color: #1a1d22;
+    color: #eceff4;
+  }
+  select option:disabled {
+    color: #7b828e;
+  }
+  input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); margin: 1px 0; }
+  input[type="checkbox"] { accent-color: var(--accent); }
+
+  .btns { display: flex; gap: 5px; flex-wrap: wrap; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: clamp(4px, 0.55vh, 7px) clamp(8px, 0.8vw, 11px); font-size: 0.79rem; font-weight: 600; cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, filter 0.12s;
+  }
+  button:hover { border-color: var(--muted); }
+  button.active { background: color-mix(in oklab, var(--accent) 20%, var(--panel-2)); border-color: var(--accent); color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1500; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.onair { background: #c93b2b; border-color: var(--red); color: #fff; }
+  button.onair:hover { filter: brightness(1.1); }
+  button.sm { padding: clamp(3px, 0.45vh, 5px) 8px; font-size: 0.73rem; }
+
+  .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.75rem; color: var(--muted); }
+  .warn-box { padding: 6px 9px; border-radius: var(--r-sm); font-size: 0.77rem; background: color-mix(in oklab, var(--accent) 14%, transparent); border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent); color: var(--accent); margin-bottom: 7px; display: none; }
+  .err-box { padding: 6px 9px; border-radius: var(--r-sm); font-size: 0.77rem; background: color-mix(in oklab, var(--red) 16%, transparent); border: 1px solid color-mix(in oklab, var(--red) 50%, transparent); color: var(--red); margin-bottom: 7px; display: none; }
+  .stats-bar { display: flex; gap: 10px; flex-wrap: wrap; padding: 5px 9px; background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.73rem; color: var(--muted); }
+  .stats-bar b { color: var(--text); }
+
+  /* Resizable horizontal splitter between Previews and Studio Controls */
+  .h-splitter {
+    display: none;
+    height: 9px;
+    margin: -3px 0;
+    cursor: ns-resize;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    user-select: none;
+    touch-action: none;
+  }
+  .h-splitter::after {
+    content: "";
+    width: 52px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border);
+    transition: background 0.12s, width 0.12s, height 0.12s;
+  }
+  .h-splitter:hover::after,
+  .h-splitter.dragging::after {
+    background: var(--accent);
+    width: 84px;
+    height: 4px;
+  }
+  body.popout-rx .h-splitter { display: none !important; }
+
+  /* Single-screen viewport-fit desktop studio layout (dynamically adapts to any monitor height/width) */
+  @media (min-width: 980px) and (min-height: 620px) {
+    body:not(.popout-rx) {
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    body:not(.popout-rx) .container {
+      flex: 1;
+      min-height: 0;
+    }
+    body:not(.popout-rx) .previews {
+      flex: 0 0 var(--preview-h, clamp(165px, 34vh, 410px));
+      min-height: 130px;
+    }
+    body:not(.popout-rx) .h-splitter {
+      display: flex;
+    }
+    body:not(.popout-rx) .previews .vid-box {
+      flex: 1;
+      min-height: 0;
+      aspect-ratio: auto;
+    }
+    body:not(.popout-rx) .studio-grid {
+      flex: 1;
+      min-height: 0;
+    }
+    body:not(.popout-rx) .studio-grid > .card {
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border) transparent;
+    }
+  }
+
+  /* Camera Controls Dock (OBSBOT XU + V4L2 PTZ/Image Controls) */
+  .power-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+  details.acc { background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); margin-bottom: 7px; overflow: hidden; }
+  details.acc summary {
+    list-style: none; cursor: pointer; padding: 7px 10px; font-size: 0.74rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--text);
+    background: var(--panel-2); display: flex; justify-content: space-between; align-items: center;
+    user-select: none;
+  }
+  details.acc summary::-webkit-details-marker { display: none; }
+  details.acc summary::after { content: "▾"; color: var(--muted); transition: transform 0.15s; }
+  details.acc:not([open]) summary::after { transform: rotate(-90deg); }
+  .acc-body { padding: 9px 10px; }
+  .ai-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; margin-bottom: 8px; }
+  .ai-grid button { padding: 5px 6px; font-size: 0.74rem; }
+  .ptz-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; max-width: 156px; margin: 0 auto 9px; }
+  .ptz-grid button { padding: 7px 0; font-size: 0.9rem; }
+  .btn-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); gap: 5px; margin-top: 6px; }
+  .btn-row button { padding: 5px 6px; font-size: 0.74rem; }
+  .sw-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 0.78rem; color: var(--text); }
+  .sw-row label { margin: 0; color: var(--text); cursor: pointer; font-size: 0.78rem; }
+  .cam-disabled { opacity: 0.45; pointer-events: none; }
+
+  /* Standalone RX Monitor Pop-Out Window (?popout=rx) */
+  body.popout-rx { height: 100vh; overflow: hidden; background: #000; display: flex; flex-direction: column; }
+  body.popout-rx header,
+  body.popout-rx #card-local-cam,
+  body.popout-rx #studio-grid { display: none !important; }
+  body.popout-rx .container { max-width: none; margin: 0; padding: 0; flex: 1; min-height: 0; gap: 0; }
+  body.popout-rx .previews { display: flex; flex: 1; min-height: 0; gap: 0; }
+  body.popout-rx #card-rx-mon { flex: 1; display: flex; flex-direction: column; min-height: 0; border-radius: 0; border: none; padding: 0; background: #000; box-shadow: none; }
+  body.popout-rx #card-rx-mon .card-head { margin: 0; padding: 7px 12px; background: var(--bg-2); border-bottom: 1px solid var(--border-soft); flex-shrink: 0; }
+  body.popout-rx #card-rx-mon .vid-box { flex: 1; min-height: 0; aspect-ratio: auto; border-radius: 0; border: none; }
+  body.popout-rx #card-rx-mon .vid-box:fullscreen,
+  body.popout-rx #card-rx-mon .vid-box:-webkit-full-screen { width: 100vw; height: 100vh; background: #000; }
+  body.popout-rx #card-rx-mon .vid-box:fullscreen .vid-pill,
+  body.popout-rx #card-rx-mon .vid-box:-webkit-full-screen .vid-pill { display: none !important; }
+  body.popout-rx #btn-rx-popout { display: none; }
+  #btn-rx-fs { display: none; }
+  body.popout-rx #btn-rx-fs { display: inline-block; }
+  #popout-rx-badge { display: none; }
+  body.popout-rx #popout-rx-badge { display: inline-block; }
+
+  /* When RX Monitor is popped out, hide inline RX card & center/resize local webcam above controls */
+  body.rx-popped-out .previews {
+    grid-template-columns: minmax(0, min(720px, 54vw));
+    justify-content: center;
+  }
+  body.rx-popped-out #card-rx-mon { display: none !important; }
+  #btn-rx-focus { display: none; }
+  body.rx-popped-out #btn-rx-focus { display: inline-block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tezuka &middot; DVB-T Webcam</h1>
+  <div class="badges">
+    <span id="b-cam" class="badge">WEBCAM: IDLE</span>
+    <span id="b-tx" class="badge">SDR TX: --</span>
+    <span id="b-rx" class="badge">SDR RX: --</span>
+    <button type="button" class="sm" id="btn-export-debug" title="Export full debug report JSON (color comparison snapshots, V4L2 colorimetry, CPU/RSS, FFmpeg logs)">Export Debug</button>
+    <button type="button" class="sm" id="btn-header-log-dir" title="Set folder where Export Debug saves JSON logs">Log Dir</button>
+    <button type="button" class="sm onair" id="btn-emg-mute" title="Immediately mute LibreSDR TX">Mute SDR TX</button>
+  </div>
+</header>
+
+<div class="container">
+  <!-- Side-by-side Live Previews -->
+  <div class="previews">
+    <div class="card" id="card-local-cam">
+      <div class="card-head">
+        <h2>Local USB Webcam Preview</h2>
+        <div class="btns">
+          <button type="button" class="sm primary" id="btn-rx-focus" title="Focus the popped-out RX Monitor window">RX Pop-Out &#8599;</button>
+          <button type="button" class="sm" id="btn-prev">Preview Camera</button>
+          <button type="button" class="sm" id="btn-cam-pause" title="Pause and release the USB webcam (shows/transmits the selected test card); click again to resume">Pause / Release Cam</button>
+          <button type="button" class="sm" id="btn-refdev">Refresh Devices</button>
+        </div>
+      </div>
+      <div class="vid-box">
+        <video id="cam-vid" autoplay muted playsinline style="display:none;"></video>
+        <img id="cam-img" alt="USB Webcam Preview" style="display:none;">
+        <div id="cam-ph" class="vid-placeholder">
+          <b>USB Webcam Idle</b>
+        </div>
+        <span id="cam-pill" class="vid-pill">LOCAL PREVIEW</span>
+      </div>
+    </div>
+
+    <div class="card" id="card-rx-mon">
+      <div class="card-head">
+        <h2>SDR RX Live Monitor</h2>
+        <div class="btns" style="align-items:center;">
+          <span id="popout-rx-badge" class="badge">SDR RX: --</span>
+          <select id="f-rx-card" class="rx-card-sel" title="No-signal / off-air test card">
+            <option value="dark">Card: Studio Dark</option>
+            <option value="us_smpte">USA · SMPTE Bars</option>
+            <option value="us_offair">USA · 1950s Off-Air</option>
+            <option value="uk_bbc">UK · BBC Test Card F</option>
+            <option value="uk_iba">UK · IBA Colour Bars</option>
+            <option value="uk_pm5544">UK/EU · PM5544 Circle</option>
+            <option value="cal_card">Color &amp; Contrast Calibration</option>
+          </select>
+          <button type="button" class="sm primary" id="btn-rx-play">Watch RX</button>
+          <button type="button" class="sm" id="btn-rx-stop">Stop Monitor</button>
+          <button type="button" class="sm" id="btn-rx-popout" title="Open RX Monitor in a separate movable window">Pop Out</button>
+          <button type="button" class="sm" id="btn-rx-fs" title="Toggle fullscreen video">Fullscreen</button>
+        </div>
+      </div>
+      <div class="vid-box">
+        <video id="rx-vid" controls autoplay playsinline style="display:none;"></video>
+        <canvas id="rx-canvas" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;"></canvas>
+        <div id="rx-ph" class="vid-placeholder rx-nosig-bg">
+          <div id="rx-testcard-wrap" class="rx-testcard-wrap"></div>
+        </div>
+        <span id="rx-pill" class="vid-pill">SDR RX · NO SIGNAL</span>
+        <span id="rx-lat-pill" class="vid-pill" style="left:auto;right:10px;top:auto;bottom:38px;display:none;background:rgba(0,0,0,0.68);color:#fff;"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="preview-splitter" class="h-splitter" title="Drag up or down to resize Local Webcam &amp; SDR RX previews (double-click to reset)"></div>
+
+  <!-- Studio Grid: OBSBOT Controls (auto-shown only when OBSBOT detected) | Stream Settings | TX & Latency -->
+  <div class="studio-grid" id="studio-grid">
+    <!-- Column 1: Integrated OBSBOT Camera Control Dock (hidden unless OBSBOT detected) -->
+    <div class="card" id="camctrl-card" style="display:none;">
+      <div class="card-head">
+        <h2>Camera Controls</h2>
+        <div class="btns">
+          <span class="mono" id="lbl-camctrl-tag">--</span>
+          <button type="button" class="sm" id="btn-cam-sync" title="Read current camera hardware state">Sync</button>
+        </div>
+      </div>
+
+      <div id="camctrl-err" class="err-box"></div>
+
+      <div class="power-bar xu-only">
+        <button type="button" id="cc-wake">Wake</button>
+        <button type="button" id="cc-sleep">Sleep (Stow)</button>
+      </div>
+
+      <details class="acc xu-only" data-acc="ai" open>
+        <summary>AI Tracking (OBSBOT)</summary>
+        <div class="acc-body">
+          <div class="ai-grid">
+            <button type="button" class="ai-btn" data-ai="stop">Stop</button>
+            <button type="button" class="ai-btn" data-ai="normal">Normal</button>
+            <button type="button" class="ai-btn" data-ai="upperbody">Upper-body</button>
+            <button type="button" class="ai-btn" data-ai="closeup">Close-up</button>
+            <button type="button" class="ai-btn" data-ai="headless">Headless</button>
+            <button type="button" class="ai-btn" data-ai="lowerbody">Lower-body</button>
+            <button type="button" class="ai-btn" data-ai="desk">Desk</button>
+            <button type="button" class="ai-btn" data-ai="whiteboard">Whiteboard</button>
+            <button type="button" class="ai-btn" data-ai="hand">Hand</button>
+            <button type="button" class="ai-btn" data-ai="group">Group</button>
+          </div>
+          <div class="sw-row">
+            <label for="cc-sport">Sport Tracking Speed</label>
+            <input type="checkbox" id="cc-sport">
+          </div>
+        </div>
+      </details>
+
+      <details class="acc" data-acc="ptz" open>
+        <summary>PTZ &amp; FOV</summary>
+        <div class="acc-body">
+          <div class="ptz-grid v4l2-only">
+            <div></div><button type="button" data-cc="tilt_up">▲</button><div></div>
+            <button type="button" data-cc="pan_left">◀</button><button type="button" data-cc="ptz_center" title="Center PTZ &amp; Reset Zoom">●</button><button type="button" data-cc="pan_right">▶</button>
+            <div></div><button type="button" data-cc="tilt_down">▼</button><div></div>
+          </div>
+          <div class="row v4l2-only">
+            <label><span>Zoom</span><span class="mono" id="cc-zoom-v">0</span></label>
+            <input type="range" id="cc-zoom" min="0" max="12" step="1" value="0">
+          </div>
+          <div class="btn-row xu-only">
+            <button type="button" class="fov-btn" data-fov="wide">Wide 86°</button>
+            <button type="button" class="fov-btn" data-fov="medium">Med 78°</button>
+            <button type="button" class="fov-btn" data-fov="narrow">Narrow 65°</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="acc xu-only" data-acc="xu">
+        <summary>Image Modes (OBSBOT XU)</summary>
+        <div class="acc-body">
+          <div class="sw-row"><label for="cc-hdr">HDR</label><input type="checkbox" id="cc-hdr"></div>
+          <div class="sw-row"><label for="cc-face-ae">Face AE</label><input type="checkbox" id="cc-face-ae"></div>
+          <div class="sw-row"><label for="cc-face-focus">Face Focus</label><input type="checkbox" id="cc-face-focus"></div>
+        </div>
+      </details>
+
+      <details class="acc v4l2-only" data-acc="wb">
+        <summary>White Balance</summary>
+        <div class="acc-body">
+          <div class="sw-row"><label for="cc-wb-auto">Auto White Balance</label><input type="checkbox" id="cc-wb-auto" checked></div>
+          <div id="cc-wb-auto-box" class="btn-row">
+            <button type="button" data-cc="wb_rebalance">Rebalance</button>
+          </div>
+          <div id="cc-wb-man-box" style="display:none;margin-top:6px;">
+            <div class="row">
+              <label><span>Temp (K)</span><span class="mono" id="cc-wb-v">4800K</span></label>
+              <input type="range" id="cc-wb-temp" min="2000" max="10000" step="100" value="4800">
+            </div>
+            <div class="btn-row">
+              <button type="button" class="wb-pre" data-v="3200">3200K</button>
+              <button type="button" class="wb-pre" data-v="4800">4800K</button>
+              <button type="button" class="wb-pre" data-v="5600">5600K</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="acc v4l2-only" data-acc="exp">
+        <summary>Exposure &amp; Brightness</summary>
+        <div class="acc-body">
+          <div class="sw-row"><label for="cc-exp-auto">Auto Exposure</label><input type="checkbox" id="cc-exp-auto" checked></div>
+          <div class="row">
+            <label><span>Brightness</span><span class="mono" id="cc-bright-v">50</span></label>
+            <input type="range" id="cc-bright" min="0" max="100" step="1" value="50">
+          </div>
+          <div class="row">
+            <label><span>Backlight Comp</span><span class="mono" id="cc-back-v">9</span></label>
+            <input type="range" id="cc-back" min="0" max="18" step="1" value="9">
+          </div>
+          <div id="cc-exp-auto-box" class="btn-row">
+            <button type="button" data-cc="exp_rebalance">Rebalance</button>
+            <button type="button" data-cc="bright_reset">Reset Bright</button>
+          </div>
+          <div id="cc-exp-man-box" style="display:none;margin-top:6px;">
+            <div class="row">
+              <label><span>Manual Exposure</span><span class="mono" id="cc-exp-v">330</span></label>
+              <input type="range" id="cc-exp" min="1" max="2500" step="10" value="330">
+            </div>
+            <div class="row">
+              <label><span>Gain</span><span class="mono" id="cc-gain-v">6</span></label>
+              <input type="range" id="cc-gain" min="1" max="128" step="1" value="6">
+            </div>
+            <div class="btn-row">
+              <button type="button" data-cc="exp_reset">Reset Manual</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="acc v4l2-only" data-acc="focus">
+        <summary>Focus</summary>
+        <div class="acc-body">
+          <div class="sw-row"><label for="cc-foc-auto">Auto Focus</label><input type="checkbox" id="cc-foc-auto" checked></div>
+          <div id="cc-foc-auto-box" class="btn-row">
+            <button type="button" data-cc="focus_refocus">Refocus</button>
+          </div>
+          <div id="cc-foc-man-box" style="display:none;margin-top:6px;">
+            <div class="row">
+              <label><span>Manual Focus</span><span class="mono" id="cc-foc-v">50</span></label>
+              <input type="range" id="cc-foc" min="0" max="100" step="1" value="50">
+            </div>
+            <div class="btn-row">
+              <button type="button" class="foc-pre" data-v="20">Near</button>
+              <button type="button" class="foc-pre" data-v="50">Mid</button>
+              <button type="button" class="foc-pre" data-v="90">Far</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="acc" data-acc="visca">
+        <summary>Network PTZ (VISCA-over-IP)</summary>
+        <div class="acc-body">
+          <div class="sw-row">
+            <label for="cc-visca-en">Enable VISCA-over-IP</label>
+            <input type="checkbox" id="cc-visca-en">
+          </div>
+          <div class="row">
+            <label><span>Camera IP / Host</span></label>
+            <input type="text" id="cc-visca-host" placeholder="e.g. 192.168.1.90">
+          </div>
+          <div class="two">
+            <div class="row">
+              <label><span>Port</span></label>
+              <input type="number" id="cc-visca-port" min="1" max="65535" value="52381">
+            </div>
+            <div class="row">
+              <label><span>Protocol</span></label>
+              <select id="cc-visca-proto">
+                <option value="udp">UDP (52381)</option>
+                <option value="tcp">TCP (5678)</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-visca-save" class="primary">Save VISCA</button>
+          </div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button type="button" class="visca-pre" data-p="0">P1</button>
+            <button type="button" class="visca-pre" data-p="1">P2</button>
+            <button type="button" class="visca-pre" data-p="2">P3</button>
+            <button type="button" class="visca-pre" data-p="3">P4</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- Column 2: Stream, Resolution & Encoder Settings -->
+    <div class="card">
+      <div class="card-head">
+        <h2>Stream, Resolution &amp; Encoder Settings</h2>
+        <span class="mono" id="lbl-mode-info">UDP :5000</span>
+      </div>
+
+      <div id="err-box" class="err-box"></div>
+      <div id="warn-box" class="warn-box"></div>
+      <div id="sdr-auth-box" style="display:none;margin-bottom:10px;padding:10px;border-radius:8px;background:var(--inset);border:1px solid var(--accent);">
+        <div style="font-size:0.78rem;font-weight:600;color:var(--accent);margin-bottom:6px;">LibreSDR Sign In Required (to arm TX &amp; monitor RX)</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:6px;align-items:center;">
+          <input type="text" id="f-auth-u" placeholder="Username" autocomplete="username">
+          <input type="password" id="f-auth-p" placeholder="Password" autocomplete="current-password">
+          <button type="button" class="primary sm" id="btn-sdr-login">Sign In</button>
+        </div>
+        <div id="sdr-auth-msg" class="mono" style="margin-top:5px;color:var(--red);"></div>
+      </div>
+
+      <div class="row">
+        <label><span>LibreSDR IP Address</span><span class="mono" id="lbl-sdr-conn">Not connected</span></label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="text" id="f-sdr-ip" placeholder="e.g. 192.168.1.50 or 192.168.2.1" style="flex:1;">
+          <button type="button" class="sm" id="btn-sdr-scan" title="Scan LAN for LibreSDR via SSDP">Scan LAN</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <label><span>DVB-T RF Mode (2K)</span><span class="mono" id="lbl-mux">2.011 Mbps mux</span></label>
+        <div class="four">
+          <div>
+            <select id="f-bw" title="DVB-T Channel Bandwidth">
+              <option value="1">1 MHz</option>
+              <option value="1.7">1.7 MHz</option>
+              <option value="2" selected>2 MHz</option>
+              <option value="3">3 MHz</option>
+              <option value="4">4 MHz</option>
+              <option value="5">5 MHz</option>
+              <option value="6">6 MHz</option>
+              <option value="7">7 MHz</option>
+              <option value="8">8 MHz</option>
+            </select>
+          </div>
+          <div>
+            <select id="f-mod" title="Constellation Modulation">
+              <option value="QPSK" selected>QPSK</option>
+              <option value="16QAM" disabled>16-QAM (FPGA v5)</option>
+              <option value="64QAM" disabled>64-QAM (FPGA v5)</option>
+            </select>
+          </div>
+          <div>
+            <select id="f-fec" title="Convolutional FEC Code Rate">
+              <option value="1/2">FEC 1/2</option>
+              <option value="2/3" selected>FEC 2/3</option>
+              <option value="3/4">FEC 3/4</option>
+              <option value="5/6">FEC 5/6</option>
+              <option value="7/8">FEC 7/8</option>
+            </select>
+          </div>
+          <div>
+            <select id="f-gi" title="OFDM Guard Interval">
+              <option value="0" selected>GI 1/32</option>
+              <option value="1">GI 1/16</option>
+              <option value="2">GI 1/8</option>
+              <option value="3">GI 1/4</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="row">
+        <label><span>Video Source</span><span class="mono" id="lbl-ss-now">Webcam</span></label>
+        <div class="btns">
+          <button type="button" class="src-btn active" data-src="camera">Webcam</button>
+          <button type="button" class="src-btn" data-src="slideshow">Slideshow Folder</button>
+          <button type="button" class="src-btn" data-src="screen">Screen / Window</button>
+          <button type="button" class="src-btn" data-src="testcard">Test Card</button>
+        </div>
+      </div>
+
+      <div id="testcard-box" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--inset);border:1px solid var(--border-soft);">
+        <div class="row" style="margin-bottom:4px;">
+          <label><span>Paused / Test Card Output</span><span class="mono">Uses last selected card</span></label>
+          <select id="f-tx-card" title="Select which test card to show/transmit while webcam is paused">
+            <option value="dark">Card: Studio Dark</option>
+            <option value="us_smpte">USA · SMPTE Bars</option>
+            <option value="us_offair">USA · 1950s Off-Air</option>
+            <option value="uk_bbc">UK · BBC Test Card F</option>
+            <option value="uk_iba">UK · IBA Colour Bars</option>
+            <option value="uk_pm5544">UK/EU · PM5544 Circle</option>
+            <option value="cal_card">Color &amp; Contrast Calibration</option>
+          </select>
+        </div>
+        <div style="font-size:0.71rem;color:var(--muted);">Webcam is paused (released). Switch cards anytime — updates live on air without dropping TX.</div>
+        <div id="cal-export-box" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-soft);">
+          <div class="row" style="margin-bottom:6px;">
+            <label><span>Repeater Capture Card Calibration</span><span class="mono" id="lbl-cal-ready">0/2 captured (incomplete)</span></label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="sm primary" id="btn-cal-auto" title="Automatically TX Calibration Card on 435.250 MHz (Lower), wait for RX card &amp; sample, switch to 437.750 MHz (Upper), wait &amp; sample, then stop TX">Auto Calibrate (435.25 → 437.75)</button>
+              <button type="button" class="sm" id="btn-cal-export" disabled title="Capture both Lower (435.250 MHz) and Upper (437.750 MHz) before exporting calibration ZIP bundle">Export Cal Bundle (.zip)</button>
+              <button type="button" class="sm" id="btn-cal-clear" title="Clear captured calibration measurements">Clear</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+            <select id="f-cal-target" style="flex:1;min-width:190px;font-size:0.75rem;" title="Manual single-input capture target">
+              <option value="lower">Lower HDMI · 435.250 MHz (MS2130)</option>
+              <option value="upper">Upper HDMI · 437.750 MHz (MS2109)</option>
+            </select>
+            <button type="button" class="sm" id="btn-cal-capture" title="Manually sample all 65 calibration patches from the live SDR RX stream for the selected input">Manual Capture</button>
+          </div>
+          <div class="mono" id="lbl-cal-status" style="font-size:0.70rem;color:var(--muted);line-height:1.4;">Click Auto Calibrate to automatically sample Lower (435.250 MHz) then Upper (437.750 MHz), stop TX, and export a ready-to-run ZIP bundle (JSON + obs_color_calibrate.ps1 + .bat launchers).</div>
+        </div>
+      </div>
+
+      <div id="slideshow-box" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--inset);border:1px solid var(--border-soft);">
+        <div class="row">
+          <label><span>Media Folder (Images &amp; Video Clips)</span><span class="mono" id="lbl-ss-files">Not scanned</span></label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" id="f-ss-dir" placeholder="Path to folder with images / video clips" style="flex:1;">
+            <button type="button" class="sm" id="btn-ss-browse" title="Browse for a local folder">Browse...</button>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:0.75rem;color:var(--muted);">Duration</span>
+            <div class="btns">
+              <button type="button" class="sm ss-dur-btn" data-sec="2">2s</button>
+              <button type="button" class="sm ss-dur-btn active" data-sec="5">5s</button>
+              <button type="button" class="sm ss-dur-btn" data-sec="7">7s</button>
+              <button type="button" class="sm ss-dur-btn" data-sec="10">10s</button>
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:5px;margin:0;color:var(--text);cursor:pointer;font-size:0.74rem;" title="Play video clips full length (uncheck to limit video clips to the slide duration too)">
+            <input type="checkbox" id="f-ss-full" checked>
+            <span>Full video clips</span>
+          </label>
+          <div class="btns">
+            <button type="button" class="sm" id="btn-ss-prev" title="Previous slide / clip">&#9664; Prev</button>
+            <button type="button" class="sm" id="btn-ss-next" title="Next slide / clip">Next &#9654;</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="screen-box" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--inset);border:1px solid var(--border-soft);">
+        <div class="row" style="margin-bottom:4px;">
+          <label><span>Screen / Window Share</span><span class="mono" id="lbl-scr-info">Not sharing</span></label>
+          <div class="btns">
+            <button type="button" class="sm primary" id="btn-scr-pick" title="Open native OS picker to share a whole screen or individual window">Pick Screen / Window...</button>
+            <button type="button" class="sm" id="btn-scr-stop" title="Stop sharing screen / window">Stop Share</button>
+          </div>
+        </div>
+        <div style="font-size:0.71rem;color:var(--muted);">Choose any whole screen or application window. Click Pick again anytime to switch live without dropping TX.</div>
+      </div>
+
+      <div id="pip-box" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--inset);border:1px solid var(--border-soft);">
+        <div class="two">
+          <div class="row">
+            <label><span>Webcam PiP Overlay</span></label>
+            <select id="f-pip-pos" title="Place webcam PiP overlay over the slideshow or shared screen">
+              <option value="off">Off (No Webcam PiP)</option>
+              <option value="bottom_right" selected>Bottom-Right</option>
+              <option value="bottom_left">Bottom-Left</option>
+              <option value="top_right">Top-Right</option>
+              <option value="top_left">Top-Left</option>
+              <option value="center">Center</option>
+            </select>
+          </div>
+          <div class="row">
+            <label><span>PiP Size</span></label>
+            <select id="f-pip-size" title="Picture-in-Picture overlay size">
+              <option value="20">Small (20%)</option>
+              <option value="28" selected>Medium (28%)</option>
+              <option value="38">Large (38%)</option>
+            </select>
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:5px;margin:0;color:var(--text);cursor:pointer;font-size:0.74rem;" title="Swap layers: Webcam full-screen with Slideshow or Screen as the PiP overlay">
+          <input type="checkbox" id="f-pip-swap">
+          <span>Swap (Webcam Full + Source PiP)</span>
+        </label>
+      </div>
+
+      <div class="two">
+        <div class="row">
+          <label><span>USB Webcam / Capture Device</span><span class="mono" id="lbl-os-backend">--</span></label>
+          <select id="f-vdev"></select>
+        </div>
+        <div class="row">
+          <label><span>Microphone / Audio Input</span></label>
+          <select id="f-adev"></select>
+        </div>
+      </div>
+
+      <div class="row">
+        <label><span>Resolution Pre-Selects</span><span class="mono" id="lbl-res">1920 × 1080</span></label>
+        <div class="btns">
+          <button type="button" class="res-btn" data-w="1920" data-h="1080">1080p</button>
+          <button type="button" class="res-btn" data-w="1280" data-h="720">720p</button>
+          <button type="button" class="res-btn" data-w="854" data-h="480">480p</button>
+          <input type="number" id="f-w" min="320" max="3840" step="2" value="1920" style="width:82px;" title="Custom Width">
+          <input type="number" id="f-h" min="240" max="2160" step="2" value="1080" style="width:82px;" title="Custom Height">
+        </div>
+      </div>
+
+      <div class="two">
+        <div class="row">
+          <label><span>Frame Rate (FPS)</span></label>
+          <div class="btns">
+            <button type="button" class="fps-btn" data-fps="30">30</button>
+            <button type="button" class="fps-btn" data-fps="60">60</button>
+            <button type="button" class="fps-btn" data-fps="25">25</button>
+            <button type="button" class="fps-btn" data-fps="24">24</button>
+            <button type="button" class="fps-btn" data-fps="15">15</button>
+          </div>
+        </div>
+        <div class="row">
+          <label><span>Profile</span></label>
+          <div class="btns">
+            <button type="button" class="prof-btn" data-prof="high_quality">High Quality</button>
+            <button type="button" class="prof-btn" data-prof="low_latency">Low Latency</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="two">
+        <div class="row">
+          <label><span>Video Encoder</span><span class="mono" id="lbl-gpu">--</span></label>
+          <select id="f-enc">
+            <option value="auto">Auto (GPU if available)</option>
+            <option value="nvenc">NVIDIA NVENC (GPU)</option>
+            <option value="videotoolbox">Apple VideoToolbox (GPU)</option>
+            <option value="x264">x264 (CPU)</option>
+          </select>
+        </div>
+        <div class="row">
+          <label><span>Transport</span></label>
+          <select id="f-tr">
+            <option value="udp">UDP :5000</option>
+            <option value="tcp">TCP :9002</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="two">
+        <div class="row">
+          <label><span>Video Bitrate (Kbps)</span><span id="lbl-vb" class="mono">1350</span></label>
+          <input type="range" id="f-vb" min="400" max="1500" step="50" value="1350">
+        </div>
+        <div class="row">
+          <label><span>Audio Bitrate (AAC 48 kHz)</span></label>
+          <select id="f-ab">
+            <option value="192" selected>192 Kbps</option>
+            <option value="128">128 Kbps</option>
+            <option value="96">96 Kbps</option>
+            <option value="64">64 Kbps</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom:0;display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text);cursor:pointer;" title="High-pass 80 Hz + adaptive FFT noise suppression (removes fan, HVAC, and room hiss)">
+          <input type="checkbox" id="f-aud-denoise">
+          <span>Background Noise Suppression</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text);cursor:pointer;" title="Low-latency broadcast voice compressor + safety limiter (levels quiet/loud speech without clipping)">
+          <input type="checkbox" id="f-aud-dynrange">
+          <span>Dynamic Range Enhancement</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Column 3: Transmit, Telemetry & Latency Meter -->
+    <div class="card">
+      <div class="card-head">
+        <h2>Transmit &amp; Live SDR Control</h2>
+        <span class="mono" id="lbl-uptime">Idle</span>
+      </div>
+
+      <div class="row">
+        <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">435.250 MHz</span></label>
+        <div class="btns" style="align-items:center;">
+          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" value="435.250" style="width:112px;" title="TX Frequency (MHz)">
+          <button type="button" class="freq-btn active" data-freq="435.25">435.25</button>
+          <button type="button" class="freq-btn" data-freq="437.75">437.75</button>
+        </div>
+      </div>
+
+      <div class="two">
+        <div class="row">
+          <label><span>TX RF Port</span></label>
+          <select id="f-tx-port" title="AD9363 TX RF port (TX2 unlocks when bitstream supports RF port select)">
+            <option value="1" selected>TX1</option>
+            <option value="2" disabled>TX2 (FPGA)</option>
+          </select>
+        </div>
+        <div class="row">
+          <label><span>RX RF Port</span></label>
+          <select id="f-rx-port" title="AD9363 RX RF port (RX2 unlocks when bitstream supports RF port select)">
+            <option value="1" selected>RX1</option>
+            <option value="2" disabled>RX2 (FPGA)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:4px;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text);cursor:pointer;">
+          <input type="checkbox" id="f-arm-tx" checked>
+          <span>Auto-Arm SDR TX</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text);cursor:pointer;">
+          <input type="checkbox" id="f-lat-ovl">
+          <span>Show TX Time &amp; Latency Overlay</span>
+        </label>
+      </div>
+
+      <div class="btns" style="margin:8px 0;">
+        <button type="button" class="onair" id="btn-stream" style="flex:1;padding:9px 12px;font-size:0.9rem;">Start Streaming</button>
+        <button type="button" class="primary" id="btn-stop" style="flex:1;padding:9px 12px;font-size:0.9rem;">Stop TX</button>
+      </div>
+
+      <div class="row" id="att-row">
+        <label><span>TX Attenuation</span><span id="lbl-att" class="mono">-5.0 dB</span></label>
+        <input type="range" id="f-att" min="-89" max="0" step="1" value="-5">
+      </div>
+
+      <div class="row" id="iqg-row">
+        <label><span>FPGA Digital IQ Gain</span><span id="lbl-iqg" class="mono">0.0 dB</span></label>
+        <input type="range" id="f-iqg" min="-12" max="20" step="0.5" value="0">
+      </div>
+
+      <div class="stats-bar" style="margin-bottom:6px;">
+        <span>SDR TX: <b id="st-tx">--</b></span>
+        <span>RF: <b id="st-rf">--</b></span>
+        <span>FIFO/Und: <b id="st-und">--</b></span>
+        <span>RX Lock: <b id="st-rx">--</b></span>
+        <span>RX Rate: <b id="st-mer">--</b></span>
+        <span>RX Buf: <b id="st-rxbuf">--</b></span>
+      </div>
+
+      <div class="mono" id="lbl-ffstats" style="min-height:16px;word-break:break-all;margin-bottom:8px;">Idle</div>
+
+      <details class="acc" id="acc-debug" style="margin-bottom:0;">
+        <summary>
+          <span>Latency &amp; Debug</span>
+          <span class="mono" id="lbl-pc-clock" style="color:var(--accent);font-weight:700;margin-left:auto;margin-right:8px;">PC --:--:--.---</span>
+        </summary>
+        <div class="acc-body">
+          <div class="btns" style="margin-bottom:6px;align-items:center;">
+            <button type="button" class="sm primary" id="btn-ping">Measure Latency</button>
+            <button type="button" class="sm" id="btn-debug-log" title="Save scrubbed debug report to a folder you choose">Save Debug</button>
+            <label style="display:flex;align-items:center;gap:5px;font-size:0.74rem;color:var(--muted);cursor:pointer;margin:0 2px 0 4px;" title="Opt-in: append events to a local folder you choose (stored in browser config)">
+              <input type="checkbox" id="f-dbg-log"> Continuous Log
+            </label>
+            <button type="button" class="sm" id="btn-dbg-dir" title="Set or change your local debug log folder (stored in browser config)">Log Folder</button>
+            <button type="button" class="sm" id="btn-dbg-clear" title="Clear on-screen live log">Clear</button>
+          </div>
+          <div class="stats-bar" style="margin-bottom:6px;">
+            <span>Total: <b id="lat-total">--</b></span>
+            <span>RX Buf: <b id="lat-rxbuf">--</b></span>
+            <span>Chain: <b id="lat-chain">--</b></span>
+          </div>
+          <div class="mono" id="lbl-ping-status" style="min-height:14px;"></div>
+          <pre id="live-log-box" class="mono" style="margin:5px 0 0;padding:6px 8px;background:var(--bg);border:1px solid var(--border-soft);border-radius:var(--r-sm);max-height:130px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:0.70rem;line-height:1.35;"></pre>
+        </div>
+      </details>
+      <canvas id="ping-canvas" width="64" height="64" style="display:none;"></canvas>
+    </div>
+  </div>
+</div>
+
+<script src="/mpegts.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const IS_RX_POPOUT = new URLSearchParams(window.location.search).get('popout') === 'rx';
+let state = { cfg: {}, channels: {} };
+let rxPlayer = null;
+let rxWs = null;
+let rxDecoder = null;
+let rxDecoderConfigured = false;
+let rxDecoderGotKey = false;
+let rxCanvasReady = false;
+let rxUsingWebCodecs = false;
+let rxWcFrames = 0;
+let rxWcLastErr = '';
+let rxWcLastCfg = null;
+let rxWantPlay = false;
+let rxUserStopped = false;
+let rxLastCarrierOn = false;
+let rxLastVideoTime = -1;
+let rxLastWcSeen = -1;
+let rxStallTicks = 0;
+let camUserStopped = false;
+let camManualReleased = false;
+let camAutoBusy = false;
+let sourceSwitchBusy = false;
+let txStarting = false;
+let serverBootId = null;
+let appExiting = false;
+const MY_CAM_ID = 'py_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+let lastSeenCamClaim = '';
+let liveRestartTimer = null;
+
+function claimCamera() {
+  lastSeenCamClaim = MY_CAM_ID;
+  apiPost('/proxy/cam/claim', { id: MY_CAM_ID }).catch(() => {});
+}
+function scheduleLiveApply() {
+  scheduleSaveCfg();
+  if (state.mode === 'streaming') {
+    clearTimeout(liveRestartTimer);
+    liveRestartTimer = setTimeout(async () => {
+      if (state.mode !== 'streaming' || sourceSwitchBusy) return;
+      sourceSwitchBusy = true;
+      try {
+        await stopBrowserPreview(150);
+        const st = await apiPost('/api/stream/start', collectCfg()).catch(() => null);
+        if (st) applyStatus(st, false);
+      } finally {
+        sourceSwitchBusy = false;
+      }
+    }, 300);
+  }
+}
+let rxReconTimer = null;
+let attTimer = null;
+let attDirtyUntil = 0;
+let iqgTimer = null;
+let iqgDirtyUntil = 0;
+let freqDirtyUntil = 0;
+let previewActive = false;
+let previewBusy = false;
+let previewObjUrl = null;
+let pingWaiting = false;
+let pingSentMs = 0;
+
+function calcDvbtMuxBps(bwMhz, fecStr, giSel, modStr = 'QPSK') {
+  const bw = parseFloat(bwMhz) || 2.0;
+  const fecMap = { '1/2': 0.5, '2/3': 2/3, '3/4': 0.75, '5/6': 5/6, '7/8': 7/8 };
+  const modBits = { 'QPSK': 2, '16QAM': 4, '64QAM': 6 }[modStr] || 2;
+  const giDens = [32, 16, 8, 4];
+  const r = fecMap[fecStr] || (2/3);
+  const gDen = giDens[parseInt(giSel, 10) || 0] || 32;
+  const fsNom = bw * (8e6 / 7);
+  const symS = (2048 + (2048 / gDen)) / fsNom;
+  return Math.round((1512 * modBits / symS) * r * (188 / 204));
+}
+
+let fpgaHasV5 = false;
+let savedModWanted = 'QPSK';
+let savedModApplied = false;
+function syncFpgaModSupport(hasV5) {
+  fpgaHasV5 = !!hasV5;
+  const sel = $('f-mod');
+  if (!sel) return;
+  const opt16 = sel.querySelector('option[value="16QAM"]');
+  const opt64 = sel.querySelector('option[value="64QAM"]');
+  if (opt16) { opt16.disabled = !fpgaHasV5; opt16.textContent = fpgaHasV5 ? '16-QAM' : '16-QAM (FPGA v5)'; }
+  if (opt64) { opt64.disabled = !fpgaHasV5; opt64.textContent = fpgaHasV5 ? '64-QAM' : '64-QAM (FPGA v5)'; }
+  if (fpgaHasV5 && !savedModApplied && savedModWanted &&
+      [...sel.options].some(o => o.value === savedModWanted && !o.disabled)) {
+    sel.value = savedModWanted;
+    savedModApplied = true;
+    updateBitrateBounds(false);
+    if (state && state.cfg && state.cfg.vbitrate_kbps) {
+      $('f-vb').value = String(Math.min(Number($('f-vb').max), state.cfg.vbitrate_kbps));
+    }
+    updateActiveButtons(collectCfg());
+  } else if (!fpgaHasV5 && sel.value !== 'QPSK') {
+    sel.value = 'QPSK';
+    updateBitrateBounds(false);
+    updateActiveButtons(collectCfg());
+  }
+}
+
+function updateBitrateBounds(autoAdjust = false) {
+  const bw = parseFloat($('f-bw').value) || 2.0;
+  const mod = $('f-mod').value || 'QPSK';
+  const fec = $('f-fec').value || '2/3';
+  const gi = parseInt($('f-gi').value, 10) || 0;
+  const muxBps = calcDvbtMuxBps(bw, fec, gi, mod);
+  const muxKbps = muxBps / 1000;
+  let ab = parseInt($('f-ab').value, 10) || 192;
+  if (autoAdjust) {
+    if (Math.abs(bw - 2.0) < 0.05 && mod === 'QPSK' && fec === '2/3' && gi === 0) {
+      ab = 192;
+    } else if (muxKbps < 1100) {
+      ab = 64;
+    } else if (muxKbps < 1700) {
+      ab = 128;
+    } else {
+      ab = 192;
+    }
+    $('f-ab').value = String(ab);
+  }
+  const vbEl = $('f-vb');
+  const maxVb = Math.max(300, Math.min(24000, Math.floor((muxKbps * 0.86 - ab) / 50) * 50));
+  vbEl.min = '250';
+  vbEl.max = String(maxVb);
+  let vb = parseInt(vbEl.value, 10) || 1350;
+  if (autoAdjust) {
+    if (Math.abs(bw - 2.0) < 0.05 && mod === 'QPSK' && fec === '2/3' && gi === 0) {
+      vb = 1350;
+    } else {
+      vb = Math.max(250, Math.min(12000, Math.min(maxVb, Math.floor((muxKbps * 0.75 - ab) / 50) * 50)));
+    }
+    vbEl.value = String(vb);
+  } else if (vb > maxVb) {
+    vbEl.value = String(maxVb);
+  }
+}
+
+function collectCfg() {
+  return {
+    sdr_ip: $('f-sdr-ip').value.trim(),
+    video_dev: $('f-vdev').value,
+    audio_dev: $('f-adev').value,
+    width: parseInt($('f-w').value, 10) || 1920,
+    height: parseInt($('f-h').value, 10) || 1080,
+    fps: document.querySelector('.fps-btn.active')?.dataset.fps || '30',
+    profile: document.querySelector('.prof-btn.active')?.dataset.prof || 'high_quality',
+    encoder: $('f-enc').value || 'auto',
+    bw_mhz: parseFloat($('f-bw').value) || 2.0,
+    fec_rate: $('f-fec').value || '2/3',
+    gi_sel: parseInt($('f-gi').value, 10) || 0,
+    modulation: $('f-mod').value || 'QPSK',
+    tx_freq_mhz: parseFloat($('f-tx-freq').value) || parseFloat(document.querySelector('.freq-btn.active')?.dataset.freq || '435.25'),
+    tx_rf_port: parseInt($('f-tx-port')?.value, 10) || 1,
+    rx_rf_port: parseInt($('f-rx-port')?.value, 10) || 1,
+    transport: $('f-tr').value,
+    vbitrate_kbps: parseInt($('f-vb').value, 10) || 1350,
+    abitrate_kbps: parseInt($('f-ab').value, 10) || 192,
+    audio_denoise: !!($('f-aud-denoise') && $('f-aud-denoise').checked),
+    audio_dynrange: !!($('f-aud-dynrange') && $('f-aud-dynrange').checked),
+    arm_sdr_tx: $('f-arm-tx').checked,
+    preview_pct: savedPreviewPct,
+    latency_overlay: $('f-lat-ovl').checked,
+    rx_low_latency: false,
+    debug_log: $('f-dbg-log').checked,
+    debug_log_dir: getStoredLogDir(),
+    input_mode: document.querySelector('.src-btn.active')?.dataset.src || 'camera',
+    slideshow_dir: ($('f-ss-dir')?.value || '').trim(),
+    slideshow_sec: parseInt(document.querySelector('.ss-dur-btn.active')?.dataset.sec || '5', 10) || 5,
+    slideshow_clip_full: $('f-ss-full') ? $('f-ss-full').checked : true,
+    pip_mode: $('f-pip-pos')?.value || 'bottom_right',
+    pip_size_pct: parseInt($('f-pip-size')?.value || '28', 10) || 28,
+    pip_swap: !!($('f-pip-swap') && $('f-pip-swap').checked),
+  };
+}
+
+function getStoredLogDir() {
+  try { return (localStorage.getItem('dvbt_cam_log_dir') || '').trim(); } catch { return ''; }
+}
+function setStoredLogDir(dir) {
+  try {
+    const clean = String(dir || '').trim();
+    if (clean) localStorage.setItem('dvbt_cam_log_dir', clean);
+    else localStorage.removeItem('dvbt_cam_log_dir');
+  } catch {}
+}
+
+function updateActiveButtons(cfg) {
+  document.querySelectorAll('.res-btn').forEach(b => {
+    b.classList.toggle('active', parseInt(b.dataset.w, 10) === cfg.width && parseInt(b.dataset.h, 10) === cfg.height);
+  });
+  const normFps = (String(cfg.fps) === '29.97') ? '30' : String(cfg.fps || '30');
+  document.querySelectorAll('.fps-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.fps === normFps);
+  });
+  document.querySelectorAll('.prof-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.prof === cfg.profile);
+  });
+  const srcMode = (cfg.input_mode === 'slideshow' || cfg.input_mode === 'screen' || cfg.input_mode === 'testcard') ? cfg.input_mode : 'camera';
+  document.querySelectorAll('.src-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.src === srcMode);
+  });
+  const ssBox = $('slideshow-box');
+  if (ssBox) ssBox.style.display = (srcMode === 'slideshow') ? 'block' : 'none';
+  const scrBox = $('screen-box');
+  if (scrBox) scrBox.style.display = (srcMode === 'screen') ? 'block' : 'none';
+  const tcBox = $('testcard-box');
+  if (tcBox) tcBox.style.display = (srcMode === 'testcard') ? 'block' : 'none';
+  const pipBox = $('pip-box');
+  if (pipBox) pipBox.style.display = (srcMode === 'slideshow' || srcMode === 'screen') ? 'block' : 'none';
+  const pBtn = $('btn-cam-pause');
+  if (pBtn) {
+    const isPaused = (srcMode === 'testcard' || camManualReleased);
+    pBtn.textContent = isPaused ? 'Resume Cam' : 'Pause / Release Cam';
+    pBtn.classList.toggle('active', isPaused);
+  }
+  const ssSec = String(cfg.slideshow_sec || 5);
+  document.querySelectorAll('.ss-dur-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.sec === ssSec);
+  });
+  if ($('f-pip-size')) $('f-pip-size').disabled = (cfg.pip_mode === 'off');
+  if ($('f-pip-swap')) $('f-pip-swap').disabled = (cfg.pip_mode === 'off');
+  const freqVal = Number(cfg.tx_freq_mhz || 435.25);
+  if (document.activeElement !== $('f-tx-freq')) {
+    $('f-tx-freq').value = freqVal.toFixed(3);
+  }
+  document.querySelectorAll('.freq-btn').forEach(b => {
+    b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - freqVal) < 0.05);
+  });
+  $('lbl-tx-freq').textContent = `${freqVal.toFixed(3)} MHz`;
+  $('lbl-res').textContent = `${cfg.width} × ${cfg.height}`;
+  $('lbl-vb').textContent = `${cfg.vbitrate_kbps}`;
+  const bwMhz = Number(cfg.bw_mhz || 2.0);
+  const fecStr = cfg.fec_rate || '2/3';
+  const giSel = parseInt(cfg.gi_sel, 10) || 0;
+  const modStr = cfg.modulation || 'QPSK';
+  const muxrate = calcDvbtMuxBps(bwMhz, fecStr, giSel, modStr);
+  $('lbl-mux').textContent = `${(muxrate / 1e6).toFixed(3)} Mbps mux`;
+  const wb = $('warn-box');
+  if (wb) { wb.textContent = ''; wb.style.display = 'none'; }
+  $('lbl-mode-info').textContent = cfg.transport === 'tcp' ? 'TCP :9002' : 'UDP :5000';
+}
+
+function populateSelect(el, items, selected) {
+  el.innerHTML = '';
+  if (!items || !items.length) {
+    const o = document.createElement('option');
+    o.value = ''; o.textContent = '(None detected)';
+    el.appendChild(o);
+    return;
+  }
+  for (const it of items) {
+    const o = document.createElement('option');
+    o.value = it.id; o.textContent = it.label;
+    if (it.id === selected) o.selected = true;
+    el.appendChild(o);
+  }
+}
+
+function applyStatus(st, firstLoad = false) {
+  if (appExiting) return;
+  if (st && st.boot_id) {
+    if (serverBootId && serverBootId !== st.boot_id) {
+      // Server restarted (new dvbt_cam.py instance took over) — reload cleanly in this existing tab!
+      window.location.reload();
+      return;
+    }
+    serverBootId = st.boot_id;
+  }
+  state = st;
+  const cfg = st.cfg;
+  if (firstLoad) {
+    $('f-sdr-ip').value = cfg.sdr_ip || '';
+    $('f-tx-freq').value = Number(cfg.tx_freq_mhz != null ? cfg.tx_freq_mhz : 435.25).toFixed(3);
+    $('f-bw').value = String(cfg.bw_mhz != null ? cfg.bw_mhz : 2);
+    $('f-fec').value = cfg.fec_rate || '2/3';
+    $('f-gi').value = String(cfg.gi_sel != null ? cfg.gi_sel : 0);
+    savedModWanted = cfg.modulation || 'QPSK';
+    $('f-mod').value = fpgaHasV5 ? savedModWanted : 'QPSK';
+    $('f-w').value = cfg.width || 1920;
+    $('f-h').value = cfg.height || 1080;
+    $('f-ab').value = String(cfg.abitrate_kbps || 192);
+    updateBitrateBounds(false);
+    $('f-vb').value = cfg.vbitrate_kbps || 1350;
+    $('f-enc').value = cfg.encoder || 'auto';
+    $('f-tr').value = cfg.transport || 'udp';
+    if ($('f-tx-port')) $('f-tx-port').value = String(cfg.tx_rf_port === 2 ? 2 : 1);
+    if ($('f-rx-port')) $('f-rx-port').value = String(cfg.rx_rf_port === 2 ? 2 : 1);
+    $('f-arm-tx').checked = !!cfg.arm_sdr_tx;
+    applyPreviewPct(cfg.preview_pct || 0);
+    if ($('f-aud-denoise')) $('f-aud-denoise').checked = !!cfg.audio_denoise;
+    if ($('f-aud-dynrange')) $('f-aud-dynrange').checked = !!cfg.audio_dynrange;
+    $('f-lat-ovl').checked = !!cfg.latency_overlay;
+    const storedLogDir = getStoredLogDir();
+    $('f-dbg-log').checked = !!(cfg.debug_log && (storedLogDir || cfg.debug_log_dir));
+    if ($('f-ss-dir')) $('f-ss-dir').value = cfg.slideshow_dir || '';
+    if ($('f-ss-full')) $('f-ss-full').checked = (cfg.slideshow_clip_full !== false);
+    if ($('f-pip-pos')) $('f-pip-pos').value = cfg.pip_mode || 'bottom_right';
+    if ($('f-pip-size')) $('f-pip-size').value = String(cfg.pip_size_pct || 28);
+    if ($('f-pip-swap')) $('f-pip-swap').checked = !!cfg.pip_swap;
+    populateSelect($('f-vdev'), st.devices.videos, cfg.video_dev);
+    populateSelect($('f-adev'), st.devices.audios, cfg.audio_dev);
+    updateActiveButtons(cfg);
+    if (cfg.slideshow_dir) scanSlideshowDir(cfg.slideshow_dir);
+    setRxStandbyUi(cfg.sdr_ip ? 'waiting' : 'no-sdr');
+    syncCamControls();
+    // Auto-start local preview on page load when camera, slideshow, or testcard is ready
+    const canAutoPrev = (cfg.input_mode === 'slideshow')
+      ? !!cfg.slideshow_dir
+      : (cfg.input_mode === 'testcard'
+          ? true
+          : (cfg.input_mode === 'screen' ? false : !!(st.devices && st.devices.videos && st.devices.videos.length > 0)));
+    if (!IS_RX_POPOUT && st.mode === 'idle' && canAutoPrev) {
+      claimCamera();
+      startLocalPreview(cfg, true).catch(() => {});
+    }
+  }
+  $('lbl-os-backend').textContent = (st.devices && st.devices.backend) ? st.devices.backend : '';
+  $('lbl-gpu').textContent = st.nvenc_ok
+    ? `NVENC Ready (${st.gpu_name || 'NVIDIA GPU'})`
+    : (st.vt_ok ? 'Apple VideoToolbox Ready' : 'CPU x264');
+
+  const isSsMode = (cfg.input_mode === 'slideshow');
+  const isScrMode = (cfg.input_mode === 'screen');
+  const isTcMode = (cfg.input_mode === 'testcard');
+  const ssNow = st.slideshow_now || '';
+  if ($('lbl-ss-now')) {
+    $('lbl-ss-now').textContent = isSsMode
+      ? (ssNow || 'Slideshow')
+      : (isScrMode ? (screenLabel || 'Screen Share') : (isTcMode ? 'Paused · Test Card' : 'Webcam'));
+  }
+
+  const camBadge = $('b-cam');
+  const camImg = $('cam-img');
+  const camVid = $('cam-vid');
+  const camPh = $('cam-ph');
+  const camPill = $('cam-pill');
+  if (st.mode === 'streaming') {
+    if (browserCamStream) stopBrowserPreview(0);
+    camBadge.textContent = st.active_encoder ? `STREAMING · ${st.active_encoder}` : 'STREAMING TO SDR';
+    camBadge.className = 'badge err';
+    camPill.textContent = isSsMode && ssNow
+      ? `LIVE SLIDESHOW · ${ssNow}`
+      : (isScrMode
+          ? `LIVE SCREEN · ${screenLabel || (cfg.width + '×' + cfg.height)}`
+          : (isTcMode ? 'LIVE TEST CARD (CAM PAUSED)' : `LIVE STREAM · ${cfg.width}×${cfg.height} @ ${cfg.fps} fps`));
+    camPill.className = 'vid-pill live';
+    $('lbl-uptime').textContent = `Streaming ${st.uptime_s.toFixed(0)}s`;
+    if (camVid) camVid.style.display = 'none';
+    camImg.style.display = 'block';
+    camPh.style.display = 'none';
+    startPreviewLoop();
+  } else if (st.mode === 'preview') {
+    if (browserCamStream) stopBrowserPreview(0);
+    camBadge.textContent = isSsMode
+      ? 'SLIDESHOW PREVIEW'
+      : (isScrMode ? 'SCREEN PREVIEW' : (isTcMode ? 'CAM PAUSED · TEST CARD' : 'WEBCAM PREVIEW'));
+    camBadge.className = 'badge warn';
+    camPill.textContent = isSsMode
+      ? (ssNow ? `SLIDESHOW · ${ssNow}` : 'SLIDESHOW PREVIEW')
+      : (isScrMode
+          ? `SCREEN PREVIEW · ${screenLabel || 'READY'}`
+          : (isTcMode ? 'TEST CARD (CAM PAUSED)' : `LOCAL PREVIEW · ${cfg.width}×${cfg.height}`));
+    camPill.className = 'vid-pill';
+    $('lbl-uptime').textContent = `Preview ${st.uptime_s.toFixed(0)}s`;
+    if (camVid) camVid.style.display = 'none';
+    camImg.style.display = 'block';
+    camPh.style.display = 'none';
+    startPreviewLoop();
+  } else if (browserCamStream) {
+    const tr = browserCamStream.getVideoTracks()[0];
+    const ts = tr && tr.getSettings ? tr.getSettings() : {};
+    const vw = ts.width || (camVid ? camVid.videoWidth : 0) || cfg.width;
+    const vh = ts.height || (camVid ? camVid.videoHeight : 0) || cfg.height;
+    const vfps = ts.frameRate ? Math.round(ts.frameRate) : 30;
+    camBadge.textContent = 'WEBCAM PREVIEW (GPU)';
+    camBadge.className = 'badge warn';
+    camPill.textContent = `LOCAL PREVIEW · ${vw}×${vh} @ ${vfps} fps`;
+    camPill.className = 'vid-pill';
+    $('lbl-uptime').textContent = 'Preview (GPU)';
+    stopPreviewLoop();
+    camImg.style.display = 'none';
+    if (camVid) camVid.style.display = 'block';
+    camPh.style.display = 'none';
+  } else {
+    camBadge.textContent = camManualReleased ? 'WEBCAM: RELEASED' : 'WEBCAM: IDLE';
+    camBadge.className = 'badge';
+    camPill.textContent = camManualReleased ? 'CAMERA RELEASED' : 'LOCAL PREVIEW';
+    camPill.className = 'vid-pill';
+    $('lbl-uptime').textContent = 'Idle';
+    stopPreviewLoop();
+    if (camVid) camVid.style.display = 'none';
+    camImg.style.display = 'none';
+    camPh.style.display = 'flex';
+  }
+
+  const eb = $('err-box');
+  if (st.error) { eb.textContent = st.error; eb.style.display = 'block'; }
+  else { eb.style.display = 'none'; }
+  $('lbl-ffstats').textContent = st.stats || (st.mode === 'idle' ? 'Encoder idle.' : 'Running...');
+  const logBox = $('live-log-box');
+  const dbgAcc = $('acc-debug');
+  if (logBox && dbgAcc && dbgAcc.open && Array.isArray(st.live_log)) {
+    const txt = st.live_log.join('\n');
+    if (logBox.textContent !== txt) {
+      const atBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 28;
+      logBox.textContent = txt || '(Live debug log ready — logs/dvbt_cam_live.log)';
+      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+    }
+  }
+}
+
+async function apiPost(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  return r.json();
+}
+
+// =========================================================================
+// OBSBOT XU + V4L2 Camera Controls Dock Logic
+// =========================================================================
+const ACC_KEY = 'dvbt_camctrl_open';
+(function restoreAccordions() {
+  try {
+    const saved = localStorage.getItem(ACC_KEY);
+    if (saved) {
+      const openSet = new Set(JSON.parse(saved));
+      document.querySelectorAll('details.acc').forEach(d => { d.open = openSet.has(d.dataset.acc); });
+    }
+  } catch (e) {}
+  document.querySelectorAll('details.acc').forEach(d => {
+    d.addEventListener('toggle', () => {
+      const openList = [...document.querySelectorAll('details.acc')].filter(x => x.open).map(x => x.dataset.acc);
+      try { localStorage.setItem(ACC_KEY, JSON.stringify(openList)); } catch (e) {}
+    });
+  });
+})();
+
+function applyCamCtrlState(cs) {
+  const errEl = $('camctrl-err');
+  const card = $('camctrl-card');
+  const grid = $('studio-grid');
+  const isObsbot = !!(cs && cs.ok && cs.is_obsbot);
+  const hasPtz = !!(cs && cs.ok && (cs.has_ptz || cs.v4l2_ok || (cs.visca && cs.visca.enabled)));
+  const showDock = isObsbot || hasPtz;
+  card.style.display = showDock ? 'block' : 'none';
+  grid.classList.toggle('has-obsbot', showDock);
+  if (!showDock) return;
+
+  errEl.style.display = 'none';
+  $('lbl-camctrl-tag').textContent = cs.ctrl_tag || (cs.v4l2_ok ? (isObsbot ? 'OBSBOT XU + V4L2' : 'UVC PTZ') : 'OBSBOT XU (Win)');
+  document.querySelectorAll('.xu-only').forEach(el => {
+    el.style.display = isObsbot ? '' : 'none';
+  });
+  document.querySelectorAll('.v4l2-only').forEach(el => {
+    el.style.display = cs.v4l2_ok ? '' : 'none';
+  });
+  if (cs.ranges) {
+    const applyRng = (id, r) => {
+      if (!r || !r.supported) return;
+      const el = $(id);
+      if (el) { el.min = r.min; el.max = r.max; el.step = r.step || 1; }
+    };
+    applyRng('cc-zoom', cs.ranges.zoom);
+    applyRng('cc-wb-temp', cs.ranges.wb_temp);
+    applyRng('cc-bright', cs.ranges.brightness);
+    applyRng('cc-back', cs.ranges.backlight);
+    applyRng('cc-exp', cs.ranges.exposure);
+    applyRng('cc-gain', cs.ranges.gain);
+    applyRng('cc-foc', cs.ranges.focus_abs);
+  }
+  if (cs.visca && $('cc-visca-en')) {
+    $('cc-visca-en').checked = !!cs.visca.enabled;
+    if (document.activeElement !== $('cc-visca-host')) $('cc-visca-host').value = cs.visca.host || '';
+    if (document.activeElement !== $('cc-visca-port')) $('cc-visca-port').value = cs.visca.port || 52381;
+    $('cc-visca-proto').value = cs.visca.proto || 'udp';
+  }
+
+  if (cs.xu) {
+    $('cc-sport').checked = !!cs.xu.sport_speed;
+    $('cc-hdr').checked = !!cs.xu.hdr;
+    $('cc-face-ae').checked = !!cs.xu.face_ae;
+    document.querySelectorAll('.fov-btn').forEach(b => b.classList.toggle('active', b.dataset.fov === cs.xu.fov));
+  }
+
+  $('cc-zoom').value = cs.zoom ?? 0;
+  $('cc-zoom-v').textContent = String(cs.zoom ?? 0);
+
+  $('cc-wb-auto').checked = !!cs.wb_auto;
+  $('cc-wb-auto-box').style.display = cs.wb_auto ? 'grid' : 'none';
+  $('cc-wb-man-box').style.display = cs.wb_auto ? 'none' : 'block';
+  $('cc-wb-temp').value = cs.wb_temp ?? 4800;
+  $('cc-wb-v').textContent = `${cs.wb_temp ?? 4800}K`;
+
+  $('cc-exp-auto').checked = !!cs.exp_auto;
+  $('cc-exp-auto-box').style.display = cs.exp_auto ? 'grid' : 'none';
+  $('cc-exp-man-box').style.display = cs.exp_auto ? 'none' : 'block';
+  $('cc-bright').value = cs.brightness ?? 50;
+  $('cc-bright-v').textContent = String(cs.brightness ?? 50);
+  $('cc-back').value = cs.backlight ?? 9;
+  $('cc-back-v').textContent = String(cs.backlight ?? 9);
+  $('cc-exp').value = cs.exposure ?? 330;
+  $('cc-exp-v').textContent = String(cs.exposure ?? 330);
+  $('cc-gain').value = cs.gain ?? 6;
+  $('cc-gain-v').textContent = String(cs.gain ?? 6);
+
+  $('cc-foc-auto').checked = !!cs.focus_auto;
+  $('cc-foc-auto-box').style.display = cs.focus_auto ? 'grid' : 'none';
+  $('cc-foc-man-box').style.display = cs.focus_auto ? 'none' : 'block';
+  $('cc-foc').value = cs.focus_abs ?? 50;
+  $('cc-foc-v').textContent = String(cs.focus_abs ?? 50);
+}
+
+async function syncCamControls() {
+  try {
+    const cs = await (await fetch('/api/camctrl/state')).json();
+    applyCamCtrlState(cs);
+  } catch (e) {}
+}
+
+async function camAction(action, value = null) {
+  const cs = await apiPost('/api/camctrl/action', { video_dev: $('f-vdev').value, action, value });
+  applyCamCtrlState(cs);
+}
+
+$('btn-cam-sync').addEventListener('click', syncCamControls);
+$('cc-wake').addEventListener('click', () => camAction('wake'));
+$('cc-sleep').addEventListener('click', () => camAction('sleep'));
+document.querySelectorAll('.ai-btn').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.ai-btn').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  camAction('ai_mode', b.dataset.ai);
+}));
+document.querySelectorAll('.fov-btn').forEach(b => b.addEventListener('click', () => camAction('fov', b.dataset.fov)));
+document.querySelectorAll('[data-cc]').forEach(b => b.addEventListener('click', () => camAction(b.dataset.cc)));
+$('cc-sport').addEventListener('change', (e) => camAction('track_sport', e.target.checked));
+$('cc-hdr').addEventListener('change', (e) => camAction('hdr', e.target.checked));
+$('cc-face-ae').addEventListener('change', (e) => camAction('face_ae', e.target.checked));
+$('cc-face-focus').addEventListener('change', (e) => camAction('face_focus', e.target.checked));
+$('cc-wb-auto').addEventListener('change', (e) => camAction('wb_auto', e.target.checked));
+$('cc-exp-auto').addEventListener('change', (e) => camAction('exp_auto', e.target.checked));
+$('cc-foc-auto').addEventListener('change', (e) => camAction('focus_auto', e.target.checked));
+
+function bindDebouncedSlider(id, lblId, action, suffix = '') {
+  let tm = null;
+  $(id).addEventListener('input', (e) => {
+    const v = parseInt(e.target.value, 10);
+    $(lblId).textContent = `${v}${suffix}`;
+    clearTimeout(tm);
+    tm = setTimeout(() => camAction(action, v), 90);
+  });
+}
+bindDebouncedSlider('cc-zoom', 'cc-zoom-v', 'zoom');
+bindDebouncedSlider('cc-wb-temp', 'cc-wb-v', 'wb_temp', 'K');
+bindDebouncedSlider('cc-bright', 'cc-bright-v', 'brightness');
+bindDebouncedSlider('cc-back', 'cc-back-v', 'backlight');
+bindDebouncedSlider('cc-exp', 'cc-exp-v', 'exposure');
+bindDebouncedSlider('cc-gain', 'cc-gain-v', 'gain');
+bindDebouncedSlider('cc-foc', 'cc-foc-v', 'focus_abs');
+
+document.querySelectorAll('.wb-pre').forEach(b => b.addEventListener('click', () => camAction('wb_temp', parseInt(b.dataset.v, 10))));
+document.querySelectorAll('.foc-pre').forEach(b => b.addEventListener('click', () => camAction('focus_abs', parseInt(b.dataset.v, 10))));
+if ($('btn-visca-save')) {
+  $('btn-visca-save').addEventListener('click', async () => {
+    const cs = await apiPost('/api/camctrl/visca', {
+      enabled: $('cc-visca-en').checked,
+      host: $('cc-visca-host').value.trim(),
+      port: parseInt($('cc-visca-port').value, 10) || 52381,
+      proto: $('cc-visca-proto').value || 'udp',
+    }).catch(() => null);
+    if (cs) applyCamCtrlState(cs);
+  });
+}
+document.querySelectorAll('.visca-pre').forEach(b => b.addEventListener('click', () => camAction('preset_recall', parseInt(b.dataset.p, 10))));
+if ($('btn-sdr-scan')) {
+  $('btn-sdr-scan').addEventListener('click', async () => {
+    const btn = $('btn-sdr-scan');
+    btn.textContent = 'Scanning...';
+    try {
+      const r = await (await fetch('/api/sdr/discover')).json();
+      if (r && r.devices && r.devices.length > 0) {
+        const d = r.devices[0];
+        $('f-sdr-ip').value = d.ip;
+        $('lbl-sdr-conn').textContent = `Found ${d.callsign || d.name} (${d.ip})`;
+        await apiPost('/api/config', collectCfg());
+        rxLastCarrierOn = false;
+        setRxStandbyUi('waiting');
+        pollLoop();
+      } else {
+        $('lbl-sdr-conn').textContent = 'No SDR found on LAN';
+      }
+    } catch (e) {
+      $('lbl-sdr-conn').textContent = 'Scan unavailable';
+    } finally {
+      btn.textContent = 'Scan LAN';
+    }
+  });
+}
+
+// =========================================================================
+// Stream Settings & SDR Controls
+// =========================================================================
+let cfgSaveTimer = null;
+let savedPreviewPct = 0;
+function applyPreviewPct(pct) {
+  const n = Math.round(Number(pct) || 0);
+  if (n >= 15 && n <= 72) {
+    savedPreviewPct = n;
+    document.documentElement.style.setProperty('--preview-h', `${n}vh`);
+  } else {
+    savedPreviewPct = 0;
+    document.documentElement.style.removeProperty('--preview-h');
+  }
+}
+(() => {
+  const sp = $('preview-splitter');
+  const prevEl = document.querySelector('.previews');
+  if (!sp || !prevEl) return;
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+  sp.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = prevEl.getBoundingClientRect().height;
+    sp.classList.add('dragging');
+    sp.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  sp.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const vh = window.innerHeight || 900;
+    const nextH = startH + (e.clientY - startY);
+    const pct = Math.max(15, Math.min(72, Math.round((nextH / vh) * 100)));
+    applyPreviewPct(pct);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    sp.classList.remove('dragging');
+    try { sp.releasePointerCapture(e.pointerId); } catch {}
+    scheduleSaveCfg();
+  };
+  sp.addEventListener('pointerup', endDrag);
+  sp.addEventListener('pointercancel', endDrag);
+  sp.addEventListener('dblclick', () => {
+    applyPreviewPct(0);
+    scheduleSaveCfg();
+  });
+})();
+function scheduleSaveCfg() {
+  clearTimeout(cfgSaveTimer);
+  cfgSaveTimer = setTimeout(() => apiPost('/api/config', collectCfg()).catch(() => {}), 150);
+}
+document.querySelectorAll('.res-btn').forEach(b => b.addEventListener('click', () => {
+  $('f-w').value = b.dataset.w;
+  $('f-h').value = b.dataset.h;
+  const c = collectCfg();
+  updateActiveButtons(c);
+  scheduleLiveApply();
+  if (browserCamStream && state.mode === 'idle') startBrowserPreview(c).catch(() => {});
+}));
+document.querySelectorAll('.fps-btn').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.fps-btn').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  updateActiveButtons(collectCfg());
+  scheduleLiveApply();
+}));
+document.querySelectorAll('.prof-btn').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.prof-btn').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  updateActiveButtons(collectCfg());
+  scheduleLiveApply();
+}));
+['f-bw', 'f-mod', 'f-fec', 'f-gi'].forEach(id => $(id).addEventListener('change', () => {
+  updateBitrateBounds(true);
+  updateActiveButtons(collectCfg());
+  scheduleLiveApply();
+}));
+['f-w', 'f-h', 'f-vb', 'f-ab', 'f-tr', 'f-enc'].forEach(id => {
+  const onEdit = () => {
+    if (id === 'f-ab') updateBitrateBounds(false);
+    updateActiveButtons(collectCfg());
+    scheduleLiveApply();
+  };
+  $(id).addEventListener('input', onEdit);
+  $(id).addEventListener('change', onEdit);
+});
+$('f-arm-tx').addEventListener('change', scheduleSaveCfg);
+['f-aud-denoise', 'f-aud-dynrange'].forEach(id => $(id)?.addEventListener('change', scheduleLiveApply));
+$('f-lat-ovl').addEventListener('change', async () => {
+  const cfg = collectCfg();
+  await apiPost('/api/config', cfg);
+  if (state.mode === 'streaming') {
+    const st = await apiPost('/api/stream/start', cfg);
+    applyStatus(st, false);
+  }
+});
+$('f-sdr-ip').addEventListener('change', () => apiPost('/api/config', collectCfg()));
+$('f-vdev').addEventListener('change', async () => {
+  const cfg = collectCfg();
+  await apiPost('/api/config', cfg);
+  syncCamControls();
+  if (state.mode === 'preview' || browserCamStream) {
+    await startLocalPreview(cfg, false);
+  } else if (state.mode === 'streaming') {
+    const st = await apiPost('/api/stream/start', cfg);
+    applyStatus(st, false);
+  }
+});
+$('f-adev').addEventListener('change', () => {
+  scheduleLiveApply();
+});
+
+async function scanSlideshowDir(dir) {
+  const lbl = $('lbl-ss-files');
+  if (!lbl) return null;
+  const d = String(dir || '').trim();
+  if (!d) { lbl.textContent = 'No folder selected'; return null; }
+  lbl.textContent = 'Scanning...';
+  const r = await apiPost('/api/slideshow/scan', { dir: d }).catch(() => null);
+  if (r && r.ok) {
+    if (r.total > 0) {
+      lbl.textContent = `${r.total} files (${r.images} img, ${r.videos} vid)`;
+      lbl.style.color = 'var(--green)';
+    } else {
+      lbl.textContent = '0 supported media files';
+      lbl.style.color = 'var(--accent)';
+    }
+  } else {
+    lbl.textContent = (r && r.error) ? r.error : 'Folder not found';
+    lbl.style.color = 'var(--red)';
+  }
+  return r;
+}
+
+let screenStream = null;
+let screenVid = null;
+let screenCvs = null;
+let screenCtx = null;
+let screenWorker = null;
+let screenFallbackTimer = null;
+let screenPushBusy = false;
+let screenLabel = '';
+
+function updateScreenInfoUi() {
+  const el = $('lbl-scr-info');
+  if (!el) return;
+  if (screenStream && screenLabel) {
+    el.textContent = screenLabel;
+    el.style.color = 'var(--green)';
+  } else {
+    el.textContent = 'Not sharing';
+    el.style.color = '';
+  }
+}
+
+function stopScreenPump() {
+  if (screenWorker) {
+    try { screenWorker.terminate(); } catch {}
+    screenWorker = null;
+  }
+  if (screenFallbackTimer) {
+    clearInterval(screenFallbackTimer);
+    screenFallbackTimer = null;
+  }
+  screenPushBusy = false;
+}
+
+function stopScreenShare(clearServer = true) {
+  stopScreenPump();
+  if (screenStream) {
+    try { screenStream.getTracks().forEach(t => { t.onended = null; t.stop(); }); } catch {}
+    screenStream = null;
+  }
+  if (screenVid) {
+    try { screenVid.pause(); screenVid.srcObject = null; } catch {}
+  }
+  screenLabel = '';
+  updateScreenInfoUi();
+  if (clearServer) {
+    apiPost('/api/screen/clear', {}).catch(() => {});
+  }
+}
+
+function pushOneScreenFrame() {
+  if (screenPushBusy || !screenStream || !screenVid || screenVid.readyState < 2 || !screenVid.videoWidth) return;
+  screenPushBusy = true;
+  try {
+    const cfg = collectCfg();
+    const wFull = Math.min(1920, Math.max(320, (parseInt(cfg.width, 10) || 1920) & ~1));
+    const hFull = Math.min(1080, Math.max(180, (parseInt(cfg.height, 10) || 1080) & ~1));
+    const swapped = (cfg.pip_mode !== 'off' && !!cfg.pip_swap && !!cfg.video_dev);
+    const pct = Math.min(50, Math.max(15, parseInt(cfg.pip_size_pct, 10) || 28));
+    const cw = swapped ? (Math.max(160, Math.floor((wFull * pct) / 100)) & ~1) : wFull;
+    const ch = swapped ? (Math.max(90, Math.floor((hFull * pct) / 100)) & ~1) : hFull;
+
+    if (!screenCvs) {
+      screenCvs = document.createElement('canvas');
+      screenCtx = screenCvs.getContext('2d', { alpha: false });
+    }
+    if (screenCvs.width !== cw || screenCvs.height !== ch) {
+      screenCvs.width = cw;
+      screenCvs.height = ch;
+    }
+    const sw = screenVid.videoWidth;
+    const sh = screenVid.videoHeight;
+    const scale = Math.min(cw / sw, ch / sh);
+    const dw = Math.round(sw * scale);
+    const dh = Math.round(sh * scale);
+    const dx = Math.floor((cw - dw) / 2);
+    const dy = Math.floor((ch - dh) / 2);
+    screenCtx.fillStyle = '#000';
+    screenCtx.fillRect(0, 0, cw, ch);
+    screenCtx.drawImage(screenVid, 0, 0, sw, sh, dx, dy, dw, dh);
+
+    screenCvs.toBlob((blob) => {
+      if (!blob || !screenStream) {
+        screenPushBusy = false;
+        return;
+      }
+      fetch('/api/screen/frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: blob,
+      })
+        .catch(() => {})
+        .finally(() => { screenPushBusy = false; });
+    }, 'image/jpeg', 0.85);
+  } catch (e) {
+    screenPushBusy = false;
+  }
+}
+
+function startScreenPump() {
+  stopScreenPump();
+  try {
+    const wb = new Blob(['setInterval(() => postMessage(1), 33);'], { type: 'application/javascript' });
+    const url = URL.createObjectURL(wb);
+    screenWorker = new Worker(url);
+    URL.revokeObjectURL(url);
+    screenWorker.onmessage = () => pushOneScreenFrame();
+  } catch (e) {
+    screenFallbackTimer = setInterval(() => pushOneScreenFrame(), 33);
+  }
+  pushOneScreenFrame();
+}
+
+async function pickScreenShare(autoPreview = true) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    $('err-box').textContent = 'Screen / Window sharing is not supported in this browser.';
+    $('err-box').style.display = 'block';
+    return false;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30, max: 30 } },
+      audio: false,
+    });
+    stopScreenShare(false);
+    screenStream = stream;
+    if (!screenVid) {
+      screenVid = document.createElement('video');
+      screenVid.muted = true;
+      screenVid.playsInline = true;
+    }
+    screenVid.srcObject = stream;
+    try { await screenVid.play(); } catch {}
+    const tr = stream.getVideoTracks()[0];
+    const stg = (tr && tr.getSettings) ? tr.getSettings() : {};
+    const surf = stg.displaySurface === 'monitor'
+      ? 'Whole Screen'
+      : (stg.displaySurface === 'window' ? 'Window' : (stg.displaySurface === 'browser' ? 'Tab' : 'Screen'));
+    const resStr = (stg.width && stg.height) ? ` · ${stg.width}×${stg.height}` : '';
+    screenLabel = `${surf}${resStr}`;
+    updateScreenInfoUi();
+    if (tr) {
+      tr.onended = () => {
+        stopScreenShare(true);
+        if (state && state.mode === 'preview' && collectCfg().input_mode === 'screen') {
+          apiPost('/api/stop', { mute_sdr: false, reason: 'screen_ended' }).then(s => applyStatus(s, false)).catch(() => {});
+        } else {
+          applyStatus(state, false);
+        }
+      };
+    }
+    startScreenPump();
+    $('err-box').style.display = 'none';
+    if (autoPreview && state && state.mode !== 'streaming') {
+      await new Promise(r => setTimeout(r, 80));
+      camUserStopped = false;
+      camManualReleased = false;
+      await startLocalPreview(collectCfg(), false);
+    } else if (state) {
+      applyStatus(state, false);
+    }
+    return true;
+  } catch (e) {
+    // User cancelled picker — leave current share/state untouched
+    return false;
+  }
+}
+
+async function applySourceOrSlideshowChange(forceRestartPreview = true) {
+  if (sourceSwitchBusy) return;
+  sourceSwitchBusy = true;
+  clearTimeout(liveRestartTimer);
+  try {
+    const cfg = collectCfg();
+    updateActiveButtons(cfg);
+    await apiPost('/api/config', cfg);
+    if (cfg.input_mode !== 'screen' && screenStream) {
+      stopScreenShare(true);
+    }
+    if (state.mode === 'streaming') {
+      if (cfg.input_mode === 'testcard') {
+        camManualReleased = true;
+        camUserStopped = true;
+        await renderTestCardToServer(getRxCardStyle(), cfg);
+      } else {
+        camManualReleased = false;
+        camUserStopped = false;
+      }
+      await stopBrowserPreview(150);
+      const st = await apiPost('/api/stream/start', cfg).catch(() => null);
+      if (st) applyStatus(st, false);
+    } else if (forceRestartPreview) {
+      if (cfg.input_mode === 'camera') {
+        camManualReleased = false;
+        camUserStopped = false;
+        if (state.mode === 'preview') {
+          const st = await apiPost('/api/stop', { mute_sdr: false, reason: 'switch_cam' }).catch(() => null);
+          if (st) state = st;
+          await new Promise(r => setTimeout(r, 200));
+        }
+        if (cfg.video_dev) {
+          claimCamera();
+          await startLocalPreview(cfg, false);
+        } else {
+          applyStatus(state, false);
+        }
+      } else if (cfg.input_mode === 'testcard') {
+        camManualReleased = true;
+        camUserStopped = true;
+        await renderTestCardToServer(getRxCardStyle(), cfg);
+        await stopBrowserPreview(150);
+        await startLocalPreview(cfg, false);
+      } else if (cfg.input_mode === 'slideshow') {
+        camManualReleased = false;
+        camUserStopped = false;
+        if (cfg.slideshow_dir) {
+          await stopBrowserPreview(150);
+          await startLocalPreview(cfg, false);
+        } else {
+          await stopBrowserPreview(0);
+          if (state.mode === 'preview') {
+            const st = await apiPost('/api/stop', { mute_sdr: false, reason: 'wait_slideshow' }).catch(() => null);
+            if (st) state = st;
+          }
+          applyStatus(state, false);
+        }
+      } else if (cfg.input_mode === 'screen') {
+        camManualReleased = false;
+        camUserStopped = false;
+        if (screenStream) {
+          await stopBrowserPreview(150);
+          await startLocalPreview(cfg, false);
+        } else {
+          await stopBrowserPreview(0);
+          if (state.mode === 'preview') {
+            const st = await apiPost('/api/stop', { mute_sdr: false, reason: 'wait_screen' }).catch(() => null);
+            if (st) state = st;
+          }
+          applyStatus(state, false);
+        }
+      }
+    }
+    updateActiveButtons(collectCfg());
+  } finally {
+    sourceSwitchBusy = false;
+  }
+}
+
+let prevSourceBeforePause = 'camera';
+
+document.querySelectorAll('.src-btn').forEach(b => b.addEventListener('click', async () => {
+  if (sourceSwitchBusy) return;
+  const prevSrc = document.querySelector('.src-btn.active')?.dataset.src || 'camera';
+  const nextSrc = b.dataset.src || 'camera';
+  if (nextSrc === prevSrc && (nextSrc !== 'screen' || screenStream)) return;
+  if (prevSrc !== 'testcard' && nextSrc === 'testcard') {
+    prevSourceBeforePause = prevSrc;
+  }
+  document.querySelectorAll('.src-btn').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  const cfg = collectCfg();
+  updateActiveButtons(cfg);
+  if (nextSrc === 'screen' && !screenStream) {
+    const okPick = await pickScreenShare(false);
+    if (!okPick) {
+      // User cancelled picker — restore previous source cleanly without disturbing preview/TX
+      document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === prevSrc));
+      updateActiveButtons(collectCfg());
+      return;
+    }
+    await new Promise(r => setTimeout(r, 100));
+  } else if (nextSrc === 'slideshow' && cfg.slideshow_dir) {
+    await scanSlideshowDir(cfg.slideshow_dir);
+  }
+  await applySourceOrSlideshowChange(true);
+}));
+
+$('btn-cam-pause')?.addEventListener('click', async () => {
+  if (sourceSwitchBusy) return;
+  const cur = document.querySelector('.src-btn.active')?.dataset.src || 'camera';
+  const isPaused = (cur === 'testcard' || camManualReleased);
+  if (isPaused) {
+    // Resume camera (or prior non-testcard source)
+    camManualReleased = false;
+    camUserStopped = false;
+    const target = (cur === 'testcard') ? (prevSourceBeforePause || 'camera') : cur;
+    document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === target));
+    updateActiveButtons(collectCfg());
+    if (target === 'screen' && !screenStream) {
+      const okPick = await pickScreenShare(false);
+      if (!okPick) {
+        document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === 'camera'));
+        updateActiveButtons(collectCfg());
+      } else {
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    await applySourceOrSlideshowChange(true);
+  } else {
+    // Pause & release USB webcam -> show/transmit last-selected test card
+    prevSourceBeforePause = cur;
+    camManualReleased = true;
+    camUserStopped = true;
+    document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === 'testcard'));
+    updateActiveButtons(collectCfg());
+    await applySourceOrSlideshowChange(true);
+  }
+});
+
+$('btn-scr-pick')?.addEventListener('click', async () => {
+  if (sourceSwitchBusy) return;
+  const okPick = await pickScreenShare(false);
+  if (okPick) {
+    await new Promise(r => setTimeout(r, 100));
+    if (state.mode !== 'streaming') {
+      await applySourceOrSlideshowChange(true);
+    }
+  }
+});
+$('btn-scr-stop')?.addEventListener('click', async () => {
+  stopScreenShare(true);
+  if (state.mode === 'preview' && collectCfg().input_mode === 'screen') {
+    const st = await apiPost('/api/stop', { mute_sdr: false, reason: 'screen_stop' }).catch(() => null);
+    if (st) applyStatus(st, false);
+  }
+});
+
+document.querySelectorAll('.ss-dur-btn').forEach(b => b.addEventListener('click', async () => {
+  document.querySelectorAll('.ss-dur-btn').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  await applySourceOrSlideshowChange(true);
+}));
+
+$('f-ss-dir')?.addEventListener('change', async () => {
+  const d = $('f-ss-dir').value.trim();
+  const res = await scanSlideshowDir(d);
+  await applySourceOrSlideshowChange(!!(res && res.ok && res.total > 0));
+});
+
+$('btn-ss-browse')?.addEventListener('click', async () => {
+  const btn = $('btn-ss-browse');
+  const prev = btn.textContent;
+  btn.textContent = 'Opening...';
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/browse_dir', { initial: ($('f-ss-dir')?.value || '').trim() }).catch(() => null);
+    if (r && r.ok && r.path) {
+      $('f-ss-dir').value = r.path;
+      const res = await scanSlideshowDir(r.path);
+      await applySourceOrSlideshowChange(!!(res && res.ok && res.total > 0));
+    }
+  } finally {
+    btn.textContent = prev;
+    btn.disabled = false;
+  }
+});
+
+['f-ss-full', 'f-pip-pos', 'f-pip-size', 'f-pip-swap'].forEach(id => {
+  $(id)?.addEventListener('change', () => applySourceOrSlideshowChange(true));
+});
+$('btn-ss-prev')?.addEventListener('click', () => apiPost('/api/slideshow/nav', { dir: -1 }).catch(() => {}));
+$('btn-ss-next')?.addEventListener('click', () => apiPost('/api/slideshow/nav', { dir: 1 }).catch(() => {}));
+
+$('btn-refdev').addEventListener('click', async () => {
+  const r = await (await fetch('/api/devices')).json();
+  const c = collectCfg();
+  populateSelect($('f-vdev'), r.devices.videos, c.video_dev);
+  populateSelect($('f-adev'), r.devices.audios, c.audio_dev);
+  syncCamControls();
+});
+$('btn-prev').addEventListener('click', async () => {
+  camUserStopped = false;
+  camManualReleased = false;
+  claimCamera();
+  const cfg = collectCfg();
+  if (cfg.input_mode === 'testcard') {
+    document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === 'camera'));
+    updateActiveButtons(collectCfg());
+    await applySourceOrSlideshowChange(true);
+    return;
+  }
+  if (cfg.input_mode === 'screen' && !screenStream) {
+    await pickScreenShare(true);
+    return;
+  }
+  await startLocalPreview(cfg, false);
+});
+$('btn-stream').addEventListener('click', async () => {
+  if (sourceSwitchBusy || autoCalRunning) return;
+  clearTimeout(liveRestartTimer);
+  const cfg = collectCfg();
+  if (cfg.input_mode === 'screen' && !screenStream) {
+    const okPick = await pickScreenShare(false);
+    if (!okPick) return;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  sourceSwitchBusy = true;
+  txStarting = true;
+  camUserStopped = false;
+  camManualReleased = false;
+  camAutoBusy = true;
+  claimCamera();
+  try {
+    if (cfg.input_mode === 'testcard') {
+      await renderTestCardToServer(getRxCardStyle(), cfg);
+    }
+    // Release direct GPU preview cleanly so FFmpeg can claim /dev/videoN immediately
+    await stopBrowserPreview(150);
+    const st = await apiPost('/api/stream/start', cfg);
+    if (st) {
+      applyStatus(st, false);
+      if (st.mode === 'streaming' && cfg.sdr_ip && !document.body.classList.contains('rx-popped-out')) {
+        rxUserStopped = false;
+        if (rxLastCarrierOn && !rxPlayer && !rxWs) {
+          startRxMonitor();
+        } else if (!rxPlayer && !rxWs) {
+          setRxStandbyUi('waiting');
+        }
+      }
+    }
+  } catch (e) {
+    const eb = $('err-box');
+    if (eb) { eb.textContent = `Start TX failed: ${(e && e.message) ? e.message : e}`; eb.style.display = 'block'; }
+  } finally {
+    txStarting = false;
+    camAutoBusy = false;
+    sourceSwitchBusy = false;
+  }
+});
+$('btn-stop').addEventListener('click', async () => {
+  if (sourceSwitchBusy) return;
+  clearTimeout(liveRestartTimer);
+  sourceSwitchBusy = true;
+  try {
+    const cfg = collectCfg();
+    const st = await apiPost('/api/stop', { mute_sdr: $('f-arm-tx').checked, reason: 'stop_tx' });
+    state = st;
+    // Keep local preview running after stopping TX (use "Release Cam" to turn off)
+    const canPrev = (cfg.input_mode === 'slideshow')
+      ? !!cfg.slideshow_dir
+      : (cfg.input_mode === 'testcard' ? true : (cfg.input_mode === 'screen' ? !!screenStream : !!cfg.video_dev));
+    if (!camManualReleased && canPrev) {
+      camUserStopped = false;
+      claimCamera();
+      await new Promise(r => setTimeout(r, 200));
+      await startLocalPreview(cfg, false);
+      return;
+    }
+    applyStatus(st, false);
+  } finally {
+    sourceSwitchBusy = false;
+  }
+});
+$('btn-emg-mute').addEventListener('click', async () => {
+  clearTimeout(liveRestartTimer);
+  sourceSwitchBusy = true;
+  try {
+    const cfg = collectCfg();
+    const st = await apiPost('/api/stop', { mute_sdr: true, reason: 'emergency_mute' }).catch(() => null);
+    await apiPost('/proxy/tx/stop', {}).catch(() => {});
+    if (st) state = st;
+    const canPrev = (cfg.input_mode === 'slideshow')
+      ? !!cfg.slideshow_dir
+      : (cfg.input_mode === 'testcard' ? true : (cfg.input_mode === 'screen' ? !!screenStream : !!cfg.video_dev));
+    if (!camManualReleased && canPrev) {
+      camUserStopped = false;
+      claimCamera();
+      await new Promise(r => setTimeout(r, 200));
+      await startLocalPreview(cfg, false);
+      return;
+    }
+    if (st) applyStatus(st, false);
+  } finally {
+    sourceSwitchBusy = false;
+  }
+});
+
+$('f-att').addEventListener('input', () => {
+  const v = parseFloat($('f-att').value);
+  attDirtyUntil = Date.now() + 1500;
+  $('lbl-att').textContent = `${v.toFixed(1)} dB`;
+  clearTimeout(attTimer);
+  attTimer = setTimeout(() => apiPost('/proxy/tx/atten', { atten_db: v }), 80);
+});
+
+$('f-iqg').addEventListener('input', () => {
+  const v = parseFloat($('f-iqg').value);
+  iqgDirtyUntil = Date.now() + 1500;
+  $('lbl-iqg').textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)} dB`;
+  $('lbl-iqg').style.color = '';
+  clearTimeout(iqgTimer);
+  iqgTimer = setTimeout(() => apiPost('/proxy/tx/iq_gain', { iq_gain_db: v }), 80);
+});
+
+async function applyTxFreq(f) {
+  if (!isFinite(f) || f < 70 || f > 6000) return;
+  freqDirtyUntil = Date.now() + 2500;
+  $('f-tx-freq').value = f.toFixed(3);
+  document.querySelectorAll('.freq-btn').forEach(x => {
+    x.classList.toggle('active', Math.abs(parseFloat(x.dataset.freq) - f) < 0.05);
+  });
+  $('lbl-tx-freq').textContent = `${f.toFixed(3)} MHz`;
+  syncCalTargetFromFreq(f);
+  const c = collectCfg();
+  c.tx_freq_mhz = f;
+  await apiPost('/api/config', c).catch(() => {});
+  const r = await apiPost('/proxy/tx/freq', {
+    freq_mhz: f,
+    bw_mhz: c.bw_mhz,
+    fec_rate: c.fec_rate,
+    gi_sel: c.gi_sel,
+    modulation: c.modulation,
+    rf_port: c.tx_rf_port,
+  }).catch(() => null);
+  if (r && r.error) {
+    $('err-box').textContent = `TX frequency change failed: ${r.error}`;
+    $('err-box').style.display = 'block';
+  }
+}
+document.querySelectorAll('.freq-btn').forEach(b => b.addEventListener('click', () => applyTxFreq(parseFloat(b.dataset.freq))));
+$('f-tx-freq').addEventListener('change', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
+
+// Repeater RX Live Monitor — only connects to /proxy/rx/stream.ts when RX has lock
+const RX_CARD_KEY = 'dvbt_rx_test_card';
+const RX_CARD_STYLES = new Set(['dark', 'us_smpte', 'us_offair', 'uk_bbc', 'uk_iba', 'uk_pm5544', 'cal_card']);
+let rxStandbyMode = 'waiting';
+let rxStandbyLastKey = '';
+
+function getRxCardStyle() {
+  try {
+    const v = localStorage.getItem(RX_CARD_KEY) || 'dark';
+    return RX_CARD_STYLES.has(v) ? v : 'dark';
+  } catch (e) {
+    return 'dark';
+  }
+}
+
+async function renderTestCardToServer(style, cfg, calTag = '') {
+  try {
+    const s = RX_CARD_STYLES.has(style) ? style : 'dark';
+    const w = Math.min(1920, Math.max(320, (parseInt(cfg && cfg.width, 10) || 1920) & ~1));
+    const h = Math.min(1080, Math.max(180, (parseInt(cfg && cfg.height, 10) || 1080) & ~1));
+    const cvs = document.createElement('canvas');
+    cvs.width = w;
+    cvs.height = h;
+    const ctx = cvs.getContext('2d', { alpha: false });
+    if (s === 'dark') {
+      ctx.fillStyle = '#0a0b0d';
+      ctx.fillRect(0, 0, w, h);
+      const rg = ctx.createRadialGradient(w * 0.5, h * 0.45, 10, w * 0.5, h * 0.45, Math.max(w, h) * 0.55);
+      rg.addColorStop(0, 'rgba(245, 179, 1, 0.09)');
+      rg.addColorStop(1, 'rgba(10, 11, 13, 0)');
+      ctx.fillStyle = rg;
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+      ctx.lineWidth = 1;
+      const step = Math.max(24, Math.round(h / 24));
+      for (let x = 0; x < w; x += step) { ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += step) { ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(w, y + 0.5); ctx.stroke(); }
+    } else {
+      const svgStr = buildRxTestCardSvg(s, calTag);
+      const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      try {
+        await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, w, h);
+            const sc = Math.min(w / 1600, h / 900);
+            const dw = Math.round(1600 * sc);
+            const dh = Math.round(900 * sc);
+            ctx.drawImage(img, Math.floor((w - dw) / 2), Math.floor((h - dh) / 2), dw, dh);
+            resolve();
+          };
+          img.onerror = reject;
+          img.src = url;
+        });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    const pngBlob = await new Promise(res => cvs.toBlob(res, 'image/png'));
+    if (pngBlob) {
+      await fetch('/api/testcard/frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: pngBlob,
+      }).catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function setRxCardStyle(style, persist = true) {
+  const s = RX_CARD_STYLES.has(style) ? style : 'dark';
+  if (persist) {
+    try { localStorage.setItem(RX_CARD_KEY, s); } catch (e) {}
+  }
+  const sel = $('f-rx-card');
+  if (sel && sel.value !== s) sel.value = s;
+  const txsel = $('f-tx-card');
+  if (txsel && txsel.value !== s) txsel.value = s;
+  const calBox = $('cal-export-box');
+  if (calBox) calBox.style.display = (s === 'cal_card') ? 'block' : 'none';
+  rxStandbyLastKey = '';
+  const ph = $('rx-ph');
+  if (ph && ph.style.display !== 'none') {
+    setRxStandbyUi(rxStandbyMode);
+  }
+  if (!IS_RX_POPOUT) {
+    const curSrc = document.querySelector('.src-btn.active')?.dataset.src || 'camera';
+    if (curSrc === 'testcard' && state && (state.mode === 'preview' || state.mode === 'streaming')) {
+      renderTestCardToServer(s, collectCfg()).catch(() => {});
+    }
+  }
+}
+
+function escSvg(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function svgCastellations(w, h, thickness, step) {
+  let out = '';
+  const nx = Math.ceil(w / step);
+  for (let i = 0; i < nx; i++) {
+    const c = (i % 2 === 0) ? '#101010' : '#f0f0f0';
+    const x = i * step;
+    const bw = Math.min(step, w - x);
+    out += `<rect x="${x}" y="0" width="${bw}" height="${thickness}" fill="${c}"/>`;
+    out += `<rect x="${x}" y="${h - thickness}" width="${bw}" height="${thickness}" fill="${(i % 2 === 0) ? '#f0f0f0' : '#101010'}"/>`;
+  }
+  const ny = Math.ceil((h - thickness * 2) / step);
+  for (let j = 0; j < ny; j++) {
+    const c = (j % 2 === 0) ? '#f0f0f0' : '#101010';
+    const y = thickness + j * step;
+    const bh = Math.min(step, h - thickness - y);
+    out += `<rect x="0" y="${y}" width="${thickness}" height="${bh}" fill="${c}"/>`;
+    out += `<rect x="${w - thickness}" y="${y}" width="${thickness}" height="${bh}" fill="${(j % 2 === 0) ? '#101010' : '#f0f0f0'}"/>`;
+  }
+  return out;
+}
+
+function svgGrid(w, h, pad, step, stroke = '#d6d6d6') {
+  let out = '';
+  for (let x = pad; x <= w - pad; x += step) {
+    out += `<line x1="${x}" y1="${pad}" x2="${x}" y2="${h - pad}" stroke="${stroke}" stroke-width="2"/>`;
+  }
+  for (let y = pad; y <= h - pad; y += step) {
+    out += `<line x1="${pad}" y1="${y}" x2="${w - pad}" y2="${y}" stroke="${stroke}" stroke-width="2"/>`;
+  }
+  return out;
+}
+
+function svgGratings(x0, y0, totalW, h, bands) {
+  let out = '';
+  const bw = totalW / bands.length;
+  bands.forEach((b, idx) => {
+    const bx = x0 + idx * bw;
+    out += `<rect x="${bx.toFixed(1)}" y="${y0}" width="${bw.toFixed(1)}" height="${h}" fill="#141414"/>`;
+    const pitch = b.pitch;
+    for (let lx = bx; lx < bx + bw; lx += pitch * 2) {
+      const lw = Math.min(pitch, bx + bw - lx);
+      out += `<rect x="${lx.toFixed(1)}" y="${y0}" width="${lw.toFixed(1)}" height="${h}" fill="#ebebeb"/>`;
+    }
+    if (b.label) {
+      out += `<rect x="${(bx + bw / 2 - 26).toFixed(1)}" y="${y0 + h - 22}" width="52" height="18" rx="3" fill="rgba(0,0,0,0.82)"/>`;
+      out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${y0 + h - 9}" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${escSvg(b.label)}</text>`;
+    }
+  });
+  return out;
+}
+
+function buildRxTestCardSvg(style, calTag = '') {
+  if (style === 'us_smpte') {
+    const topColors = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const midColors = ['#0000c0', '#131313', '#c000c0', '#131313', '#00c0c0', '#131313', '#c0c0c0'];
+    const bw = 1600 / 7;
+    let bars = '';
+    topColors.forEach((c, i) => {
+      bars += `<rect x="${(i * bw).toFixed(2)}" y="0" width="${(bw + 0.5).toFixed(2)}" height="603" fill="${c}"/>`;
+    });
+    midColors.forEach((c, i) => {
+      bars += `<rect x="${(i * bw).toFixed(2)}" y="603" width="${(bw + 0.5).toFixed(2)}" height="72" fill="${c}"/>`;
+    });
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      ${bars}
+      <rect x="0" y="675" width="286" height="225" fill="#00214c"/>
+      <rect x="286" y="675" width="286" height="225" fill="#ffffff"/>
+      <rect x="572" y="675" width="285" height="225" fill="#32006a"/>
+      <rect x="857" y="675" width="286" height="225" fill="#131313"/>
+      <rect x="1143" y="675" width="76" height="225" fill="#090909"/>
+      <rect x="1219" y="675" width="76" height="225" fill="#131313"/>
+      <rect x="1295" y="675" width="76" height="225" fill="#1d1d1d"/>
+      <rect x="1371" y="675" width="229" height="225" fill="#131313"/>
+    </svg>`;
+  }
+
+  if (style === 'us_offair') {
+    const bullseye = (cx, cy) => `
+      <circle cx="${cx}" cy="${cy}" r="96" fill="#ececec" stroke="#121212" stroke-width="5"/>
+      <circle cx="${cx}" cy="${cy}" r="72" fill="#141414"/>
+      <circle cx="${cx}" cy="${cy}" r="48" fill="#ececec"/>
+      <circle cx="${cx}" cy="${cy}" r="24" fill="#141414"/>
+      <circle cx="${cx}" cy="${cy}" r="7" fill="#ececec"/>
+      <line x1="${cx - 110}" y1="${cy}" x2="${cx + 110}" y2="${cy}" stroke="#121212" stroke-width="2.5"/>
+      <line x1="${cx}" y1="${cy - 110}" x2="${cx}" y2="${cy + 110}" stroke="#121212" stroke-width="2.5"/>`;
+    let wedges = '';
+    for (let a = -18; a <= 18; a += 4) {
+      const r = a * Math.PI / 180;
+      const x1 = 800 + Math.sin(r) * 115, y1 = 450 - Math.cos(r) * 115;
+      const x2 = 800 + Math.sin(r) * 355, y2 = 450 - Math.cos(r) * 355;
+      wedges += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      wedges += `<line x1="${x1.toFixed(1)}" y1="${(900 - y1).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(900 - y2).toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      const lx1 = 800 - Math.cos(r) * 115, ly1 = 450 + Math.sin(r) * 115;
+      const lx2 = 800 - Math.cos(r) * 355, ly2 = 450 + Math.sin(r) * 355;
+      wedges += `<line x1="${lx1.toFixed(1)}" y1="${ly1.toFixed(1)}" x2="${lx2.toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+      wedges += `<line x1="${(1600 - lx1).toFixed(1)}" y1="${ly1.toFixed(1)}" x2="${(1600 - lx2).toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#111111" stroke-width="3.5"/>`;
+    }
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <rect width="1600" height="900" fill="#777777"/>
+      ${svgCastellations(1600, 900, 26, 50)}
+      <rect x="44" y="44" width="1512" height="812" fill="none" stroke="#ececec" stroke-width="4"/>
+      <rect x="54" y="54" width="1492" height="792" fill="none" stroke="#151515" stroke-width="3"/>
+      <line x1="800" y1="54" x2="800" y2="846" stroke="#ececec" stroke-width="2"/>
+      <line x1="54" y1="450" x2="1546" y2="450" stroke="#ececec" stroke-width="2"/>
+      ${bullseye(195, 178)}
+      ${bullseye(1405, 178)}
+      ${bullseye(195, 722)}
+      ${bullseye(1405, 722)}
+      <circle cx="800" cy="450" r="392" fill="#e6e6e6" stroke="#111111" stroke-width="10"/>
+      <circle cx="800" cy="450" r="360" fill="#a8a8a8" stroke="#111111" stroke-width="4"/>
+      <circle cx="800" cy="450" r="295" fill="#d8d8d8" stroke="#111111" stroke-width="3"/>
+      <circle cx="800" cy="450" r="215" fill="none" stroke="#111111" stroke-width="2.5"/>
+      ${wedges}
+      <circle cx="800" cy="450" r="115" fill="#ececec" stroke="#121212" stroke-width="6"/>
+      <circle cx="800" cy="450" r="82" fill="#141414"/>
+      <circle cx="800" cy="450" r="52" fill="#ececec"/>
+      <circle cx="800" cy="450" r="24" fill="#141414"/>
+      <line x1="685" y1="450" x2="915" y2="450" stroke="#ececec" stroke-width="3"/>
+      <line x1="800" y1="335" x2="800" y2="565" stroke="#ececec" stroke-width="3"/>
+      <circle cx="800" cy="450" r="6" fill="#ececec"/>
+      <text x="800" y="294" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">200</text>
+      <text x="800" y="626" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">200</text>
+      <text x="615" y="458" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">300</text>
+      <text x="985" y="458" fill="#121212" font-family="IBM Plex Mono,monospace" font-size="22" font-weight="700" text-anchor="middle">300</text>
+    </svg>`;
+  }
+
+  if (style === 'uk_bbc') {
+    const palCols = ['#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const greyCols = ['#ffffff', '#cccccc', '#999999', '#666666', '#333333', '#000000'];
+    let palBars = '', greyBars = '';
+    palCols.forEach((c, i) => {
+      palBars += `<rect x="${430 + i * 124}" y="210" width="124.5" height="122" fill="${c}"/>`;
+    });
+    greyCols.forEach((c, i) => {
+      greyBars += `<rect x="${430 + i * 124}" y="592" width="124.5" height="84" fill="${c}"/>`;
+    });
+    const gratings = svgGratings(435, 488, 730, 104, [
+      { pitch: 15, label: '1.5' },
+      { pitch: 10, label: '2.5' },
+      { pitch: 7, label: '3.5' },
+      { pitch: 5, label: '4.5' },
+      { pitch: 3.5, label: '5.25' },
+    ]);
+    let centerGrid = '';
+    for (let gx = 480; gx <= 1120; gx += 80) {
+      centerGrid += `<line x1="${gx}" y1="332" x2="${gx}" y2="488" stroke="#e4e4e4" stroke-width="2"/>`;
+    }
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <clipPath id="bbc-circ"><circle cx="800" cy="450" r="365"/></clipPath>
+      </defs>
+      <rect width="1600" height="900" fill="#808080"/>
+      ${svgGrid(1600, 900, 36, 80, '#dcdcdc')}
+      ${svgCastellations(1600, 900, 36, 80)}
+      <rect x="116" y="196" width="80" height="508" fill="#121212" stroke="#f0f0f0" stroke-width="3"/>
+      <rect x="128" y="210" width="56" height="145" fill="#f0f0f0"/>
+      <rect x="128" y="370" width="56" height="160" fill="#808080"/>
+      <rect x="128" y="545" width="56" height="145" fill="#f0f0f0"/>
+      <rect x="1404" y="196" width="80" height="508" fill="#121212" stroke="#f0f0f0" stroke-width="3"/>
+      <rect x="1416" y="210" width="56" height="115" fill="#c0c000"/>
+      <rect x="1416" y="335" width="56" height="115" fill="#c00000"/>
+      <rect x="1416" y="460" width="56" height="115" fill="#00c0c0"/>
+      <rect x="1416" y="585" width="56" height="105" fill="#0000c0"/>
+      <g clip-path="url(#bbc-circ)">
+        <rect x="430" y="80" width="740" height="130" fill="#111111"/>
+        <text x="800" y="176" fill="#ffffff" font-family="IBM Plex Sans,system-ui,sans-serif" font-size="38" font-weight="800" letter-spacing="6" text-anchor="middle">TEZUKA</text>
+        ${palBars}
+        <rect x="430" y="332" width="740" height="156" fill="#181818"/>
+        ${centerGrid}
+        <line x1="430" y1="410" x2="1170" y2="410" stroke="#ffffff" stroke-width="3"/>
+        <line x1="800" y1="332" x2="800" y2="488" stroke="#ffffff" stroke-width="3"/>
+        <rect x="760" y="370" width="80" height="80" fill="none" stroke="#ffffff" stroke-width="3"/>
+        <rect x="786" y="396" width="28" height="28" fill="#ffffff"/>
+        ${gratings}
+        ${greyBars}
+        <rect x="430" y="676" width="740" height="74" fill="#111111"/>
+        <text x="800" y="724" fill="#e8e8e8" font-family="IBM Plex Mono,monospace" font-size="28" font-weight="700" letter-spacing="6" text-anchor="middle">DVB-T</text>
+        <rect x="430" y="750" width="740" height="70" fill="#c0c000"/>
+        <rect x="765" y="750" width="70" height="70" fill="#c00000"/>
+      </g>
+      <circle cx="800" cy="450" r="365" fill="none" stroke="#f4f4f4" stroke-width="4"/>
+    </svg>`;
+  }
+
+  if (style === 'uk_iba') {
+    const ebu = ['#ebebeb', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0', '#101010'];
+    let bars = '';
+    ebu.forEach((c, i) => {
+      bars += `<rect x="${i * 200}" y="0" width="200.5" height="900" fill="${c}"/>`;
+    });
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      ${bars}
+    </svg>`;
+  }
+
+  if (style === 'cal_card') {
+    // Overlay-Safe Broadcast Color & Contrast Calibration Card (BT.709 / sRGB)
+    // Solid #000000 black outer bands cover top repeater clock (y=0..100), bottom banners (y=780..900), and side margins (x=0..32, 1568..1600).
+    // All 65 reference patches, ramps, gamma box, and optical stage tag stay strictly inside x=44..1556, y=108..768.
+    const p100 = [
+      ['#ffffff', 'W'], ['#ffff00', 'Y'], ['#00ffff', 'C'], ['#00ff00', 'G'],
+      ['#ff00ff', 'M'], ['#ff0000', 'R'], ['#0000ff', 'B'],
+    ];
+    const p75 = [
+      ['#bfbfbf', 'W'], ['#bfbf00', 'Y'], ['#00bfbf', 'C'], ['#00bf00', 'G'],
+      ['#bf00bf', 'M'], ['#bf0000', 'R'], ['#0000bf', 'B'],
+    ];
+    let row1 = '';
+    const pw1 = 744 / 7;
+    p100.forEach(([c, lbl], i) => {
+      const x = 44 + i * pw1;
+      row1 += `<rect x="${x.toFixed(1)}" y="108" width="${(pw1 + 0.5).toFixed(1)}" height="98" fill="${c}"/>`;
+      row1 += `<text x="${(x + pw1 / 2).toFixed(1)}" y="221" fill="#d8dee9" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">100% ${lbl}</text>`;
+    });
+    p75.forEach(([c, lbl], i) => {
+      const x = 812 + i * pw1;
+      row1 += `<rect x="${x.toFixed(1)}" y="108" width="${(pw1 + 0.5).toFixed(1)}" height="98" fill="${c}"/>`;
+      row1 += `<text x="${(x + pw1 / 2).toFixed(1)}" y="221" fill="#d8dee9" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">75% ${lbl}</text>`;
+    });
+
+    // Standard 24-Patch ColorChecker sRGB reference values (3 rows x 8 cols)
+    const cc24 = [
+      '#735244', '#c29682', '#627a9d', '#576c43', '#8580b1', '#67bdaa', '#d67e2c', '#505ba6',
+      '#c15a63', '#5e3c6c', '#9dbc40', '#e0a32e', '#383d96', '#469449', '#af363c', '#e7c71f',
+      '#bb5695', '#0885a1', '#f3f3f2', '#c8c8c8', '#a0a0a0', '#7a7a79', '#555555', '#343434',
+    ];
+    let row2 = '';
+    const ccW = (1512 - 7 * 8) / 8; // 182.0
+    const ccH = 54;
+    cc24.forEach((c, idx) => {
+      const r = Math.floor(idx / 8), col = idx % 8;
+      const x = 44 + col * (ccW + 8);
+      const y = 232 + r * (ccH + 9);
+      row2 += `<rect x="${x.toFixed(1)}" y="${y}" width="${ccW.toFixed(1)}" height="${ccH}" fill="${c}" stroke="#20242c" stroke-width="1.5"/>`;
+    });
+
+    // 11-step neutral greyscale wedge (0% to 100% IRE in 10% increments)
+    let row3 = '';
+    const gw = 1512 / 11;
+    for (let i = 0; i <= 10; i++) {
+      const v = Math.round((i * 255) / 10);
+      const hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 44 + i * gw;
+      const tc = i >= 6 ? '#111111' : '#f0f0f0';
+      row3 += `<rect x="${x.toFixed(1)}" y="426" width="${(gw + 0.5).toFixed(1)}" height="82" fill="${hex}"/>`;
+      row3 += `<text x="${(x + gw / 2).toFixed(1)}" y="502" fill="${tc}" font-family="IBM Plex Mono,monospace" font-size="13" font-weight="700" text-anchor="middle">${i * 10}%</text>`;
+    }
+
+    // Near-black PLUGE shadow strip (0..18%) on pure black + Near-white highlight clip strip (82..100%) on pure white
+    const blkSteps = [0, 2, 4, 6, 8, 10, 14, 18];
+    const whtSteps = [82, 86, 90, 92, 94, 96, 98, 100];
+    let row4 = `<rect x="44" y="522" width="744" height="114" fill="#000000" stroke="#2c313c" stroke-width="1.5"/>`;
+    row4 += `<rect x="812" y="522" width="744" height="114" fill="#ffffff" stroke="#2c313c" stroke-width="1.5"/>`;
+    const psW = 720 / 8; // 90.0
+    blkSteps.forEach((pct, i) => {
+      const v = Math.round((pct * 255) / 100);
+      const hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 56 + i * psW;
+      row4 += `<rect x="${x.toFixed(1)}" y="532" width="${(psW - 8).toFixed(1)}" height="76" fill="${hex}"/>`;
+      row4 += `<text x="${(x + (psW - 8) / 2).toFixed(1)}" y="626" fill="#a8b0be" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${pct}%</text>`;
+    });
+    whtSteps.forEach((pct, i) => {
+      const v = Math.round((pct * 255) / 100);
+      const hex = '#' + [v, v, v].map(n => n.toString(16).padStart(2, '0')).join('');
+      const x = 824 + i * psW;
+      row4 += `<rect x="${x.toFixed(1)}" y="532" width="${(psW - 8).toFixed(1)}" height="76" fill="${hex}"/>`;
+      row4 += `<text x="${(x + (psW - 8) / 2).toFixed(1)}" y="626" fill="#30343d" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="700" text-anchor="middle">${pct}%</text>`;
+    });
+
+    // Gamma 2.2 check + Chroma alignment bars strictly inside y=650..768
+    let gammaLines = '';
+    for (let gy = 650; gy < 768; gy += 4) {
+      gammaLines += `<rect x="1230" y="${gy}" width="156" height="2" fill="#ffffff"/>`;
+    }
+    let chromaBars = '';
+    for (let cx = 1402; cx < 1556; cx += 12) {
+      chromaBars += `<rect x="${cx}" y="650" width="6" height="56" fill="#ff0000"/>`;
+      chromaBars += `<rect x="${cx + 6}" y="650" width="6" height="56" fill="#0000ff"/>`;
+      chromaBars += `<rect x="${cx}" y="712" width="6" height="56" fill="#00ffff"/>`;
+      chromaBars += `<rect x="${cx + 6}" y="712" width="6" height="56" fill="#ff00ff"/>`;
+    }
+
+    let gammaBoxSvg = '';
+    if (calTag === 'lower') {
+      gammaBoxSvg = `
+      <rect x="1230" y="650" width="156" height="118" fill="#0d1015"/>
+      <rect x="1234" y="654" width="148" height="44" fill="#00ffff"/>
+      <rect x="1234" y="702" width="148" height="44" fill="#ff0000"/>
+      <text x="1308" y="763" fill="#00ffff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">LOWER · 435.25</text>`;
+    } else if (calTag === 'upper') {
+      gammaBoxSvg = `
+      <rect x="1230" y="650" width="156" height="118" fill="#0d1015"/>
+      <rect x="1234" y="654" width="148" height="44" fill="#ff00ff"/>
+      <rect x="1234" y="702" width="148" height="44" fill="#00ff00"/>
+      <text x="1308" y="763" fill="#ff66ff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">UPPER · 437.75</text>`;
+    } else {
+      gammaBoxSvg = `
+      <rect x="1230" y="650" width="156" height="118" fill="#000000"/>
+      ${gammaLines}
+      <rect x="1268" y="676" width="80" height="66" fill="#bababa"/>
+      <text x="1308" y="714" fill="#1a1a1a" font-family="IBM Plex Mono,monospace" font-size="14" font-weight="800" text-anchor="middle">γ2.2</text>`;
+    }
+
+    return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="cal-luma" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#ffffff"/></linearGradient>
+        <linearGradient id="cal-r" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#ff0000"/></linearGradient>
+        <linearGradient id="cal-g" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#00ff00"/></linearGradient>
+        <linearGradient id="cal-b" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#000000"/><stop offset="100%" stop-color="#0000ff"/></linearGradient>
+      </defs>
+      <rect width="1600" height="900" fill="#000000"/>
+      <rect x="32" y="100" width="1536" height="680" fill="#121418" stroke="#242933" stroke-width="1.5"/>
+      ${row1}
+      ${row2}
+      ${row3}
+      ${row4}
+      <rect x="44" y="650" width="1170" height="26" fill="url(#cal-luma)"/>
+      <rect x="44" y="680" width="1170" height="26" fill="url(#cal-r)"/>
+      <rect x="44" y="710" width="1170" height="26" fill="url(#cal-g)"/>
+      <rect x="44" y="740" width="1170" height="26" fill="url(#cal-b)"/>
+      ${gammaBoxSvg}
+      ${chromaBars}
+    </svg>`;
+  }
+
+  // uk_pm5544 — Philips PM5544 Circle Test Card
+  const palCols = ['#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+  const greyCols = ['#ffffff', '#cccccc', '#999999', '#666666', '#333333', '#000000'];
+  let palBars = '', greyBars = '';
+  palCols.forEach((c, i) => {
+    palBars += `<rect x="${430 + i * 124}" y="250" width="124.5" height="142" fill="${c}"/>`;
+  });
+  greyCols.forEach((c, i) => {
+    greyBars += `<rect x="${430 + i * 124}" y="576" width="124.5" height="72" fill="${c}"/>`;
+  });
+  const gratings = svgGratings(435, 464, 730, 112, [
+    { pitch: 18, label: '0.8' },
+    { pitch: 12, label: '1.8' },
+    { pitch: 8, label: '2.8' },
+    { pitch: 5.5, label: '3.8' },
+    { pitch: 3.8, label: '4.8' },
+  ]);
+  return `<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <clipPath id="pm-circ"><circle cx="800" cy="450" r="368"/></clipPath>
+    </defs>
+    <rect width="1600" height="900" fill="#7c7c7c"/>
+    ${svgGrid(1600, 900, 30, 80, '#e0e0e0')}
+    ${svgCastellations(1600, 900, 30, 80)}
+    <circle cx="150" cy="150" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="1450" cy="150" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="150" cy="750" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <circle cx="1450" cy="750" r="56" fill="none" stroke="#f0f0f0" stroke-width="4"/>
+    <rect x="110" y="290" width="76" height="160" fill="#c0c000"/>
+    <rect x="110" y="450" width="76" height="160" fill="#c00000"/>
+    <rect x="1414" y="290" width="76" height="160" fill="#00c0c0"/>
+    <rect x="1414" y="450" width="76" height="160" fill="#0000c0"/>
+    <g clip-path="url(#pm-circ)">
+      <rect x="430" y="80" width="740" height="96" fill="#ececec"/>
+      <rect x="772" y="80" width="56" height="96" fill="#111111"/>
+      <rect x="430" y="176" width="740" height="74" fill="#111111"/>
+      <text x="800" y="226" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="36" font-weight="800" letter-spacing="6" text-anchor="middle">TEZUKA</text>
+      ${palBars}
+      <rect x="430" y="392" width="740" height="72" fill="#141414"/>
+      <line x1="430" y1="428" x2="1170" y2="428" stroke="#ffffff" stroke-width="3"/>
+      <line x1="800" y1="392" x2="800" y2="464" stroke="#ffffff" stroke-width="4"/>
+      <rect x="768" y="392" width="64" height="72" fill="none" stroke="#ffffff" stroke-width="2"/>
+      ${gratings}
+      ${greyBars}
+      <rect x="430" y="648" width="740" height="98" fill="#101010"/>
+      <text x="800" y="710" fill="#ffffff" font-family="IBM Plex Mono,monospace" font-size="34" font-weight="800" letter-spacing="6" text-anchor="middle">DVB-T</text>
+      <rect x="430" y="746" width="740" height="78" fill="#c0c000"/>
+      <rect x="758" y="746" width="84" height="78" fill="#c00000"/>
+    </g>
+    <circle cx="800" cy="450" r="368" fill="none" stroke="#f4f4f4" stroke-width="4"/>
+  </svg>`;
+}
+
+function setRxStandbyUi(mode = 'waiting') {
+  rxStandbyMode = mode;
+  const ph = $('rx-ph');
+  const pill = $('rx-pill');
+  const tcWrap = $('rx-testcard-wrap');
+  const cardStyle = getRxCardStyle();
+  const sel = $('f-rx-card');
+  if (sel && sel.value !== cardStyle) sel.value = cardStyle;
+  if (ph) ph.style.display = 'flex';
+  if (cardStyle !== rxStandbyLastKey) {
+    rxStandbyLastKey = cardStyle;
+    if (cardStyle === 'dark') {
+      if (ph) { ph.classList.add('rx-nosig-bg'); ph.classList.remove('rx-testcard-bg'); }
+      if (tcWrap) { tcWrap.style.display = 'none'; tcWrap.innerHTML = ''; }
+    } else {
+      if (ph) { ph.classList.remove('rx-nosig-bg'); ph.classList.add('rx-testcard-bg'); }
+      if (tcWrap) {
+        tcWrap.style.display = 'flex';
+        tcWrap.innerHTML = buildRxTestCardSvg(cardStyle);
+      }
+    }
+  }
+  if (pill) {
+    pill.textContent = mode === 'waiting' ? 'SDR RX · NO SIGNAL' : 'SDR RX · STANDBY';
+    pill.className = 'vid-pill';
+  }
+}
+
+$('f-rx-card')?.addEventListener('change', (ev) => {
+  setRxCardStyle(ev.target.value, true);
+});
+$('f-tx-card')?.addEventListener('change', (ev) => {
+  setRxCardStyle(ev.target.value, true);
+});
+
+const calCaptures = {};
+let autoCalRunning = false;
+let autoCalCancel = false;
+
+function syncCalTargetFromFreq(freqMhz) {
+  if (autoCalRunning) return;
+  const sel = $('f-cal-target');
+  if (!sel || document.activeElement === sel) return;
+  if (Math.abs(freqMhz - 435.25) < 0.1) sel.value = 'lower';
+  else if (Math.abs(freqMhz - 437.75) < 0.1) sel.value = 'upper';
+}
+function updateCalStatusUi(extraMsg = '', runningLabel = '') {
+  const hasLower = !!calCaptures.lower;
+  const hasUpper = !!calCaptures.upper;
+  const bothReady = hasLower && hasUpper;
+  const count = (hasLower ? 1 : 0) + (hasUpper ? 1 : 0);
+  const rdy = $('lbl-cal-ready');
+  if (rdy) {
+    if (runningLabel) {
+      rdy.textContent = runningLabel;
+      rdy.style.color = 'var(--accent)';
+    } else if (bothReady) {
+      rdy.textContent = '2/2 BOTH READY (Lower + Upper)';
+      rdy.style.color = 'var(--green)';
+    } else if (count === 1) {
+      rdy.textContent = hasLower
+        ? '1/2 INCOMPLETE (need Upper 437.750)'
+        : '1/2 INCOMPLETE (need Lower 435.250)';
+      rdy.style.color = 'var(--accent)';
+    } else {
+      rdy.textContent = '0/2 captured (incomplete)';
+      rdy.style.color = '';
+    }
+  }
+  const expBtn = $('btn-cal-export');
+  if (expBtn) {
+    expBtn.disabled = autoCalRunning || !bothReady;
+    expBtn.classList.toggle('primary', !autoCalRunning && bothReady);
+    expBtn.title = bothReady
+      ? 'Export calibration ZIP bundle (JSON + obs_color_calibrate.ps1 + .bat launchers)'
+      : 'Incomplete calibration — capture both Lower (435.250 MHz) and Upper (437.750 MHz) before exporting';
+  }
+  const st = $('lbl-cal-status');
+  if (!st) return;
+  const parts = [];
+  for (const k of ['lower', 'upper']) {
+    const c = calCaptures[k];
+    if (!c) continue;
+    const d = c.diagnostics || {};
+    const tag = k === 'lower' ? 'Lower 435.25' : 'Upper 437.75';
+    parts.push(`${tag}: Blk ${d.black_floor_y ?? '--'} · Wht ${d.white_ceil_y ?? '--'} · Neut Δ${d.neutral_mae_rgb ?? '--'} · Col Δ${d.color_mae_rgb ?? '--'}`);
+  }
+  if (!autoCalRunning && !bothReady && count === 1 && !extraMsg) {
+    parts.push(hasLower
+      ? 'Incomplete calibration: switch TX to 437.750 MHz and capture Upper to enable Export.'
+      : 'Incomplete calibration: switch TX to 435.250 MHz and capture Lower to enable Export.');
+  }
+  if (extraMsg) parts.push(extraMsg);
+  st.textContent = parts.length
+    ? parts.join(' | ')
+    : 'Click Auto Calibrate to automatically sample Lower (435.250 MHz) then Upper (437.750 MHz), stop TX, and unlock Export Cal JSON for obs_color_calibrate.ps1.';
+  const isWarn = (extraMsg && (extraMsg.startsWith('Warning') || extraMsg.startsWith('Incomplete') || extraMsg.startsWith('Cancelled') || extraMsg.startsWith('Timed out')))
+    || (!autoCalRunning && !bothReady && count === 1);
+  st.style.color = runningLabel ? 'var(--accent)' : (isWarn ? 'var(--accent)' : (bothReady ? 'var(--green)' : 'var(--muted)'));
+}
+
+async function calSleep(ms) {
+  const end = Date.now() + ms;
+  while (!autoCalCancel && Date.now() < end) {
+    await new Promise(r => setTimeout(r, Math.min(100, end - Date.now())));
+  }
+}
+
+async function checkSdrRxLock() {
+  try {
+    const sdr = await (await fetch('/proxy/sdr/status')).json();
+    if (!sdr) return { ok: false, error: 'SDR unreachable' };
+    if (sdr.auth_required) return { ok: false, auth_required: true, error: 'Sign in to LibreSDR first.' };
+    if (!sdr.ok) return { ok: false, error: sdr.error || 'LibreSDR not connected.' };
+    const r = sdr.rx || {};
+    const fpgaPresent = !!(r.fpga && r.fpga.present);
+    const rxLocked = fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock || r.locked);
+    return { ok: true, rxLocked, txOnAir: !!(sdr.tx && sdr.tx.on_air), txFreq: sdr.tx ? Number(sdr.tx.freq_mhz || 0) : 0 };
+  } catch (e) {
+    return { ok: false, error: 'Failed to reach LibreSDR status.' };
+  }
+}
+
+function setFreqUiOnly(f) {
+  freqDirtyUntil = Date.now() + 3000;
+  if ($('f-tx-freq')) $('f-tx-freq').value = f.toFixed(3);
+  document.querySelectorAll('.freq-btn').forEach(x => {
+    x.classList.toggle('active', Math.abs(parseFloat(x.dataset.freq) - f) < 0.05);
+  });
+  if ($('lbl-tx-freq')) $('lbl-tx-freq').textContent = `${f.toFixed(3)} MHz`;
+}
+
+async function waitAndSampleCalInput(tgt, freqMhz, stepLabel, timeoutMs = 60000) {
+  const t0 = Date.now();
+  const sel = $('f-cal-target');
+  if (sel) sel.value = tgt;
+  while (!autoCalCancel && (Date.now() - t0) < timeoutMs) {
+    const sec = Math.round((Date.now() - t0) / 1000);
+    const sdr = await checkSdrRxLock();
+    if (autoCalCancel) return { ok: false, cancelled: true };
+    if (!sdr.ok) {
+      updateCalStatusUi(`${stepLabel}: ${sdr.error || 'Waiting for SDR...'} (${sec}s)`, `${stepLabel} (${sec}s)`);
+      await calSleep(900);
+      continue;
+    }
+    if (!sdr.rxLocked) {
+      updateCalStatusUi(`${stepLabel}: Waiting for SDR RX lock on repeater output... (${sec}s)`, `${stepLabel} · WAIT LOCK (${sec}s)`);
+      await calSleep(900);
+      continue;
+    }
+    updateCalStatusUi(`${stepLabel}: RX locked — scanning for ${tgt.toUpperCase()} Calibration Card... (${sec}s)`, `${stepLabel} · SCANNING (${sec}s)`);
+    const r = await apiPost('/api/calibration/capture', { target: tgt }).catch(() => null);
+    if (autoCalCancel) return { ok: false, cancelled: true };
+    if (!r || !r.ok || !r.capture) {
+      updateCalStatusUi(`${stepLabel}: Waiting for clean RX frame... (${sec}s)`, `${stepLabel} · WAIT FRAME (${sec}s)`);
+      await calSleep(700);
+      continue;
+    }
+    if (!r.card_detected) {
+      updateCalStatusUi(`${stepLabel}: RX live — waiting for Calibration Card to appear on repeater output... (${sec}s)`, `${stepLabel} · WAIT CARD (${sec}s)`);
+      await calSleep(800);
+      continue;
+    }
+    if (r.detected_tag !== tgt) {
+      const saw = (r.detected_tag && r.detected_tag !== 'none') ? `saw ${r.detected_tag.toUpperCase()}` : 'waiting for input tag';
+      updateCalStatusUi(`${stepLabel}: Waiting for repeater to switch to ${tgt.toUpperCase()} (${freqMhz.toFixed(2)} MHz, ${saw})... (${sec}s)`, `${stepLabel} · SWITCHING (${sec}s)`);
+      await calSleep(800);
+      continue;
+    }
+    // Card + matching optical input tag confirmed on RX! Wait 1.5s for any fade/OBS transition to settle, then take clean final sample.
+    updateCalStatusUi(`${stepLabel}: ${tgt.toUpperCase()} Calibration Card detected on RX! Settling 1.5s for final sample...`, `${stepLabel} · SAMPLING`);
+    await calSleep(1500);
+    if (autoCalCancel) return { ok: false, cancelled: true };
+    const r2 = await apiPost('/api/calibration/capture', { target: tgt }).catch(() => null);
+    if (autoCalCancel) return { ok: false, cancelled: true };
+    if (r2 && r2.ok && r2.card_detected && r2.detected_tag === tgt && r2.capture) {
+      return { ok: true, capture: r2.capture };
+    }
+    // If the second capture blinked transiently, retry loop while time remains
+    await calSleep(500);
+  }
+  if (autoCalCancel) return { ok: false, cancelled: true };
+  return { ok: false, error: `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${tgt.toUpperCase()} (${freqMhz.toFixed(2)} MHz) Calibration Card on RX.` };
+}
+
+async function runAutoCalibration() {
+  const autoBtn = $('btn-cal-auto');
+  if (autoCalRunning) {
+    autoCalCancel = true;
+    if (autoBtn) { autoBtn.disabled = true; autoBtn.textContent = 'Stopping...'; }
+    updateCalStatusUi('Cancelling calibration and stopping TX...', 'CANCELLING...');
+    return;
+  }
+  const initCfg = collectCfg();
+  if (!initCfg.sdr_ip) {
+    updateCalStatusUi('Warning: Enter a valid LibreSDR IP address first.');
+    return;
+  }
+  const preCheck = await checkSdrRxLock();
+  if (!preCheck.ok) {
+    updateCalStatusUi(`Warning: ${preCheck.error || 'LibreSDR is not connected.'}`);
+    return;
+  }
+
+  const prevFreq = parseFloat($('f-tx-freq')?.value || '435.25') || 435.25;
+  autoCalRunning = true;
+  autoCalCancel = false;
+  delete calCaptures.lower;
+  delete calCaptures.upper;
+
+  if (autoBtn) {
+    autoBtn.textContent = 'Cancel Calibration';
+    autoBtn.classList.remove('primary');
+    autoBtn.style.background = 'var(--red)';
+    autoBtn.style.color = '#fff';
+    autoBtn.style.borderColor = 'var(--red)';
+  }
+  if ($('btn-cal-capture')) $('btn-cal-capture').disabled = true;
+  if ($('btn-cal-clear')) $('btn-cal-clear').disabled = true;
+  if ($('f-cal-target')) $('f-cal-target').disabled = true;
+  if ($('f-tx-card')) $('f-tx-card').disabled = true;
+  updateCalStatusUi('Starting automated calibration (Lower 435.250 MHz → Upper 437.750 MHz)...', 'AUTO CAL · STARTING');
+
+  let finalMsg = '';
+  let txStarted = false;
+  try {
+    // Ensure Test Card source + Calibration Card are active
+    document.querySelectorAll('.src-btn').forEach(x => x.classList.toggle('active', x.dataset.src === 'testcard'));
+    setRxCardStyle('cal_card', true);
+    updateActiveButtons(collectCfg());
+
+    const calTxCfg = Object.assign({}, collectCfg(), {
+      input_mode: 'testcard',
+      tx_freq_mhz: 435.25,
+      arm_sdr_tx: true,
+      latency_overlay: false,
+      pip_mode: 'off',
+    });
+
+    // Step 1: Lower (435.250 MHz)
+    setFreqUiOnly(435.25);
+    updateCalStatusUi('Step 1/2 · Lower (435.250 MHz): Starting TX with Lower-tagged Calibration Card...', 'STEP 1/2 · LOWER 435.25');
+    await renderTestCardToServer('cal_card', calTxCfg, 'lower');
+    await stopBrowserPreview(150);
+    if (autoCalCancel) throw new Error('Cancelled');
+
+    const stStart = await apiPost('/api/stream/start', calTxCfg).catch(() => null);
+    if (!stStart || stStart.mode !== 'streaming') {
+      throw new Error((stStart && (stStart.error || stStart.last_error)) ? (stStart.error || stStart.last_error) : 'Failed to start calibration TX on 435.250 MHz.');
+    }
+    txStarted = true;
+    applyStatus(stStart, false);
+    if (!document.body.classList.contains('rx-popped-out')) {
+      rxUserStopped = false;
+    }
+    await calSleep(1500);
+    if (autoCalCancel) throw new Error('Cancelled');
+
+    const resLower = await waitAndSampleCalInput('lower', 435.25, 'Step 1/2 · Lower (435.25)', 60000);
+    if (resLower.cancelled) throw new Error('Cancelled');
+    if (!resLower.ok) throw new Error(resLower.error || 'Lower (435.250 MHz) capture failed.');
+    calCaptures.lower = resLower.capture;
+    updateCalStatusUi('Lower (435.250 MHz) captured! Switching to Upper (437.750 MHz)...', 'STEP 2/2 · SWITCH 437.75');
+
+    // Step 2: Upper (437.750 MHz)
+    await renderTestCardToServer('cal_card', calTxCfg, 'upper');
+    await calSleep(300);
+    if (autoCalCancel) throw new Error('Cancelled');
+
+    await applyTxFreq(437.75);
+    await calSleep(2000);
+    if (autoCalCancel) throw new Error('Cancelled');
+
+    const resUpper = await waitAndSampleCalInput('upper', 437.75, 'Step 2/2 · Upper (437.75)', 60000);
+    if (resUpper.cancelled) throw new Error('Cancelled');
+    if (!resUpper.ok) throw new Error(resUpper.error || 'Upper (437.750 MHz) capture failed.');
+    calCaptures.upper = resUpper.capture;
+
+    finalMsg = 'Auto Calibration complete! Both Lower (435.250 MHz) & Upper (437.750 MHz) captured and TX stopped — click Export Cal Bundle (.zip).';
+  } catch (e) {
+    const msg = String((e && e.message) || e || 'Calibration failed');
+    if (msg === 'Cancelled' || autoCalCancel) {
+      finalMsg = 'Cancelled — TX stopped and muted.';
+    } else if (msg.startsWith('Timed out')) {
+      finalMsg = `${msg} TX stopped and muted.`;
+    } else {
+      finalMsg = `Warning: ${msg}`;
+    }
+  } finally {
+    // Always stop & mute TX cleanly when calibration finishes, times out, or is cancelled
+    if (txStarted || (state && state.mode === 'streaming')) {
+      updateCalStatusUi('Stopping and muting TX...', 'STOPPING TX...');
+      const stStop = await apiPost('/api/stop', { mute_sdr: true, reason: 'auto_cal_done' }).catch(() => null);
+      await apiPost('/proxy/tx/stop', {}).catch(() => {});
+      if (stStop) {
+        state = stStop;
+        applyStatus(stStop, false);
+      }
+    }
+    // Restore pre-calibration TX frequency in local UI/config without keying TX
+    setFreqUiOnly(prevFreq);
+    const restoreCfg = collectCfg();
+    restoreCfg.tx_freq_mhz = prevFreq;
+    await apiPost('/api/config', restoreCfg).catch(() => {});
+    // Restore clean untagged calibration card for local preview
+    await renderTestCardToServer('cal_card', restoreCfg, '');
+    if (!camManualReleased && collectCfg().input_mode === 'testcard') {
+      await startLocalPreview(collectCfg(), false).catch(() => {});
+    }
+    autoCalRunning = false;
+    autoCalCancel = false;
+    if (autoBtn) {
+      autoBtn.disabled = false;
+      autoBtn.textContent = 'Auto Calibrate (435.25 → 437.75)';
+      autoBtn.classList.add('primary');
+      autoBtn.style.background = '';
+      autoBtn.style.color = '';
+      autoBtn.style.borderColor = '';
+    }
+    if ($('btn-cal-capture')) $('btn-cal-capture').disabled = false;
+    if ($('btn-cal-clear')) $('btn-cal-clear').disabled = false;
+    if ($('f-cal-target')) $('f-cal-target').disabled = false;
+    if ($('f-tx-card')) $('f-tx-card').disabled = false;
+    updateCalStatusUi(finalMsg);
+  }
+}
+
+$('btn-cal-auto')?.addEventListener('click', () => { runAutoCalibration(); });
+
+$('btn-cal-capture')?.addEventListener('click', async () => {
+  if (autoCalRunning) return;
+  const btn = $('btn-cal-capture');
+  const tgt = $('f-cal-target')?.value || 'lower';
+  const expectedFreq = tgt === 'upper' ? 437.75 : 435.25;
+  const curFreq = parseFloat($('f-tx-freq')?.value || '0') || 0;
+  const freqMismatch = (curFreq > 0 && Math.abs(curFreq - expectedFreq) > 0.15);
+  const prev = btn.textContent;
+  btn.textContent = 'Sampling...';
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/calibration/capture', { target: tgt }).catch(() => null);
+    if (!r || !r.ok || !r.capture) {
+      updateCalStatusUi(`Warning: ${(r && r.error) ? r.error : 'Failed to capture RX frame.'}`);
+      return;
+    }
+    if (!r.card_detected) {
+      updateCalStatusUi('Warning: Calibration Card not detected on RX — verify card is transmitting and visible on RX.');
+      return;
+    }
+    calCaptures[r.target_key || tgt] = r.capture;
+    const both = !!(calCaptures.lower && calCaptures.upper);
+    if (freqMismatch) {
+      updateCalStatusUi(`Warning: captured ${tgt.toUpperCase()} while TX freq was ${curFreq.toFixed(3)} MHz (expected ${expectedFreq.toFixed(3)} MHz).`);
+    } else if (!both) {
+      const nextMsg = (tgt === 'lower')
+        ? 'Incomplete calibration: now switch TX to 437.750 MHz and capture Upper.'
+        : 'Incomplete calibration: now switch TX to 435.250 MHz and capture Lower.';
+      updateCalStatusUi(nextMsg);
+    } else {
+      updateCalStatusUi('Both Lower (435.250 MHz) & Upper (437.750 MHz) captured — ready to Export Cal JSON!');
+    }
+  } finally {
+    btn.textContent = prev;
+    btn.disabled = false;
+  }
+});
+
+$('btn-cal-clear')?.addEventListener('click', () => {
+  if (autoCalRunning) return;
+  delete calCaptures.upper;
+  delete calCaptures.lower;
+  updateCalStatusUi();
+});
+
+$('btn-cal-export')?.addEventListener('click', async () => {
+  if (autoCalRunning) return;
+  if (!calCaptures.lower || !calCaptures.upper) {
+    updateCalStatusUi('Incomplete calibration — capture both Lower (435.250 MHz) and Upper (437.750 MHz) first.');
+    return;
+  }
+  const doc = {
+    schema: 'tezuka_repeater_color_cal_v1',
+    created_utc: new Date().toISOString(),
+    card: 'cal_card_65patch_bt709',
+    inputs: {
+      lower: calCaptures.lower,
+      upper: calCaptures.upper,
+    },
+  };
+  const saveDir = getStoredLogDir() || (state && state.cfg && state.cfg.debug_log_dir) || '';
+  const r = await apiPost('/api/calibration/save', { save_dir: saveDir, calibration: doc }).catch(() => null);
+  if (r && r.ok && r.path) {
+    updateCalStatusUi(`Saved ${r.filename} -> ${r.path}`);
+    return;
+  }
+  const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+  const fname = `repeater_color_cal_${ts}.json`;
+  const blob = new Blob([JSON.stringify(doc, null, 2) + '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  updateCalStatusUi(`Downloaded ${fname}`);
+});
+window.addEventListener('storage', (ev) => {
+  if (ev && ev.key === RX_CARD_KEY && ev.newValue) {
+    setRxCardStyle(ev.newValue, false);
+  }
+});
+setRxCardStyle(getRxCardStyle(), false);
+
+function stopRxMonitor(keepWant = false, standbyMode = 'standby') {
+  if (!keepWant) rxWantPlay = false;
+  if (rxReconTimer) { clearTimeout(rxReconTimer); rxReconTimer = null; }
+  if (rxPlayer) {
+    try { rxPlayer.pause(); rxPlayer.unload(); rxPlayer.detachMediaElement(); rxPlayer.destroy(); } catch (e) {}
+    rxPlayer = null;
+  }
+  if (rxWs) {
+    try { rxWs.onclose = null; rxWs.onerror = null; rxWs.onmessage = null; rxWs.close(); } catch (e) {}
+    rxWs = null;
+  }
+  if (rxDecoder) {
+    try { rxDecoder.close(); } catch (e) {}
+    rxDecoder = null;
+  }
+  rxDecoderConfigured = false;
+  rxDecoderGotKey = false;
+  rxCanvasReady = false;
+  rxUsingWebCodecs = false;
+  if (!keepWant) {
+    const v = $('rx-vid');
+    if (v) {
+      try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+      v.style.display = 'none';
+    }
+    $('rx-canvas').style.display = 'none';
+    setRxStandbyUi(standbyMode === 'standby' ? (rxUserStopped ? 'stopped' : 'waiting') : standbyMode);
+  }
+}
+
+function b64ToU8(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function startRxWebCodecs() {
+  if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) {
+    $('err-box').textContent = 'WebCodecs VideoDecoder is not supported in this browser (use Chrome/Edge/Brave on localhost). Falling back to mpegts.js.';
+    $('err-box').style.display = 'block';
+    return false;
+  }
+  const v = $('rx-vid');
+  const cvs = $('rx-canvas');
+  const ctx = cvs.getContext('2d', { alpha: false, desynchronized: true });
+  v.style.display = 'none';
+  cvs.style.display = 'block';
+  rxUsingWebCodecs = true;
+  rxCanvasReady = false;
+  rxDecoderConfigured = false;
+  rxDecoderGotKey = false;
+  rxWcFrames = 0;
+  rxWcLastErr = '';
+  rxWcLastCfg = null;
+
+  function makeDecoder() {
+    if (rxDecoder) {
+      try { rxDecoder.close(); } catch (e) {}
+    }
+    const dec = new VideoDecoder({
+      output: (frame) => {
+        try {
+          const fw = frame.displayWidth || frame.codedWidth || 1280;
+          const fh = frame.displayHeight || frame.codedHeight || 720;
+          if (cvs.width !== fw || cvs.height !== fh) {
+            cvs.width = fw;
+            cvs.height = fh;
+          }
+          ctx.drawImage(frame, 0, 0, fw, fh);
+          rxCanvasReady = true;
+          rxWcFrames++;
+          $('rx-pill').textContent = `SDR RX · ${fw}×${fh}`;
+          $('rx-pill').className = 'vid-pill live';
+        } finally {
+          frame.close();
+        }
+      },
+      error: (err) => {
+        rxWcLastErr = String(err && err.message ? err.message : err);
+        console.warn('[webcodecs] decoder error:', rxWcLastErr);
+        rxDecoderConfigured = false;
+        rxDecoderGotKey = false;
+        $('rx-pill').textContent = `RX DEC ERR: ${rxWcLastErr.slice(0, 40)}`;
+      },
+    });
+    rxDecoder = dec;
+    return dec;
+  }
+
+  function configureDecoder(codec, avccB64, preferSw = false) {
+    const desc = avccB64 ? b64ToU8(avccB64) : undefined;
+    rxWcLastCfg = { codec, avccB64 };
+    const cfgObj = {
+      codec,
+      optimizeForLatency: true,
+      hardwareAcceleration: preferSw ? 'prefer-software' : 'no-preference',
+    };
+    if (desc) cfgObj.description = desc;
+
+    try {
+      const dec = (!rxDecoder || rxDecoder.state === 'closed') ? makeDecoder() : rxDecoder;
+      dec.configure(cfgObj);
+      rxDecoderConfigured = true;
+      rxDecoderGotKey = false;
+      rxWcLastErr = '';
+      $('rx-pill').textContent = `SDR RX · (${codec})...`;
+    } catch (e) {
+      if (!preferSw) {
+        configureDecoder(codec, avccB64, true);
+        return;
+      }
+      rxWcLastErr = String(e && e.message ? e.message : e);
+      $('rx-pill').textContent = `RX CFG ERR: ${rxWcLastErr.slice(0, 40)}`;
+    }
+  }
+
+  makeDecoder();
+
+  const wsProto = (window.location.protocol === 'https:') ? 'wss://' : 'ws://';
+  const ws = new WebSocket(`${wsProto}${window.location.host}/ws/rx/h264?t=${Date.now()}`);
+  ws.binaryType = 'arraybuffer';
+  rxWs = ws;
+
+  ws.onmessage = (ev) => {
+    if (rxWs !== ws) return;
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'config' && msg.codec) {
+          configureDecoder(msg.codec, msg.avcc_b64);
+        } else if (msg.type === 'error') {
+          rxWcLastErr = msg.error;
+          $('rx-pill').textContent = `SDR RX · ${msg.error}`;
+        }
+      } catch (e) {}
+      return;
+    }
+    const buf = ev.data;
+    if (!buf || buf.byteLength <= 9) return;
+    const dv = new DataView(buf);
+    const isKey = (dv.getUint8(0) & 1) !== 0;
+    const ptsUs = Number(dv.getBigUint64(1, false));
+    // Auto-recover if decoder previously closed on a corrupted RF packet
+    if ((!rxDecoder || rxDecoder.state === 'closed') && isKey && rxWcLastCfg) {
+      configureDecoder(rxWcLastCfg.codec, rxWcLastCfg.avccB64);
+      return;
+    }
+    if (!rxDecoderConfigured || !rxDecoder || rxDecoder.state !== 'configured') return;
+    if (!rxDecoderGotKey) {
+      if (!isKey) return;
+      rxDecoderGotKey = true;
+    }
+    if (!isKey && rxDecoder.decodeQueueSize > 6) {
+      rxDecoderGotKey = false;
+      return;
+    }
+    try {
+      rxDecoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ptsUs,
+        data: new Uint8Array(buf, 9),
+      }));
+    } catch (e) {
+      rxWcLastErr = String(e && e.message ? e.message : e);
+      rxDecoderGotKey = false;
+    }
+  };
+
+  const schedRecon = () => {
+    if (rxWs !== ws || !rxWantPlay || rxReconTimer) return;
+    if (!rxLastCarrierOn || rxUserStopped) {
+      stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+      return;
+    }
+    $('rx-pill').textContent = 'SDR RX · RECONNECTING...';
+    rxReconTimer = setTimeout(() => {
+      rxReconTimer = null;
+      if (rxWantPlay && !rxUserStopped && rxLastCarrierOn) startRxMonitor();
+      else stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+    }, 700);
+  };
+  ws.onclose = schedRecon;
+  ws.onerror = schedRecon;
+
+  $('rx-ph').style.display = 'none';
+  $('rx-pill').textContent = 'SDR RX · CONNECTING...';
+  $('rx-pill').className = 'vid-pill live';
+  return true;
+}
+
+async function startRxMonitor() {
+  const cfg = IS_RX_POPOUT ? (state.cfg || {}) : collectCfg();
+  if (!cfg.sdr_ip) {
+    if (!IS_RX_POPOUT) {
+      $('err-box').textContent = 'Enter your LibreSDR IP address first to watch SDR RX.';
+      $('err-box').style.display = 'block';
+    }
+    return;
+  }
+  if (!rxLastCarrierOn) {
+    stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+    return;
+  }
+  if (!IS_RX_POPOUT) await apiPost('/api/config', cfg);
+  if (!rxLastCarrierOn || rxUserStopped) {
+    stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+    return;
+  }
+  rxWantPlay = true;
+  stopRxMonitor(true);
+  $('rx-vid').style.display = 'block';
+  $('rx-canvas').style.display = 'none';
+  if (!window.mpegts || !mpegts.isSupported()) return;
+  const v = $('rx-vid');
+  const streamUrl = `${window.location.origin}/proxy/rx/stream.ts?t=${Date.now()}`;
+  const isWebKitGTK = /AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
+  const p = mpegts.createPlayer(
+    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true },
+    {
+      enableWorker: true,
+      enableStashBuffer: true,
+      stashInitialSize: isWebKitGTK ? 128 * 1024 : 64 * 1024,
+      liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: isWebKitGTK ? 1.8 : 1.1,
+      liveBufferLatencyMinRemain: isWebKitGTK ? 0.65 : 0.35,
+      liveSync: !isWebKitGTK,
+      liveSyncTargetLatency: 0.45,
+      liveSyncMaxLatency: 1.0,
+      liveSyncPlaybackRate: 1.04,
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 8,
+      autoCleanupMinBackwardDuration: 3,
+    }
+  );
+  rxPlayer = p;
+  p.attachMediaElement(v);
+  p.on(mpegts.Events.ERROR, () => {
+    if (rxPlayer !== p || !rxWantPlay || rxReconTimer) return;
+    if (!rxLastCarrierOn || rxUserStopped) {
+      stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+      return;
+    }
+    $('rx-pill').textContent = 'SDR RX · RECONNECTING...';
+    rxReconTimer = setTimeout(() => {
+      rxReconTimer = null;
+      if (rxWantPlay && !rxUserStopped && rxLastCarrierOn) startRxMonitor();
+      else stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+    }, 700);
+  });
+  p.on(mpegts.Events.MEDIA_INFO, (info) => {
+    if (rxPlayer !== p) return;
+    const res = info.width ? `${info.width}×${info.height}` : '';
+    $('rx-pill').textContent = `SDR RX · LIVE ${res}`;
+    $('rx-pill').className = 'vid-pill live';
+    if (v.paused && rxWantPlay) {
+      v.muted = false;
+      const r2 = v.play();
+      if (r2 && r2.catch) r2.catch((e) => { if (e && e.name === 'NotAllowedError') { v.muted = true; v.play().catch(() => {}); } });
+    }
+  });
+  p.load();
+  rxLastVideoTime = -1;
+  rxStallTicks = 0;
+  v.muted = false;
+  const playRes = v.play();
+  if (playRes && playRes.catch) {
+    playRes.catch((e) => {
+      if (e && e.name === 'NotAllowedError') {
+        v.muted = true;
+        v.play().catch(() => {});
+      }
+    });
+  }
+  $('rx-ph').style.display = 'none';
+  $('rx-pill').textContent = 'SDR RX · CONNECTING...';
+  $('rx-pill').className = 'vid-pill live';
+}
+let rxPopoutWin = null;
+let rxPopoutChk = null;
+let rxPopoutFullscreen = false;
+let rxFsGraceUntil = 0;
+if (IS_RX_POPOUT) {
+  document.body.classList.add('popout-rx');
+  document.title = 'Tezuka · SDR RX Monitor';
+  const notifyOpenerClosed = () => {
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_closed' }, '*'); } catch (e) {}
+  };
+  const notifyOpenerFs = () => {
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    rxFsGraceUntil = Date.now() + 3500;
+    rxStallTicks = 0;
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ type: 'dvbt_rx_popout_fs', fullscreen: isFs }, '*'); } catch (e) {}
+  };
+  document.addEventListener('fullscreenchange', notifyOpenerFs);
+  document.addEventListener('webkitfullscreenchange', notifyOpenerFs);
+  window.addEventListener('pagehide', notifyOpenerClosed);
+  window.addEventListener('beforeunload', notifyOpenerClosed);
+}
+
+function restoreInlineRxFromPopout() {
+  if (rxPopoutChk) { clearInterval(rxPopoutChk); rxPopoutChk = null; }
+  rxPopoutWin = null;
+  rxPopoutFullscreen = false;
+  if (!document.body.classList.contains('rx-popped-out')) return;
+  document.body.classList.remove('rx-popped-out');
+  rxUserStopped = false;
+  const ip = collectCfg().sdr_ip;
+  setRxStandbyUi(ip ? 'waiting' : 'no-sdr');
+  if (ip) {
+    if (rxLastCarrierOn) startRxMonitor();
+    else pollLoop();
+  }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_closed') {
+    restoreInlineRxFromPopout();
+  } else if (ev && ev.data && ev.data.type === 'dvbt_rx_popout_fs') {
+    rxPopoutFullscreen = !!ev.data.fullscreen;
+  }
+});
+
+$('btn-rx-play').addEventListener('click', () => {
+  const cfg = IS_RX_POPOUT ? (state.cfg || {}) : collectCfg();
+  if (!cfg.sdr_ip) {
+    if (!IS_RX_POPOUT) {
+      $('err-box').textContent = 'Enter your LibreSDR IP address first to watch SDR RX.';
+      $('err-box').style.display = 'block';
+    }
+    return;
+  }
+  rxUserStopped = false;
+  if (rxLastCarrierOn) {
+    startRxMonitor();
+  } else {
+    setRxStandbyUi('waiting');
+    pollLoop();
+  }
+});
+$('btn-rx-stop').addEventListener('click', () => { rxUserStopped = true; stopRxMonitor(false, 'stopped'); });
+$('btn-rx-focus')?.addEventListener('click', () => {
+  if (rxPopoutWin && !rxPopoutWin.closed) {
+    try { rxPopoutWin.focus(); } catch (e) {}
+  } else {
+    restoreInlineRxFromPopout();
+  }
+});
+$('btn-rx-popout')?.addEventListener('click', () => {
+  if (rxPopoutWin && !rxPopoutWin.closed) {
+    try { rxPopoutWin.focus(); } catch (e) {}
+    return;
+  }
+  const win = window.open(
+    '/?popout=rx',
+    'dvbt_rx_popout',
+    'width=960,height=580,resizable=yes,menubar=no,toolbar=no,location=no,status=no'
+  );
+  if (!win) {
+    $('err-box').textContent = 'Pop-out blocked by browser popup blocker — allow pop-ups for this page.';
+    $('err-box').style.display = 'block';
+    return;
+  }
+  rxPopoutWin = win;
+  rxUserStopped = true;
+  stopRxMonitor(false);
+  document.body.classList.add('rx-popped-out');
+  if (rxPopoutChk) clearInterval(rxPopoutChk);
+  rxPopoutChk = setInterval(() => {
+    if (!rxPopoutWin || rxPopoutWin.closed) {
+      restoreInlineRxFromPopout();
+    }
+  }, 350);
+});
+$('btn-rx-fs')?.addEventListener('click', () => {
+  const box = document.querySelector('#card-rx-mon .vid-box');
+  if (!box) return;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+  } else if (box.requestFullscreen) {
+    box.requestFullscreen().catch(() => {});
+  } else if (box.webkitRequestFullscreen) {
+    box.webkitRequestFullscreen();
+  }
+});
+
+// Direct GPU VSync-paced getUserMedia preview (zero FFmpeg CPU, zero stutter, exact V4L2 color)
+// with automatic fallback to native /preview.mjpg stream (also used while FFmpeg owns /dev/videoN during TX)
+let browserCamStream = null;
+let browserCamBusy = false;
+let previewRetryTimer = null;
+
+function canUseBrowserCam() {
+  return Boolean(!IS_RX_POPOUT && window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+}
+
+async function stopBrowserPreview(waitReleaseMs = 0) {
+  const had = !!browserCamStream;
+  if (browserCamStream) {
+    try { browserCamStream.getTracks().forEach(t => t.stop()); } catch {}
+    browserCamStream = null;
+  }
+  const v = $('cam-vid');
+  if (v) {
+    try { v.pause(); } catch {}
+    v.srcObject = null;
+    v.style.display = 'none';
+  }
+  if (had && waitReleaseMs > 0) {
+    await new Promise(r => setTimeout(r, waitReleaseMs));
+  }
+}
+
+async function startBrowserPreview(cfg) {
+  if (!canUseBrowserCam() || browserCamBusy) return false;
+  if (state && state.mode === 'streaming') return false;
+  browserCamBusy = true;
+  try {
+    // Ensure server FFmpeg isn't holding /dev/videoN before getUserMedia opens it
+    if (state && state.mode === 'preview') {
+      const st = await apiPost('/api/stop', { mute_sdr: false, reason: 'gpu_preview' }).catch(() => null);
+      if (st) state = st;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    await stopBrowserPreview(40);
+    // Match selected V4L2 label in #f-vdev against Chromium videoinput devices
+    let deviceId = '';
+    try {
+      const opt = $('f-vdev')?.selectedOptions?.[0];
+      const rawLbl = (opt ? opt.textContent : '').replace(/\s*\(\/dev\/video\d+\)\s*$/, '');
+      const baseName = rawLbl.split(':')[0].trim().toLowerCase();
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const vids = devs.filter(d => d.kind === 'videoinput');
+      if (baseName && vids.length > 1) {
+        const hit = vids.find(d => (d.label || '').toLowerCase().includes(baseName));
+        if (hit && hit.deviceId) deviceId = hit.deviceId;
+      } else if (vids.length === 1 && vids[0].deviceId) {
+        deviceId = vids[0].deviceId;
+      }
+    } catch {}
+    const vConstraints = {
+      width: { ideal: (cfg && cfg.width) || 1920 },
+      height: { ideal: (cfg && cfg.height) || 1080 },
+      frameRate: { ideal: 30 },
+    };
+    if (deviceId) vConstraints.deviceId = { ideal: deviceId };
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: vConstraints, audio: false });
+    } catch (e1) {
+      // V4L2/dshow may still be releasing /dev/video0 right after FFmpeg exits — retry once cleanly
+      await new Promise(r => setTimeout(r, 260));
+      if (state && state.mode === 'streaming') return false;
+      stream = await navigator.mediaDevices.getUserMedia({ video: vConstraints, audio: false });
+    }
+    if (txStarting || autoCalRunning || (state && state.mode === 'streaming')) {
+      stream.getTracks().forEach(t => t.stop());
+      return false;
+    }
+    browserCamStream = stream;
+    const v = $('cam-vid');
+    if (v) {
+      v.srcObject = stream;
+      v.muted = true;
+      v.style.display = 'block';
+      try { await v.play(); } catch {}
+    }
+    applyStatus(state, false);
+    return true;
+  } catch (e) {
+    await stopBrowserPreview(0);
+    return false;
+  } finally {
+    browserCamBusy = false;
+  }
+}
+
+async function startLocalPreview(cfg, isAuto = false) {
+  if (IS_RX_POPOUT) return;
+  if (state && state.mode === 'streaming') return;
+  if (cfg && (cfg.input_mode === 'slideshow' || cfg.input_mode === 'screen' || cfg.input_mode === 'testcard')) {
+    if (cfg.input_mode === 'testcard') {
+      await renderTestCardToServer(getRxCardStyle(), cfg);
+    }
+    await stopBrowserPreview(150);
+    const body = isAuto ? Object.assign({}, cfg, { auto: true }) : cfg;
+    const st = await apiPost('/api/preview/start', body).catch(() => null);
+    if (st) applyStatus(st, false);
+    return;
+  }
+  if (browserCamBusy) return;
+  if (isAuto && browserCamStream) return;
+  if (await startBrowserPreview(cfg)) return;
+  // Never spawn FFmpeg preview if getUserMedia is already active/busy
+  if (browserCamStream || browserCamBusy) return;
+  // Fallback: server FFmpeg MJPEG preview
+  const body = isAuto ? { auto: true } : cfg;
+  const st = await apiPost('/api/preview/start', body).catch(() => null);
+  if (st) applyStatus(st, false);
+}
+
+function connectPreviewStream() {
+  if (!previewActive || IS_RX_POPOUT) return;
+  const img = $('cam-img');
+  if (!img) return;
+  img.onerror = () => {
+    if (!previewActive) return;
+    clearTimeout(previewRetryTimer);
+    previewRetryTimer = setTimeout(connectPreviewStream, 250);
+  };
+  img.src = '/preview.mjpg?t=' + Date.now();
+}
+function startPreviewLoop() {
+  if (IS_RX_POPOUT || previewActive) return;
+  previewActive = true;
+  connectPreviewStream();
+}
+function stopPreviewLoop() {
+  previewActive = false;
+  clearTimeout(previewRetryTimer);
+  previewRetryTimer = null;
+  const img = $('cam-img');
+  if (img) {
+    img.onerror = null;
+    img.removeAttribute('src');
+  }
+}
+
+function getActiveRxSource() {
+  if (rxUsingWebCodecs) {
+    const c = $('rx-canvas');
+    if (rxCanvasReady && c && c.width >= 160 && c.height >= 90) {
+      return { el: c, w: c.width, h: c.height };
+    }
+    return null;
+  }
+  const v = $('rx-vid');
+  if (v && v.readyState >= 2 && v.videoWidth >= 160 && v.videoHeight >= 90) {
+    return { el: v, w: v.videoWidth, h: v.videoHeight };
+  }
+  return null;
+}
+
+function getRxBufferMs() {
+  if (rxUsingWebCodecs) {
+    if (!rxDecoder || !rxCanvasReady) return null;
+    return Math.round((rxDecoder.decodeQueueSize || 0) * 33.37);
+  }
+  const v = $('rx-vid');
+  if (!v || !v.buffered || v.buffered.length === 0) return null;
+  const end = v.buffered.end(v.buffered.length - 1);
+  return Math.max(0, Math.round((end - v.currentTime) * 1000));
+}
+
+// Live PC millisecond clock + optical timestamp latency decoder + green PING detector
+const optCanvas = document.createElement('canvas');
+optCanvas.width = 320; optCanvas.height = 120;
+const optCtx = optCanvas.getContext('2d', { willReadFrequently: true });
+let optLastScanMs = 0;
+let optLastValidMs = 0;
+let optSamples = [];
+
+function decodeOpticalLatencyFromSource(src) {
+  if (!src) return null;
+  const vw = src.w, vh = src.h;
+  // Crop top-right 36% x 22% where the flush-right TX bar + optical strip sit
+  const sx = Math.floor(vw * 0.64), sy = Math.floor(vh * 0.05);
+  const sw = vw - sx, sh = Math.max(24, Math.floor(vh * 0.18));
+  const cw = optCanvas.width, ch = optCanvas.height;
+  optCtx.drawImage(src.el, sx, sy, sw, sh, 0, 0, cw, ch);
+  const d = optCtx.getImageData(0, 0, cw, ch).data;
+
+  // Locate Cyan anchor (R low, G high, B high) and Magenta anchor (R high, G low, B high)
+  let cSumX = 0, cSumY = 0, cCnt = 0, cMaxX = -1;
+  let mSumX = 0, mSumY = 0, mCnt = 0, mMinX = cw;
+  for (let y = 0; y < ch; y++) {
+    const rowOff = y * cw * 4;
+    for (let x = 0; x < cw; x++) {
+      const i = rowOff + x * 4;
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (g > 155 && b > 155 && r < 95 && (g - r) > 85) {
+        cSumX += x; cSumY += y; cCnt++;
+        if (x > cMaxX) cMaxX = x;
+      } else if (r > 155 && b > 155 && g < 95 && (r - g) > 85) {
+        mSumX += x; mSumY += y; mCnt++;
+        if (x < mMinX) mMinX = x;
+      }
+    }
+  }
+  if (cCnt < 4 || mCnt < 4) return null;
+  const cy = cSumY / cCnt, my = mSumY / mCnt;
+  if (Math.abs(cy - my) > 10) return null;
+  const xL = cMaxX + 1, xR = mMinX - 1;
+  if (xR - xL < 36) return null;
+  const midY = Math.round((cy + my) * 0.5);
+
+  // Sample 18 evenly spaced bit cells between xL and xR (3x3 average at each cell center)
+  const lumas = new Float32Array(18);
+  let lo = 255, hi = 0;
+  for (let bIdx = 0; bIdx < 18; bIdx++) {
+    const bx = Math.round(xL + ((bIdx + 0.5) / 18) * (xR - xL));
+    let sum = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const py = midY + dy;
+      if (py < 0 || py >= ch) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const px = bx + dx;
+        if (px < 0 || px >= cw) continue;
+        const i = (py * cw + px) * 4;
+        sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        n++;
+      }
+    }
+    const l = n ? (sum / n) : 0;
+    lumas[bIdx] = l;
+    if (l < lo) lo = l;
+    if (l > hi) hi = l;
+  }
+  if (hi - lo < 45) return null;
+  const thr = (hi + lo) * 0.5;
+  let bits18 = 0;
+  for (let bIdx = 0; bIdx < 18; bIdx++) {
+    bits18 = (bits18 << 1) | (lumas[bIdx] >= thr ? 1 : 0);
+  }
+  const t10 = (bits18 >>> 4) & 0x3FFF;
+  const chk = bits18 & 0xF;
+  const exp = ((t10 ^ (t10 >> 4) ^ (t10 >> 8) ^ (t10 >> 12)) ^ 0x5) & 0xF;
+  if (chk !== exp) return null;
+
+  const now10 = Math.floor(Date.now() / 10) & 0x3FFF;
+  const deltaMs = ((now10 - t10 + 0x4000) & 0x3FFF) * 10;
+  if (deltaMs < 50 || deltaMs > 60000) return null;
+  return deltaMs;
+}
+
+let lastRxBufTxt = '';
+function clockAndPingLoop() {
+  if (IS_RX_POPOUT) {
+    // Popout window: avoid 60Hz DOM/GPU readback overhead unless optical latency overlay is explicitly enabled
+    const wantOpt = !!(state && state.cfg && state.cfg.latency_overlay);
+    if (wantOpt) {
+      const nowMs = Date.now();
+      if (nowMs - optLastScanMs >= 350) {
+        optLastScanMs = nowMs;
+        const dMs = decodeOpticalLatencyFromSource(getActiveRxSource());
+        const pill = $('rx-lat-pill');
+        if (dMs !== null) {
+          optLastValidMs = nowMs;
+          optSamples.push(dMs);
+          if (optSamples.length > 5) optSamples.shift();
+          const sorted = [...optSamples].sort((a, b) => a - b);
+          const medMs = sorted[Math.floor(sorted.length / 2)];
+          const rxBufMs = getRxBufferMs() ?? 0;
+          const chainMs = Math.max(0, medMs - rxBufMs);
+          if (pill) {
+            pill.textContent = `Δ ${(medMs / 1000).toFixed(2)}s · RF+Rpt ${(chainMs / 1000).toFixed(2)}s · Buf ${(rxBufMs / 1000).toFixed(2)}s`;
+            pill.style.display = 'inline-block';
+          }
+        } else if (pill && optLastValidMs > 0 && (nowMs - optLastValidMs) > 5000) {
+          pill.style.display = 'none';
+          optSamples = [];
+        }
+      }
+    }
+    setTimeout(clockAndPingLoop, 350);
+    return;
+  }
+
+  const dbgOpen = !!($('acc-debug') && $('acc-debug').open);
+  if (dbgOpen || pingWaiting) {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    const ms = String(now.getMilliseconds()).padStart(3, '0');
+    $('lbl-pc-clock').textContent = `PC ${hh}:${mm}:${ss}.${ms}`;
+  }
+
+  const rbuf = getRxBufferMs();
+  const rbufTxt = (rbuf != null) ? `${(rbuf / 1000).toFixed(2)}s` : '--';
+  if (rbufTxt !== lastRxBufTxt) {
+    lastRxBufTxt = rbufTxt;
+    $('st-rxbuf').textContent = rbufTxt;
+  }
+
+  const nowMs = Date.now();
+  const rxSrc = getActiveRxSource();
+  const wantOpt = !!(pingWaiting || (state && state.cfg && state.cfg.latency_overlay));
+  if (wantOpt && rxSrc && (nowMs - optLastScanMs >= 300)) {
+    optLastScanMs = nowMs;
+    const dMs = decodeOpticalLatencyFromSource(rxSrc);
+    const pill = $('rx-lat-pill');
+    if (dMs !== null) {
+      optLastValidMs = nowMs;
+      optSamples.push(dMs);
+      if (optSamples.length > 5) optSamples.shift();
+      const sorted = [...optSamples].sort((a, b) => a - b);
+      const medMs = sorted[Math.floor(sorted.length / 2)];
+      const rxBufMs = rbuf ?? 0;
+      const chainMs = Math.max(0, medMs - rxBufMs);
+      $('lat-total').textContent = `${medMs} ms (${(medMs / 1000).toFixed(2)}s)`;
+      $('lat-rxbuf').textContent = `${rxBufMs} ms`;
+      $('lat-chain').textContent = `${chainMs} ms`;
+      if (pill) {
+        pill.textContent = `Δ ${(medMs / 1000).toFixed(2)}s · RF+Rpt ${(chainMs / 1000).toFixed(2)}s · Buf ${(rxBufMs / 1000).toFixed(2)}s`;
+        pill.style.display = 'inline-block';
+      }
+    } else if (pill && optLastValidMs > 0 && (nowMs - optLastValidMs) > 5000) {
+      pill.style.display = 'none';
+      optSamples = [];
+    }
+  } else if (!wantOpt) {
+    const pill = $('rx-lat-pill');
+    if (pill && pill.style.display !== 'none') { pill.style.display = 'none'; optSamples = []; }
+  }
+
+  if (pingWaiting) {
+    const elapsed = Date.now() - pingSentMs;
+    if (elapsed > 15000) {
+      pingWaiting = false;
+      $('lbl-ping-status').textContent = 'Ping timed out (>15s). Make sure TX Time & Latency Overlay is enabled, streaming is active, and SDR RX video is playing.';
+    } else if (rxSrc) {
+      const c = $('ping-canvas');
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      // Sample right-side 16% x 18% band below the optical timestamp strip
+      const sw = Math.max(16, Math.round(rxSrc.w * 0.16));
+      const sx = Math.max(0, rxSrc.w - sw);
+      const sy = Math.round(rxSrc.h * 0.12);
+      const sh = Math.max(16, Math.round(rxSrc.h * 0.18));
+      ctx.drawImage(rxSrc.el, sx, sy, sw, sh, 0, 0, 64, 64);
+      const px = ctx.getImageData(0, 0, 64, 64).data;
+      let greenHits = 0;
+      for (let i = 0; i < px.length; i += 4) {
+        if (px[i + 1] > 180 && px[i] < 105 && px[i + 2] < 105) greenHits++;
+      }
+      if (greenHits >= 80 && elapsed >= 200) {
+        pingWaiting = false;
+        const totalMs = elapsed;
+        const rxBufMs = rbuf ?? 0;
+        const chainMs = Math.max(0, totalMs - rxBufMs);
+        $('lat-total').textContent = `${totalMs} ms (${(totalMs / 1000).toFixed(2)}s)`;
+        $('lat-rxbuf').textContent = `${rxBufMs} ms`;
+        $('lat-chain').textContent = `${chainMs} ms`;
+        $('lbl-ping-status').textContent = `Detected green PING on SDR RX in ${totalMs} ms (RX buffer: ${rxBufMs} ms, Chain: ${chainMs} ms).`;
+        apiPost('/api/latency/result', { total_ms: totalMs, rx_buf_ms: rxBufMs, rf_chain_ms: chainMs });
+      }
+    }
+  }
+  // Avoid 60 Hz software compositor repaints when idle: only use rAF during active ping measurement
+  if (pingWaiting) {
+    requestAnimationFrame(clockAndPingLoop);
+  } else if (dbgOpen) {
+    setTimeout(clockAndPingLoop, 100);
+  } else {
+    setTimeout(clockAndPingLoop, 500);
+  }
+}
+setTimeout(clockAndPingLoop, 250);
+
+$('btn-ping').addEventListener('click', async () => {
+  if (state.mode !== 'streaming') {
+    $('lbl-ping-status').textContent = 'Start Streaming (with TX Time & Latency Overlay checked) first.';
+    return;
+  }
+  if (!state.cfg.latency_overlay) {
+    $('lbl-ping-status').textContent = 'Enable "Show TX Time & Latency Overlay" first.';
+    return;
+  }
+  const r = await apiPost('/api/latency/ping', {});
+  pingSentMs = Date.now();
+  pingWaiting = true;
+  $('lbl-ping-status').textContent = `Sent green PING flash (server ts ${r.sent_ms}) — watching SDR RX video...`;
+});
+
+function promptLogFolder(forceAsk = false) {
+  const cur = getStoredLogDir();
+  if (cur && !forceAsk) return cur;
+  const ans = window.prompt(
+    'Enter the local folder path where debug logs should be saved (stored in your browser config; leave blank to disable disk logging):',
+    cur
+  );
+  if (ans === null) return cur; // cancelled
+  const clean = ans.trim();
+  setStoredLogDir(clean);
+  return clean;
+}
+
+$('f-dbg-log').addEventListener('change', async () => {
+  if ($('f-dbg-log').checked) {
+    const dir = promptLogFolder(false);
+    if (!dir) {
+      $('f-dbg-log').checked = false;
+      $('lbl-ping-status').textContent = 'Continuous disk logging cancelled (no folder selected).';
+      return;
+    }
+    $('lbl-ping-status').textContent = `Continuous log folder: ${dir}`;
+  }
+  const cfg = collectCfg();
+  await apiPost('/api/config', cfg).catch(() => {});
+  apiPost('/api/debug/event', { cat: 'UI', msg: `Continuous debug log ${cfg.debug_log ? 'ENABLED' : 'DISABLED'}` }).catch(() => {});
+});
+$('btn-dbg-dir').addEventListener('click', async () => {
+  const dir = promptLogFolder(true);
+  if (!dir) {
+    $('f-dbg-log').checked = false;
+    $('lbl-ping-status').textContent = 'Cleared saved log folder (disk logging disabled).';
+  } else {
+    $('lbl-ping-status').textContent = `Log folder saved in browser config: ${dir}`;
+  }
+  await apiPost('/api/config', collectCfg()).catch(() => {});
+});
+$('btn-dbg-clear').addEventListener('click', async () => {
+  await apiPost('/api/debug/clear', {}).catch(() => {});
+  const box = $('live-log-box');
+  if (box) box.textContent = '';
+});
+
+async function exportDebugReport(triggerBtn) {
+  const prevTxt = triggerBtn ? triggerBtn.textContent : '';
+  if (triggerBtn) triggerBtn.textContent = 'Exporting...';
+  try {
+    const v = $('rx-vid');
+    const q = (v && v.getVideoPlaybackQuality) ? v.getVideoPlaybackQuality() : {};
+    let gpuRenderer = null;
+    try {
+      const glc = document.createElement('canvas');
+      const gl = glc.getContext('webgl') || glc.getContext('experimental-webgl');
+      if (gl) {
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        gpuRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      }
+    } catch {}
+    const cv = $('cam-vid');
+    const cq = (cv && cv.getVideoPlaybackQuality) ? cv.getVideoPlaybackQuality() : {};
+    const ctr = browserCamStream ? browserCamStream.getVideoTracks()[0] : null;
+    const cts = ctr && ctr.getSettings ? ctr.getSettings() : {};
+
+    const captureColorSnap = (el, srcW, srcH) => {
+      if (!el || !srcW || !srcH) return null;
+      try {
+        const cw = 640, ch = Math.max(2, Math.round(cw * srcH / srcW) & ~1);
+        const c = document.createElement('canvas');
+        c.width = cw; c.height = ch;
+        const g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(el, 0, 0, cw, ch);
+        const data = g.getImageData(0, 0, cw, ch).data;
+        const hist = new Uint32Array(256);
+        let sr = 0, sg = 0, sb = 0, n = 0, yMin = 255, yMax = 0, b16 = 0, a235 = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const rr = data[i], gg = data[i + 1], bb = data[i + 2];
+          sr += rr; sg += gg; sb += bb; n++;
+          const y = (77 * rr + 150 * gg + 29 * bb) >> 8;
+          hist[y]++;
+          if (y < yMin) yMin = y;
+          if (y > yMax) yMax = y;
+          if (y < 16) b16++;
+          if (y > 235) a235++;
+        }
+        const pct = (p) => {
+          const tgt = n * p;
+          let acc = 0;
+          for (let k = 0; k < 256; k++) { acc += hist[k]; if (acc >= tgt) return k; }
+          return 255;
+        };
+        const mr = sr / n, mg = sg / n, mb = sb / n;
+        const du = c.toDataURL('image/jpeg', 0.88);
+        return {
+          src_width: srcW,
+          src_height: srcH,
+          snap_width: cw,
+          snap_height: ch,
+          mean_r: Math.round(mr * 10) / 10,
+          mean_g: Math.round(mg * 10) / 10,
+          mean_b: Math.round(mb * 10) / 10,
+          rg_ratio: mg > 1 ? Math.round((mr / mg) * 10000) / 10000 : null,
+          bg_ratio: mg > 1 ? Math.round((mb / mg) * 10000) / 10000 : null,
+          y_min: yMin,
+          y_p05: pct(0.05),
+          y_p50: pct(0.50),
+          y_p95: pct(0.95),
+          y_max: yMax,
+          pct_below_16: Math.round((b16 * 10000) / n) / 100,
+          pct_above_235: Math.round((a235 * 10000) / n) / 100,
+          jpeg_b64: du.startsWith('data:image/jpeg;base64,') ? du.slice(23) : '',
+        };
+      } catch (e) {
+        return { error: String(e) };
+      }
+    };
+    const camImg = $('cam-img');
+    const camSnap = (browserCamStream && cv && cv.videoWidth > 0)
+      ? captureColorSnap(cv, cv.videoWidth, cv.videoHeight)
+      : ((camImg && camImg.naturalWidth > 0) ? captureColorSnap(camImg, camImg.naturalWidth, camImg.naturalHeight) : null);
+    const rxSrc = getActiveRxSource();
+    const rxSnap = rxSrc ? captureColorSnap(rxSrc.el, rxSrc.w, rxSrc.h) : null;
+
+    const saveDir = getStoredLogDir() || (state && state.cfg && state.cfg.debug_log_dir) || '';
+    const r = await apiPost('/api/debug/save', {
+      save_dir: saveDir,
+      rx_mode: rxUsingWebCodecs ? 'webcodecs' : 'mpegts',
+      rx_buffer_ms: getRxBufferMs(),
+      rx_video_width: rxUsingWebCodecs ? $('rx-canvas').width : (v ? v.videoWidth : 0),
+      rx_video_height: rxUsingWebCodecs ? $('rx-canvas').height : (v ? v.videoHeight : 0),
+      rx_dropped_frames: q.droppedVideoFrames ?? null,
+      rx_total_frames: rxUsingWebCodecs ? rxWcFrames : (q.totalVideoFrames ?? null),
+      rx_webcodecs_state: rxDecoder ? rxDecoder.state : null,
+      rx_webcodecs_error: rxWcLastErr || null,
+      cam_preview_mode: browserCamStream ? 'getUserMedia' : (state.mode === 'idle' ? 'idle' : 'mjpeg'),
+      cam_video_res: browserCamStream ? `${cv?.videoWidth || 0}x${cv?.videoHeight || 0}` : null,
+      cam_video_fps: cts.frameRate ?? null,
+      cam_video_dropped_frames: browserCamStream ? (cq.droppedVideoFrames ?? null) : null,
+      cam_video_total_frames: browserCamStream ? (cq.totalVideoFrames ?? null) : null,
+      cam_img_natural: `${$('cam-img')?.naturalWidth || 0}x${$('cam-img')?.naturalHeight || 0}`,
+      cam_snap: camSnap,
+      rx_snap: rxSnap,
+      gpu_renderer: gpuRenderer,
+      viewport: `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio || 1}`,
+      user_agent: navigator.userAgent,
+    });
+    if (!r || !r.ok || !r.report) {
+      $('lbl-ping-status').textContent = 'Export failed.';
+      if (triggerBtn) { triggerBtn.textContent = 'Failed'; setTimeout(() => { triggerBtn.textContent = prevTxt; }, 1800); }
+      return;
+    }
+    const fname = r.filename || `dvbt_cam_debug_${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15)}.json`;
+    const markOk = (msg) => {
+      $('lbl-ping-status').textContent = msg;
+      if (triggerBtn) {
+        triggerBtn.textContent = 'Saved ✓';
+        triggerBtn.title = msg;
+        setTimeout(() => { triggerBtn.textContent = prevTxt; }, 2500);
+      }
+    };
+    // When running locally in dvbt-cam-rs, the backend already wrote the file cleanly to saveDir (or ~/Downloads) —
+    // no off-screen OS file dialog and no duplicate browser download!
+    if (r.path) {
+      markOk(`Saved: ${r.path}`);
+      return;
+    }
+    const payload = JSON.stringify(r.report, null, 2) + '\n';
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = fname;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    markOk(`Downloaded: ${fname}`);
+  } catch (e) {
+    $('lbl-ping-status').textContent = 'Export error: ' + e;
+    if (triggerBtn) { triggerBtn.textContent = prevTxt; }
+  }
+}
+$('btn-debug-log').addEventListener('click', () => exportDebugReport($('btn-debug-log')));
+$('btn-export-debug')?.addEventListener('click', () => exportDebugReport($('btn-export-debug')));
+$('btn-header-log-dir')?.addEventListener('click', async () => {
+  const dir = promptLogFolder(true);
+  if (dir) {
+    $('lbl-ping-status').textContent = `Debug export folder set to: ${dir}`;
+    $('btn-header-log-dir').title = `Export Debug folder: ${dir}`;
+  } else {
+    $('lbl-ping-status').textContent = 'Debug export folder reset to ~/Downloads';
+    $('btn-header-log-dir').title = 'Export Debug folder: ~/Downloads (click to change)';
+  }
+  await apiPost('/api/config', collectCfg()).catch(() => {});
+});
+
+function syncRfPortSelect(selId, pfx, supported, activePort) {
+  const sel = $(selId);
+  if (!sel) return;
+  const opt2 = sel.querySelector('option[value="2"]');
+  if (opt2) {
+    opt2.disabled = !supported;
+    opt2.textContent = supported ? `${pfx}2` : `${pfx}2 (FPGA)`;
+  }
+  if (!supported) {
+    sel.value = '1';
+  } else if ((activePort === 1 || activePort === 2) && document.activeElement !== sel) {
+    sel.value = String(activePort);
+  }
+}
+
+$('f-tx-port')?.addEventListener('change', async () => {
+  const c = collectCfg();
+  await apiPost('/api/config', c).catch(() => {});
+  if (state.mode === 'streaming') scheduleLiveApply();
+});
+$('f-rx-port')?.addEventListener('change', async () => {
+  const p = parseInt($('f-rx-port').value, 10) || 1;
+  await apiPost('/api/config', collectCfg()).catch(() => {});
+  await apiPost('/proxy/rx/port', { rf_port: p }).catch(() => {});
+});
+
+$('btn-sdr-login').addEventListener('click', async () => {
+  const msg = $('sdr-auth-msg');
+  msg.textContent = 'Signing in...';
+  const r = await apiPost('/api/sdr/login', {
+    sdr_ip: $('f-sdr-ip').value.trim(),
+    username: $('f-auth-u').value.trim(),
+    password: $('f-auth-p').value,
+  });
+  if (r.ok) {
+    $('f-auth-p').value = '';
+    msg.textContent = '';
+    $('sdr-auth-box').style.display = 'none';
+    $('err-box').style.display = 'none';
+    rxLastCarrierOn = false;
+    setRxStandbyUi(collectCfg().sdr_ip ? 'waiting' : 'no-sdr');
+    pollLoop();
+  } else {
+    msg.textContent = r.error || 'Sign in failed';
+  }
+});
+
+async function pollLoop() {
+  if (appExiting) return;
+  if (!IS_RX_POPOUT) {
+    try {
+      const st = await (await fetch('/api/status')).json();
+      applyStatus(st, false);
+    } catch (e) {}
+  }
+  try {
+    const sdr = await (await fetch('/proxy/sdr/status')).json();
+    if (sdr.auth_required) {
+      if (!IS_RX_POPOUT) {
+        $('lbl-sdr-conn').textContent = 'Sign In Required';
+        $('sdr-auth-box').style.display = 'block';
+      }
+      rxLastCarrierOn = false;
+      rxStallTicks = 0;
+      if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
+        stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+      }
+    } else if (sdr.ok) {
+      if (!IS_RX_POPOUT) {
+        $('sdr-auth-box').style.display = 'none';
+        $('lbl-sdr-conn').textContent = sdr.auth_user ? `Connected (${sdr.auth_user})` : 'Connected';
+      }
+      if (sdr.tx && !IS_RX_POPOUT) {
+        const t = sdr.tx;
+        syncFpgaModSupport(!!(t.fpga && t.fpga.v5));
+        syncRfPortSelect('f-tx-port', 'TX', !!t.rf_port_select, t.rf_port);
+        const tb = $('b-tx');
+        if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)} MHz`; tb.className = 'badge err'; }
+        else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
+        else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
+        else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
+        $('st-tx').textContent = t.on_air ? 'ON AIR' : (t.armed ? 'ARMED' : 'MUTED');
+        $('st-rf').textContent = `${t.freq_mhz.toFixed(2)}M (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate}${t.gi_str ? ' ' + t.gi_str : ''})`;
+        const clips = t.fpga ? (t.fpga.clip_count || 0) : 0;
+        const und = t.fpga ? (t.fpga.underruns || 0) : 0;
+        const undEl = $('st-und');
+        undEl.textContent = t.fpga ? `${t.fpga.fifo_level} / ${und}${clips ? ' · ' + clips + 'c' : ''}` : '--';
+        undEl.style.color = und > 0 ? 'var(--red)' : (clips > 0 ? 'var(--accent)' : '');
+        const attRow = $('att-row');
+        const iqgRow = $('iqg-row');
+        const hideGain = (t.can_adjust_gain === false);
+        if (attRow) attRow.style.display = hideGain ? 'none' : '';
+        if (iqgRow) iqgRow.style.display = hideGain ? 'none' : '';
+        if (t.atten_db != null && isFinite(t.atten_db) && Date.now() > attDirtyUntil) {
+          $('f-att').value = String(t.atten_db);
+          $('lbl-att').textContent = `${Number(t.atten_db).toFixed(1)} dB`;
+        }
+        if (t.iq_gain_db != null && isFinite(t.iq_gain_db) && Date.now() > iqgDirtyUntil) {
+          const ig = Number(t.iq_gain_db);
+          $('f-iqg').value = String(ig);
+          $('lbl-iqg').textContent = `${ig >= 0 ? '+' : ''}${ig.toFixed(1)} dB${clips > 0 ? ' · ' + clips + ' clips' : ''}`;
+          $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
+        }
+        if (t.freq_mhz != null && isFinite(t.freq_mhz) && Date.now() > freqDirtyUntil) {
+          const fm = Number(t.freq_mhz);
+          if (document.activeElement !== $('f-tx-freq')) {
+            $('f-tx-freq').value = fm.toFixed(3);
+          }
+          document.querySelectorAll('.freq-btn').forEach(b => {
+            b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - fm) < 0.05);
+          });
+          $('lbl-tx-freq').textContent = `${fm.toFixed(3)} MHz`;
+          syncCalTargetFromFreq(fm);
+        }
+        // Cross-browser/app automatic camera handoff: release preview if a browser tab claimed the camera!
+        if (!IS_RX_POPOUT && t.cam_claim_id && t.cam_claim_id !== MY_CAM_ID && t.cam_claim_id !== lastSeenCamClaim) {
+          lastSeenCamClaim = t.cam_claim_id;
+          if (browserCamStream || state.mode === 'preview') {
+            camUserStopped = true;
+            stopBrowserPreview(0);
+            apiPost('/api/stop', { mute_sdr: false }).then(r => applyStatus(r, false)).catch(() => {});
+          }
+        }
+      }
+      if (sdr.rx) {
+        const r = sdr.rx;
+        syncRfPortSelect('f-rx-port', 'RX', !!r.rf_port_select, r.rf_port);
+        const rb = $('b-rx');
+        const fpgaPresent = !!(r.fpga && r.fpga.present);
+        const carrierOn = fpgaPresent ? !!(r.fpga.gi_locked && r.ts_locked) : !!(r.ts_locked || r.sync_lock || r.locked);
+        const mbps = (carrierOn && r.ts_mbps != null) ? `${Number(r.ts_mbps).toFixed(2)} Mbps` : (r.ts_mbps != null ? `${Number(r.ts_mbps).toFixed(2)} Mbps` : '--');
+        rb.textContent = carrierOn ? `SDR RX: LOCK ${mbps}` : 'SDR RX: UNLOCKED';
+        rb.className = carrierOn ? 'badge ok' : 'badge';
+        const prb = $('popout-rx-badge');
+        if (prb) { prb.textContent = rb.textContent; prb.className = rb.className; }
+        $('st-rx').textContent = carrierOn ? 'LOCKED' : 'NO LOCK';
+        $('st-mer').textContent = carrierOn ? mbps : '0.00 Mbps';
+
+        const wasCarrierOn = rxLastCarrierOn;
+        rxLastCarrierOn = carrierOn;
+
+        // Only connect & monitor RX stream when RX actually has a lock; stop cleanly on unlock
+        const sdrIpNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
+        if (!rxUserStopped && sdrIpNow) {
+          const rxRunning = !!(rxPlayer || rxWs);
+          if (!carrierOn) {
+            rxStallTicks = 0;
+            if (rxRunning || rxReconTimer || rxWantPlay) {
+              stopRxMonitor(false, 'waiting');
+            } else {
+              setRxStandbyUi('waiting');
+            }
+          } else if (!rxRunning && !rxReconTimer) {
+            rxStallTicks = 0;
+            startRxMonitor();
+          } else if (!wasCarrierOn && !rxReconTimer) {
+            // Repeater just keyed up: cleanly reset MSE/WebCodecs so fresh PTS locks immediately
+            rxStallTicks = 0;
+            startRxMonitor();
+          } else if (rxRunning && !rxReconTimer) {
+            if (rxUsingWebCodecs) {
+              if (rxWcFrames === rxLastWcSeen) {
+                if (++rxStallTicks >= 3) { rxStallTicks = 0; startRxMonitor(); }
+              } else {
+                rxLastWcSeen = rxWcFrames;
+                rxStallTicks = 0;
+              }
+            } else {
+              const v = $('rx-vid');
+              const ct = v ? v.currentTime : 0;
+              if (Date.now() < rxFsGraceUntil) {
+                rxLastVideoTime = ct;
+                rxStallTicks = 0;
+              } else if (!v || v.readyState < 2 || Math.abs(ct - rxLastVideoTime) < 0.01) {
+                if (++rxStallTicks >= 5) { rxStallTicks = 0; startRxMonitor(); }
+              } else {
+                rxLastVideoTime = ct;
+                rxStallTicks = 0;
+              }
+            }
+          } else {
+            rxStallTicks = 0;
+          }
+        } else if (!sdrIpNow) {
+          rxStallTicks = 0;
+          if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
+            stopRxMonitor(false, 'no-sdr');
+          } else {
+            setRxStandbyUi('no-sdr');
+          }
+        }
+      } else {
+        rxLastCarrierOn = false;
+        rxStallTicks = 0;
+        if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
+          stopRxMonitor(false, rxUserStopped ? 'stopped' : 'waiting');
+        }
+      }
+    } else {
+      const ipNow = IS_RX_POPOUT ? ((state.cfg && state.cfg.sdr_ip) || '') : collectCfg().sdr_ip;
+      if (!IS_RX_POPOUT) $('lbl-sdr-conn').textContent = ipNow ? 'Unreachable' : 'Enter SDR IP';
+      rxLastCarrierOn = false;
+      rxStallTicks = 0;
+      if (rxPlayer || rxWs || rxReconTimer || rxWantPlay) {
+        stopRxMonitor(false, rxUserStopped ? 'stopped' : (ipNow ? 'waiting' : 'no-sdr'));
+      } else if (!rxUserStopped) {
+        setRxStandbyUi(ipNow ? 'waiting' : 'no-sdr');
+      }
+    }
+  } catch (e) {}
+}
+
+(async () => {
+  const st = await (await fetch('/api/status')).json();
+  applyStatus(st, true);
+  if (IS_RX_POPOUT) {
+    // Pop-out window: lightweight RX-only loop (zero local preview/DOM churn -> zero latency spikes)
+    camUserStopped = true;
+    camManualReleased = true;
+    stopPreviewLoop();
+    rxUserStopped = false;
+    rxLastCarrierOn = false;
+    setRxStandbyUi((st && st.cfg && st.cfg.sdr_ip) ? 'waiting' : 'no-sdr');
+    pollLoop();
+    setInterval(pollLoop, 2000);
+    return;
+  }
+  pollLoop();
+  setInterval(pollLoop, 1200);
+  // Auto-grab USB webcam preview once unlocked if another browser/app was holding it
+  // (NEVER re-grab after the user explicitly clicked Release Cam or Stop!)
+  let hideSleepTimer = null;
+  async function tryAutoGrabLocalCam() {
+    if (camUserStopped || camManualReleased || camAutoBusy || browserCamBusy || sourceSwitchBusy || document.hidden) return;
+    if (state.mode !== 'idle' || browserCamStream) return;
+    const cfg = collectCfg();
+    if (cfg.input_mode === 'slideshow') {
+      if (!cfg.slideshow_dir) return;
+    } else if (cfg.input_mode === 'screen') {
+      if (!screenStream) return;
+    } else if (cfg.input_mode === 'testcard') {
+      // always ready
+    } else if (!state.devices || !state.devices.videos || !state.devices.videos.length) {
+      return;
+    }
+    camAutoBusy = true;
+    try {
+      await startLocalPreview(cfg, true);
+    } catch (e) {}
+    camAutoBusy = false;
+  }
+  window.addEventListener('focus', () => {
+    clearTimeout(hideSleepTimer);
+    if (!camManualReleased && state.mode === 'idle' && !browserCamStream) { camUserStopped = false; claimCamera(); setTimeout(tryAutoGrabLocalCam, 400); }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      // If tab is backgrounded while only previewing (never while streaming!), release & sleep OBSBOT after 5 min
+      clearTimeout(hideSleepTimer);
+      if ((browserCamStream || state.mode === 'preview') && !camManualReleased && !screenStream) {
+        hideSleepTimer = setTimeout(async () => {
+          if (document.hidden && (browserCamStream || state.mode === 'preview') && !screenStream) {
+            await stopBrowserPreview(0);
+            const r = await apiPost('/api/stop', { mute_sdr: false, sleep_cam: true }).catch(() => null);
+            if (r) applyStatus(r, false);
+          }
+        }, 300000);
+      }
+    } else {
+      clearTimeout(hideSleepTimer);
+      if (!camManualReleased && state.mode === 'idle' && !browserCamStream) { camUserStopped = false; claimCamera(); setTimeout(tryAutoGrabLocalCam, 400); }
+    }
+  });
+  // Flush pending config save + release preview camera on unload (never interrupts active TX)
+  const releaseOnUnload = () => {
+    clearTimeout(hideSleepTimer);
+    stopScreenShare(false);
+    stopBrowserPreview(0);
+    if (cfgSaveTimer && navigator.sendBeacon) {
+      clearTimeout(cfgSaveTimer);
+      cfgSaveTimer = null;
+      navigator.sendBeacon('/api/config', new Blob([JSON.stringify(collectCfg())], { type: 'application/json' }));
+    }
+    if (state.mode === 'preview' && navigator.sendBeacon) {
+      navigator.sendBeacon('/api/stop', new Blob(['{"mute_sdr":false,"sleep_cam":true}'], { type: 'application/json' }));
+    }
+  };
+  window.addEventListener('pagehide', releaseOnUnload);
+  window.addEventListener('beforeunload', releaseOnUnload);
+  setInterval(tryAutoGrabLocalCam, 2500);
+})();
+</script>
+</body>
+</html>

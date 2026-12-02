@@ -1,0 +1,144 @@
+name: Hardware bench (manual)
+
+# Over-the-air tests on the real boards, on a self-hosted Windows runner on the bench PC with the labels
+# `self-hosted, windows, rf-bench`: the bench stages (scripts/ci/bench.py), then optionally the test matrix
+# (scripts/ci/matrix.py: every TX mode against every RX mode). Manual only: it keys transmitters, so it never
+# runs on a push or a pull request. It waits until both boards have been off air for 2 minutes and does
+# nothing if they stay busy. Setup: docs/ci.md.
+on:
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: "Bench stages (comma separated): health, quality, repeater; empty = none"
+        default: "health,quality,repeater"
+        required: false
+      freq:
+        description: "Bench channel, MHz"
+        default: "906"
+      repeater_freq:
+        description: "Repeater output channel, MHz"
+        default: "921"
+      b210:
+        description: "Record the repeater output with the B210"
+        type: boolean
+        default: false
+      matrix_cells:
+        description: "Test matrix: cell id patterns (comma separated, e.g. * or fm-*); empty = no matrix run"
+        default: ""
+        required: false
+      matrix_tags:
+        description: "Test matrix: only cells with one of these tags (e.g. core, dvbt, fmatv, rxmode)"
+        default: "core"
+        required: false
+      matrix_allow:
+        description: "Test matrix approvals for THIS run (e.g. outdoor_5g keys 5665 MHz at 0 dB into the outdoor antenna)"
+        default: ""
+        required: false
+      matrix_plan:
+        description: "Test matrix: only show the plan (key nothing)"
+        type: boolean
+        default: false
+      artifacts_ref:
+        description: "Branch with the FM ATV / rxmoded sources the matrix stages (scripts/ci/stage_artifacts.py)"
+        default: "feat/fmatv"
+
+concurrency:
+  group: rf-bench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    if: github.repository == 'ne0phaze/tezuka_fw' && inputs.stages != ''
+    runs-on: [ self-hosted, windows, rf-bench ]
+    timeout-minutes: 40
+    env:
+      BENCH_PLUTO_HOST: ${{ vars.BENCH_PLUTO_HOST }}
+      BENCH_LIBRE_HOST: ${{ vars.BENCH_LIBRE_HOST }}
+      DVBT_USER: ${{ secrets.DVBT_USER }}
+      DVBT_PASSWORD: ${{ secrets.DVBT_PASSWORD }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run bench
+        shell: pwsh
+        env:
+          IN_STAGES: ${{ inputs.stages }}
+          IN_FREQ: ${{ inputs.freq }}
+          IN_REP_FREQ: ${{ inputs.repeater_freq }}
+          IN_B210: ${{ inputs.b210 }}
+        run: |
+          $py = if ($env:BENCH_PYTHON) { $env:BENCH_PYTHON } else { "python" }
+          $extra = @()
+          if ($env:IN_B210 -eq "true" -and $env:BENCH_B210_FPGA) { $extra += @("--b210-fpga", $env:BENCH_B210_FPGA) }
+          & $py scripts/ci/bench.py --stages $env:IN_STAGES --freq $env:IN_FREQ `
+            --repeater-freq $env:IN_REP_FREQ --out "$env:RUNNER_TEMP/bench" @extra
+          exit $LASTEXITCODE
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: ${{ runner.temp }}/bench/*.json
+          if-no-files-found: ignore
+
+  matrix:
+    needs: bench
+    # after the bench stages (or without them): jobs of one run would otherwise key in parallel
+    if: always() && !cancelled() && github.repository == 'ne0phaze/tezuka_fw' && inputs.matrix_cells != ''
+    runs-on: [ self-hosted, windows, rf-bench ]
+    timeout-minutes: 90
+    env:
+      BENCH_PLUTO_HOST: ${{ vars.BENCH_PLUTO_HOST }}
+      BENCH_LIBRE_HOST: ${{ vars.BENCH_LIBRE_HOST }}
+      DVBT_USER: ${{ secrets.DVBT_USER }}
+      DVBT_PASSWORD: ${{ secrets.DVBT_PASSWORD }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage the matrix artifacts (WSL build of the artifacts branch)
+        shell: pwsh
+        env:
+          IN_REF: ${{ inputs.artifacts_ref }}
+        run: |
+          $py = if ($env:BENCH_PYTHON) { $env:BENCH_PYTHON } else { "python" }
+          if ($env:IN_REF -notmatch '^[A-Za-z0-9._/-]+$') { throw "artifacts_ref: not a branch name" }
+          git fetch --no-tags origin "+refs/heads/$($env:IN_REF):refs/remotes/origin/$($env:IN_REF)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py scripts/ci/stage_artifacts.py --ref "origin/$($env:IN_REF)" --out "$env:RUNNER_TEMP/matrix-artifacts"
+          exit $LASTEXITCODE
+      - name: Offline checks of the matrix analysis (nothing keyed)
+        shell: pwsh
+        run: |
+          $py = if ($env:BENCH_PYTHON) { $env:BENCH_PYTHON } else { "python" }
+          & $py scripts/ci/test_matrix_offline.py --artifacts "$env:RUNNER_TEMP/matrix-artifacts" --out "$env:RUNNER_TEMP/matrix-offline"
+          exit $LASTEXITCODE
+      - name: Test matrix
+        shell: pwsh
+        env:
+          IN_CELLS: ${{ inputs.matrix_cells }}
+          IN_TAGS: ${{ inputs.matrix_tags }}
+          IN_ALLOW: ${{ inputs.matrix_allow }}
+          IN_PLAN: ${{ inputs.matrix_plan }}
+          IN_FREQ: ${{ inputs.freq }}
+        run: |
+          $py = if ($env:BENCH_PYTHON) { $env:BENCH_PYTHON } else { "python" }
+          $extra = @()
+          if ($env:IN_PLAN -eq "true") { $extra += "--plan" }
+          if ($env:IN_TAGS) { $extra += @("--tags", $env:IN_TAGS) }
+          if ($env:IN_ALLOW) { $extra += @("--allow", $env:IN_ALLOW) }
+          & $py scripts/ci/matrix.py --cells $env:IN_CELLS --freq $env:IN_FREQ `
+            --artifacts "$env:RUNNER_TEMP/matrix-artifacts" --out "$env:RUNNER_TEMP/matrix" @extra
+          exit $LASTEXITCODE
+      - name: Keep matrix results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-results
+          path: |
+            ${{ runner.temp }}/matrix/*.json
+            ${{ runner.temp }}/matrix/*.png
+            ${{ runner.temp }}/matrix-artifacts/manifest.json
+          if-no-files-found: ignore

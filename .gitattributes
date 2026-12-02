@@ -1,0 +1,12 @@
+# Files that run or are parsed on the LibreSDR (busybox sh, the daemons'
+# config parser, sha256sum -c) must keep LF line endings even in a Windows
+# checkout with core.autocrlf=true. A CRLF dvbt_autorun.sh fails with a
+# syntax error at boot, silently: no DVB-T boot script and no SSDP discovery.
+*.sh              text eol=lf
+*.py              text eol=lf
+*.conf            text eol=lf
+*.conf.example    text eol=lf
+SHA256SUMS.txt    text eol=lf
+firmware/*.json   text eol=lf
+web/*.html        text eol=lf
+web/*.js          text eol=lf
