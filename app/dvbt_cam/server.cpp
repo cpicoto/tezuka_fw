@@ -405,7 +405,7 @@ void handle_client(sock_t client, CamEngine& engine, const std::string& web_dir,
             send_http_json(client, engine.status_json(), ok ? 200 : 400);
         } else if (path == "/api/stream/start") {
             std::string ip, tok, fec, mod, tr;
-            double bw = 2.0, freq = 435.25;
+            double bw = 2.0, freq = 0.0;
             int gi = 0; int tx_port = 1; bool want_arm = false;
             {
                 std::lock_guard<std::mutex> lk(engine.mu);
@@ -501,7 +501,12 @@ void handle_client(sock_t client, CamEngine& engine, const std::string& web_dir,
             if (r.status > 0) send_http_bytes(client, r.status, "application/json", r.body.data(), r.body.size());
             else { Json e = Json::object(); e["ok"] = false; e["error"] = r.err; send_http_json(client, e, 502); }
         } else if (path == "/proxy/tx/freq") {
-            std::string ip, tok, fec, mod, src; double bw = 2.0, f = jbody.get("freq_mhz").as_num(435.25); int gi = 0, tx_port = 1;
+            std::string ip, tok, fec, mod, src; double bw = 2.0, f = jbody.get("freq_mhz").as_num(0.0); int gi = 0, tx_port = 1;
+            if (f < 70.0 || f > 6000.0) {
+                Json e = Json::object(); e["ok"] = false; e["error"] = "Enter a valid TX frequency (70–6000 MHz).";
+                send_http_json(client, e, 400);
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lk(engine.mu);
                 engine.cfg.tx_freq_mhz = f;

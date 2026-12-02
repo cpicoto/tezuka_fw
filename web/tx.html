@@ -85,7 +85,7 @@
     <div class="grid2">
       <div class="form-row">
         <label for="f-freq"><span>TX Frequency (MHz)</span></label>
-        <input type="number" id="f-freq" step="0.005" min="70" max="6000" value="435.250">
+        <input type="number" id="f-freq" step="0.005" min="70" max="6000" placeholder="MHz (70–6000)">
       </div>
       <div class="form-row">
         <label for="f-bw"><span>Channel Bandwidth</span></label>
@@ -112,7 +112,7 @@
         <label for="f-fec"><span>FEC Code Rate</span></label>
         <select id="f-fec">
           <option value="1/2">1/2</option>
-          <option value="2/3" selected>2/3 (435.25 Verified)</option>
+          <option value="2/3" selected>2/3</option>
           <option value="3/4">3/4</option>
           <option value="5/6">5/6</option>
           <option value="7/8">7/8</option>
@@ -204,9 +204,9 @@
     <div class="form-row">
       <label for="f-clock"><span>Shared AD9363 Sample Clock / Duplex Mode (RX &amp; TX share one hardware clock!)</span></label>
       <select id="f-clock">
-        <option value="auto" selected>Auto-Match Live RX Clock (Recommended &mdash; 3&times; upsample when RX is 6 MHz / 1255 MHz)</option>
-        <option value="duplex6m">Force 6.857 MSPS (3&times; Full-Duplex for simultaneous 1255 MHz 6 MHz RX)</option>
-        <option value="native">Force Native 2.286 MSPS (1&times; &mdash; for 435.25 MHz 2 MHz local RX only)</option>
+        <option value="auto" selected>Auto-Match Live RX Clock (Recommended &mdash; 3&times; upsample when RX is 6 MHz)</option>
+        <option value="duplex6m">Force 6.857 MSPS (3&times; Full-Duplex for simultaneous 6 MHz RX)</option>
+        <option value="native">Force Native 2.286 MSPS (1&times; &mdash; for 2 MHz local RX only)</option>
       </select>
     </div>
 
@@ -219,13 +219,13 @@
 
   <!-- Right: Quick Presets & Live Log -->
   <div class="card">
-    <h2>One-Click Test Presets (Loads &amp; Optional Burst)</h2>
+    <h2>One-Click Modulation Presets</h2>
     <div class="btn-row" style="flex-direction:column;">
-      <button class="preset" onclick="applyPreset(435.25, 2, 'qpsk', '2/3', '1/32', false)">1. 435.25 MHz &middot; 2 MHz QPSK 2/3 GI 1/32 (TPS-Verified Repeater Input &middot; 2.01 Mbps)</button>
-      <button class="preset" onclick="applyPreset(435.25, 2, 'qpsk', '1/2', '1/32', false)">2. 435.25 MHz &middot; 2 MHz QPSK 1/2 GI 1/32 (1.51 Mbps)</button>
-      <button class="preset" onclick="applyPreset(435.25, 2, 'qpsk', '3/4', '1/32', false)">3. 435.25 MHz &middot; 2 MHz QPSK 3/4 GI 1/32 (2.26 Mbps)</button>
-      <button class="preset" onclick="applyPreset(435.25, 2, '16qam', '1/2', '1/32', false)">4. 435.25 MHz &middot; 2 MHz 16-QAM 1/2 GI 1/32 (3.02 Mbps)</button>
-      <button class="preset" onclick="applyPreset(435.25, 2, 'qpsk', '2/3', '1/16', false)">5. 435.25 MHz &middot; 2 MHz QPSK 2/3 GI 1/16 (1.95 Mbps)</button>
+      <button class="preset" onclick="applyPreset(null, 2, 'qpsk', '2/3', '1/32', false)">1. 2 MHz &middot; QPSK 2/3 GI 1/32 (2.01 Mbps)</button>
+      <button class="preset" onclick="applyPreset(null, 2, 'qpsk', '1/2', '1/32', false)">2. 2 MHz &middot; QPSK 1/2 GI 1/32 (1.51 Mbps)</button>
+      <button class="preset" onclick="applyPreset(null, 2, 'qpsk', '3/4', '1/32', false)">3. 2 MHz &middot; QPSK 3/4 GI 1/32 (2.26 Mbps)</button>
+      <button class="preset" onclick="applyPreset(null, 2, '16qam', '1/2', '1/32', false)">4. 2 MHz &middot; 16-QAM 1/2 GI 1/32 (3.02 Mbps)</button>
+      <button class="preset" onclick="applyPreset(null, 2, 'qpsk', '2/3', '1/16', false)">5. 2 MHz &middot; QPSK 2/3 GI 1/16 (1.95 Mbps)</button>
     </div>
 
     <h2 style="margin-top:18px;">Transmitter Status &amp; Log</h2>
@@ -297,7 +297,9 @@ function calcRate() {
 calcRate();
 
 function applyPreset(freq, bw, constel, fec, gi, autoStart) {
-  document.getElementById('f-freq').value = freq.toFixed(3);
+  if (isFinite(freq) && freq >= 70 && freq <= 6000) {
+    document.getElementById('f-freq').value = freq.toFixed(3);
+  }
   document.getElementById('f-bw').value = String(bw);
   document.getElementById('f-constel').value = constel;
   document.getElementById('f-fec').value = fec;

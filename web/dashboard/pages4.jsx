@@ -32,8 +32,8 @@ const DOCS = {
           {
             title: 'DVB-T Receiver (RX)',
             rows: [
-              ['Channel Presets', '1255.000 MHz (6 MHz, FEC 1/2 — Repeater Output), 435.250 MHz (2 MHz, FEC 2/3 — Repeater Input), and 437.750 MHz (2 MHz, FEC 2/3).'],
-              ['Custom Presets', 'Save or remove local frequency presets; receiver form selections are remembered in your browser.'],
+              ['Channel Presets', 'Add or remove custom RX frequency preset pills (+ Add Preset). Pills are saved both in your browser and on the SDR (/boot/dvbt/presets.json).'],
+              ['Saved Settings', 'Receiver frequency, bandwidth, FEC, guard interval, and gain selections are remembered across sessions.'],
               ['Video Player', 'In-browser MPEG-TS player with automatic reconnect on signal fade or buffer stall.'],
               ['Net Times', 'During scheduled or active net periods, receiver frequency changes are restricted to administrators.'],
             ],
@@ -819,8 +819,8 @@ const DOCS = {
           {
             title: 'DVB-T Receiver (RX)',
             rows: [
-              ['Channel Presets', '1255.000 MHz (6 MHz, FEC 1/2 — Repeater Output), 435.250 MHz (2 MHz, FEC 2/3 — Repeater Input), and 437.750 MHz (2 MHz, FEC 2/3).'],
-              ['Custom Presets', 'Save or remove local frequency presets; receiver form selections are remembered in your browser.'],
+              ['Channel Presets', 'Add or remove custom RX frequency preset pills (+ Add Preset). Pills are saved both in your browser and on the SDR (/boot/dvbt/presets.json).'],
+              ['Saved Settings', 'Receiver frequency, bandwidth, FEC, guard interval, and gain selections are remembered across sessions.'],
               ['Video Player', 'In-browser MPEG-TS player with automatic reconnect on signal fade or buffer stall.'],
               ['Net Times', 'During scheduled or active net periods, receiver frequency changes are restricted to administrators.'],
             ],

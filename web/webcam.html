@@ -132,6 +132,28 @@
   .err-box { padding: 6px 9px; border-radius: var(--r-sm); font-size: 0.77rem; background: color-mix(in oklab, var(--red) 16%, transparent); border: 1px solid color-mix(in oklab, var(--red) 50%, transparent); color: var(--red); margin-bottom: 7px; display: none; }
   .stats-bar { display: flex; gap: 10px; flex-wrap: wrap; padding: 5px 9px; background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.73rem; color: var(--muted); }
   .stats-bar b { color: var(--text); }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .preset-chip {
+    display: inline-flex; align-items: center;
+    background: var(--inset); border: 1px solid var(--border); border-radius: 999px;
+    overflow: hidden; font-size: 0.74rem;
+  }
+  .preset-chip.active { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 16%, var(--inset)); }
+  .preset-chip button {
+    border: none; border-radius: 0; background: transparent; padding: 3px 8px;
+    font-size: 0.74rem; font-weight: 600; color: var(--text);
+  }
+  .preset-chip.active button:first-child { color: var(--accent); }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 3px 6px; color: var(--muted); border-left: 1px solid var(--border-soft); font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add { display: flex; gap: 6px; margin-top: 6px; align-items: center; }
+  .preset-add input[type="text"] {
+    flex: 1; background: var(--inset); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 4px 8px; font-size: 0.75rem; font-family: inherit;
+  }
 
   /* Resizable horizontal splitter between Previews and Studio Controls */
   .h-splitter {
@@ -597,20 +619,22 @@
         <div id="cal-export-box" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-soft);">
           <div class="row" style="margin-bottom:6px;">
             <label><span>Repeater Capture Card Calibration</span><span class="mono" id="lbl-cal-ready">0/2 captured (incomplete)</span></label>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <button type="button" class="sm primary" id="btn-cal-auto" title="Automatically TX Calibration Card on 435.250 MHz (Lower), wait for RX card &amp; sample, switch to 437.750 MHz (Upper), wait &amp; sample, then stop TX">Auto Calibrate (435.25 → 437.75)</button>
-              <button type="button" class="sm" id="btn-cal-export" disabled title="Capture both Lower (435.250 MHz) and Upper (437.750 MHz) before exporting calibration ZIP bundle">Export Cal Bundle (.zip)</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+              <input type="number" id="f-cal-lower" step="0.001" min="70" max="6000" placeholder="Lower MHz" style="width:108px;font-size:0.75rem;" title="Lower repeater input TX frequency (MHz)">
+              <input type="number" id="f-cal-upper" step="0.001" min="70" max="6000" placeholder="Upper MHz" style="width:108px;font-size:0.75rem;" title="Upper repeater input TX frequency (MHz)">
+              <button type="button" class="sm primary" id="btn-cal-auto" title="Automatically TX Calibration Card on Lower MHz, sample RX, switch to Upper MHz, sample RX, then stop TX">Auto Calibrate (Lower → Upper)</button>
+              <button type="button" class="sm" id="btn-cal-export" disabled title="Capture both Lower and Upper inputs before exporting calibration ZIP bundle">Export Cal Bundle (.zip)</button>
               <button type="button" class="sm" id="btn-cal-clear" title="Clear captured calibration measurements">Clear</button>
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
             <select id="f-cal-target" style="flex:1;min-width:190px;font-size:0.75rem;" title="Manual single-input capture target">
-              <option value="lower">Lower HDMI · 435.250 MHz (MS2130)</option>
-              <option value="upper">Upper HDMI · 437.750 MHz (MS2109)</option>
+              <option value="lower">Lower HDMI Input (MS2130)</option>
+              <option value="upper">Upper HDMI Input (MS2109)</option>
             </select>
             <button type="button" class="sm" id="btn-cal-capture" title="Manually sample all 65 calibration patches from the live SDR RX stream for the selected input">Manual Capture</button>
           </div>
-          <div class="mono" id="lbl-cal-status" style="font-size:0.70rem;color:var(--muted);line-height:1.4;">Click Auto Calibrate to automatically sample Lower (435.250 MHz) then Upper (437.750 MHz), stop TX, and export a ready-to-run ZIP bundle (JSON + obs_color_calibrate.ps1 + .bat launchers).</div>
+          <div class="mono" id="lbl-cal-status" style="font-size:0.70rem;color:var(--muted);line-height:1.4;">Enter Lower &amp; Upper frequencies above and click Auto Calibrate to sample both inputs, stop TX, and export a calibration ZIP bundle (JSON + obs_color_calibrate.ps1 + .bat launchers).</div>
         </div>
       </div>
 
@@ -779,11 +803,14 @@
       </div>
 
       <div class="row">
-        <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">435.250 MHz</span></label>
+        <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">--</span></label>
         <div class="btns" style="align-items:center;">
-          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" value="435.250" style="width:112px;" title="TX Frequency (MHz)">
-          <button type="button" class="freq-btn active" data-freq="435.25">435.25</button>
-          <button type="button" class="freq-btn" data-freq="437.75">437.75</button>
+          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" style="width:124px;" title="TX Frequency (MHz)">
+        </div>
+        <div class="presets" id="tx-preset-bar"></div>
+        <div class="preset-add">
+          <input type="text" id="f-preset-name" placeholder="Optional preset name">
+          <button type="button" class="sm" id="btn-add-preset">+ Add Pill</button>
         </div>
       </div>
 
@@ -1025,7 +1052,7 @@ function collectCfg() {
     fec_rate: $('f-fec').value || '2/3',
     gi_sel: parseInt($('f-gi').value, 10) || 0,
     modulation: $('f-mod').value || 'QPSK',
-    tx_freq_mhz: parseFloat($('f-tx-freq').value) || parseFloat(document.querySelector('.freq-btn.active')?.dataset.freq || '435.25'),
+    tx_freq_mhz: (() => { const f = parseFloat($('f-tx-freq').value); return (isFinite(f) && f >= 70 && f <= 6000) ? f : 0; })(),
     tx_rf_port: parseInt($('f-tx-port')?.value, 10) || 1,
     rx_rf_port: parseInt($('f-rx-port')?.value, 10) || 1,
     transport: $('f-tr').value,
@@ -1095,14 +1122,15 @@ function updateActiveButtons(cfg) {
   });
   if ($('f-pip-size')) $('f-pip-size').disabled = (cfg.pip_mode === 'off');
   if ($('f-pip-swap')) $('f-pip-swap').disabled = (cfg.pip_mode === 'off');
-  const freqVal = Number(cfg.tx_freq_mhz || 435.25);
+  const freqVal = Number(cfg.tx_freq_mhz || 0);
+  const validFreq = isFinite(freqVal) && freqVal >= 70 && freqVal <= 6000;
   if (document.activeElement !== $('f-tx-freq')) {
-    $('f-tx-freq').value = freqVal.toFixed(3);
+    $('f-tx-freq').value = validFreq ? freqVal.toFixed(3) : '';
   }
-  document.querySelectorAll('.freq-btn').forEach(b => {
-    b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - freqVal) < 0.05);
+  document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+    c.classList.toggle('active', validFreq && Math.abs(parseFloat(c.dataset.freq) - freqVal) < 0.05);
   });
-  $('lbl-tx-freq').textContent = `${freqVal.toFixed(3)} MHz`;
+  $('lbl-tx-freq').textContent = validFreq ? `${freqVal.toFixed(3)} MHz` : '--';
   $('lbl-res').textContent = `${cfg.width} × ${cfg.height}`;
   $('lbl-vb').textContent = `${cfg.vbitrate_kbps}`;
   const bwMhz = Number(cfg.bw_mhz || 2.0);
@@ -1146,7 +1174,13 @@ function applyStatus(st, firstLoad = false) {
   const cfg = st.cfg;
   if (firstLoad) {
     $('f-sdr-ip').value = cfg.sdr_ip || '';
-    $('f-tx-freq').value = Number(cfg.tx_freq_mhz != null ? cfg.tx_freq_mhz : 435.25).toFixed(3);
+    const initF = Number(cfg.tx_freq_mhz || 0);
+    $('f-tx-freq').value = (isFinite(initF) && initF >= 70 && initF <= 6000) ? initF.toFixed(3) : '';
+    if (Array.isArray(cfg.tx_presets)) {
+      txPresets = sanitizeTxPresets(cfg.tx_presets);
+      saveLocalTxPresets(txPresets);
+      renderTxPresets();
+    }
     $('f-bw').value = String(cfg.bw_mhz != null ? cfg.bw_mhz : 2);
     $('f-fec').value = cfg.fec_rate || '2/3';
     $('f-gi').value = String(cfg.gi_sel != null ? cfg.gi_sel : 0);
@@ -1574,7 +1608,10 @@ $('f-lat-ovl').addEventListener('change', async () => {
     applyStatus(st, false);
   }
 });
-$('f-sdr-ip').addEventListener('change', () => apiPost('/api/config', collectCfg()));
+$('f-sdr-ip').addEventListener('change', async () => {
+  await apiPost('/api/config', collectCfg()).catch(() => {});
+  syncTxPresets();
+});
 $('f-vdev').addEventListener('change', async () => {
   const cfg = collectCfg();
   await apiPost('/api/config', cfg);
@@ -2105,12 +2142,114 @@ $('f-iqg').addEventListener('input', () => {
   iqgTimer = setTimeout(() => apiPost('/proxy/tx/iq_gain', { iq_gain_db: v }), 80);
 });
 
+const TX_PRESET_KEY = 'dvbt_tx_presets_v2';
+let txPresets = [];
+function sanitizeTxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 2;
+    const fec = ['1/2', '2/3', '3/4', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
+    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
+    const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+function loadLocalTxPresets() {
+  try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
+}
+function saveLocalTxPresets(arr) {
+  const clean = sanitizeTxPresets(arr);
+  try { localStorage.setItem(TX_PRESET_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+async function pushTxPresets(arr) {
+  txPresets = saveLocalTxPresets(arr);
+  renderTxPresets();
+  try {
+    const r = await apiPost('/api/presets', { tx: txPresets });
+    if (r && r.ok && Array.isArray(r.tx)) {
+      txPresets = saveLocalTxPresets(r.tx);
+      renderTxPresets();
+    }
+  } catch (e) {}
+}
+async function syncTxPresets() {
+  try {
+    const r = await (await fetch('/api/presets')).json();
+    if (r && r.ok && Array.isArray(r.tx)) {
+      const remote = sanitizeTxPresets(r.tx);
+      const local = loadLocalTxPresets();
+      if (remote.length > 0) {
+        txPresets = saveLocalTxPresets(remote);
+        renderTxPresets();
+      } else if (local.length > 0) {
+        await pushTxPresets(local);
+      } else {
+        txPresets = [];
+        renderTxPresets();
+      }
+    }
+  } catch (e) {}
+}
+function renderTxPresets() {
+  const bar = $('tx-preset-bar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const curF = parseFloat($('f-tx-freq')?.value);
+  if (!txPresets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.textContent = 'No saved presets — enter a frequency above and click + Add Pill.';
+    bar.appendChild(hint);
+    return;
+  }
+  txPresets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip' + (isFinite(curF) && Math.abs(curF - p.freq_mhz) < 0.05 ? ' active' : '');
+    chip.dataset.freq = String(p.freq_mhz);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => {
+      if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz))) $('f-bw').value = String(p.bw_mhz);
+      if (p.fec_rate && [...$('f-fec').options].some(o => o.value === p.fec_rate)) $('f-fec').value = p.fec_rate;
+      if (p.gi_sel != null && [...$('f-gi').options].some(o => o.value === String(p.gi_sel))) $('f-gi').value = String(p.gi_sel);
+      if (p.modulation && [...$('f-mod').options].some(o => o.value === p.modulation && !o.disabled)) $('f-mod').value = p.modulation;
+      updateBitrateBounds(false);
+      applyTxFreq(p.freq_mhz);
+    });
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const next = txPresets.slice();
+      next.splice(idx, 1);
+      pushTxPresets(next);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+txPresets = loadLocalTxPresets();
+renderTxPresets();
+
 async function applyTxFreq(f) {
   if (!isFinite(f) || f < 70 || f > 6000) return;
   freqDirtyUntil = Date.now() + 2500;
   $('f-tx-freq').value = f.toFixed(3);
-  document.querySelectorAll('.freq-btn').forEach(x => {
-    x.classList.toggle('active', Math.abs(parseFloat(x.dataset.freq) - f) < 0.05);
+  document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+    c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - f) < 0.05);
   });
   $('lbl-tx-freq').textContent = `${f.toFixed(3)} MHz`;
   syncCalTargetFromFreq(f);
@@ -2130,8 +2269,23 @@ async function applyTxFreq(f) {
     $('err-box').style.display = 'block';
   }
 }
-document.querySelectorAll('.freq-btn').forEach(b => b.addEventListener('click', () => applyTxFreq(parseFloat(b.dataset.freq))));
 $('f-tx-freq').addEventListener('change', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
+$('btn-add-preset')?.addEventListener('click', () => {
+  const f = parseFloat($('f-tx-freq')?.value);
+  if (!isFinite(f) || f < 70 || f > 6000) {
+    $('err-box').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    $('err-box').style.display = 'block';
+    return;
+  }
+  $('err-box').style.display = 'none';
+  const c = collectCfg();
+  const nameInput = $('f-preset-name');
+  const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
+  const next = txPresets.slice();
+  next.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: c.bw_mhz, fec_rate: c.fec_rate, gi_sel: c.gi_sel, modulation: c.modulation });
+  if (nameInput) nameInput.value = '';
+  pushTxPresets(next);
+});
 
 // Repeater RX Live Monitor — only connects to /proxy/rx/stream.ts when RX has lock
 const RX_CARD_KEY = 'dvbt_rx_test_card';
@@ -2517,17 +2671,21 @@ function buildRxTestCardSvg(style, calTag = '') {
 
     let gammaBoxSvg = '';
     if (calTag === 'lower') {
+      const lf = parseFloat($('f-cal-lower')?.value);
+      const lTxt = (isFinite(lf) && lf >= 70) ? `LOWER · ${lf.toFixed(2)}` : 'LOWER INPUT';
       gammaBoxSvg = `
       <rect x="1230" y="650" width="156" height="118" fill="#0d1015"/>
       <rect x="1234" y="654" width="148" height="44" fill="#00ffff"/>
       <rect x="1234" y="702" width="148" height="44" fill="#ff0000"/>
-      <text x="1308" y="763" fill="#00ffff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">LOWER · 435.25</text>`;
+      <text x="1308" y="763" fill="#00ffff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">${lTxt}</text>`;
     } else if (calTag === 'upper') {
+      const uf = parseFloat($('f-cal-upper')?.value);
+      const uTxt = (isFinite(uf) && uf >= 70) ? `UPPER · ${uf.toFixed(2)}` : 'UPPER INPUT';
       gammaBoxSvg = `
       <rect x="1230" y="650" width="156" height="118" fill="#0d1015"/>
       <rect x="1234" y="654" width="148" height="44" fill="#ff00ff"/>
       <rect x="1234" y="702" width="148" height="44" fill="#00ff00"/>
-      <text x="1308" y="763" fill="#ff66ff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">UPPER · 437.75</text>`;
+      <text x="1308" y="763" fill="#ff66ff" font-family="IBM Plex Mono,monospace" font-size="12" font-weight="800" text-anchor="middle">${uTxt}</text>`;
     } else {
       gammaBoxSvg = `
       <rect x="1230" y="650" width="156" height="118" fill="#000000"/>
@@ -2650,12 +2808,33 @@ const calCaptures = {};
 let autoCalRunning = false;
 let autoCalCancel = false;
 
+const CAL_FREQ_KEY = 'dvbt_cal_freqs_v1';
+function getCalFreqs() {
+  const lf = parseFloat($('f-cal-lower')?.value);
+  const uf = parseFloat($('f-cal-upper')?.value);
+  return {
+    lower: (isFinite(lf) && lf >= 70 && lf <= 6000) ? lf : NaN,
+    upper: (isFinite(uf) && uf >= 70 && uf <= 6000) ? uf : NaN,
+  };
+}
+try {
+  const cf = JSON.parse(localStorage.getItem(CAL_FREQ_KEY) || 'null');
+  if (cf) {
+    if ($('f-cal-lower') && isFinite(cf.lower) && cf.lower >= 70) $('f-cal-lower').value = Number(cf.lower).toFixed(3);
+    if ($('f-cal-upper') && isFinite(cf.upper) && cf.upper >= 70) $('f-cal-upper').value = Number(cf.upper).toFixed(3);
+  }
+} catch (e) {}
+['f-cal-lower', 'f-cal-upper'].forEach(id => $(id)?.addEventListener('change', () => {
+  try { localStorage.setItem(CAL_FREQ_KEY, JSON.stringify(getCalFreqs())); } catch (e) {}
+}));
+
 function syncCalTargetFromFreq(freqMhz) {
   if (autoCalRunning) return;
   const sel = $('f-cal-target');
   if (!sel || document.activeElement === sel) return;
-  if (Math.abs(freqMhz - 435.25) < 0.1) sel.value = 'lower';
-  else if (Math.abs(freqMhz - 437.75) < 0.1) sel.value = 'upper';
+  const cf = getCalFreqs();
+  if (isFinite(cf.lower) && Math.abs(freqMhz - cf.lower) < 0.1) sel.value = 'lower';
+  else if (isFinite(cf.upper) && Math.abs(freqMhz - cf.upper) < 0.1) sel.value = 'upper';
 }
 function updateCalStatusUi(extraMsg = '', runningLabel = '') {
   const hasLower = !!calCaptures.lower;
@@ -2672,8 +2851,8 @@ function updateCalStatusUi(extraMsg = '', runningLabel = '') {
       rdy.style.color = 'var(--green)';
     } else if (count === 1) {
       rdy.textContent = hasLower
-        ? '1/2 INCOMPLETE (need Upper 437.750)'
-        : '1/2 INCOMPLETE (need Lower 435.250)';
+        ? '1/2 INCOMPLETE (need Upper)'
+        : '1/2 INCOMPLETE (need Lower)';
       rdy.style.color = 'var(--accent)';
     } else {
       rdy.textContent = '0/2 captured (incomplete)';
@@ -2686,7 +2865,7 @@ function updateCalStatusUi(extraMsg = '', runningLabel = '') {
     expBtn.classList.toggle('primary', !autoCalRunning && bothReady);
     expBtn.title = bothReady
       ? 'Export calibration ZIP bundle (JSON + obs_color_calibrate.ps1 + .bat launchers)'
-      : 'Incomplete calibration — capture both Lower (435.250 MHz) and Upper (437.750 MHz) before exporting';
+      : 'Incomplete calibration — capture both Lower and Upper inputs before exporting';
   }
   const st = $('lbl-cal-status');
   if (!st) return;
@@ -2695,18 +2874,19 @@ function updateCalStatusUi(extraMsg = '', runningLabel = '') {
     const c = calCaptures[k];
     if (!c) continue;
     const d = c.diagnostics || {};
-    const tag = k === 'lower' ? 'Lower 435.25' : 'Upper 437.75';
+    const fm = Number(c.rf_freq_mhz || 0);
+    const tag = (k === 'lower' ? 'Lower' : 'Upper') + (fm >= 70 ? ` ${fm.toFixed(2)}` : '');
     parts.push(`${tag}: Blk ${d.black_floor_y ?? '--'} · Wht ${d.white_ceil_y ?? '--'} · Neut Δ${d.neutral_mae_rgb ?? '--'} · Col Δ${d.color_mae_rgb ?? '--'}`);
   }
   if (!autoCalRunning && !bothReady && count === 1 && !extraMsg) {
     parts.push(hasLower
-      ? 'Incomplete calibration: switch TX to 437.750 MHz and capture Upper to enable Export.'
-      : 'Incomplete calibration: switch TX to 435.250 MHz and capture Lower to enable Export.');
+      ? 'Incomplete calibration: switch TX to your Upper frequency and capture Upper to enable Export.'
+      : 'Incomplete calibration: switch TX to your Lower frequency and capture Lower to enable Export.');
   }
   if (extraMsg) parts.push(extraMsg);
   st.textContent = parts.length
     ? parts.join(' | ')
-    : 'Click Auto Calibrate to automatically sample Lower (435.250 MHz) then Upper (437.750 MHz), stop TX, and unlock Export Cal JSON for obs_color_calibrate.ps1.';
+    : 'Enter Lower & Upper frequencies above and click Auto Calibrate to sample both inputs, stop TX, and unlock Export Cal Bundle.';
   const isWarn = (extraMsg && (extraMsg.startsWith('Warning') || extraMsg.startsWith('Incomplete') || extraMsg.startsWith('Cancelled') || extraMsg.startsWith('Timed out')))
     || (!autoCalRunning && !bothReady && count === 1);
   st.style.color = runningLabel ? 'var(--accent)' : (isWarn ? 'var(--accent)' : (bothReady ? 'var(--green)' : 'var(--muted)'));
@@ -2735,12 +2915,14 @@ async function checkSdrRxLock() {
 }
 
 function setFreqUiOnly(f) {
+  const ok = isFinite(f) && f >= 70 && f <= 6000;
   freqDirtyUntil = Date.now() + 3000;
-  if ($('f-tx-freq')) $('f-tx-freq').value = f.toFixed(3);
-  document.querySelectorAll('.freq-btn').forEach(x => {
-    x.classList.toggle('active', Math.abs(parseFloat(x.dataset.freq) - f) < 0.05);
+  if ($('f-tx-freq')) $('f-tx-freq').value = ok ? f.toFixed(3) : '';
+  document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+    c.classList.toggle('active', ok && Math.abs(parseFloat(c.dataset.freq) - f) < 0.05);
   });
-  if ($('lbl-tx-freq')) $('lbl-tx-freq').textContent = `${f.toFixed(3)} MHz`;
+  if ($('lbl-tx-freq')) $('lbl-tx-freq').textContent = ok ? `${f.toFixed(3)} MHz` : '--';
+  if (ok) syncCalTargetFromFreq(f);
 }
 
 async function waitAndSampleCalInput(tgt, freqMhz, stepLabel, timeoutMs = 60000) {
@@ -2815,7 +2997,13 @@ async function runAutoCalibration() {
     return;
   }
 
-  const prevFreq = parseFloat($('f-tx-freq')?.value || '435.25') || 435.25;
+  const cf = getCalFreqs();
+  if (!isFinite(cf.lower) || !isFinite(cf.upper)) {
+    updateCalStatusUi('Warning: Enter valid Lower and Upper calibration frequencies (70–6000 MHz) first.');
+    return;
+  }
+  const fLow = cf.lower, fHigh = cf.upper;
+  const prevFreq = parseFloat($('f-tx-freq')?.value || '0') || 0;
   autoCalRunning = true;
   autoCalCancel = false;
   delete calCaptures.lower;
@@ -2832,7 +3020,7 @@ async function runAutoCalibration() {
   if ($('btn-cal-clear')) $('btn-cal-clear').disabled = true;
   if ($('f-cal-target')) $('f-cal-target').disabled = true;
   if ($('f-tx-card')) $('f-tx-card').disabled = true;
-  updateCalStatusUi('Starting automated calibration (Lower 435.250 MHz → Upper 437.750 MHz)...', 'AUTO CAL · STARTING');
+  updateCalStatusUi(`Starting automated calibration (Lower ${fLow.toFixed(3)} MHz → Upper ${fHigh.toFixed(3)} MHz)...`, 'AUTO CAL · STARTING');
 
   let finalMsg = '';
   let txStarted = false;
@@ -2844,22 +3032,22 @@ async function runAutoCalibration() {
 
     const calTxCfg = Object.assign({}, collectCfg(), {
       input_mode: 'testcard',
-      tx_freq_mhz: 435.25,
+      tx_freq_mhz: fLow,
       arm_sdr_tx: true,
       latency_overlay: false,
       pip_mode: 'off',
     });
 
-    // Step 1: Lower (435.250 MHz)
-    setFreqUiOnly(435.25);
-    updateCalStatusUi('Step 1/2 · Lower (435.250 MHz): Starting TX with Lower-tagged Calibration Card...', 'STEP 1/2 · LOWER 435.25');
+    // Step 1: Lower
+    setFreqUiOnly(fLow);
+    updateCalStatusUi(`Step 1/2 · Lower (${fLow.toFixed(3)} MHz): Starting TX with Lower-tagged Calibration Card...`, `STEP 1/2 · LOWER ${fLow.toFixed(2)}`);
     await renderTestCardToServer('cal_card', calTxCfg, 'lower');
     await stopBrowserPreview(150);
     if (autoCalCancel) throw new Error('Cancelled');
 
     const stStart = await apiPost('/api/stream/start', calTxCfg).catch(() => null);
     if (!stStart || stStart.mode !== 'streaming') {
-      throw new Error((stStart && (stStart.error || stStart.last_error)) ? (stStart.error || stStart.last_error) : 'Failed to start calibration TX on 435.250 MHz.');
+      throw new Error((stStart && (stStart.error || stStart.last_error)) ? (stStart.error || stStart.last_error) : `Failed to start calibration TX on ${fLow.toFixed(3)} MHz.`);
     }
     txStarted = true;
     applyStatus(stStart, false);
@@ -2869,27 +3057,27 @@ async function runAutoCalibration() {
     await calSleep(1500);
     if (autoCalCancel) throw new Error('Cancelled');
 
-    const resLower = await waitAndSampleCalInput('lower', 435.25, 'Step 1/2 · Lower (435.25)', 60000);
+    const resLower = await waitAndSampleCalInput('lower', fLow, `Step 1/2 · Lower (${fLow.toFixed(2)})`, 60000);
     if (resLower.cancelled) throw new Error('Cancelled');
-    if (!resLower.ok) throw new Error(resLower.error || 'Lower (435.250 MHz) capture failed.');
+    if (!resLower.ok) throw new Error(resLower.error || `Lower (${fLow.toFixed(3)} MHz) capture failed.`);
     calCaptures.lower = resLower.capture;
-    updateCalStatusUi('Lower (435.250 MHz) captured! Switching to Upper (437.750 MHz)...', 'STEP 2/2 · SWITCH 437.75');
+    updateCalStatusUi(`Lower (${fLow.toFixed(3)} MHz) captured! Switching to Upper (${fHigh.toFixed(3)} MHz)...`, `STEP 2/2 · SWITCH ${fHigh.toFixed(2)}`);
 
-    // Step 2: Upper (437.750 MHz)
+    // Step 2: Upper
     await renderTestCardToServer('cal_card', calTxCfg, 'upper');
     await calSleep(300);
     if (autoCalCancel) throw new Error('Cancelled');
 
-    await applyTxFreq(437.75);
+    await applyTxFreq(fHigh);
     await calSleep(2000);
     if (autoCalCancel) throw new Error('Cancelled');
 
-    const resUpper = await waitAndSampleCalInput('upper', 437.75, 'Step 2/2 · Upper (437.75)', 60000);
+    const resUpper = await waitAndSampleCalInput('upper', fHigh, `Step 2/2 · Upper (${fHigh.toFixed(2)})`, 60000);
     if (resUpper.cancelled) throw new Error('Cancelled');
-    if (!resUpper.ok) throw new Error(resUpper.error || 'Upper (437.750 MHz) capture failed.');
+    if (!resUpper.ok) throw new Error(resUpper.error || `Upper (${fHigh.toFixed(3)} MHz) capture failed.`);
     calCaptures.upper = resUpper.capture;
 
-    finalMsg = 'Auto Calibration complete! Both Lower (435.250 MHz) & Upper (437.750 MHz) captured and TX stopped — click Export Cal Bundle (.zip).';
+    finalMsg = `Auto Calibration complete! Both Lower (${fLow.toFixed(3)} MHz) & Upper (${fHigh.toFixed(3)} MHz) captured and TX stopped — click Export Cal Bundle (.zip).`;
   } catch (e) {
     const msg = String((e && e.message) || e || 'Calibration failed');
     if (msg === 'Cancelled' || autoCalCancel) {
@@ -2924,7 +3112,7 @@ async function runAutoCalibration() {
     autoCalCancel = false;
     if (autoBtn) {
       autoBtn.disabled = false;
-      autoBtn.textContent = 'Auto Calibrate (435.25 → 437.75)';
+      autoBtn.textContent = 'Auto Calibrate (Lower → Upper)';
       autoBtn.classList.add('primary');
       autoBtn.style.background = '';
       autoBtn.style.color = '';
@@ -2944,9 +3132,10 @@ $('btn-cal-capture')?.addEventListener('click', async () => {
   if (autoCalRunning) return;
   const btn = $('btn-cal-capture');
   const tgt = $('f-cal-target')?.value || 'lower';
-  const expectedFreq = tgt === 'upper' ? 437.75 : 435.25;
+  const cf = getCalFreqs();
+  const expectedFreq = tgt === 'upper' ? cf.upper : cf.lower;
   const curFreq = parseFloat($('f-tx-freq')?.value || '0') || 0;
-  const freqMismatch = (curFreq > 0 && Math.abs(curFreq - expectedFreq) > 0.15);
+  const freqMismatch = (isFinite(expectedFreq) && curFreq > 0 && Math.abs(curFreq - expectedFreq) > 0.15);
   const prev = btn.textContent;
   btn.textContent = 'Sampling...';
   btn.disabled = true;
@@ -2966,11 +3155,11 @@ $('btn-cal-capture')?.addEventListener('click', async () => {
       updateCalStatusUi(`Warning: captured ${tgt.toUpperCase()} while TX freq was ${curFreq.toFixed(3)} MHz (expected ${expectedFreq.toFixed(3)} MHz).`);
     } else if (!both) {
       const nextMsg = (tgt === 'lower')
-        ? 'Incomplete calibration: now switch TX to 437.750 MHz and capture Upper.'
-        : 'Incomplete calibration: now switch TX to 435.250 MHz and capture Lower.';
+        ? 'Incomplete calibration: now switch TX to your Upper frequency and capture Upper.'
+        : 'Incomplete calibration: now switch TX to your Lower frequency and capture Lower.';
       updateCalStatusUi(nextMsg);
     } else {
-      updateCalStatusUi('Both Lower (435.250 MHz) & Upper (437.750 MHz) captured — ready to Export Cal JSON!');
+      updateCalStatusUi('Both Lower & Upper captured — ready to Export Cal Bundle!');
     }
   } finally {
     btn.textContent = prev;
@@ -2988,7 +3177,7 @@ $('btn-cal-clear')?.addEventListener('click', () => {
 $('btn-cal-export')?.addEventListener('click', async () => {
   if (autoCalRunning) return;
   if (!calCaptures.lower || !calCaptures.upper) {
-    updateCalStatusUi('Incomplete calibration — capture both Lower (435.250 MHz) and Upper (437.750 MHz) first.');
+    updateCalStatusUi('Incomplete calibration — capture both Lower and Upper inputs first.');
     return;
   }
   const doc = {
@@ -4035,6 +4224,7 @@ $('btn-sdr-login').addEventListener('click', async () => {
     rxLastCarrierOn = false;
     setRxStandbyUi(collectCfg().sdr_ip ? 'waiting' : 'no-sdr');
     pollLoop();
+    syncTxPresets();
   } else {
     msg.textContent = r.error || 'Sign in failed';
   }
@@ -4075,7 +4265,8 @@ async function pollLoop() {
         else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
         else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
         $('st-tx').textContent = t.on_air ? 'ON AIR' : (t.armed ? 'ARMED' : 'MUTED');
-        $('st-rf').textContent = `${t.freq_mhz.toFixed(2)}M (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate}${t.gi_str ? ' ' + t.gi_str : ''})`;
+        const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
+        $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate}${t.gi_str ? ' ' + t.gi_str : ''})`;
         const clips = t.fpga ? (t.fpga.clip_count || 0) : 0;
         const und = t.fpga ? (t.fpga.underruns || 0) : 0;
         const undEl = $('st-und');
@@ -4096,13 +4287,13 @@ async function pollLoop() {
           $('lbl-iqg').textContent = `${ig >= 0 ? '+' : ''}${ig.toFixed(1)} dB${clips > 0 ? ' · ' + clips + ' clips' : ''}`;
           $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
         }
-        if (t.freq_mhz != null && isFinite(t.freq_mhz) && Date.now() > freqDirtyUntil) {
+        if (t.freq_mhz != null && isFinite(t.freq_mhz) && t.freq_mhz >= 70 && t.freq_mhz <= 6000 && Date.now() > freqDirtyUntil) {
           const fm = Number(t.freq_mhz);
           if (document.activeElement !== $('f-tx-freq')) {
             $('f-tx-freq').value = fm.toFixed(3);
           }
-          document.querySelectorAll('.freq-btn').forEach(b => {
-            b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - fm) < 0.05);
+          document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+            c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - fm) < 0.05);
           });
           $('lbl-tx-freq').textContent = `${fm.toFixed(3)} MHz`;
           syncCalTargetFromFreq(fm);
@@ -4221,6 +4412,7 @@ async function pollLoop() {
     return;
   }
   pollLoop();
+  syncTxPresets();
   setInterval(pollLoop, 1200);
   // Auto-grab USB webcam preview once unlocked if another browser/app was holding it
   // (NEVER re-grab after the user explicitly clicked Release Cam or Stop!)

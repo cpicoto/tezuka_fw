@@ -269,8 +269,11 @@ static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, 
     else if (bw_mhz == 7) { fs_hz = 8000000L; bw_hz = 7500000L; }
     else if (bw_mhz == 8) { fs_hz = 9142857L; bw_hz = 8500000L; }
 
-    long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
-    g_cached_freq_hz = freq_hz;
+    if (freq_mhz >= 70.0 && freq_mhz <= 6000.0) {
+        long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
+        g_cached_freq_hz = freq_hz;
+    }
+    long long freq_hz = (freq_mhz >= 70.0 && freq_mhz <= 6000.0) ? (long long)(freq_mhz * 1e6 + 0.5) : 0;
     g_cached_fs_hz = fs_hz;
     g_cached_bw_hz = bw_hz;
     if (gain_mode && gain_mode[0]) {
@@ -318,8 +321,10 @@ static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, 
         snprintf(buf, sizeof(buf), "%ld", bw_hz);
         (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
 
-        snprintf(buf, sizeof(buf), "%lld", freq_hz);
-        if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) return -1;
+        if (freq_hz > 0) {
+            snprintf(buf, sizeof(buf), "%lld", freq_hz);
+            if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) return -1;
+        }
 
         if (gain_mode && gain_mode[0]) {
             char attr[48];
@@ -1080,16 +1085,20 @@ static void* http_worker_fn(void* arg) {
                                              keep_alive, 1);
                 } else {
                     const char* body = hdr_end + 4;
-                    double freq_mhz = 1255.0, bw_d = 6.0, gi_d = 0.0, gain_d = 50.0;
+                    double freq_mhz = 0.0, bw_d = 6.0, gi_d = 0.0, gain_d = 50.0;
                     char gmode[32] = "slow_attack";
                     char fec_str[16] = "";
-                    (void)parse_json_double(body, "freq_mhz", &freq_mhz);
+                    int has_freq = (parse_json_double(body, "freq_mhz", &freq_mhz) == 0);
                     (void)parse_json_double(body, "bw_mhz", &bw_d);
                     (void)parse_json_double(body, "gi_sel", &gi_d);
                     (void)parse_json_double(body, "gain_db", &gain_d);
                     (void)parse_json_str(body, "gain_mode", gmode, sizeof(gmode));
                     int bw_i = (int)bw_d;
-                    if (bw_i != 2 && bw_i != 6 && tx_lo_is_active()) {
+                    if (has_freq && (freq_mhz < 70.0 || freq_mhz > 6000.0)) {
+                        send_rc = send_json_resp(cfd, 400, "Bad Request",
+                                                 "{\"ok\":false,\"error\":\"Enter a valid RX frequency (70–6000 MHz).\"}",
+                                                 keep_alive, 1);
+                    } else if (bw_i != 2 && bw_i != 6 && tx_lo_is_active()) {
                         send_rc = send_json_resp(cfd, 409, "Conflict",
                                                  "{\"ok\":false,\"error\":\"Cannot change RX bandwidth away from 2/6 MHz while TX is active (shared 6.857143 MSPS clock).\"}",
                                                  keep_alive, 1);

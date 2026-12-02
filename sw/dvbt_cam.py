@@ -85,7 +85,8 @@ DEFAULT_CFG = {
     "fec_rate": "2/3",          # "1/2" | "2/3" | "3/4" | "5/6" | "7/8"
     "gi_sel": 0,                # 0=1/32, 1=1/16, 2=1/8, 3=1/4
     "modulation": "QPSK",       # "QPSK" (FPGA v4/v5) | "16QAM" | "64QAM" (FPGA v5)
-    "tx_freq_mhz": 435.25,      # 435.25 (Primary) | 437.75 (Alternate)
+    "tx_freq_mhz": 0.0,         # Unset until user enters a frequency or picks a preset pill
+    "tx_presets": [],           # User-saved TX preset pills (synced with SDR /api/presets)
     "tx_rf_port": 1,            # 1=TX1 | 2=TX2 (FPGA RF port select)
     "rx_rf_port": 1,            # 1=RX1 | 2=RX2 (FPGA RF port select)
     "transport": "udp",         # "udp" (:5000 lowest latency) | "tcp" (:9002 zero-drop clock-locked)
@@ -1643,11 +1644,76 @@ def make_handler(engine, shutdown_cb=None):
                             pass
                 return
 
+            if path == "/api/presets":
+                with engine.lock:
+                    sdr_ip = str(engine.cfg.get("sdr_ip", "")).strip()
+                    sdr_tok = str(engine.cfg.get("sdr_token", "")).strip()
+                    local_p = list(engine.cfg.get("tx_presets") or [])
+                final_p = local_p
+                synced = False
+                if sdr_ip and SAFE_HOST_RE.match(sdr_ip):
+                    try:
+                        raw = sdr_request(sdr_ip, 8089, "/api/presets", method="GET", timeout=1.5, token=sdr_tok)
+                        j = json.loads(raw.decode("utf-8", errors="replace"))
+                        if j.get("ok") and isinstance(j.get("tx"), list):
+                            if j["tx"]:
+                                final_p = j["tx"][:24]
+                                with engine.lock:
+                                    engine.cfg["tx_presets"] = final_p
+                                    save_cfg(engine.cfg)
+                                synced = True
+                            elif local_p:
+                                sdr_request(sdr_ip, 8089, "/api/presets", method="POST", body={"tx": local_p}, timeout=1.5, token=sdr_tok)
+                                synced = True
+                            else:
+                                synced = True
+                    except Exception:
+                        pass
+                self._send_json({"ok": True, "tx": final_p, "synced_sdr": synced})
+                return
+
             self._send_bytes(404, "text/plain", b"Not Found")
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             body = self._read_json()
+
+            if path == "/api/presets":
+                raw_tx = body.get("tx") if isinstance(body.get("tx"), list) else []
+                clean = []
+                for p in raw_tx:
+                    if not isinstance(p, dict):
+                        continue
+                    try:
+                        f = float(p.get("freq_mhz", 0))
+                    except Exception:
+                        continue
+                    if not (70.0 <= f <= 6000.0):
+                        continue
+                    clean.append({
+                        "label": (str(p.get("label", "")).strip()[:47] or f"{f:.2f} MHz"),
+                        "freq_mhz": round(f, 3),
+                        "bw_mhz": normalize_bw_mhz(p.get("bw_mhz", 2.0)),
+                        "fec_rate": normalize_fec_rate(p.get("fec_rate", "2/3")),
+                        "gi_sel": normalize_gi_sel(p.get("gi_sel", 0)),
+                        "modulation": normalize_modulation(p.get("modulation", "QPSK")),
+                    })
+                    if len(clean) >= 24:
+                        break
+                with engine.lock:
+                    engine.cfg["tx_presets"] = clean
+                    save_cfg(engine.cfg)
+                    sdr_ip = str(engine.cfg.get("sdr_ip", "")).strip()
+                    sdr_tok = str(engine.cfg.get("sdr_token", "")).strip()
+                synced = False
+                if sdr_ip and SAFE_HOST_RE.match(sdr_ip):
+                    try:
+                        sdr_request(sdr_ip, 8089, "/api/presets", method="POST", body={"tx": clean}, timeout=2.0, token=sdr_tok)
+                        synced = True
+                    except Exception:
+                        pass
+                self._send_json({"ok": True, "tx": clean, "synced_sdr": synced})
+                return
 
             if path == "/api/config":
                 with engine.lock:
@@ -1723,10 +1789,19 @@ def make_handler(engine, shutdown_cb=None):
                     modulation = engine.cfg["modulation"]
                     sdr_ip = str(engine.cfg.get("sdr_ip", "")).strip()
                     sdr_tok = str(engine.cfg.get("sdr_token", "")).strip()
-                    tx_freq = float(engine.cfg.get("tx_freq_mhz", 435.25))
+                    tx_freq = float(engine.cfg.get("tx_freq_mhz") or 0.0)
                     tx_port = 2 if int(engine.cfg.get("tx_rf_port", 1)) == 2 else 1
                     engine.cfg["tx_rf_port"] = tx_port
                     tr_src = "tcp" if engine.cfg.get("transport") == "tcp" else "udp"
+                if want_arm and not (70.0 <= tx_freq <= 6000.0):
+                    msg = "Enter a valid TX frequency (70–6000 MHz) or select a saved preset pill first."
+                    with engine.lock:
+                        engine.last_error = msg
+                    st = engine.status()
+                    st["ok"] = False
+                    st["error"] = msg
+                    self._send_json(st, 400)
+                    return
                 if want_arm and sdr_ip and SAFE_HOST_RE.match(sdr_ip):
                     engine.stop()
                     try:
@@ -1831,7 +1906,10 @@ def make_handler(engine, shutdown_cb=None):
                 sdr_ip = engine.cfg.get("sdr_ip", "").strip()
                 sdr_tok = engine.cfg.get("sdr_token", "").strip()
                 try:
-                    freq_mhz = float(body.get("freq_mhz", 435.25))
+                    freq_mhz = float(body.get("freq_mhz") or 0.0)
+                    if not (70.0 <= freq_mhz <= 6000.0):
+                        self._send_json({"ok": False, "error": "Enter a valid TX frequency (70–6000 MHz)."}, 400)
+                        return
                     with engine.lock:
                         engine.cfg["tx_freq_mhz"] = freq_mhz
                         if "bw_mhz" in body:
@@ -1973,6 +2051,34 @@ def make_handler(engine, shutdown_cb=None):
                         self._send_json({"ok": False, "error": f"HTTP {he.code}"}, he.code)
                 except Exception as e:
                     self._send_json({"ok": False, "error": str(e)}, 502)
+                return
+
+            if path == "/api/presets":
+                with engine.lock:
+                    sdr_ip = str(engine.cfg.get("sdr_ip", "")).strip()
+                    sdr_tok = str(engine.cfg.get("sdr_token", "")).strip()
+                    local_p = list(engine.cfg.get("tx_presets") or [])
+                final_p = local_p
+                synced = False
+                if sdr_ip and SAFE_HOST_RE.match(sdr_ip):
+                    try:
+                        raw = sdr_request(sdr_ip, 8089, "/api/presets", method="GET", timeout=1.5, token=sdr_tok)
+                        j = json.loads(raw.decode("utf-8", errors="replace"))
+                        if j.get("ok") and isinstance(j.get("tx"), list):
+                            if j["tx"]:
+                                final_p = j["tx"][:24]
+                                with engine.lock:
+                                    engine.cfg["tx_presets"] = final_p
+                                    save_cfg(engine.cfg)
+                                synced = True
+                            elif local_p:
+                                sdr_request(sdr_ip, 8089, "/api/presets", method="POST", body={"tx": local_p}, timeout=1.5, token=sdr_tok)
+                                synced = True
+                            else:
+                                synced = True
+                    except Exception:
+                        pass
+                self._send_json({"ok": True, "tx": final_p, "synced_sdr": synced})
                 return
 
             self._send_bytes(404, "text/plain", b"Not Found")

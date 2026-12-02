@@ -290,6 +290,69 @@ impl DeviceList {
 }
 
 #[derive(Clone, Debug)]
+pub struct TxPreset {
+    pub label: String,
+    pub freq_mhz: f64,
+    pub bw_mhz: f64,
+    pub fec_rate: String,
+    pub gi_sel: i32,
+    pub modulation: String,
+}
+
+impl TxPreset {
+    pub fn from_json(j: &Json) -> Option<Self> {
+        if !j.is_obj() { return None; }
+        let freq = j.get("freq_mhz").as_num(0.0);
+        if !freq.is_finite() || freq < 70.0 || freq > 6000.0 { return None; }
+        let freq_r = (freq * 1000.0).round() / 1000.0;
+        let bw = normalize_bw_mhz(j.get("bw_mhz").as_num(2.0));
+        let fec = normalize_fec_rate(&j.get("fec_rate").as_str("2/3"));
+        let gi = normalize_gi_sel(j.get("gi_sel").as_int(0) as i32);
+        let modulation = normalize_modulation(&j.get("modulation").as_str("QPSK"));
+        let raw_lbl = j.get("label").as_str("");
+        let trimmed = raw_lbl.trim();
+        let label: String = if trimmed.is_empty() {
+            format!("{:.2} MHz", freq_r)
+        } else {
+            trimmed.chars().take(47).collect()
+        };
+        Some(Self { label, freq_mhz: freq_r, bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation })
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::object();
+        o.set("label", self.label.as_str());
+        o.set("freq_mhz", self.freq_mhz);
+        o.set("bw_mhz", self.bw_mhz);
+        o.set("fec_rate", self.fec_rate.as_str());
+        o.set("gi_sel", self.gi_sel);
+        o.set("modulation", self.modulation.as_str());
+        o
+    }
+}
+
+pub fn sanitize_presets_json(arr: &Json) -> Vec<TxPreset> {
+    let mut out = Vec::new();
+    if let Json::Arr(items) = arr {
+        for item in items {
+            if let Some(p) = TxPreset::from_json(item) {
+                out.push(p);
+                if out.len() >= 24 { break; }
+            }
+        }
+    }
+    out
+}
+
+pub fn presets_to_json(list: &[TxPreset]) -> Json {
+    let mut a = Json::array();
+    for p in list {
+        a.push(p.to_json());
+    }
+    a
+}
+
+#[derive(Clone, Debug)]
 pub struct AppConfig {
     pub sdr_ip: String,
     pub sdr_token: String,
@@ -327,6 +390,7 @@ pub struct AppConfig {
     pub pip_mode: String,
     pub pip_size_pct: i32,
     pub pip_swap: bool,
+    pub tx_presets: Vec<TxPreset>,
     pub visca: ViscaCfg,
 }
 
@@ -348,7 +412,7 @@ impl Default for AppConfig {
             fec_rate: "2/3".to_string(),
             gi_sel: 0,
             modulation: "QPSK".to_string(),
-            tx_freq_mhz: 435.25,
+            tx_freq_mhz: 0.0,
             tx_rf_port: 1,
             rx_rf_port: 1,
             transport: "udp".to_string(),
@@ -369,6 +433,7 @@ impl Default for AppConfig {
             pip_mode: "bottom_right".to_string(),
             pip_size_pct: 28,
             pip_swap: false,
+            tx_presets: Vec::new(),
             visca: ViscaCfg::default(),
         }
     }
@@ -386,7 +451,9 @@ impl AppConfig {
         if self.profile != "low_latency" { self.profile = "high_quality".to_string(); }
         if self.encoder.is_empty() { self.encoder = "auto".to_string(); }
         if self.transport != "tcp" { self.transport = "udp".to_string(); }
-        if self.tx_freq_mhz < 70.0 || self.tx_freq_mhz > 6000.0 { self.tx_freq_mhz = 435.25; }
+        if !self.tx_freq_mhz.is_finite() || self.tx_freq_mhz < 70.0 || self.tx_freq_mhz > 6000.0 {
+            self.tx_freq_mhz = 0.0;
+        }
         if self.tx_rf_port != 2 { self.tx_rf_port = 1; }
         if self.rx_rf_port != 2 { self.rx_rf_port = 1; }
         if self.vbitrate_kbps < 250 || self.vbitrate_kbps > 24000 { self.vbitrate_kbps = 1350; }
@@ -444,6 +511,7 @@ impl AppConfig {
         if j.has("pip_mode") { self.pip_mode = j.get("pip_mode").as_str(&self.pip_mode); }
         if j.has("pip_size_pct") { self.pip_size_pct = j.get("pip_size_pct").as_int(self.pip_size_pct as i64) as i32; }
         if j.has("pip_swap") { self.pip_swap = j.get("pip_swap").as_bool(self.pip_swap); }
+        if j.has("tx_presets") { self.tx_presets = sanitize_presets_json(j.get("tx_presets")); }
         if j.has("visca") && j.get("visca").is_obj() {
             let vj = j.get("visca");
             if vj.has("enabled") { self.visca.enabled = vj.get("enabled").as_bool(self.visca.enabled); }
@@ -495,6 +563,7 @@ impl AppConfig {
         j.set("pip_mode", self.pip_mode.as_str());
         j.set("pip_size_pct", self.pip_size_pct);
         j.set("pip_swap", self.pip_swap);
+        j.set("tx_presets", presets_to_json(&self.tx_presets));
         let mut vj = Json::object();
         vj.set("enabled", self.visca.enabled);
         vj.set("host", self.visca.host.as_str());
@@ -3371,8 +3440,8 @@ impl CamEngine {
         }
 
         // Auto-Calibrate optical input tag (strictly inside overlay-free safe zone x=1234..1382, y=654..746)
-        // Lower (435.25 MHz): top=Cyan (0,255,255), bottom=Red (255,0,0)
-        // Upper (437.75 MHz): top=Magenta (255,0,255), bottom=Green (0,255,0)
+        // Lower input: top=Cyan (0,255,255), bottom=Red (255,0,0)
+        // Upper input: top=Magenta (255,0,255), bottom=Green (0,255,0)
         let tag_top = sample_rect(1234.0, 654.0, 148.0, 44.0);
         let tag_bot = sample_rect(1234.0, 702.0, 148.0, 44.0);
         let is_lower_tag = (tag_top.1 > tag_top.0 + 35.0 && tag_top.2 > tag_top.0 + 35.0)
@@ -3402,18 +3471,32 @@ impl CamEngine {
         let neut_mae = ((neut_err_sum / 11.0) * 100.0).round() / 100.0;
         let color_mae = ((color_err_sum / (color_err_n.max(1) as f64)) * 100.0).round() / 100.0;
 
+        let cur_freq = {
+            let s = self.state.lock().unwrap();
+            if s.cfg.tx_freq_mhz >= 70.0 && s.cfg.tx_freq_mhz <= 6000.0 { s.cfg.tx_freq_mhz } else { 0.0 }
+        };
         let mut meta = Json::object();
         meta.set("target_key", tgt);
         if tgt == "upper" {
-            meta.set("label", "Upper HDMI Capture · 437.750 MHz (MS2109)");
-            meta.set("rf_freq_mhz", 437.75f64);
+            let lbl = if cur_freq > 0.0 {
+                format!("Upper HDMI Capture · {:.3} MHz (MS2109)", cur_freq)
+            } else {
+                "Upper HDMI Capture (MS2109)".to_string()
+            };
+            meta.set("label", lbl);
+            meta.set("rf_freq_mhz", cur_freq);
             meta.set("obs_match_regex", "(?i)upper");
             meta.set("usb_vid_pid", "vid_534d&pid_2109");
             meta.set("filter_name", "DVB-T Upper MS2109 Color LUT");
             meta.set("lut_filename", "dvbt_upper_ms2109.cube");
         } else {
-            meta.set("label", "Lower HDMI Capture · 435.250 MHz (MS2130)");
-            meta.set("rf_freq_mhz", 435.25f64);
+            let lbl = if cur_freq > 0.0 {
+                format!("Lower HDMI Capture · {:.3} MHz (MS2130)", cur_freq)
+            } else {
+                "Lower HDMI Capture (MS2130)".to_string()
+            };
+            meta.set("label", lbl);
+            meta.set("rf_freq_mhz", cur_freq);
             meta.set("obs_match_regex", "(?i)lower");
             meta.set("usb_vid_pid", "vid_345f&pid_2130");
             meta.set("filter_name", "DVB-T Lower MS2130 Color LUT");

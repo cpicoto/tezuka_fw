@@ -67,6 +67,27 @@
   .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
   .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
   .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .preset-chip {
+    display: inline-flex; align-items: center;
+    background: var(--inset); border: 1px solid var(--border); border-radius: 999px;
+    overflow: hidden; font-size: 0.78rem;
+  }
+  .preset-chip button {
+    border: none; border-radius: 0; background: transparent; padding: 5px 10px;
+    font-size: 0.78rem; font-weight: 600; color: var(--text);
+  }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 5px 7px; color: var(--muted); border-left: 1px solid var(--border-soft); font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+  .preset-add input[type="text"] {
+    flex: 1; background: var(--inset); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 6px 8px; font-size: 0.8rem; font-family: inherit;
+  }
+  .preset-add button { padding: 6px 10px; font-size: 0.78rem; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -97,11 +118,11 @@
 
     <div class="row">
       <label><span>TX Center Frequency (MHz)</span></label>
-      <input type="number" id="f-freq" step="0.001" min="70" max="6000" value="435.250">
-      <div class="btns" style="margin-top:6px;">
-        <button type="button" onclick="setTxPreset(435.25,2,'2/3',0)">435.25 MHz (2M 2/3)</button>
-        <button type="button" onclick="setTxPreset(437.75,2,'2/3',0)">437.75 MHz (2M 2/3)</button>
-        <button type="button" onclick="setTxPreset(1255.00,6,'1/2',0)">1255.00 MHz (6M 1/2)</button>
+      <input type="number" id="f-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+      <div class="presets" id="tx-preset-bar"></div>
+      <div class="preset-add">
+        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves freq/BW/Mod/FEC/GI)">
+        <button type="button" id="btn-add-preset">+ Add Preset</button>
       </div>
     </div>
 
@@ -291,6 +312,7 @@ document.getElementById('auth-form').addEventListener('submit', async (e) => {
     errEl.textContent = '';
     showAuthGate(false);
     poll();
+    syncTxPresetsFromSdr();
   } catch (err) {
     errEl.textContent = 'Login failed: ' + err.message;
   }
@@ -372,7 +394,7 @@ function saveTxPrefs() {
 }
 const savedTxPrefs = loadTxPrefs();
 if (savedTxPrefs) {
-  if (isFinite(savedTxPrefs.freq_mhz)) document.getElementById('f-freq').value = Number(savedTxPrefs.freq_mhz).toFixed(3);
+  if (savedTxPrefs.freq_mhz != null && isFinite(savedTxPrefs.freq_mhz) && Number(savedTxPrefs.freq_mhz) >= 70 && Number(savedTxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedTxPrefs.freq_mhz).toFixed(3);
   if (savedTxPrefs.bw_mhz != null && [...document.getElementById('f-bw').options].some(o => o.value === String(savedTxPrefs.bw_mhz))) {
     document.getElementById('f-bw').value = String(savedTxPrefs.bw_mhz);
   }
@@ -443,15 +465,142 @@ srcEl.addEventListener('change', () => { syncStartLabel(true); saveTxPrefs(); })
 autoKeyEl.addEventListener('change', () => { syncStartLabel(false); saveTxPrefs(); });
 syncStartLabel(!savedTxPrefs);
 
-function setTxPreset(f, bw, fec, gi = 0) {
-  document.getElementById('f-freq').value = f.toFixed(3);
-  document.getElementById('f-bw').value = String(bw);
-  document.getElementById('f-fec').value = fec;
-  document.getElementById('f-gi').value = String(gi);
-  document.getElementById('f-mod').value = 'QPSK';
+const TX_PRESET_KEY = 'dvbt_tx_presets_v2';
+function sanitizeTxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 2;
+    const fec = ['1/2', '2/3', '3/4', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
+    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
+    const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+function loadTxPresets() {
+  try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
+}
+function saveTxPresets(arr) {
+  const clean = sanitizeTxPresets(arr);
+  try { localStorage.setItem(TX_PRESET_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+async function pushTxPresetsToSdr(arr) {
+  const clean = saveTxPresets(arr);
+  try {
+    const r = await fetch(TX_BASE + '/api/presets', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ tx: clean })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.ok && Array.isArray(j.tx)) {
+        saveTxPresets(j.tx);
+        renderTxPresets();
+      }
+    }
+  } catch (e) {}
+}
+async function syncTxPresetsFromSdr() {
+  try {
+    const r = await fetch(TX_BASE + '/api/presets', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders()
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok || !Array.isArray(j.tx)) return;
+    const sdr = sanitizeTxPresets(j.tx);
+    const local = loadTxPresets();
+    if (sdr.length > 0) {
+      saveTxPresets(sdr);
+      renderTxPresets();
+    } else if (local.length > 0) {
+      await pushTxPresetsToSdr(local);
+    }
+  } catch (e) {}
+}
+function setTxPreset(f, bw, fec, gi = 0, mod = 'QPSK') {
+  document.getElementById('f-freq').value = Number(f).toFixed(3);
+  const bwSel = document.getElementById('f-bw');
+  if ([...bwSel.options].some(o => o.value === String(bw))) bwSel.value = String(bw);
+  document.getElementById('f-fec').value = fec || '2/3';
+  document.getElementById('f-gi').value = String(gi || 0);
+  const modSel = document.getElementById('f-mod');
+  const wantMod = (mod && [...modSel.options].some(o => o.value === mod && !o.disabled)) ? mod : 'QPSK';
+  modSel.value = wantMod;
   updateMuxLabel();
   saveTxPrefs();
 }
+function renderTxPresets() {
+  const bar = document.getElementById('tx-preset-bar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const presets = loadTxPresets();
+  if (!presets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.style.cssText = 'font-size:0.75rem;color:var(--muted);';
+    hint.textContent = 'No saved TX presets yet — enter a frequency above and click + Add Preset.';
+    bar.appendChild(hint);
+    return;
+  }
+  presets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => setTxPreset(p.freq_mhz, p.bw_mhz, p.fec_rate, p.gi_sel, p.modulation));
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const cur = loadTxPresets();
+      cur.splice(idx, 1);
+      saveTxPresets(cur);
+      renderTxPresets();
+      pushTxPresetsToSdr(cur);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+document.getElementById('btn-add-preset').addEventListener('click', () => {
+  const freq = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freq) || freq < 70 || freq > 6000) {
+    document.getElementById('status-banner').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    return;
+  }
+  const bw = parseFloat(document.getElementById('f-bw').value) || 2;
+  const fec = document.getElementById('f-fec').value || '2/3';
+  const gi = parseInt(document.getElementById('f-gi').value, 10) || 0;
+  const mod = document.getElementById('f-mod').value || 'QPSK';
+  const nameInput = document.getElementById('f-preset-name');
+  const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
+  const cur = loadTxPresets();
+  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+  saveTxPresets(cur);
+  nameInput.value = '';
+  renderTxPresets();
+  pushTxPresetsToSdr(cur);
+  document.getElementById('status-banner').textContent = `Saved TX preset "${label}" (${freq.toFixed(3)} MHz)`;
+});
+renderTxPresets();
+syncTxPresetsFromSdr();
 
 let attDirtyUntil = 0, iqgDirtyUntil = 0;
 
@@ -487,6 +636,11 @@ iqgEl.addEventListener('input', () => {
 });
 
 startBtn.addEventListener('click', async () => {
+  const freqVal = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
+    document.getElementById('status-banner').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    return;
+  }
   saveTxPrefs();
   const isNet = !srcEl.value.startsWith('file');
   const r = await fetch(TX_BASE + '/api/tx/start', {
@@ -494,7 +648,7 @@ startBtn.addEventListener('click', async () => {
     credentials: 'same-origin',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
-      freq_mhz: parseFloat(document.getElementById('f-freq').value),
+      freq_mhz: freqVal,
       bw_mhz: parseFloat(document.getElementById('f-bw').value),
       fec_rate: document.getElementById('f-fec').value,
       gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
@@ -584,6 +738,10 @@ async function poll() {
     bRtmp.textContent = s.rtmp_ready ? 'READY' : 'OFF';
     bRtmp.className = 'badge ' + (s.rtmp_ready ? 'ok' : '');
     if (!callSynced && s.callsign) { callEl.value = s.callsign; callSynced = true; }
+    const freqInput = document.getElementById('f-freq');
+    if (freqInput && !freqInput.value && document.activeElement !== freqInput && s.freq_mhz >= 70 && s.freq_mhz <= 6000) {
+      freqInput.value = Number(s.freq_mhz).toFixed(3);
+    }
     if (s.atten_db != null && isFinite(s.atten_db) && Date.now() > attDirtyUntil) {
       attEl.value = String(s.atten_db);
       attLbl.textContent = Number(s.atten_db).toFixed(1) + ' dB';

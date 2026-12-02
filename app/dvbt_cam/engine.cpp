@@ -198,7 +198,7 @@ void AppConfig::normalize() {
     if (profile != "low_latency") profile = "high_quality";
     if (encoder.empty()) encoder = "auto";
     if (transport != "tcp") transport = "udp";
-    if (tx_freq_mhz < 70.0 || tx_freq_mhz > 6000.0) tx_freq_mhz = 435.25;
+    if (tx_freq_mhz < 70.0 || tx_freq_mhz > 6000.0) tx_freq_mhz = 0.0;
     if (tx_rf_port != 2) tx_rf_port = 1;
     if (rx_rf_port != 2) rx_rf_port = 1;
     if (vbitrate_kbps < 250 || vbitrate_kbps > 24000) vbitrate_kbps = 1350;

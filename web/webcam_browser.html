@@ -110,6 +110,28 @@
   .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
   .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
   .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .preset-chip {
+    display: inline-flex; align-items: center;
+    background: var(--inset); border: 1px solid var(--border); border-radius: 999px;
+    overflow: hidden; font-size: 0.76rem;
+  }
+  .preset-chip.active { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 16%, var(--inset)); }
+  .preset-chip button {
+    border: none; border-radius: 0; background: transparent; padding: 4px 9px;
+    font-size: 0.76rem; font-weight: 600; color: var(--text);
+  }
+  .preset-chip.active button:first-child { color: var(--accent); }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 4px 6px; color: var(--muted); border-left: 1px solid var(--border-soft); font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add { display: flex; gap: 6px; margin-top: 6px; align-items: center; }
+  .preset-add input[type="text"] {
+    flex: 1; background: var(--inset); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 5px 8px; font-size: 0.78rem; font-family: inherit;
+  }
 
   /* Standalone RX Monitor Pop-Out Window (?popout=rx) */
   body.popout-rx { height: 100vh; overflow: hidden; background: #000; display: flex; flex-direction: column; }
@@ -339,11 +361,14 @@
       </div>
 
       <div class="row">
-        <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">435.250 MHz</span></label>
+        <label><span>TX Frequency (MHz)</span><span class="mono" id="lbl-tx-freq">--</span></label>
         <div class="btns" style="align-items:center;">
-          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" value="435.250" style="width:118px;">
-          <button type="button" class="freq-btn active" data-freq="435.25">435.25</button>
-          <button type="button" class="freq-btn" data-freq="437.75">437.75</button>
+          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" style="width:130px;">
+        </div>
+        <div class="presets" id="tx-preset-bar"></div>
+        <div class="preset-add">
+          <input type="text" id="f-preset-name" placeholder="Optional preset name">
+          <button type="button" class="sm" id="btn-add-preset">+ Add Pill</button>
         </div>
       </div>
 
@@ -476,6 +501,7 @@ $('auth-form').addEventListener('submit', async (e) => {
     errEl.textContent = '';
     showAuthGate(false);
     pollSdr();
+    syncTxPresetsFromSdr();
     startRxMonitor();
   } catch (err) {
     errEl.textContent = 'Login failed: ' + err.message;
@@ -494,17 +520,132 @@ function loadWcamPrefs() {
 }
 function curTxFreq() {
   const v = parseFloat($('f-tx-freq')?.value);
-  return (isFinite(v) && v >= 70 && v <= 6000) ? v : parseFloat(document.querySelector('.freq-btn.active')?.dataset.freq || '435.25');
+  return (isFinite(v) && v >= 70 && v <= 6000) ? v : NaN;
 }
 function setTxFreqUi(fm) {
+  if (!isFinite(fm) || fm < 70 || fm > 6000) {
+    const el = $('lbl-tx-freq');
+    if (el) el.textContent = '--';
+    return;
+  }
   if ($('f-tx-freq') && document.activeElement !== $('f-tx-freq')) {
     $('f-tx-freq').value = Number(fm).toFixed(3);
   }
-  document.querySelectorAll('.freq-btn').forEach(b => {
-    b.classList.toggle('active', Math.abs(parseFloat(b.dataset.freq) - fm) < 0.05);
+  document.querySelectorAll('#tx-preset-bar .preset-chip').forEach(c => {
+    c.classList.toggle('active', Math.abs(parseFloat(c.dataset.freq) - fm) < 0.05);
   });
   const el = $('lbl-tx-freq');
   if (el) el.textContent = `${Number(fm).toFixed(3)} MHz`;
+}
+const TX_PRESET_KEY = 'dvbt_tx_presets_v2';
+function sanitizeTxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 2;
+    const fec = ['1/2', '2/3', '3/4', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
+    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
+    const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+function loadTxPresets() {
+  try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
+}
+function saveTxPresets(arr) {
+  const clean = sanitizeTxPresets(arr);
+  try { localStorage.setItem(TX_PRESET_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+async function pushTxPresetsToSdr(arr) {
+  const clean = saveTxPresets(arr);
+  try {
+    const r = await fetch(TX_HTTP + '/api/presets', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ tx: clean })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.ok && Array.isArray(j.tx)) {
+        saveTxPresets(j.tx);
+        renderTxPresets();
+      }
+    }
+  } catch (e) {}
+}
+async function syncTxPresetsFromSdr() {
+  try {
+    const r = await fetch(TX_HTTP + '/api/presets', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders()
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok || !Array.isArray(j.tx)) return;
+    const sdr = sanitizeTxPresets(j.tx);
+    const local = loadTxPresets();
+    if (sdr.length > 0) {
+      saveTxPresets(sdr);
+      renderTxPresets();
+    } else if (local.length > 0) {
+      await pushTxPresetsToSdr(local);
+    }
+  } catch (e) {}
+}
+function renderTxPresets() {
+  const bar = $('tx-preset-bar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const presets = loadTxPresets();
+  const curF = curTxFreq();
+  if (!presets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.textContent = 'No saved presets — enter a frequency above and click + Add Pill.';
+    bar.appendChild(hint);
+    return;
+  }
+  presets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip' + (isFinite(curF) && Math.abs(curF - p.freq_mhz) < 0.05 ? ' active' : '');
+    chip.dataset.freq = String(p.freq_mhz);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => {
+      if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz))) $('f-bw').value = String(p.bw_mhz);
+      if (p.fec_rate && [...$('f-fec').options].some(o => o.value === p.fec_rate)) $('f-fec').value = p.fec_rate;
+      if (p.gi_sel != null && [...$('f-gi').options].some(o => o.value === String(p.gi_sel))) $('f-gi').value = String(p.gi_sel);
+      if (p.modulation && [...$('f-mod').options].some(o => o.value === p.modulation && !o.disabled)) $('f-mod').value = p.modulation;
+      updateBitrateBounds(false);
+      applyTxFreq(p.freq_mhz);
+    });
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const cur = loadTxPresets();
+      cur.splice(idx, 1);
+      saveTxPresets(cur);
+      renderTxPresets();
+      pushTxPresetsToSdr(cur);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
 }
 function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
@@ -613,7 +754,7 @@ if (savedWcamPrefs) {
   if (savedWcamPrefs.bw && [...$('f-bw').options].some(o => o.value === String(savedWcamPrefs.bw))) $('f-bw').value = String(savedWcamPrefs.bw);
   if (savedWcamPrefs.fec && [...$('f-fec').options].some(o => o.value === savedWcamPrefs.fec)) $('f-fec').value = savedWcamPrefs.fec;
   if (savedWcamPrefs.gi != null && [...$('f-gi').options].some(o => o.value === String(savedWcamPrefs.gi))) $('f-gi').value = String(savedWcamPrefs.gi);
-  if (isFinite(savedWcamPrefs.freq)) setTxFreqUi(Number(savedWcamPrefs.freq));
+  if (savedWcamPrefs.freq != null && isFinite(savedWcamPrefs.freq) && Number(savedWcamPrefs.freq) >= 70 && Number(savedWcamPrefs.freq) <= 6000) setTxFreqUi(Number(savedWcamPrefs.freq));
   if (savedWcamPrefs.ab && [...$('f-ab').options].some(o => o.value === String(savedWcamPrefs.ab))) $('f-ab').value = String(savedWcamPrefs.ab);
   if (savedWcamPrefs.enc && [...$('f-enc').options].some(o => o.value === String(savedWcamPrefs.enc))) $('f-enc').value = String(savedWcamPrefs.enc);
   updateBitrateBounds(false);
@@ -1420,8 +1561,13 @@ async function startStreaming(modeOverride = '') {
 
   // Optional auto-arm SDR TX before opening WebSocket (keep shared SDR atten_db & iq_gain_db!)
   if ($('f-arm').checked) {
+    const fMhz = curTxFreq();
+    if (!isFinite(fMhz)) {
+      showErr('Enter a valid TX frequency (70–6000 MHz) or click a saved preset pill first.');
+      return;
+    }
     const txPort = parseInt($('f-tx-port')?.value, 10) || 1;
-    const armBody = { freq_mhz: curTxFreq(), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true };
+    const armBody = { freq_mhz: fMhz, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true };
     if (txPort === 2) armBody.rf_port = 2;
     const ar = await fetch(TX_HTTP + '/api/tx/start', {
       method: 'POST',
@@ -2427,8 +2573,24 @@ async function applyTxFreq(f) {
     pollSdr();
   }
 }
-document.querySelectorAll('.freq-btn').forEach(b => b.addEventListener('click', () => applyTxFreq(parseFloat(b.dataset.freq))));
 $('f-tx-freq').addEventListener('change', () => applyTxFreq(parseFloat($('f-tx-freq').value)));
+$('btn-add-preset')?.addEventListener('click', () => {
+  const f = curTxFreq();
+  if (!isFinite(f)) {
+    showErr('Enter a valid TX frequency (70–6000 MHz) first.');
+    return;
+  }
+  const dp = curDvbtParams();
+  const nameInput = $('f-preset-name');
+  const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
+  const cur = loadTxPresets();
+  cur.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod });
+  saveTxPresets(cur);
+  if (nameInput) nameInput.value = '';
+  renderTxPresets();
+  pushTxPresetsToSdr(cur);
+});
+renderTxPresets();
 $('f-tx-port')?.addEventListener('change', () => { if (streaming) startStreaming(); });
 $('f-rx-port')?.addEventListener('change', async () => {
   const rp = parseInt($('f-rx-port').value, 10) || 1;
@@ -2437,13 +2599,13 @@ $('f-rx-port')?.addEventListener('change', async () => {
     const r = await rr.json();
     const cfg = {
       rf_port: rp,
-      freq_mhz: r.freq_hz ? (r.freq_hz / 1e6) : 1255.0,
       bw_mhz: (r.fpga && r.fpga.decim3) ? 2 : 6,
       fec_rate: r.fec_rate || '1/2',
       gi_sel: r.gi_sel || 0,
       gain_mode: r.gain_mode || 'slow_attack',
       gain_db: Math.round(r.gain_db || 50),
     };
+    if (r.freq_hz && r.freq_hz >= 70000000) cfg.freq_mhz = r.freq_hz / 1e6;
     await fetch(RX_HTTP + '/api/config', {
       method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -2700,7 +2862,8 @@ async function pollSdr() {
       else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
       else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
       $('st-tx').textContent = t.on_air ? 'ON AIR' : (t.armed ? 'ARMED' : 'MUTED');
-      $('st-rf').textContent = `${t.freq_mhz.toFixed(2)}M (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
+      const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
+      $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
       const undEl = $('st-und');
       const clips = Number((t.fpga && t.fpga.clip_count) || 0);
       const unds = Number((t.fpga && t.fpga.underruns) || 0);
@@ -2721,7 +2884,7 @@ async function pollSdr() {
         $('lbl-iqg').textContent = `${iv >= 0 ? '+' : ''}${iv.toFixed(1)} dB${clips > 0 ? ` · ${clips} clips` : ''}`;
         $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
       }
-      if (t.freq_mhz != null && isFinite(t.freq_mhz) && Date.now() > freqDirtyUntil) {
+      if (t.freq_mhz != null && isFinite(t.freq_mhz) && t.freq_mhz >= 70 && t.freq_mhz <= 6000 && Date.now() > freqDirtyUntil) {
         setTxFreqUi(Number(t.freq_mhz));
       }
       // Cross-browser automatic camera handoff: if another browser/app claimed the camera and we are NOT transmitting, release it cleanly!
@@ -2805,6 +2968,7 @@ async function pollSdr() {
   tryAutoGrabCamera();
   startRxMonitor();
   pollSdr();
+  syncTxPresetsFromSdr();
   setInterval(pollSdr, 1200);
 })();
 </script>

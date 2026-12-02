@@ -103,7 +103,6 @@ start() {
       echo 0   > "$SYS/out_voltage_filter_fir_en" 2>/dev/null || true
       echo 6857143    > "$SYS/in_voltage_sampling_frequency" 2>/dev/null || true
       echo 6500000    > "$SYS/in_voltage_rf_bandwidth" 2>/dev/null || true
-      echo 1255000000 > "$SYS/out_altvoltage0_RX_LO_frequency" 2>/dev/null || true
       echo slow_attack > "$SYS/in_voltage0_gain_control_mode" 2>/dev/null || true
     fi
 

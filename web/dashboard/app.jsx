@@ -461,7 +461,7 @@ function App() {
   const navItems = getNavForSession(singlePort, activeRole, hideTxPage);
 
   // When returning to DVB-T Webcam or DVB-T Receiver from another page (e.g., Maia SDR),
-  // restore RX tuning to the default 1255.000 MHz (6 MHz, FEC 1/2, 6.857143 MSPS).
+  // restore the shared 6.857143 MSPS clock (and the user's first saved RX preset if configured).
   const prevRouteRef = React.useRef(null);
   useAE(() => {
     if (!auth.checked || !auth.authenticated) return;
@@ -470,27 +470,42 @@ function App() {
     if (!canTx || prev === null || prev === effectiveRoute) return;
     if (effectiveRoute !== "dvbt_webcam" && effectiveRoute !== "dvbt_rx") return;
     const base = rxApiBase();
-    fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((s) => {
+    Promise.all([
+      fetch(base + "/api/status", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(txApiBase() + "/api/presets", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ])
+      .then(([s, pj]) => {
         if (!s || !s.ok) return;
         if (!isAdminSession && s.net_lock) return;
-        const already1255 =
-          Math.abs(Number(s.freq_hz || 0) - 1255000000) < 5000 &&
-          s.fec_rate === "1/2" &&
-          !(s.fpga && s.fpga.decim3) &&
-          Number(s.bw_hz || 0) > 5000000 &&
-          Math.abs(Number(s.fs_hz || 0) - 6857143) < 100;
-        if (already1255) return;
+        const firstRx = (pj && pj.ok && Array.isArray(pj.rx) && pj.rx.length > 0) ? pj.rx[0] : null;
+        const fsOk = Math.abs(Number(s.fs_hz || 0) - 6857143) < 100;
+        if (firstRx && Number(firstRx.freq_mhz) >= 70 && Number(firstRx.freq_mhz) <= 6000) {
+          const wantHz = Math.round(Number(firstRx.freq_mhz) * 1e6);
+          const alreadySet = fsOk && Math.abs(Number(s.freq_hz || 0) - wantHz) < 5000;
+          if (alreadySet) return;
+          return fetch(base + "/api/config", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: dashAuthHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              freq_mhz: Number(firstRx.freq_mhz),
+              bw_mhz: Number(firstRx.bw_mhz) || 6,
+              fec_rate: firstRx.fec_rate || "1/2",
+              gi_sel: Number(firstRx.gi_sel || 0),
+              gain_mode: s.gain_mode || "slow_attack",
+              gain_db: Math.round(Number(s.gain_db || 50)),
+            }),
+          });
+        }
+        if (fsOk) return;
         return fetch(base + "/api/config", {
           method: "POST",
           credentials: "same-origin",
           headers: dashAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
-            freq_mhz: 1255.0,
-            bw_mhz: 6,
-            fec_rate: "1/2",
-            gi_sel: 0,
+            bw_mhz: (s.fpga && s.fpga.decim3) ? 2 : 6,
+            fec_rate: s.fec_rate || "1/2",
+            gi_sel: Number(s.gi_sel || 0),
             gain_mode: s.gain_mode || "slow_attack",
             gain_db: Math.round(Number(s.gain_db || 50)),
           }),

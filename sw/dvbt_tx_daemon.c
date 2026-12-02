@@ -1419,6 +1419,9 @@ static void* tx_mod_thread(void* arg) {
         if (!want) {
             unkey_why = disarmed ? "disarm" : (d->inhibit ? "inhibit" : "stop");
             eof_drain_batches = 0;
+        } else if (freq < 70.0 || freq > 6000.0) {
+            unkey_why = "no_freq";
+            eof_drain_batches = 0;
         } else if (is_file || !vox) {
             should_key = 1;
             eof_drain_batches = 0;
@@ -1486,7 +1489,13 @@ static void* tx_mod_thread(void* arg) {
                 snprintf(d->status_msg, sizeof(d->status_msg),
                          d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
                          d->inhibit ? "TX INHIBITED (muted)" :
+                         (freq < 70.0 || freq > 6000.0) ? "Standby — set TX frequency (70–6000 MHz) to transmit" :
                          (want && vox ? "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002..." : "Idle (TX muted)"));
+                pthread_mutex_unlock(&d->lock);
+            } else if (!should_key && want && (freq < 70.0 || freq > 6000.0)) {
+                pthread_mutex_lock(&d->lock);
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         "Standby — set TX frequency (70–6000 MHz) to transmit");
                 pthread_mutex_unlock(&d->lock);
             } else if (!should_key && want && vox) {
                 pthread_mutex_lock(&d->lock);
@@ -1998,12 +2007,13 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
 }
 
 static void tx_rf_prefs_save(const TxDaemon* d) {
-    char buf[256];
+    char buf[320];
     const char* rk = d->rtmp_key[0] ? d->rtmp_key : "obs";
     int n = snprintf(buf, sizeof(buf),
-                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d}\n",
+                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f}\n",
                      d->atten_db, d->iq_gain_db, d->allow_remote_gain ? "true" : "false", rk,
-                     g_tx_rf_port == 2 ? 2 : 1);
+                     g_tx_rf_port == 2 ? 2 : 1,
+                     (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0644, buf, (size_t)n);
     }
@@ -2041,6 +2051,166 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     if (json_get_double(buf, "rf_port", &port_d) == 0 && (port_d == 1.0 || port_d == 2.0)) {
         g_tx_rf_port = (int)port_d;
     }
+    double fm = 0.0;
+    if (json_get_double(buf, "freq_mhz", &fm) == 0 && fm >= 70.0 && fm <= 6000.0) {
+        d->freq_mhz = fm;
+    }
+}
+
+// ============================================================================
+// Persistent RX & TX Frequency Preset Pills (/boot/dvbt/presets.json)
+// Shared across RX, TX, Browser Webcam, and desktop dvbt-cam apps.
+// Starts empty by default — no hardcoded repeater/regional frequencies.
+// ============================================================================
+#define DVBT_MAX_PRESETS 24
+typedef struct {
+    char   label[48];
+    double freq_mhz;
+    double bw_mhz;
+    char   fec_rate[8];
+    int    gi_sel;
+    char   modulation[12];
+} DvbtPreset;
+
+static DvbtPreset g_rx_presets[DVBT_MAX_PRESETS];
+static int        g_rx_preset_cnt = 0;
+static DvbtPreset g_tx_presets[DVBT_MAX_PRESETS];
+static int        g_tx_preset_cnt = 0;
+
+static const char* presets_store_path(void) {
+    struct stat st;
+    if (stat("/boot/dvbt", &st) == 0 && S_ISDIR(st.st_mode)) return "/boot/dvbt/presets.json";
+    return "/tmp/dvbt_presets.json";
+}
+
+static int presets_parse_array(const char* body, const char* key, DvbtPreset* dst, int* out_cnt) {
+    if (!body || !key || !dst || !out_cnt) return 0;
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(body, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return 0;
+    p++;
+
+    int cnt = 0;
+    while (*p && cnt < DVBT_MAX_PRESETS) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+        if (*p == ']' || *p == '\0') break;
+        if (*p != '{') break;
+        const char* obj_start = p;
+        int depth = 0, in_str = 0, esc = 0;
+        while (*p) {
+            char c = *p++;
+            if (in_str) {
+                if (esc) { esc = 0; }
+                else if (c == '\\') { esc = 1; }
+                else if (c == '"') { in_str = 0; }
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == '{') depth++;
+                else if (c == '}') { depth--; if (depth == 0) break; }
+            }
+        }
+        size_t olen = (size_t)(p - obj_start);
+        if (olen < 2 || olen >= 512) continue;
+        char obuf[512];
+        memcpy(obuf, obj_start, olen);
+        obuf[olen] = '\0';
+
+        double fm = 0.0;
+        if (json_get_double(obuf, "freq_mhz", &fm) != 0 || fm < 70.0 || fm > 6000.0) continue;
+
+        DvbtPreset pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.freq_mhz = fm;
+
+        double bw = 2.0;
+        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && bw >= 1.0 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
+        else pr.bw_mhz = (strcmp(key, "rx") == 0) ? 6.0 : 2.0;
+
+        char fec_raw[16] = "";
+        if (json_get_str(obuf, "fec_rate", fec_raw, sizeof(fec_raw)) == 0 && fec_raw[0]) {
+            int fc = parse_fec_code(fec_raw, (strcmp(key, "rx") == 0) ? DVBT_FEC_12 : DVBT_FEC_23);
+            snprintf(pr.fec_rate, sizeof(pr.fec_rate), "%s", fec_code_to_str(fc));
+        } else {
+            snprintf(pr.fec_rate, sizeof(pr.fec_rate), "%s", (strcmp(key, "rx") == 0) ? "1/2" : "2/3");
+        }
+
+        double gi_d = 0.0;
+        if (json_get_double(obuf, "gi_sel", &gi_d) == 0) pr.gi_sel = ((int)gi_d) & 3;
+        else pr.gi_sel = 0;
+
+        char mod_raw[16] = "";
+        if (json_get_str(obuf, "modulation", mod_raw, sizeof(mod_raw)) == 0 && mod_raw[0]) {
+            int mc = parse_mod_code(mod_raw, DVBT_MOD_QPSK);
+            snprintf(pr.modulation, sizeof(pr.modulation), "%s", mod_code_to_str(mc));
+        } else {
+            snprintf(pr.modulation, sizeof(pr.modulation), "QPSK");
+        }
+
+        char lbl_raw[64] = "";
+        if (json_get_str(obuf, "label", lbl_raw, sizeof(lbl_raw)) == 0 && lbl_raw[0]) {
+            sanitize_safe_text(lbl_raw, pr.label, sizeof(pr.label));
+        }
+        if (!pr.label[0]) {
+            snprintf(pr.label, sizeof(pr.label), "%.2f MHz", pr.freq_mhz);
+        }
+        dst[cnt++] = pr;
+    }
+    *out_cnt = cnt;
+    return 1;
+}
+
+static size_t presets_build_json_locked(char* out, size_t sz) {
+    size_t pos = (size_t)snprintf(out, sz, "{\"ok\":true,\"rx\":[");
+    for (int i = 0; i < g_rx_preset_cnt && pos + 200 < sz; ++i) {
+        const DvbtPreset* p = &g_rx_presets[i];
+        pos += (size_t)snprintf(out + pos, sz - pos,
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
+                                (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel);
+    }
+    pos += (size_t)snprintf(out + pos, sz - pos, "],\"tx\":[");
+    for (int i = 0; i < g_tx_preset_cnt && pos + 220 < sz; ++i) {
+        const DvbtPreset* p = &g_tx_presets[i];
+        pos += (size_t)snprintf(out + pos, sz - pos,
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\"}",
+                                (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel,
+                                p->modulation[0] ? p->modulation : "QPSK");
+    }
+    pos += (size_t)snprintf(out + pos, sz - pos, "]}");
+    return pos;
+}
+
+static void presets_save_locked(void) {
+    char* buf = (char*)malloc(16384);
+    if (!buf) return;
+    size_t n = presets_build_json_locked(buf, 16384);
+    if (n > 0 && n + 1 < 16384) {
+        buf[n++] = '\n';
+        buf[n] = '\0';
+        (void)dvbt_atomic_write_file(presets_store_path(), 0644, buf, n);
+    }
+    free(buf);
+}
+
+static void presets_load(void) {
+    FILE* f = fopen("/boot/dvbt/presets.json", "r");
+    if (!f) f = fopen("/tmp/dvbt_presets.json", "r");
+    if (!f) return;
+    char* buf = (char*)malloc(16384);
+    if (!buf) { fclose(f); return; }
+    size_t n = fread(buf, 1, 16383, f);
+    fclose(f);
+    buf[n] = '\0';
+    pthread_mutex_lock(&g_tx.lock);
+    (void)presets_parse_array(buf, "rx", g_rx_presets, &g_rx_preset_cnt);
+    (void)presets_parse_array(buf, "tx", g_tx_presets, &g_tx_preset_cnt);
+    pthread_mutex_unlock(&g_tx.lock);
+    free(buf);
 }
 
 // ============================================================================
@@ -2936,7 +3106,19 @@ static void sdr_arm_dvbt(TxDaemon* d) {
     (void)sysfs_write_str("out_altvoltage0_RX_LO_powerdown", "0");
     (void)sysfs_write_str("in_voltage_rf_bandwidth", "6500000");
     (void)sysfs_write_str("out_voltage_rf_bandwidth", "2500000");
-    (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", "1255000000");
+    {
+        double rx_f = 0.0;
+        pthread_mutex_lock(&d->lock);
+        if (g_rx_preset_cnt > 0 && g_rx_presets[0].freq_mhz >= 70.0 && g_rx_presets[0].freq_mhz <= 6000.0) {
+            rx_f = g_rx_presets[0].freq_mhz;
+        }
+        pthread_mutex_unlock(&d->lock);
+        if (rx_f >= 70.0) {
+            char fbuf[32];
+            snprintf(fbuf, sizeof(fbuf), "%lld", (long long)llround(rx_f * 1e6));
+            (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", fbuf);
+        }
+    }
     (void)sysfs_write_str("in_voltage0_gain_control_mode", "slow_attack");
 
     // Relaunch DVB-T RX daemon cleanly if installed and not already running
@@ -3914,7 +4096,7 @@ int main(int argc, char** argv) {
     pthread_mutex_init(&g_tx.lock, NULL);
     ts_ring_init(&g_tx.ring);
     g_tx.fpga        = &fpga;
-    g_tx.freq_mhz    = 435.250;
+    g_tx.freq_mhz    = 0.0; // Unset until configured by operator or loaded from tx_rf.json
     g_tx.bw_mhz      = 2.0;
     g_tx.fec_code    = DVBT_FEC_23;
     g_tx.gi_sel      = 0;
@@ -3925,6 +4107,7 @@ int main(int argc, char** argv) {
     g_tx.allow_remote_gain = 0; // Amp protection: remote/Cloudflare non-admins cannot alter gains by default
     strcpy(g_tx.rtmp_key, "obs");
     tx_rf_prefs_load(&g_tx);
+    presets_load();
     if (cli_rf_port) g_tx_rf_port = cli_rf_port;
     if (g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
     strcpy(g_tx.source, "udp");
@@ -4795,6 +4978,46 @@ int main(int argc, char** argv) {
                         send_all(cfd, r400, strlen(r400));
                     }
                 }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/presets") == 0) {
+                char* pj = (char*)malloc(16384);
+                if (!pj) {
+                    send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"oom\"}");
+                } else {
+                    pthread_mutex_lock(&g_tx.lock);
+                    (void)presets_build_json_locked(pj, 16384);
+                    pthread_mutex_unlock(&g_tx.lock);
+                    send_json(cfd, pj);
+                    free(pj);
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/presets") == 0) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to edit presets\"}");
+                } else {
+                    char* pj = (char*)malloc(16384);
+                    if (!pj) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"oom\"}");
+                    } else {
+                        int got_rx = 0, got_tx = 0;
+                        DvbtPreset tmp_rx[DVBT_MAX_PRESETS], tmp_tx[DVBT_MAX_PRESETS];
+                        int cnt_rx = 0, cnt_tx = 0;
+                        got_rx = presets_parse_array(body, "rx", tmp_rx, &cnt_rx);
+                        got_tx = presets_parse_array(body, "tx", tmp_tx, &cnt_tx);
+                        pthread_mutex_lock(&g_tx.lock);
+                        if (got_rx) {
+                            memcpy(g_rx_presets, tmp_rx, (size_t)cnt_rx * sizeof(DvbtPreset));
+                            g_rx_preset_cnt = cnt_rx;
+                        }
+                        if (got_tx) {
+                            memcpy(g_tx_presets, tmp_tx, (size_t)cnt_tx * sizeof(DvbtPreset));
+                            g_tx_preset_cnt = cnt_tx;
+                        }
+                        if (got_rx || got_tx) presets_save_locked();
+                        (void)presets_build_json_locked(pj, 16384);
+                        pthread_mutex_unlock(&g_tx.lock);
+                        send_json(cfd, pj);
+                        free(pj);
+                    }
+                }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/tx_rf") == 0) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
@@ -4948,12 +5171,17 @@ int main(int argc, char** argv) {
                                          "{\"ok\":false,\"error\":\"16-QAM and 64-QAM require FPGA v5 bitstream (current FPGA v4 supports QPSK).\"}");
                         } else {
                         pthread_mutex_lock(&g_tx.lock);
+                        int bad_freq = 0;
                         if (!g_tx.inhibit) {
                             double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.iq_gain_db, gi_d = (double)g_tx.gi_sel;
                             int vox = 0;
                             char src[128] = "", fec_s[16] = "", gi_s[16] = "", cs[32] = "";
                             int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
                             (void)json_get_double(body, "freq_mhz", &f);
+                            if (f < 70.0 || f > 6000.0) {
+                                bad_freq = 1;
+                            }
+                            if (!bad_freq) {
                             (void)json_get_double(body, "bw_mhz", &bw);
                             if (can_gain) {
                                 (void)json_get_double(body, "atten_db", &att);
@@ -4984,7 +5212,7 @@ int main(int argc, char** argv) {
                             int prev_file  = (strcmp(g_tx.source, "file") == 0);
                             double prev_f  = g_tx.freq_mhz;
                             int was_on_air = g_tx.on_air;
-                            int rf_changed = (fabs(g_tx.atten_db - att) > 0.01 || fabs(g_tx.iq_gain_db - iqg) > 0.01);
+                            int rf_changed = (fabs(g_tx.atten_db - att) > 0.01 || fabs(g_tx.iq_gain_db - iqg) > 0.01 || fabs(g_tx.freq_mhz - f) > 0.0005);
                             g_tx.freq_mhz    = f;
                             g_tx.bw_mhz      = normalize_bw_mhz(bw);
                             if (req_mod >= 0) g_tx.mod_code = req_mod;
@@ -5046,11 +5274,15 @@ int main(int argc, char** argv) {
                                 ts_ring_clear(&g_tx.ring);
                                 g_tx.restart_req = 1;
                             }
+                            }
                         } else {
                             snprintf(g_tx.status_msg, sizeof(g_tx.status_msg), "TX INHIBITED — click Clear INHIBIT first");
                         }
                         pthread_mutex_unlock(&g_tx.lock);
-                        {
+                        if (bad_freq) {
+                            send_json_ex(cfd, 400, "Bad Request", NULL,
+                                         "{\"ok\":false,\"error\":\"Enter a valid TX frequency (70–6000 MHz) first.\"}");
+                        } else {
                             char dt[128];
                             snprintf(dt, sizeof(dt), "TX start %.3f MHz %.2g MHz %s %s GI %s TX%d call=%s",
                                      g_tx.freq_mhz, g_tx.bw_mhz, mod_code_to_str(g_tx.mod_code),
@@ -5058,8 +5290,8 @@ int main(int argc, char** argv) {
                                      tx_rf_port_active(g_tx.fpga),
                                      g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
                             dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
+                            char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
-                        char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                     }
                 }

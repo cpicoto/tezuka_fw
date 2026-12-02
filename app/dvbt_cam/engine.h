@@ -49,7 +49,7 @@ struct AppConfig {
     std::string fec_rate = "2/3";
     int gi_sel = 0;
     std::string modulation = "QPSK";
-    double tx_freq_mhz = 435.25;
+    double tx_freq_mhz = 0.0;
     int tx_rf_port = 1;
     int rx_rf_port = 1;
     std::string transport = "udp";

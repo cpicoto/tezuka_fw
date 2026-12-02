@@ -1,7 +1,8 @@
 use crate::cam_ctrl;
 use crate::engine::{
     browse_folder, is_safe_host, normalize_bw_mhz, normalize_fec_rate, normalize_gi_sel,
-    normalize_modulation, save_config, scan_slideshow_dir, scan_slideshow_summary, CamEngine,
+    normalize_modulation, presets_to_json, sanitize_presets_json, save_config, scan_slideshow_dir,
+    scan_slideshow_summary, CamEngine,
 };
 use crate::json::Json;
 use crate::tiny_gunzip;
@@ -487,6 +488,41 @@ fn handle_parsed_request(
                 out.set("devices", engine.refresh_devices().to_json());
                 send_http_json(&mut client, &out, 200);
             }
+            "/api/presets" => {
+                let (ip, tok, local_presets) = {
+                    let s = engine.state.lock().unwrap();
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone(), s.cfg.tx_presets.clone())
+                };
+                let mut final_presets = local_presets.clone();
+                let mut synced_sdr = false;
+                if !ip.is_empty() && is_safe_host(&ip) {
+                    let r = sdr_http_request(&ip, 8089, "/api/presets", "GET", "", 1500, &tok);
+                    if r.status == 200 {
+                        if let Some(j) = Json::parse(&r.body) {
+                            let sdr_tx = sanitize_presets_json(j.get("tx"));
+                            if !sdr_tx.is_empty() {
+                                final_presets = sdr_tx;
+                                let mut s = engine.state.lock().unwrap();
+                                s.cfg.tx_presets = final_presets.clone();
+                                save_config(&s.cfg);
+                                synced_sdr = true;
+                            } else if !local_presets.is_empty() {
+                                let mut push = Json::object();
+                                push.set("tx", presets_to_json(&local_presets));
+                                let pr = sdr_http_request(&ip, 8089, "/api/presets", "POST", &push.dump(), 1500, &tok);
+                                synced_sdr = pr.status == 200;
+                            } else {
+                                synced_sdr = true;
+                            }
+                        }
+                    }
+                }
+                let mut out = Json::object();
+                out.set("ok", true);
+                out.set("tx", presets_to_json(&final_presets));
+                out.set("synced_sdr", synced_sdr);
+                send_http_json(&mut client, &out, 200);
+            }
             "/api/sdr/discover" => {
                 let mut out = Json::object();
                 out.set("ok", true);
@@ -579,6 +615,27 @@ fn handle_parsed_request(
         let body_str = String::from_utf8_lossy(&body);
         let jbody = Json::parse(&body_str).unwrap_or_else(Json::object);
         match path.as_str() {
+            "/api/presets" => {
+                let clean = sanitize_presets_json(jbody.get("tx"));
+                let (ip, tok) = {
+                    let mut s = engine.state.lock().unwrap();
+                    s.cfg.tx_presets = clean.clone();
+                    save_config(&s.cfg);
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                let mut synced_sdr = false;
+                if !ip.is_empty() && is_safe_host(&ip) {
+                    let mut push = Json::object();
+                    push.set("tx", presets_to_json(&clean));
+                    let pr = sdr_http_request(&ip, 8089, "/api/presets", "POST", &push.dump(), 2000, &tok);
+                    synced_sdr = pr.status == 200;
+                }
+                let mut out = Json::object();
+                out.set("ok", true);
+                out.set("tx", presets_to_json(&clean));
+                out.set("synced_sdr", synced_sdr);
+                send_http_json(&mut client, &out, 200);
+            }
             "/api/config" => {
                 let (dl, dld) = {
                     let mut s = engine.state.lock().unwrap();
@@ -717,6 +774,15 @@ fn handle_parsed_request(
                     )
                 };
                 let mut arm_err = String::new();
+                if want_arm && !ss_blocked && (freq < 70.0 || freq > 6000.0) {
+                    let msg = "Enter a valid TX frequency (70–6000 MHz) or select a saved preset pill first.";
+                    engine.state.lock().unwrap().last_error = msg.to_string();
+                    let mut err = engine.status_json();
+                    err.set("ok", false);
+                    err.set("error", msg);
+                    send_http_json(&mut client, &err, 400);
+                    return;
+                }
                 if want_arm && !ss_blocked && !ip.is_empty() && is_safe_host(&ip) {
                     engine.stop();
                     let mut arm = Json::object();
@@ -841,7 +907,14 @@ fn handle_parsed_request(
                 relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/stop", "POST", "{}", 2000, &tok));
             }
             "/proxy/tx/freq" => {
-                let f = jbody.get("freq_mhz").as_num(435.25);
+                let f = jbody.get("freq_mhz").as_num(0.0);
+                if !f.is_finite() || f < 70.0 || f > 6000.0 {
+                    let mut err = Json::object();
+                    err.set("ok", false);
+                    err.set("error", "Enter a valid TX frequency (70–6000 MHz).");
+                    send_http_json(&mut client, &err, 400);
+                    return;
+                }
                 let (ip, tok, bw, fec, gi, mod_s, tx_port, src) = {
                     let mut s = engine.state.lock().unwrap();
                     s.cfg.tx_freq_mhz = f;

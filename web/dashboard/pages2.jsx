@@ -2183,7 +2183,19 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [sdrBusy, setSdrBusy] = useS2(false);
   const [sdrMsg, setSdrMsg] = useS2("");
   const [sdrErr, setSdrErr] = useS2("");
+  const [sdrPresets, setSdrPresets] = useS2({ rx: [], tx: [] });
   const hasApi = typeof apiBase === "string";
+  React.useEffect(() => {
+    if (!hasApi) return;
+    let tok = "";
+    try { tok = localStorage.getItem("dvbt_auth_token") || ""; } catch (e) {}
+    fetch(apiBase + "/api/presets", { cache: "no-store", credentials: "same-origin", headers: tok ? { Authorization: "Bearer " + tok } : {} })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j && j.ok) setSdrPresets({ rx: Array.isArray(j.rx) ? j.rx : [], tx: Array.isArray(j.tx) ? j.tx : [] });
+      })
+      .catch(() => {});
+  }, [hasApi, apiBase]);
   const isAdmin = !auth || !auth.enabled || auth.role === "admin";
   const canAdminSdr = isAdmin && (!auth || auth.enabled || !auth.viaCf);
   const curRole = (auth && auth.enabled) ? (auth.role || "viewer") : "admin";
@@ -2758,7 +2770,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
         </Card>
         )}
 
-        <Card title="Station Identity &amp; Default Channels" sub="Saved automatically" className={(firstRun || isAdmin) ? "span-5" : "span-12"}>
+        <Card title="Station Identity &amp; Saved Presets" sub="Synced with SDR" className={(firstRun || isAdmin) ? "span-5" : "span-12"}>
           <div className="op-card" style={{ marginBottom: 16 }}>
             <div className="op-avatar"><Icon name="user" size={28} /></div>
             <div className="op-id">
@@ -2769,9 +2781,22 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           </div>
           <table className="kv-tbl" style={{ width: "100%", fontSize: "0.82rem" }}>
             <tbody>
-              <tr><td className="dim">RX Preset 1</td><td className="mono">1255.000 MHz · 6 MHz · FEC 1/2</td></tr>
-              <tr><td className="dim">TX Preset 1</td><td className="mono">435.250 MHz · 2 MHz · FEC 2/3</td></tr>
-              <tr><td className="dim">TX Preset 2</td><td className="mono">437.750 MHz · 2 MHz · FEC 2/3</td></tr>
+              <tr>
+                <td className="dim">RX Presets</td>
+                <td className="mono">
+                  {sdrPresets.rx.length
+                    ? sdrPresets.rx.slice(0, 3).map((p) => `${Number(p.freq_mhz).toFixed(3)} MHz (${p.bw_mhz}M)`).join(" · ")
+                    : "None saved yet — add pills in Receiver"}
+                </td>
+              </tr>
+              <tr>
+                <td className="dim">TX Presets</td>
+                <td className="mono">
+                  {sdrPresets.tx.length
+                    ? sdrPresets.tx.slice(0, 3).map((p) => `${Number(p.freq_mhz).toFixed(3)} MHz (${p.bw_mhz}M)`).join(" · ")
+                    : "None saved yet — add pills in Transmitter / Webcam"}
+                </td>
+              </tr>
               <tr><td className="dim">RF Safety</td><td className="mono">TX boots muted (−89 dB, LO off)</td></tr>
             </tbody>
           </table>
