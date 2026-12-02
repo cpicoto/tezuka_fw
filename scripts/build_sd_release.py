@@ -56,6 +56,13 @@ S99DVBT_SCRIPT = """#!/bin/sh
 # Native Buildroot init script — works out-of-the-box on a blank FAT32 SD card!
 
 start() {
+  # RF Safety: mute both TX ports immediately before any boot delay (critical for always-on PA boards)
+  _SYS=/sys/bus/iio/devices/iio:device0
+  if [ -d "$_SYS" ]; then
+    echo -89 > "$_SYS/out_voltage0_hardwaregain" 2>/dev/null || true
+    echo -89 > "$_SYS/out_voltage1_hardwaregain" 2>/dev/null || true
+    echo 1   > "$_SYS/out_altvoltage1_TX_LO_powerdown" 2>/dev/null || true
+  fi
   (
     # If an existing board has a legacy /mnt/jffs2/autorun.sh LIBRESDR-DVBT hook,
     # let it finish first so we never race or spawn duplicate daemons.
@@ -377,18 +384,31 @@ def main() -> int:
             print(f"Usage: {sys.argv[0]} --ramdisk <src uramdisk.image.xz> <dst uramdisk.image.xz>", file=sys.stderr)
             return 1
         return ramdisk_only(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <upstream_tezuka_dir> [output.zip]", file=sys.stderr)
+
+    board = "libre"
+    argv = sys.argv[1:]
+    if len(argv) >= 2 and argv[0] == "--board":
+        board = argv[1].lower()
+        argv = argv[2:]
+    if board not in ("libre", "plutoskyr2"):
+        print(f"Error: Unsupported --board '{board}' (expected: libre or plutoskyr2)", file=sys.stderr)
+        return 1
+    if len(argv) < 1:
+        print(f"Usage: {sys.argv[0]} [--board libre|plutoskyr2] <upstream_tezuka_dir> [output.zip]", file=sys.stderr)
         return 1
 
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    upstream_dir = os.path.abspath(sys.argv[1])
-    out_zip = os.path.abspath(sys.argv[2]) if len(sys.argv) >= 3 else os.path.join(root_dir, "tezuka-libre-dvbt.zip")
+    upstream_dir = os.path.abspath(argv[0])
+    default_zip = f"tezuka-{board}-dvbt.zip"
+    out_zip = os.path.abspath(argv[1]) if len(argv) >= 2 else os.path.join(root_dir, default_zip)
     rel_dir = os.path.join(root_dir, "firmware")
+
+    bitstream_name = "system_top_v7_plutoskyr2.bin" if board == "plutoskyr2" else "system_top_v7.bin"
+    fpga_util_name = "fpga_util_plutoskyr2.json" if board == "plutoskyr2" else "fpga_util.json"
 
     for req in [
         os.path.join(upstream_dir, "sdimg", "uramdisk.image.xz"),
-        os.path.join(rel_dir, "system_top_v7.bin"),
+        os.path.join(rel_dir, bitstream_name),
         os.path.join(rel_dir, "bin", "dvbt_rx_daemon_arm"),
         os.path.join(rel_dir, "bin", "dvbt_tx_daemon_arm"),
         os.path.join(rel_dir, "bin", "dvbt_ssdpd_arm"),
@@ -399,14 +419,15 @@ def main() -> int:
             print(f"Error: Missing required file: {req}", file=sys.stderr)
             return 1
 
-    stage = tempfile.mkdtemp(prefix="tezuka_dvbt_sdimg_")
+    stage = tempfile.mkdtemp(prefix=f"tezuka_{board}_dvbt_sdimg_")
     try:
-        return _build_sd_zip(root_dir, upstream_dir, out_zip, rel_dir, stage)
+        return _build_sd_zip(root_dir, upstream_dir, out_zip, rel_dir, stage, bitstream_name, fpga_util_name)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str) -> int:
+def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str,
+                  bitstream_name: str = "system_top_v7.bin", fpga_util_name: str = "fpga_util.json") -> int:
     pkg_name = os.path.splitext(os.path.basename(out_zip))[0]
     pkg_root = os.path.join(stage, pkg_name)
     os.makedirs(pkg_root)
@@ -433,18 +454,19 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     if os.path.exists(os.path.join(root_dir, "docs", "API.md")):
         shutil.copy2(os.path.join(root_dir, "docs", "API.md"), os.path.join(pkg_root, "API.md"))
 
-    # Replace FPGA bitstreams in sdimg/ with our FPGA v7 RX+TX bitstream
-    shutil.copy2(os.path.join(rel_dir, "system_top_v7.bin"), os.path.join(pkg_root, "sdimg", "system_top.bin"))
-    shutil.copy2(os.path.join(rel_dir, "system_top_v7.bin"), os.path.join(pkg_root, "sdimg", "tezuka_top.bin"))
+    # Replace FPGA bitstreams in sdimg/ with our board-specific FPGA v7 RX+TX bitstream
+    bitstream_path = os.path.join(rel_dir, bitstream_name)
+    shutil.copy2(bitstream_path, os.path.join(pkg_root, "sdimg", "system_top.bin"))
+    shutil.copy2(bitstream_path, os.path.join(pkg_root, "sdimg", "tezuka_top.bin"))
 
     # Add SD test cards and FPGA utilization metadata under sdimg/dvbt/ (mounted at /boot/dvbt/ at runtime).
     # Intentionally omit operator.json / tx_callsign.txt so first boot triggers
-    # the Initial Station Setup wizard asking for the club member's callsign!
+    # the Initial Station Setup wizard asking for the station callsign.
     sd_dvbt = os.path.join(pkg_root, "sdimg", "dvbt")
     os.makedirs(sd_dvbt, exist_ok=True)
     for tc in ("test_pattern.ts", "test_smpte.ts", "test_motion.ts"):
         shutil.copy2(os.path.join(rel_dir, "test_cards", tc), os.path.join(sd_dvbt, tc))
-    fpga_util = os.path.join(rel_dir, "fpga_util.json")
+    fpga_util = os.path.join(rel_dir, fpga_util_name)
     if os.path.exists(fpga_util):
         shutil.copy2(fpga_util, os.path.join(sd_dvbt, "fpga_util.json"))
 
