@@ -20,7 +20,7 @@ See **[CREDITS.md](CREDITS.md)** (full attribution to original `F5OEO/tezuka_fw`
 
 ## 1. Prepare the microSD Card (No CLI Required)
 
-1. Download the latest **`tezuka-libre-dvbt-*.zip`** SD image from the **[Releases](https://github.com/ne0phaze/tezuka_fw/releases/latest)** page and unzip it.
+1. Download the latest **`tezuka-libre-v*-dvbt.zip`** (or **`tezuka-plutoskyr2-v*-dvbt.zip`**) SD image from the **[Releases](https://github.com/ne0phaze/tezuka_fw/releases/latest)** page and unzip it.
 2. Format a microSD card as **FAT32** and copy **all files and folders inside `sdimg/`** to the root of the card.
 3. Insert into your **LibreSDR Rev.5 (`XC7Z020` / AD9363A)**, connect Ethernet + power, and wait ~20–30 s for boot.
 
@@ -151,7 +151,7 @@ python3 web/dashboard/bundle.py > web/tezuka_index.html
 ./scripts/build_bitstream.sh ../maia-sdr
 
 # Package bootable SD card release zip from an extracted upstream Tezuka release dir
-python3 scripts/build_sd_release.py <upstream-tezuka-libre-dir> tezuka-libre-dvbt-v1.11.zip
+python3 scripts/build_sd_release.py <upstream-tezuka-libre-dir> tezuka-libre-v0.3.24-dvbt.zip
 
 # On-board hardware verification (requires dummy loads for tx/loopback; add --rf-port 2 for TX2/RX2)
 python3 tools/board_test.py <sdr-ip> health|tx|loopback --dummy-loads
