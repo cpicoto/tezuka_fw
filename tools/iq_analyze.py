@@ -83,10 +83,10 @@ def capture(host, out_path, rf_port=1, seconds=0.5, fs=None, rx_board=None):
     n = int(seconds * fs)
     ch = "voltage2 voltage3" if rf_port == 2 else "voltage0 voltage1"
     cmdline = ssh(host, "p=$(pidof dvbt_rx_daemon | cut -d' ' -f1); [ -n \"$p\" ] && tr '\\000' ' ' < /proc/$p/cmdline")
-    # Put the RX core in bypass, except on a Pluto: its image has no RX core, and touching
-    # an unmapped AXI address can hang the board.
+    # Put the RX core in bypass, except on a Pluto+: its image has no RX core, and touching
+    # an unmapped AXI address can hang the board. The PlutoSky R2 has one.
     ssh(host, "killall -q iio_readdev dvbt_rx_daemon; sleep 0.5; "
-              "case \"$(tr -d '\\000' < /proc/device-tree/model 2>/dev/null)\" in *Pluto*) ;; "
+              "case \"$(tr -d '\\000' < /proc/device-tree/model 2>/dev/null)\" in *PlutoSky*) devmem 0x43C30000 32 0 ;; *Pluto*) ;; "
               "*) devmem 0x43C30000 32 0 ;; esac")
     try:
         # Capture to the board's RAM disk first: streaming 27 MB/s through ssh drops buffers.

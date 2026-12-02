@@ -204,8 +204,10 @@ class Board:
     @property
     def tx_only(self):
         """Pluto+ (xc7z010) images carry the DVB-T TX core only: the RX core
-        does not fit. Never touch the RX core's address there (unmapped)."""
-        return "pluto" in self.model.lower()
+        does not fit. Never touch the RX core's address there (unmapped).
+        The PlutoSky R2 (xc7z020) has both cores."""
+        m = self.model.lower()
+        return "pluto" in m and "plutosky" not in m
 
 
 def hw_db(st):
