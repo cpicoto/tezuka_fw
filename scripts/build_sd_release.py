@@ -385,15 +385,22 @@ def main() -> int:
         return ramdisk_only(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
 
     board = "libre"
+    presets_file = None
     argv = sys.argv[1:]
-    if len(argv) >= 2 and argv[0] == "--board":
-        board = argv[1].lower()
+    while len(argv) >= 2 and argv[0] in ("--board", "--presets"):
+        if argv[0] == "--board":
+            board = argv[1].lower()
+        elif argv[0] == "--presets":
+            presets_file = os.path.abspath(argv[1])
         argv = argv[2:]
     if board not in ("libre", "plutoskyr2"):
         print(f"Error: Unsupported --board '{board}' (expected: libre or plutoskyr2)", file=sys.stderr)
         return 1
+    if presets_file and not os.path.isfile(presets_file):
+        print(f"Error: Missing --presets file: {presets_file}", file=sys.stderr)
+        return 1
     if len(argv) < 1:
-        print(f"Usage: {sys.argv[0]} [--board libre|plutoskyr2] <upstream_tezuka_dir> [output.zip]", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--board libre|plutoskyr2] [--presets presets.json] <upstream_tezuka_dir> [output.zip]", file=sys.stderr)
         return 1
 
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -420,13 +427,14 @@ def main() -> int:
 
     stage = tempfile.mkdtemp(prefix=f"tezuka_{board}_dvbt_sdimg_")
     try:
-        return _build_sd_zip(root_dir, upstream_dir, out_zip, rel_dir, stage, bitstream_name, fpga_util_name)
+        return _build_sd_zip(root_dir, upstream_dir, out_zip, rel_dir, stage, bitstream_name, fpga_util_name, presets_file)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
 def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, stage: str,
-                  bitstream_name: str = "system_top_v7.bin", fpga_util_name: str = "fpga_util.json") -> int:
+                  bitstream_name: str = "system_top_v7.bin", fpga_util_name: str = "fpga_util.json",
+                  presets_file: str = None) -> int:
     pkg_name = os.path.splitext(os.path.basename(out_zip))[0]
     pkg_root = os.path.join(stage, pkg_name)
     os.makedirs(pkg_root)
@@ -468,6 +476,13 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     fpga_util = os.path.join(rel_dir, fpga_util_name)
     if os.path.exists(fpga_util):
         shutil.copy2(fpga_util, os.path.join(sd_dvbt, "fpga_util.json"))
+    if presets_file:
+        import json
+        with open(presets_file, "r", encoding="utf-8") as pf:
+            pdata = json.load(pf)
+        if not isinstance(pdata, dict) or not (isinstance(pdata.get("rx", []), list) and isinstance(pdata.get("tx", []), list)):
+            raise ValueError("presets.json must be a JSON object with 'rx' and/or 'tx' arrays")
+        shutil.copy2(presets_file, os.path.join(sd_dvbt, "presets.json"))
 
     # Build CPIO overlay baked directly into sdimg/uramdisk.image.xz
     overlay = build_overlay(root_dir, os.path.join(rel_dir, "bin"))

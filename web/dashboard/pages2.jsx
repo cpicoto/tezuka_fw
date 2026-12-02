@@ -2184,8 +2184,31 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [sdrMsg, setSdrMsg] = useS2("");
   const [sdrErr, setSdrErr] = useS2("");
   const [sdrPresets, setSdrPresets] = useS2({ rx: [], tx: [] });
+  const [rxFreqIn, setRxFreqIn] = useS2("");
+  const [rxBwIn, setRxBwIn] = useS2("6");
+  const [rxFecIn, setRxFecIn] = useS2("1/2");
+  const [rxGiIn, setRxGiIn] = useS2("0");
+  const [rxLblIn, setRxLblIn] = useS2("");
+  const [txFreqIn, setTxFreqIn] = useS2("");
+  const [txBwIn, setTxBwIn] = useS2("2");
+  const [txModIn, setTxModIn] = useS2("QPSK");
+  const [txFecIn, setTxFecIn] = useS2("2/3");
+  const [txGiIn, setTxGiIn] = useS2("0");
+  const [txLblIn, setTxLblIn] = useS2("");
+  const [presetMsg, setPresetMsg] = useS2("");
+  const [presetErr, setPresetErr] = useS2("");
+  const [presetBusy, setPresetBusy] = useS2(false);
+  const [browserPresets, setBrowserPresets] = useS2({ rx: [], tx: [] });
   const hasApi = typeof apiBase === "string";
   React.useEffect(() => {
+    try {
+      const lrx = JSON.parse(localStorage.getItem("dvbt_rx_presets_v2") || "[]");
+      const ltx = JSON.parse(localStorage.getItem("dvbt_tx_presets_v2") || "[]");
+      setBrowserPresets({
+        rx: Array.isArray(lrx) ? lrx.filter((p) => p && Number(p.freq_mhz) >= 70 && Number(p.freq_mhz) <= 6000) : [],
+        tx: Array.isArray(ltx) ? ltx.filter((p) => p && Number(p.freq_mhz) >= 70 && Number(p.freq_mhz) <= 6000) : [],
+      });
+    } catch (e) {}
     if (!hasApi) return;
     let tok = "";
     try { tok = localStorage.getItem("dvbt_auth_token") || ""; } catch (e) {}
@@ -2196,6 +2219,112 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
       })
       .catch(() => {});
   }, [hasApi, apiBase]);
+
+  const persistPresets = async (nextRx, nextTx, note) => {
+    setPresetErr(""); setPresetMsg(""); setPresetBusy(true);
+    const payload = {};
+    if (nextRx !== null) {
+      payload.rx = nextRx;
+      try { localStorage.setItem("dvbt_rx_presets_v2", JSON.stringify(nextRx)); } catch (e) {}
+    }
+    if (nextTx !== null) {
+      payload.tx = nextTx;
+      try { localStorage.setItem("dvbt_tx_presets_v2", JSON.stringify(nextTx)); } catch (e) {}
+    }
+    setSdrPresets((prev) => ({
+      rx: nextRx !== null ? nextRx : prev.rx,
+      tx: nextTx !== null ? nextTx : prev.tx,
+    }));
+    try {
+      if (hasApi) {
+        const r = await fetch(apiBase + "/api/presets", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: authHdrs(),
+          body: JSON.stringify(payload),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) {
+          setPresetErr(j.error || `Failed to save presets to SDR (HTTP ${r.status})`);
+          return;
+        }
+        const savedRx = Array.isArray(j.rx) ? j.rx : (nextRx !== null ? nextRx : sdrPresets.rx);
+        const savedTx = Array.isArray(j.tx) ? j.tx : (nextTx !== null ? nextTx : sdrPresets.tx);
+        setSdrPresets({ rx: savedRx, tx: savedTx });
+        try {
+          localStorage.setItem("dvbt_rx_presets_v2", JSON.stringify(savedRx));
+          localStorage.setItem("dvbt_tx_presets_v2", JSON.stringify(savedTx));
+        } catch (e) {}
+        setBrowserPresets({ rx: savedRx, tx: savedTx });
+      }
+      if (note) setPresetMsg(note);
+    } catch (e) {
+      setPresetErr("Saved locally in browser, but could not reach SDR /api/presets.");
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const addRxPreset = () => {
+    const f = parseFloat(rxFreqIn);
+    if (!isFinite(f) || f < 70 || f > 6000) {
+      setPresetErr("Enter a valid RX frequency (70–6000 MHz).");
+      return;
+    }
+    if (sdrPresets.rx.length >= 24) {
+      setPresetErr("Maximum 24 RX presets reached.");
+      return;
+    }
+    const label = (rxLblIn || "").trim().slice(0, 47) || `${f.toFixed(2)} MHz`;
+    const next = [...sdrPresets.rx, {
+      label,
+      freq_mhz: Number(f.toFixed(3)),
+      bw_mhz: parseFloat(rxBwIn) || 6,
+      fec_rate: rxFecIn === "2/3" ? "2/3" : "1/2",
+      gi_sel: parseInt(rxGiIn, 10) || 0,
+    }];
+    setRxFreqIn(""); setRxLblIn("");
+    persistPresets(next, null, `Saved RX preset "${label}" (${f.toFixed(3)} MHz) to SDR and browser.`);
+  };
+
+  const addTxPreset = () => {
+    const f = parseFloat(txFreqIn);
+    if (!isFinite(f) || f < 70 || f > 6000) {
+      setPresetErr("Enter a valid TX frequency (70–6000 MHz).");
+      return;
+    }
+    if (sdrPresets.tx.length >= 24) {
+      setPresetErr("Maximum 24 TX presets reached.");
+      return;
+    }
+    const label = (txLblIn || "").trim().slice(0, 47) || `${f.toFixed(2)} MHz`;
+    const next = [...sdrPresets.tx, {
+      label,
+      freq_mhz: Number(f.toFixed(3)),
+      bw_mhz: parseFloat(txBwIn) || 2,
+      modulation: txModIn || "QPSK",
+      fec_rate: txFecIn || "2/3",
+      gi_sel: parseInt(txGiIn, 10) || 0,
+    }];
+    setTxFreqIn(""); setTxLblIn("");
+    persistPresets(null, next, `Saved TX preset "${label}" (${f.toFixed(3)} MHz) to SDR and browser.`);
+  };
+
+  const delRxPreset = (idx) => {
+    const next = sdrPresets.rx.filter((_, i) => i !== idx);
+    persistPresets(next, null, "Removed RX preset from SDR and browser.");
+  };
+
+  const delTxPreset = (idx) => {
+    const next = sdrPresets.tx.filter((_, i) => i !== idx);
+    persistPresets(null, next, "Removed TX preset from SDR and browser.");
+  };
+
+  const importBrowserPresets = () => {
+    const nextRx = sdrPresets.rx.length ? sdrPresets.rx : browserPresets.rx;
+    const nextTx = sdrPresets.tx.length ? sdrPresets.tx : browserPresets.tx;
+    persistPresets(nextRx, nextTx, `Imported ${nextRx.length} RX and ${nextTx.length} TX preset(s) from browser to this SDR.`);
+  };
   const isAdmin = !auth || !auth.enabled || auth.role === "admin";
   const canAdminSdr = isAdmin && (!auth || auth.enabled || !auth.viaCf);
   const curRole = (auth && auth.enabled) ? (auth.role || "viewer") : "admin";
@@ -2801,6 +2930,118 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
             </tbody>
           </table>
         </Card>
+
+        {(firstRun || canTx) && (
+          <Card
+            title={firstRun ? "Initial Frequency Presets (Optional)" : "Saved Frequency Preset Pills"}
+            sub="Saved to this SDR (/boot/dvbt/presets.json) and mirrored to your browser & desktop dvbt-cam"
+            className="span-12"
+          >
+            {sdrPresets.rx.length === 0 && sdrPresets.tx.length === 0 && (browserPresets.rx.length > 0 || browserPresets.tx.length > 0) && (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "10px 12px", marginBottom: 14, borderRadius: 8, background: "rgba(245,179,1,0.10)", border: "1px solid rgba(245,179,1,0.35)" }}>
+                <span className="mono" style={{ fontSize: "0.8rem" }}>
+                  Found {browserPresets.rx.length} RX and {browserPresets.tx.length} TX preset(s) cached in this browser from a previous session.
+                </span>
+                <button type="button" className="btn primary" disabled={presetBusy} onClick={importBrowserPresets}>
+                  Import Browser Presets to This SDR
+                </button>
+              </div>
+            )}
+
+            <div className="form-grid" style={{ gap: 18 }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>RX Preset Pills</div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10, minHeight: 28 }}>
+                  {sdrPresets.rx.length === 0 ? (
+                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No RX presets yet</span>
+                  ) : sdrPresets.rx.map((p, idx) => (
+                    <span key={`rx-${idx}-${p.freq_mhz}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.78rem" }}>
+                      <span className="mono" title={`${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz}M · FEC ${p.fec_rate}`}>
+                        {p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)
+                      </span>
+                      <button type="button" onClick={() => delRxPreset(idx)} disabled={presetBusy} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", padding: "0 2px", fontWeight: 700 }} title="Delete RX preset">×</button>
+                    </span>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <input className="inp mono" type="number" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" value={rxFreqIn} onChange={(e) => setRxFreqIn(e.target.value)} style={{ width: 132 }} />
+                  <select className="inp" value={rxBwIn} onChange={(e) => setRxBwIn(e.target.value)} style={{ width: 88 }}>
+                    <option value="2">2 MHz</option>
+                    <option value="4">4 MHz</option>
+                    <option value="6">6 MHz</option>
+                    <option value="7">7 MHz</option>
+                    <option value="8">8 MHz</option>
+                  </select>
+                  <select className="inp" value={rxFecIn} onChange={(e) => setRxFecIn(e.target.value)} style={{ width: 82 }}>
+                    <option value="1/2">FEC 1/2</option>
+                    <option value="2/3">FEC 2/3</option>
+                  </select>
+                  <select className="inp" value={rxGiIn} onChange={(e) => setRxGiIn(e.target.value)} style={{ width: 88 }}>
+                    <option value="0">GI 1/32</option>
+                    <option value="1">GI 1/16</option>
+                    <option value="2">GI 1/8</option>
+                    <option value="3">GI 1/4</option>
+                  </select>
+                  <input className="inp" type="text" maxLength={47} placeholder="Optional name" value={rxLblIn} onChange={(e) => setRxLblIn(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
+                  <button type="button" className="btn" disabled={presetBusy} onClick={addRxPreset}>+ Add RX</button>
+                </div>
+              </div>
+
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 8 }}>TX / Webcam Preset Pills</div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10, minHeight: 28 }}>
+                  {sdrPresets.tx.length === 0 ? (
+                    <span className="mono dim" style={{ fontSize: "0.78rem" }}>No TX presets yet</span>
+                  ) : sdrPresets.tx.map((p, idx) => (
+                    <span key={`tx-${idx}-${p.freq_mhz}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.78rem" }}>
+                      <span className="mono" title={`${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz}M · ${p.modulation || "QPSK"} · FEC ${p.fec_rate}`}>
+                        {p.label} ({Number(p.freq_mhz).toFixed(2)}M · {p.bw_mhz}M)
+                      </span>
+                      <button type="button" onClick={() => delTxPreset(idx)} disabled={presetBusy} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", padding: "0 2px", fontWeight: 700 }} title="Delete TX preset">×</button>
+                    </span>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <input className="inp mono" type="number" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)" value={txFreqIn} onChange={(e) => setTxFreqIn(e.target.value)} style={{ width: 132 }} />
+                  <select className="inp" value={txBwIn} onChange={(e) => setTxBwIn(e.target.value)} style={{ width: 88 }}>
+                    <option value="1">1 MHz</option>
+                    <option value="1.7">1.7 MHz</option>
+                    <option value="2">2 MHz</option>
+                    <option value="3">3 MHz</option>
+                    <option value="4">4 MHz</option>
+                    <option value="5">5 MHz</option>
+                    <option value="6">6 MHz</option>
+                    <option value="7">7 MHz</option>
+                    <option value="8">8 MHz</option>
+                  </select>
+                  <select className="inp" value={txModIn} onChange={(e) => setTxModIn(e.target.value)} style={{ width: 88 }}>
+                    <option value="QPSK">QPSK</option>
+                    <option value="16QAM">16-QAM</option>
+                    <option value="64QAM">64-QAM</option>
+                  </select>
+                  <select className="inp" value={txFecIn} onChange={(e) => setTxFecIn(e.target.value)} style={{ width: 82 }}>
+                    <option value="1/2">FEC 1/2</option>
+                    <option value="2/3">FEC 2/3</option>
+                    <option value="3/4">FEC 3/4</option>
+                    <option value="5/6">FEC 5/6</option>
+                    <option value="7/8">FEC 7/8</option>
+                  </select>
+                  <select className="inp" value={txGiIn} onChange={(e) => setTxGiIn(e.target.value)} style={{ width: 88 }}>
+                    <option value="0">GI 1/32</option>
+                    <option value="1">GI 1/16</option>
+                    <option value="2">GI 1/8</option>
+                    <option value="3">GI 1/4</option>
+                  </select>
+                  <input className="inp" type="text" maxLength={47} placeholder="Optional name" value={txLblIn} onChange={(e) => setTxLblIn(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
+                  <button type="button" className="btn" disabled={presetBusy} onClick={addTxPreset}>+ Add TX</button>
+                </div>
+              </div>
+            </div>
+
+            {presetMsg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{presetMsg}</Pill></div>}
+            {presetErr && <div style={{ marginTop: 10 }}><Pill tone="warn" dot>{presetErr}</Pill></div>}
+          </Card>
+        )}
 
         {!firstRun && onStartupAppChange && (
           <Card title="Startup App" sub="Page opened automatically when visiting the main URL" className="span-12">
