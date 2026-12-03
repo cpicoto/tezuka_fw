@@ -1,0 +1,29 @@
+// dvbt.jsx — DVB-T pages, shown in place of the DATV Controller on images
+// built with the "dvbt" dashboard feature (the *_dvbt board variants, whose
+// FPGA carries the DVB-T 2K RX/TX cores instead of DVB-S2).
+//
+// Each page embeds the board's own DVB-T web UI, which package/dvbt installs
+// under /root/DVB-T and maia-httpd serves next to this dashboard. The pages
+// talk to dvbt_rx_daemon (:8088) and dvbt_tx_daemon (:8089) themselves.
+
+function DvbtFrame({ src, title, allow }) {
+  return (
+    <div className="page">
+      <iframe src={src} title={title} className="dvbt-frame" allow={allow} />
+    </div>
+  );
+}
+
+function DvbtRxPage() {
+  return <DvbtFrame src="/DVB-T/index.html?embed=1" title="DVB-T Receiver" />;
+}
+
+function DvbtTxPage() {
+  return <DvbtFrame src="/DVB-T/tx.html?embed=1" title="DVB-T Transmitter" />;
+}
+
+function DvbtWebcamPage() {
+  return <DvbtFrame src="/DVB-T/webcam.html?embed=1" title="DVB-T Webcam" allow="camera; microphone; autoplay" />;
+}
+
+Object.assign(window, { DvbtRxPage, DvbtTxPage, DvbtWebcamPage });

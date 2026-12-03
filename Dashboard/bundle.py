@@ -74,8 +74,14 @@ SOURCES = [
     ('js',  'tsanalyzer-core.js'),
     ('jsx', 'tsanalyzer.jsx'),
     ('jsx', 'rftest.jsx'),
+    ('jsx', 'dvbt.jsx'),
     ('jsx', 'app.jsx'),
 ]
+
+# Image-specific dashboard features, read by app.jsx as window.TEZUKA_FEATURES.
+# post-build.sh sets TEZUKA_DASHBOARD_FEATURES (comma-separated) per image,
+# e.g. "dvbt" when the image carries the DVB-T daemons. Unset: stock pages.
+FEATURES = [f.strip() for f in os.environ.get('TEZUKA_DASHBOARD_FEATURES', '').split(',') if f.strip()]
 
 def fetch_vendor(rel, url):
     path = os.path.join(HERE, rel)
@@ -119,6 +125,11 @@ for rel, url in VENDOR:
     out.append('\n</script>\n')
 
 out.append('</head>\n<body>\n<div id="root"></div>\n')
+
+import json
+out.append(f'<script>window.TEZUKA_FEATURES = {json.dumps(FEATURES)};</script>\n')
+if FEATURES:
+    print(f'[bundle] features: {",".join(FEATURES)}', file=sys.stderr)
 
 for kind, fname in SOURCES:
     content = read(fname)

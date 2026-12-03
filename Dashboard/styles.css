@@ -133,6 +133,7 @@ body {
 @keyframes pulse { 50% { opacity: 0.4; } }
 
 .maiasdr-frame { width: 100%; height: calc(100vh - 220px); min-height: 500px; border: none; display: block; }
+.dvbt-frame { width: 100%; height: calc(100vh - 98px); min-height: 680px; border: none; display: block; background: transparent; }
 
 /* ---- Grid + cards ---- */
 .page { opacity: 1; }
