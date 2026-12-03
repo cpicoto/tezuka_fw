@@ -1,0 +1,21 @@
+config BR2_PACKAGE_DVBT
+	bool "dvbt"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_USE_MMU # fork()
+	select BR2_PACKAGE_FFMPEG
+	select BR2_PACKAGE_FFMPEG_FFMPEG
+	select BR2_PACKAGE_SOCAT
+	help
+	  DVB-T 2K OFDM receiver and transmitter for boards whose FPGA
+	  image carries the DVB-T RX core (0x43C30000) and/or TX core
+	  (0x43C40000): the *_dvbt board variants.
+
+	  Installs dvbt_rx_daemon (web UI :8088), dvbt_tx_daemon
+	  (web UI and API :8089, RTMP :1935), dvbt_ssdpd (LAN discovery),
+	  their web pages under /root/dvbt-web, and S99dvbt to start them.
+	  ffmpeg is used as the RTMP/MPEG-TS remuxer (ffmpeg_remux).
+
+	  Built from app/dvbt in this tree.
+
+comment "dvbt needs a toolchain w/ threads"
+	depends on !BR2_TOOLCHAIN_HAS_THREADS

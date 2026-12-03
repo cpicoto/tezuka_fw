@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tezuka · DVB-T Receiver</title>
+<style>
+  :root {
+    --bg: oklch(0.165 0.004 80);
+    --bg-2: oklch(0.185 0.004 80);
+    --panel: oklch(0.205 0.005 80);
+    --panel-2: oklch(0.235 0.006 80);
+    --inset: oklch(0.155 0.004 80);
+    --border: oklch(0.30 0.006 80);
+    --border-soft: oklch(0.26 0.005 80);
+    --text: oklch(0.94 0.004 85);
+    --muted: oklch(0.66 0.006 85);
+    --accent: #F5B301;
+    --accent-2: #5BB1F5;
+    --green: oklch(0.78 0.15 155);
+    --yellow: #F5B301;
+    --red: oklch(0.66 0.19 25);
+    --r: 12px;
+    --r-sm: 8px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.02) inset, 0 2px 16px rgba(0,0,0,0.3);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.embedded { background: transparent; }
+  body.embedded header { background: transparent; border-bottom: none; padding: 0 0 12px 0; }
+  body.embedded header h1 { display: none; }
+  body.embedded .layout { padding: 0; max-width: none; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 20px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--border-soft);
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 1.08rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  header h1::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 60%, transparent);
+  }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .badge {
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    color: var(--muted);
+  }
+  .badge.ok { background: color-mix(in oklab, var(--green) 16%, transparent); border-color: color-mix(in oklab, var(--green) 45%, transparent); color: var(--green); }
+  .badge.warn { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 45%, transparent); color: var(--yellow); }
+  .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr);
+    gap: 16px;
+    padding: 16px 20px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r);
+    padding: 16px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 {
+    margin: 0 0 12px 0;
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+  }
+  .video-wrap {
+    position: relative;
+    background: #000;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  .video-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+  }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 7px 14px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  button:hover { background: color-mix(in oklab, var(--panel-2) 80%, white 8%); border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1500; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 50%, transparent); color: var(--red); }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .stat {
+    background: var(--inset);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-sm);
+    padding: 10px 12px;
+  }
+  .stat .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 1.02rem; font-weight: 600; font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-settings: "tnum"; margin-top: 2px; }
+
+  .form-row { margin-bottom: 12px; }
+  .form-row label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  input[type="number"], select {
+    width: 100%;
+    background: var(--inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 8px 10px;
+    font-size: 0.9rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .preset-chip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+  }
+  .preset-chip button {
+    border: 0;
+    border-radius: 0;
+    padding: 5px 9px;
+    font-size: 0.76rem;
+    background: transparent;
+  }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 5px 6px;
+    color: var(--muted);
+    border-left: 1px solid var(--border);
+    font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .preset-add input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    background: var(--inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 6px 9px;
+    font-size: 0.8rem;
+  }
+  .preset-add button { padding: 6px 10px; font-size: 0.78rem; white-space: nowrap; }
+  .msg {
+    margin-top: 10px;
+    font-size: 0.82rem;
+    min-height: 1.2em;
+    color: var(--muted);
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--muted); }
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
+  .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
+  .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div id="auth-mask" class="auth-mask">
+  <form id="auth-form" class="auth-box">
+    <h2>Tezuka DVB-T Sign In</h2>
+    <input type="text" id="auth-u" placeholder="Username" autocomplete="username" required>
+    <input type="password" id="auth-p" placeholder="Password" autocomplete="current-password" required>
+    <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:var(--muted);margin-bottom:12px;cursor:pointer;"><input type="checkbox" id="auth-rem" checked> Remember me (7 days)</label>
+    <button type="submit" class="primary" style="width:100%;">Sign In</button>
+    <div id="auth-err" class="msg" style="color:var(--red);"></div>
+  </form>
+</div>
+
+<header>
+  <h1>Tezuka &middot; DVB-T Receiver</h1>
+  <div class="badges">
+    <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
+    <span id="b-gi" class="badge">GI SYNC: --</span>
+    <span id="b-eq" class="badge">EQ LOCK: --</span>
+    <span id="b-ts" class="badge">TS LOCK: --</span>
+    <span id="b-arch" class="badge">ARM-NEON</span>
+    <a id="lnk-tx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">TX Control &nearr;</span></a>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- Left Column: Live Video Monitor & Telemetry -->
+  <div class="card">
+    <h2>Live Monitor</h2>
+    <div class="video-wrap">
+      <video id="video" controls autoplay muted playsinline></video>
+    </div>
+    <div class="video-bar">
+      <div class="btn-group">
+        <button class="primary" id="btn-play">Start Live Video</button>
+        <button class="danger" id="btn-stop">Stop</button>
+        <button id="btn-mute">Unmute</button>
+        <label title="Keep about 0.3 s of video buffered instead of up to 0.9 s. Lower delay, but more stutter on a weak signal." style="display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--muted);cursor:pointer;"><input type="checkbox" id="chk-lowlat"> Low latency</label>
+      </div>
+      <div class="mono" id="player-info">Player: idle</div>
+    </div>
+
+    <div class="stats-grid">
+      <div class="stat"><div class="k">TS Bitrate</div><div class="v" id="s-tsrate">-- Mbps</div></div>
+      <div class="stat"><div class="k">FEC Speed</div><div class="v" id="s-fecrate">-- Mbps</div></div>
+      <div class="stat"><div class="k">RS OK Pkts</div><div class="v" id="s-ok">0</div></div>
+      <div class="stat"><div class="k">RS Fixes / Bad</div><div class="v" id="s-err">0 / 0</div></div>
+      <div class="stat"><div class="k">Total CFO</div><div class="v" id="s-cfo">-- Hz</div></div>
+      <div class="stat"><div class="k">RX RSSI / Gain</div><div class="v" id="s-rf">--</div></div>
+      <div class="stat"><div class="k">FPGA AGC / Int</div><div class="v" id="s-fpga">--</div></div>
+      <div class="stat"><div class="k">HTTP Viewers</div><div class="v" id="s-clients">0</div></div>
+    </div>
+  </div>
+
+  <!-- Right Column: RF & DVB-T Parameters -->
+  <div class="card">
+    <h2>Receiver Configuration</h2>
+
+    <div class="form-row">
+      <label for="f-freq"><span>Center Frequency (MHz)</span><span id="lbl-cur-freq">--</span></label>
+      <input type="number" id="f-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+      <div class="presets" id="preset-bar"></div>
+      <div class="preset-add">
+        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves current freq/BW/FEC/GI)">
+        <button type="button" id="btn-add-preset">+ Add Preset</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
+      <select id="f-bw">
+        <option value="2">2 MHz</option>
+        <option value="4">4 MHz</option>
+        <option value="6" selected>6 MHz</option>
+        <option value="7">7 MHz</option>
+        <option value="8">8 MHz</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-fec"><span>Inner FEC Rate</span></label>
+      <select id="f-fec">
+        <option value="1/2" selected>1/2</option>
+        <option value="2/3">2/3</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-gi"><span>Guard Interval (GI)</span></label>
+      <select id="f-gi">
+        <option value="0" selected>1/32 (Ng=64)</option>
+        <option value="1">1/16 (Ng=128)</option>
+        <option value="2">1/8 (Ng=256)</option>
+        <option value="3">1/4 (Ng=512)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-rx-port"><span>RX RF Port</span></label>
+      <select id="f-rx-port" title="AD9363 RX RF port (RX2 unlocks when FPGA supports port select)">
+        <option value="1" selected>RX1</option>
+        <option value="2" disabled>RX2 (FPGA)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-gmode"><span>AD9363 RX Gain Mode</span></label>
+      <select id="f-gmode">
+        <option value="slow_attack" selected>Slow Attack AGC</option>
+        <option value="fast_attack">Fast Attack AGC</option>
+        <option value="manual">Manual Gain</option>
+      </select>
+    </div>
+
+    <div class="form-row" id="row-gain">
+      <label for="f-gain"><span>Manual RX Gain</span><span id="lbl-gain">50 dB</span></label>
+      <input type="range" id="f-gain" min="0" max="73" step="1" value="50">
+    </div>
+
+    <div class="btn-group" style="margin-top: 14px;">
+      <button class="primary" id="btn-apply" style="flex:1;">Apply RF &amp; FPGA Settings</button>
+    </div>
+    <div class="msg" id="cfg-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Direct Stream URLs</h2>
+    <div class="mono" style="word-break:break-all;">
+      HTTP TS: <span id="url-http"></span><br>
+      (Playable in this browser, VLC, or ffplay)
+    </div>
+  </div>
+</div>
+
+<script src="./mpegts.js"></script>
+<script>
+const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
+if (IS_EMBED) {
+  document.body.classList.add('embedded');
+  const lnk = document.getElementById('lnk-tx');
+  if (lnk) lnk.style.display = 'none';
+}
+const IS_HTTPS = window.location.protocol === 'https:';
+const IS_PRIVATE_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(window.location.hostname);
+const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489' || !IS_PRIVATE_HOST;
+const VIA_CF = !!window.__DVBT_VIA_CF__ || !IS_PRIVATE_HOST;
+const RX_BASE = SINGLE_PORT
+  ? (window.location.origin + '/rx')
+  : ((window.location.port === '8088' || window.location.port === '8488')
+      ? window.location.origin
+      : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8488 : 8088}`);
+const TX_AUTH_BASE = SINGLE_PORT
+  ? ''
+  : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}`;
+
+// Shared auth token helper (localStorage + cookie fallback across pages on same host)
+function getAuthToken() {
+  try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
+  const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
+  return m ? m[1] : '';
+}
+function setAuthToken(tok, maxAgeSec = 604800) {
+  try {
+    if (tok) localStorage.setItem('dvbt_auth_token', tok);
+    else localStorage.removeItem('dvbt_auth_token');
+  } catch (e) {}
+  document.cookie = tok
+    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
+    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+}
+function authHeaders(extra = {}) {
+  const t = getAuthToken();
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+}
+function showAuthGate(show) {
+  const el = document.getElementById('auth-mask');
+  if (el) el.style.display = show ? 'flex' : 'none';
+}
+document.getElementById('auth-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('auth-err');
+  errEl.textContent = 'Signing in...';
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: document.getElementById('auth-u').value.trim(),
+        password: document.getElementById('auth-p').value,
+        remember: document.getElementById('auth-rem').checked
+      })
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) { errEl.textContent = j.error || 'Sign in failed'; return; }
+    setAuthToken(j.token || '', j.expires_in || 604800);
+    errEl.textContent = '';
+    showAuthGate(false);
+    pollStatus();
+    syncRxPresetsFromSdr();
+    if (wantPlay) startPlayerInternal();
+  } catch (err) {
+    errEl.textContent = 'Login failed: ' + err.message;
+  }
+});
+
+// Remember RX form settings (localStorage + cookie mirror)
+const RX_PREFS_KEY = 'dvbt_rx_prefs_v1';
+function loadRxPrefs() {
+  try {
+    const raw = localStorage.getItem(RX_PREFS_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)dvbt_rx_prefs=([^;]+)/);
+    if (m) return JSON.parse(decodeURIComponent(m[1]));
+  } catch (e) {}
+  return null;
+}
+function saveRxPrefs() {
+  const p = {
+    freq_mhz: parseFloat(document.getElementById('f-freq').value),
+    bw_mhz: document.getElementById('f-bw').value,
+    fec_rate: document.getElementById('f-fec').value,
+    gi_sel: document.getElementById('f-gi').value,
+    gain_mode: document.getElementById('f-gmode').value,
+    gain_db: parseInt(document.getElementById('f-gain').value, 10)
+  };
+  try { localStorage.setItem(RX_PREFS_KEY, JSON.stringify(p)); } catch (e) {}
+  try { document.cookie = `dvbt_rx_prefs=${encodeURIComponent(JSON.stringify(p))}; Path=/; SameSite=Lax; Max-Age=31536000`; } catch (e) {}
+}
+const savedRxPrefs = loadRxPrefs();
+if (savedRxPrefs) {
+  if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
+  if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = String(savedRxPrefs.bw_mhz);
+  if (savedRxPrefs.fec_rate) document.getElementById('f-fec').value = savedRxPrefs.fec_rate;
+  if (savedRxPrefs.gi_sel != null) document.getElementById('f-gi').value = String(savedRxPrefs.gi_sel);
+  if (savedRxPrefs.gain_mode) document.getElementById('f-gmode').value = savedRxPrefs.gain_mode;
+  if (isFinite(savedRxPrefs.gain_db)) document.getElementById('f-gain').value = String(savedRxPrefs.gain_db);
+}
+['f-freq', 'f-bw', 'f-fec', 'f-gi', 'f-gmode', 'f-gain'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('change', saveRxPrefs);
+});
+const video = document.getElementById('video');
+const playerInfo = document.getElementById('player-info');
+let player = null;
+let wantPlay = false;
+let reconnectTimer = null;
+let initializedForm = false;
+let lastVideoTime = -1;
+let stallTicks = 0;
+let tsLockedNow = false;
+
+document.getElementById('url-http').textContent = RX_BASE + '/stream.ts';
+document.getElementById('lnk-tx').href = window.location.pathname.startsWith('/DVB-T')
+  ? '/DVB-T/tx.html'
+  : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}/`;
+
+const PRESET_STORE_KEY = 'dvbt_rx_presets_v2';
+const LEGACY_PRESET_KEY = 'libresdr_dvbt_rx_presets_v1';
+
+function sanitizeRxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 6;
+    const fec = (p.fec_rate === '2/3') ? '2/3' : '1/2';
+    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function loadCustomPresets() {
+  try {
+    let raw = localStorage.getItem(PRESET_STORE_KEY);
+    if (!raw) raw = localStorage.getItem(LEGACY_PRESET_KEY);
+    if (!raw) return [];
+    return sanitizeRxPresets(JSON.parse(raw));
+  } catch (e) { return []; }
+}
+
+function saveCustomPresets(arr) {
+  const clean = sanitizeRxPresets(arr);
+  try { localStorage.setItem(PRESET_STORE_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+
+async function pushRxPresetsToSdr(arr) {
+  const clean = saveCustomPresets(arr);
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/presets', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ rx: clean })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.ok && Array.isArray(j.rx)) {
+        saveCustomPresets(j.rx);
+        renderPresets();
+      }
+    }
+  } catch (e) {}
+}
+
+async function syncRxPresetsFromSdr() {
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/presets', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders()
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok || !Array.isArray(j.rx)) return;
+    const sdr = sanitizeRxPresets(j.rx);
+    const local = loadCustomPresets();
+    if (sdr.length > 0) {
+      saveCustomPresets(sdr);
+      renderPresets();
+    } else if (local.length > 0) {
+      await pushRxPresetsToSdr(local);
+    }
+  } catch (e) {}
+}
+
+function applyPreset(p, autoApply) {
+  document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
+  document.getElementById('f-bw').value = String(p.bw_mhz);
+  document.getElementById('f-fec').value = p.fec_rate;
+  document.getElementById('f-gi').value = String(p.gi_sel || 0);
+  if (autoApply) applyConfig();
+}
+
+function renderPresets() {
+  const bar = document.getElementById('preset-bar');
+  bar.innerHTML = '';
+  const presets = loadCustomPresets();
+  if (!presets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.style.cssText = 'font-size:0.75rem;color:var(--muted);';
+    hint.textContent = 'No saved presets yet — enter a frequency above and click + Add Preset.';
+    bar.appendChild(hint);
+    return;
+  }
+  presets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz BW · FEC ${p.fec_rate}`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => applyPreset(p, true));
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const cur = loadCustomPresets();
+      cur.splice(idx, 1);
+      saveCustomPresets(cur);
+      renderPresets();
+      pushRxPresetsToSdr(cur);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+
+document.getElementById('btn-add-preset').addEventListener('click', () => {
+  const freq = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freq) || freq < 70 || freq > 6000) {
+    document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
+    return;
+  }
+  const bw = parseInt(document.getElementById('f-bw').value, 10);
+  const fec = document.getElementById('f-fec').value;
+  const gi = parseInt(document.getElementById('f-gi').value, 10);
+  const nameInput = document.getElementById('f-preset-name');
+  const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
+  const cur = loadCustomPresets();
+  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi });
+  saveCustomPresets(cur);
+  nameInput.value = '';
+  renderPresets();
+  pushRxPresetsToSdr(cur);
+  document.getElementById('cfg-msg').textContent = `Saved preset "${label}" (${freq.toFixed(3)} MHz, ${bw} MHz, FEC ${fec})`;
+});
+
+document.getElementById('f-freq').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); applyConfig(); }
+});
+renderPresets();
+syncRxPresetsFromSdr();
+
+const gRange = document.getElementById('f-gain');
+const gLbl = document.getElementById('lbl-gain');
+const gMode = document.getElementById('f-gmode');
+function updateGainUI() {
+  gLbl.textContent = gRange.value + ' dB';
+  document.getElementById('row-gain').style.opacity = (gMode.value === 'manual') ? '1.0' : '0.45';
+  gRange.disabled = (gMode.value !== 'manual');
+}
+gRange.addEventListener('input', updateGainUI);
+gMode.addEventListener('change', updateGainUI);
+updateGainUI();
+
+function destroyPlayerOnly() {
+  if (player) {
+    try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
+    player = null;
+  }
+}
+
+function scheduleReconnect(reason) {
+  if (!wantPlay || reconnectTimer) return;
+  playerInfo.textContent = `${reason} — auto-reconnecting...`;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (wantPlay) startPlayerInternal();
+  }, 350);
+}
+
+function startPlayerInternal() {
+  destroyPlayerOnly();
+  if (!window.mpegts || !window.mpegts.isSupported()) {
+    playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
+    return;
+  }
+  const tok = getAuthToken();
+  const streamUrl = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
+  const p = window.mpegts.createPlayer(
+    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: true },
+    {
+      enableWorker: true,
+      enableStashBuffer: false,
+      stashInitialSize: (VIA_CF ? 128 : 64) * 1024,
+      liveBufferLatencyChasing: true,
+      // Low latency: chase down to ~0.3 s of buffer (vs 0.9 s, 1.5 s via Cloudflare); stutters more on a weak signal
+      liveBufferLatencyMaxLatency: lowLatency() ? 0.35 : (VIA_CF ? 1.5 : 0.9),
+      liveBufferLatencyMinRemain: lowLatency() ? 0.1 : (VIA_CF ? 0.35 : 0.25),
+      liveSync: true,
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 8,
+      autoCleanupMinBackwardDuration: 3
+    }
+  );
+  player = p;
+  p.attachMediaElement(video);
+  p.on(window.mpegts.Events.MEDIA_INFO, (info) => {
+    if (player !== p) return;
+    const res = info.width ? `${info.width}x${info.height}` : '';
+    const fps = info.fps ? `${info.fps.toFixed(2)}fps` : '';
+    playerInfo.textContent = `Locked: ${info.videoCodec || 'H.264'} ${res} ${fps}`;
+  });
+  p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
+    if (player !== p) return;
+    const kbps = info.speed ? (info.speed * 8).toFixed(0) : '--';
+    const res = (video.videoWidth && video.videoHeight) ? `${video.videoWidth}x${video.videoHeight}` : 'waiting keyframe...';
+    playerInfo.textContent = `Live: ${res} · ${kbps} kbps`;
+  });
+  p.on(window.mpegts.Events.ERROR, (t, d, info) => {
+    if (player !== p) return;
+    const extra = (info && info.msg) ? ` (${info.msg})` : '';
+    scheduleReconnect(`Stream reset (${t}/${d}${extra})`);
+  });
+  p.load();
+  lastVideoTime = -1;
+  stallTicks = 0;
+  const playRes = p.play();
+  if (playRes && playRes.catch) {
+    playRes.catch(() => { video.muted = true; p.play().catch(() => {}); });
+  }
+  playerInfo.textContent = 'Connecting to /stream.ts...';
+}
+
+function startPlayer() {
+  wantPlay = true;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  startPlayerInternal();
+}
+
+function stopPlayer() {
+  wantPlay = false;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  destroyPlayerOnly();
+  playerInfo.textContent = 'Player: stopped';
+}
+
+video.addEventListener('error', () => scheduleReconnect('Media reset'));
+video.addEventListener('ended', () => scheduleReconnect('Stream ended'));
+
+function lowLatency() {
+  const c = document.getElementById('chk-lowlat');
+  return !!(c && c.checked);
+}
+(function initLowLatency() {
+  const c = document.getElementById('chk-lowlat');
+  if (!c) return;
+  try { c.checked = localStorage.getItem('dvbt_low_latency') === '1'; } catch (e) {}
+  c.addEventListener('change', () => {
+    try { localStorage.setItem('dvbt_low_latency', c.checked ? '1' : '0'); } catch (e) {}
+    if (wantPlay) startPlayerInternal();   // re-open with the new buffer targets
+  });
+})();
+document.getElementById('btn-play').addEventListener('click', startPlayer);
+document.getElementById('btn-stop').addEventListener('click', stopPlayer);
+document.getElementById('btn-mute').addEventListener('click', () => {
+  video.muted = !video.muted;
+  document.getElementById('btn-mute').textContent = video.muted ? 'Unmute' : 'Mute';
+});
+
+async function applyConfig() {
+  const msg = document.getElementById('cfg-msg');
+  const freqVal = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
+    msg.textContent = 'Enter a valid frequency (70–6000 MHz) first.';
+    return;
+  }
+  msg.textContent = 'Applying configuration...';
+  const payload = {
+    freq_mhz: freqVal,
+    bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
+    fec_rate: document.getElementById('f-fec').value,
+    gi_sel: parseInt(document.getElementById('f-gi').value, 10),
+    rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
+    gain_mode: document.getElementById('f-gmode').value,
+    gain_db: parseInt(document.getElementById('f-gain').value, 10)
+  };
+  saveRxPrefs();
+  try {
+    const r = await fetch(RX_BASE + '/api/config', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Sign in required.'; return; }
+    const j = await r.json();
+    const d3 = (j.fpga && j.fpga.decim3) ? ' · 3× HW FIR' : '';
+    msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}, FEC ${j.fec_rate})` : (`Error: ${j.error || 'failed'}`);
+  } catch (e) {
+    msg.textContent = 'Request failed: ' + e.message;
+  }
+}
+document.getElementById('btn-apply').addEventListener('click', applyConfig);
+
+function setBadge(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = 'badge ' + cls;
+}
+
+let rxUserRole = 'admin';
+let rxAuthEnabled = false;
+async function loadRxRole() {
+  try {
+    const r = await fetch(AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (!r.ok) return;
+    const a = await r.json();
+    if (a && a.ok) {
+      rxAuthEnabled = !!a.enabled;
+      rxUserRole = a.role || 'admin';
+      const canTx = !rxAuthEnabled || rxUserRole === 'admin' || rxUserRole === 'operator' || rxUserRole === 'operator_maia';
+      const isPrivateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
+      const viaCf = !!window.__DVBT_VIA_CF__ || !!a.via_cf || !isPrivateHost;
+      if (!canTx || (viaCf && rxUserRole !== 'admin')) {
+        const txLnk = document.getElementById('lnk-tx');
+        if (txLnk) txLnk.style.display = 'none';
+      }
+    }
+  } catch (e) {}
+}
+loadRxRole();
+
+async function pollStatus() {
+  try {
+    const r = await fetch(RX_BASE + '/api/status', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 401) { showAuthGate(true); return; }
+    showAuthGate(false);
+    const s = await r.json();
+    tsLockedNow = !!s.ts_locked;
+    const nlBadge = document.getElementById('b-netlock');
+    const nlLockedForUser = !!s.net_lock && rxAuthEnabled && rxUserRole !== 'admin';
+    if (nlBadge) nlBadge.style.display = s.net_lock ? 'inline-block' : 'none';
+    const applyBtn = document.getElementById('btn-apply');
+    if (applyBtn) {
+      applyBtn.disabled = nlLockedForUser;
+      applyBtn.title = nlLockedForUser ? 'RX frequency changes are restricted to admins during net times.' : '';
+    }
+    setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
+    document.getElementById('b-arch').textContent = s.arch || 'FEC';
+
+    if (s.fpga && s.fpga.present) {
+      setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
+      setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
+      const effFs = s.fpga.decim3 ? (s.fs_hz / 3.0) : s.fs_hz;
+      const totalCfo = s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
+      document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
+      document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}`;
+    } else {
+      setBadge('b-gi', 'GI: OFFLINE/FILE', 'warn');
+      setBadge('b-eq', 'EQ: OFFLINE/FILE', 'warn');
+      document.getElementById('s-cfo').textContent = 'n/a';
+      document.getElementById('s-fpga').textContent = 'no /dev/mem';
+    }
+
+    document.getElementById('s-tsrate').textContent = `${s.ts_mbps.toFixed(2)} Mbps`;
+    document.getElementById('s-fecrate').textContent = `${s.fec_mbps.toFixed(1)} Mbps`;
+    document.getElementById('s-ok').textContent = s.ok_pkts.toLocaleString();
+    document.getElementById('s-err').textContent = `${s.rs_fixes} / ${s.bad_pkts}`;
+    document.getElementById('s-clients').textContent = s.http_clients;
+
+    const rxPortSel = document.getElementById('f-rx-port');
+    if (rxPortSel) {
+      const opt2 = rxPortSel.querySelector('option[value="2"]');
+      const ok2 = !!s.rf_port_select;
+      if (opt2) { opt2.disabled = !ok2; opt2.textContent = ok2 ? 'RX2' : 'RX2 (FPGA)'; }
+      if (!ok2) rxPortSel.value = '1';
+      else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== rxPortSel) {
+        rxPortSel.value = String(s.rf_port);
+      }
+    }
+
+    if (s.freq_hz > 0) {
+      document.getElementById('lbl-cur-freq').textContent = `${(s.freq_hz/1e6).toFixed(3)} MHz`;
+      const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
+      document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
+      document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
+      if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
+        document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
+        if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
+        else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
+        else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
+        else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';
+        else document.getElementById('f-bw').value = '8';
+        if (s.fec_rate) document.getElementById('f-fec').value = s.fec_rate;
+        if (!initializedForm) {
+          document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
+          document.getElementById('f-gain').value = Math.round(s.gain_db || 50);
+          document.getElementById('f-gi').value = String(s.gi_sel || 0);
+          updateGainUI();
+        }
+        initializedForm = true;
+      }
+      window.__lastHwKey = curHwKey;
+    } else {
+      document.getElementById('s-rf').textContent = 'offline';
+    }
+  } catch (e) {
+    if (IS_HTTPS) {
+      document.getElementById('cfg-msg').innerHTML =
+        `HTTPS API blocked by self-signed cert — <a href="${RX_BASE}/api/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8488</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
+    }
+  }
+}
+
+pollStatus();
+setInterval(pollStatus, 500);
+window.addEventListener('beforeunload', stopPlayer);
+setTimeout(() => { if (!wantPlay) startPlayer(); }, 150);
+
+// Stall / PTS-wraparound watchdog: if TS is locked & playing but video.currentTime
+// stops advancing for 2.5 s (e.g. looped demo wraparound or RF fade), cleanly reconnect MSE.
+setInterval(() => {
+  if (!wantPlay || !player || reconnectTimer || video.paused || !tsLockedNow) {
+    stallTicks = 0;
+    return;
+  }
+  const ct = video.currentTime;
+  if (Math.abs(ct - lastVideoTime) < 0.01) {
+    const limit = (ct > 0) ? 5 : 12; // 2.5s mid-stream stall, or 6s stuck at start
+    if (++stallTicks >= limit) {
+      stallTicks = 0;
+      scheduleReconnect('Buffer stalled / PTS wrap');
+    }
+  } else {
+    lastVideoTime = ct;
+    stallTicks = 0;
+  }
+}, 500);
+</script>
+</body>
+</html>

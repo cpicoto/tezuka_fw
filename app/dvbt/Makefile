@@ -1,0 +1,26 @@
+# DVB-T 2K RX/TX daemons for the tezuka *_dvbt board variants.
+# Built by package/dvbt; for a quick cross build outside Buildroot:
+#   make CC=arm-linux-gnueabihf-gcc CFLAGS="-O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard"
+
+CC     ?= gcc
+CFLAGS ?= -O3
+override CFLAGS += -Wall -Wextra
+LDLIBS := -lm -pthread
+
+BINS := dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd
+
+all: $(BINS)
+
+dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_si.h src/dvbt_stream_key.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+dvbt_ssdpd: src/dvbt_ssdpd.c
+	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
+
+clean:
+	rm -f $(BINS)
+
+.PHONY: all clean

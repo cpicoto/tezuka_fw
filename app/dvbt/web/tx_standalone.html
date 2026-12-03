@@ -1,0 +1,1059 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tezuka · DVB-T Transmitter</title>
+<style>
+  :root {
+    --bg: oklch(0.165 0.004 80);
+    --bg-2: oklch(0.185 0.004 80);
+    --panel: oklch(0.205 0.005 80);
+    --panel-2: oklch(0.235 0.006 80);
+    --inset: oklch(0.155 0.004 80);
+    --border: oklch(0.30 0.006 80);
+    --border-soft: oklch(0.26 0.005 80);
+    --text: oklch(0.94 0.004 85);
+    --muted: oklch(0.66 0.006 85);
+    --accent: #F5B301;
+    --accent-2: #5BB1F5;
+    --green: oklch(0.78 0.15 155);
+    --yellow: #F5B301;
+    --red: oklch(0.66 0.19 25);
+    --r: 12px;
+    --r-sm: 8px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.02) inset, 0 2px 16px rgba(0,0,0,0.3);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif; font-size: 14px; background: var(--bg); color: var(--text); line-height: 1.4; -webkit-font-smoothing: antialiased; }
+  body.embedded { background: transparent; }
+  body.embedded header { background: transparent; border-bottom: none; padding: 0 0 12px 0; }
+  body.embedded header h1 { display: none; }
+  body.embedded .wrap { margin: 0; padding: 0; max-width: none; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; background: var(--bg-2); border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; gap: 10px; }
+  header h1 { margin: 0; font-size: 1.08rem; font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+  header h1::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--accent); box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 60%, transparent); }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .badge { padding: 4px 11px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; letter-spacing: 0.03em; background: var(--panel); border: 1px solid var(--border-soft); color: var(--muted); }
+  .badge.ok { background: color-mix(in oklab, var(--green) 16%, transparent); border-color: color-mix(in oklab, var(--green) 45%, transparent); color: var(--green); }
+  .badge.warn { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 45%, transparent); color: var(--yellow); }
+  .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
+  .wrap { max-width: 1120px; margin: 16px auto; padding: 0 16px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r); padding: 16px; box-shadow: var(--shadow); }
+  .card h2 { margin: 0 0 12px 0; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
+  .row { margin-bottom: 12px; }
+  .row label { display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+  input[type="number"], input[type="text"], select { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; font-family: "IBM Plex Mono", ui-monospace, monospace; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  input[type="checkbox"] { accent-color: var(--accent); }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 14px; font-size: 0.84rem; font-weight: 600; cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: color-mix(in oklab, var(--panel-2) 80%, white 8%); border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1500; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.onair { background: #c93b2b; border-color: var(--red); color: #fff; }
+  button.onair:hover { filter: brightness(1.1); }
+  button.warn { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 55%, transparent); color: var(--yellow); }
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .stat { background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: 10px 12px; }
+  .stat .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 1.02rem; font-weight: 600; font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-settings: "tnum"; margin-top: 2px; }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--muted); }
+  .banner { padding: 10px 12px; border-radius: var(--r-sm); margin-bottom: 12px; font-size: 0.84rem; font-weight: 600; background: var(--inset); border: 1px solid var(--border-soft); }
+  .banner.live { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 55%, transparent); color: var(--red); }
+  .banner.armed { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 55%, transparent); color: var(--yellow); }
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
+  .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
+  .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .preset-chip {
+    display: inline-flex; align-items: center;
+    background: var(--inset); border: 1px solid var(--border); border-radius: 999px;
+    overflow: hidden; font-size: 0.78rem;
+  }
+  .preset-chip button {
+    border: none; border-radius: 0; background: transparent; padding: 5px 10px;
+    font-size: 0.78rem; font-weight: 600; color: var(--text);
+  }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 5px 7px; color: var(--muted); border-left: 1px solid var(--border-soft); font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+  .preset-add input[type="text"] {
+    flex: 1; background: var(--inset); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 6px 8px; font-size: 0.8rem; font-family: inherit;
+  }
+  .preset-add button { padding: 6px 10px; font-size: 0.78rem; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="auth-mask" class="auth-mask">
+  <form id="auth-form" class="auth-box">
+    <h2>Tezuka DVB-T Sign In</h2>
+    <input type="text" id="auth-u" placeholder="Username" autocomplete="username" required>
+    <input type="password" id="auth-p" placeholder="Password" autocomplete="current-password" required>
+    <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:var(--muted);margin-bottom:12px;cursor:pointer;"><input type="checkbox" id="auth-rem" checked> Remember me (7 days)</label>
+    <button type="submit" class="primary" style="width:100%;">Sign In</button>
+    <div id="auth-err" class="mono" style="color:var(--red);margin-top:8px;"></div>
+  </form>
+</div>
+<div id="weak-key-mask" class="auth-mask" style="display:none;">
+  <div class="auth-box" style="max-width:460px;border-color:var(--red);">
+    <h2 id="wk-title" style="color:var(--red);margin-bottom:8px;">Weak Streaming Key Detected</h2>
+    <p id="wk-desc" style="font-size:0.84rem;line-height:1.5;color:var(--text);margin:0 0 10px;"></p>
+    <div id="wk-reason" class="mono" style="font-size:0.78rem;padding:9px 11px;border-radius:8px;background:color-mix(in oklab, var(--red) 12%, transparent);border:1px solid color-mix(in oklab, var(--red) 40%, transparent);margin-bottom:12px;line-height:1.45;"></div>
+    <div id="wk-newkey-wrap" style="display:none;align-items:center;gap:8px;padding:9px 11px;border-radius:8px;background:var(--inset);border:1px solid var(--border);margin-bottom:12px;">
+      <code id="wk-newkey" class="mono" style="flex:1;font-size:0.9rem;font-weight:700;word-break:break-all;"></code>
+      <button type="button" id="btn-wk-copy" style="padding:4px 10px;font-size:0.78rem;">Copy</button>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+      <button type="button" id="btn-wk-dismiss">Dismiss</button>
+      <button type="button" class="primary" id="btn-wk-gen">Generate Strong Random Key</button>
+    </div>
+  </div>
+</div>
+<header>
+  <h1>Tezuka &middot; DVB-T Transmitter</h1>
+  <div class="badges">
+    <span id="b-state" class="badge">IDLE (MUTED)</span>
+    <span id="b-fpga" class="badge">FPGA TX: --</span>
+    <span id="b-inh" class="badge">INHIBIT: OFF</span>
+    <a id="lnk-rx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">RX Monitor &nearr;</span></a>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="card">
+    <h2>Transmitter Control</h2>
+    <div id="status-banner" class="banner">Ready (TX muted)</div>
+
+    <div class="row">
+      <label><span>TX Center Frequency (MHz)</span></label>
+      <input type="number" id="f-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+      <div class="presets" id="tx-preset-bar"></div>
+      <div class="preset-add">
+        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves freq/BW/Mod/FEC/GI)">
+        <button type="button" id="btn-add-preset">+ Add Preset</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <label><span>Station Callsign / Service Name (SDT)</span><span class="mono" id="lbl-call-mode">PID 0x0011</span></label>
+      <div style="display:flex;gap:8px;">
+        <input type="text" id="f-call" maxlength="31" placeholder="CALLSIGN" style="flex:1;">
+        <button type="button" id="btn-call">Set</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <label><span>DVB-T Bandwidth, Modulation, FEC &amp; Guard Interval</span><span class="mono" id="lbl-mux-info">2.011 Mbps net TS</span></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <select id="f-bw" title="Channel Bandwidth">
+          <option value="1">1 MHz</option>
+          <option value="1.7">1.7 MHz</option>
+          <option value="2" selected>2 MHz</option>
+          <option value="3">3 MHz</option>
+          <option value="4">4 MHz</option>
+          <option value="5">5 MHz</option>
+          <option value="6">6 MHz</option>
+          <option value="7">7 MHz</option>
+          <option value="8">8 MHz</option>
+        </select>
+        <select id="f-mod" title="Constellation Modulation">
+          <option value="QPSK" selected>QPSK (2 b/sym)</option>
+          <option value="16QAM" disabled>16-QAM (Requires FPGA v5)</option>
+          <option value="64QAM" disabled>64-QAM (Requires FPGA v5)</option>
+        </select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <select id="f-fec" title="Inner Convolutional FEC">
+          <option value="1/2">FEC 1/2</option>
+          <option value="2/3" selected>FEC 2/3</option>
+          <option value="3/4">FEC 3/4</option>
+          <option value="5/6">FEC 5/6</option>
+          <option value="7/8">FEC 7/8</option>
+        </select>
+        <select id="f-gi" title="Guard Interval">
+          <option value="0" selected>GI 1/32</option>
+          <option value="1">GI 1/16</option>
+          <option value="2">GI 1/8</option>
+          <option value="3">GI 1/4</option>
+        </select>
+      </div>
+      <div class="mono" id="lbl-mod-hint" style="margin-top:6px;line-height:1.45;">QPSK · ~7–10 dB MER · Video CBR &le; 1.35 Mbps</div>
+    </div>
+
+    <div class="row">
+      <label><span>TX RF Port</span></label>
+      <select id="f-tx-port" title="AD9363 TX RF port (TX2 unlocks when FPGA supports port select)">
+        <option value="1" selected>TX1</option>
+        <option value="2" disabled>TX2 (FPGA)</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label><span>MPEG-TS Program Source</span></label>
+      <select id="f-src">
+        <option value="udp" selected>Network Stream (RTMP :1935 / UDP :5000 / TCP :9002)</option>
+        <option value="file:/boot/dvbt/test_pattern.ts">Test Card: Moving Color Bars</option>
+        <option value="file:/boot/dvbt/test_smpte.ts">Test Card: SMPTE HD Bars</option>
+        <option value="file:/boot/dvbt/test_motion.ts">Test Card: High-Motion Test Pattern</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label><span>TX Attenuation</span><span id="lbl-att">-5.0 dB</span></label>
+      <input type="range" id="f-att" min="-89" max="0" step="1" value="-5">
+    </div>
+
+    <div class="row">
+      <label><span>Digital IQ Gain</span><span id="lbl-iqg">+9.4 dB</span></label>
+      <input type="range" id="f-iqg" min="-12" max="20" step="0.5" value="9.4">
+    </div>
+
+    <div class="row" style="display:flex;align-items:center;gap:8px;">
+      <input type="checkbox" id="f-autokey" checked>
+      <label for="f-autokey" style="margin:0;color:var(--text);cursor:pointer;">Auto-Key on Incoming Stream (standby until RTMP :1935 / UDP :5000 / TCP :9002 arrives)</label>
+    </div>
+
+    <div class="row" id="safety-cfg-row" style="display:none;padding:10px;border-radius:var(--r-sm);background:var(--inset);border:1px solid var(--border-soft);">
+      <label style="margin-bottom:6px;"><span>TX Safety Timers (Admin)</span><span class="mono" id="lbl-safety-saved"></span></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label style="font-size:0.72rem;margin-bottom:3px;"><span>Max TX Time-Out (TOT)</span></label>
+          <select id="f-tot-sel">
+            <option value="180" selected>3 minutes (180 s)</option>
+            <option value="300">5 minutes (300 s)</option>
+            <option value="60">1 minute (60 s)</option>
+            <option value="120">2 minutes (120 s)</option>
+            <option value="600">10 minutes (600 s)</option>
+            <option value="0">Off (Unlimited)</option>
+            <option value="custom">Custom (seconds)...</option>
+          </select>
+          <div id="tot-custom-wrap" style="display:none;margin-top:5px;gap:6px;align-items:center;">
+            <input type="number" id="f-tot-custom" min="10" max="3600" step="5" placeholder="10–3600 s" style="flex:1;">
+            <button type="button" id="btn-tot-apply" style="padding:6px 10px;font-size:0.76rem;">Set</button>
+          </div>
+        </div>
+        <div>
+          <label style="font-size:0.72rem;margin-bottom:3px;"><span>Session Drop Deadman</span></label>
+          <select id="f-dm-sel">
+            <option value="15" selected>15 seconds (Default)</option>
+            <option value="10">10 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">60 seconds</option>
+            <option value="180">3 minutes (180 s)</option>
+            <option value="0">Off (LAN only)</option>
+            <option value="custom">Custom (5–180 s)...</option>
+          </select>
+          <div id="dm-custom-wrap" style="display:none;margin-top:5px;gap:6px;align-items:center;">
+            <input type="number" id="f-dm-custom" min="5" max="180" step="1" placeholder="5–180 s" style="flex:1;">
+            <button type="button" id="btn-dm-apply" style="padding:6px 10px;font-size:0.76rem;">Set</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="btns" style="margin-top:14px;">
+      <button class="onair" id="btn-start" style="flex:1;">Key TX</button>
+      <button class="primary" id="btn-stop" style="flex:1;">Stop &amp; Mute</button>
+      <button class="warn" id="btn-inh">TX INHIBIT</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Hardware &amp; FPGA Telemetry</h2>
+    <div class="stats">
+      <div class="stat"><div class="k">HW TX Gain</div><div class="v" id="s-att">-- dB</div></div>
+      <div class="stat"><div class="k">TX LO Power</div><div class="v" id="s-lo">--</div></div>
+      <div class="stat"><div class="k">Shared AD9363 Fs</div><div class="v" id="s-fs">-- MSPS</div></div>
+      <div class="stat"><div class="k">10 MHz Reference</div><div class="v" id="s-clkref">--</div></div>
+      <div class="stat" style="grid-column: 1 / -1;"><div class="k">Safety Timers (Deadman / Max TX)</div><div class="v" id="s-safety">--</div></div>
+      <div class="stat" style="grid-column: 1 / -1;"><div class="k">Last Transmission</div><div class="v" id="s-session">--</div></div>
+      <div class="stat"><div class="k">FPGA TX Core</div><div class="v" id="s-fpga">--</div></div>
+      <div class="stat"><div class="k">OFDM Symbols TX</div><div class="v" id="s-syms">0</div></div>
+      <div class="stat"><div class="k">FIFO / Underruns</div><div class="v" id="s-fifo">0 / 0</div></div>
+      <div class="stat"><div class="k">Live TS In Pkts</div><div class="v" id="s-in">0</div></div>
+      <div class="stat"><div class="k">Null Stuff Pkts</div><div class="v" id="s-null">0</div></div>
+    </div>
+
+    <hr style="border:0;border-top:1px solid var(--border);margin:16px 0;">
+    <h2>Network Stream Ingest</h2>
+    <div class="mono" style="line-height:1.7;">
+      <span id="u-rtmp-row"><b>RTMP Server:</b> <span id="u-rtmp"></span> &middot; <b>Key:</b> <code id="u-rtmp-key">(admin only)</code> <button type="button" id="btn-copy-rtmp" style="display:none;padding:2px 7px;font-size:0.72rem;margin-left:4px;">Copy</button> <button type="button" id="btn-gen-rtmp" style="display:none;padding:2px 7px;font-size:0.72rem;margin-left:2px;">Rotate</button> <span id="b-rtmp-sec" class="badge" style="display:none;margin-left:4px;"></span> <span id="b-rtmp" class="badge" style="margin-left:4px;">--</span><br></span>
+      <b>UDP MPEG-TS:</b> <span id="u-udp"></span><br>
+      <b>TCP MPEG-TS:</b> <span id="u-tcp"></span><br>
+      <span style="color:var(--muted);">OBS x264 options: <code>nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0</code></span>
+    </div>
+  </div>
+</div>
+
+<script>
+const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
+if (IS_EMBED) {
+  document.body.classList.add('embedded');
+  const lnk = document.getElementById('lnk-rx');
+  if (lnk) lnk.style.display = 'none';
+}
+const h = window.location.hostname;
+const IS_HTTPS = window.location.protocol === 'https:';
+const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489';
+const TX_BASE = SINGLE_PORT
+  ? ''
+  : `${IS_HTTPS ? 'https' : 'http'}://${h}:${IS_HTTPS ? 8489 : 8089}`;
+document.getElementById('lnk-rx').href = (SINGLE_PORT || window.location.pathname.startsWith('/DVB-T'))
+  ? '/DVB-T/'
+  : `${IS_HTTPS ? 'https' : 'http'}://${h}:${IS_HTTPS ? 8488 : 8088}/`;
+document.getElementById('u-rtmp').textContent = `rtmp://${h}:1935/live`;
+document.getElementById('u-udp').textContent = `udp://${h}:5000?pkt_size=1316`;
+document.getElementById('u-tcp').textContent = `tcp://${h}:9002`;
+
+const attEl = document.getElementById('f-att');
+const attLbl = document.getElementById('lbl-att');
+const iqgEl = document.getElementById('f-iqg');
+const iqgLbl = document.getElementById('lbl-iqg');
+let iqgTimer = null;
+const autoKeyEl = document.getElementById('f-autokey');
+const srcEl = document.getElementById('f-src');
+const callEl = document.getElementById('f-call');
+const startBtn = document.getElementById('btn-start');
+let attTimer = null, inhibitNow = false, callSynced = false;
+
+// Shared auth token helper (localStorage + cookie fallback)
+function getAuthToken() {
+  try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
+  const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
+  return m ? m[1] : '';
+}
+function setAuthToken(tok, maxAgeSec = 604800) {
+  try {
+    if (tok) localStorage.setItem('dvbt_auth_token', tok);
+    else localStorage.removeItem('dvbt_auth_token');
+  } catch (e) {}
+  document.cookie = tok
+    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
+    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+}
+function authHeaders(extra = {}) {
+  const t = getAuthToken();
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+}
+function showAuthGate(show) {
+  const el = document.getElementById('auth-mask');
+  if (el) el.style.display = show ? 'flex' : 'none';
+}
+document.getElementById('auth-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('auth-err');
+  errEl.textContent = 'Signing in...';
+  try {
+    const r = await fetch(TX_BASE + '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: document.getElementById('auth-u').value.trim(),
+        password: document.getElementById('auth-p').value,
+        remember: document.getElementById('auth-rem').checked
+      })
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) { errEl.textContent = j.error || 'Sign in failed'; return; }
+    setAuthToken(j.token || '', j.expires_in || 604800);
+    errEl.textContent = '';
+    showAuthGate(false);
+    poll();
+    syncTxPresetsFromSdr();
+  } catch (err) {
+    errEl.textContent = 'Login failed: ' + err.message;
+  }
+});
+
+// Remember TX form settings (localStorage + cookie mirror; RF-safe: never auto-keys on load)
+const TX_PREFS_KEY = 'dvbt_tx_prefs_v1';
+function loadTxPrefs() {
+  try { const raw = localStorage.getItem(TX_PREFS_KEY); if (raw) return JSON.parse(raw); } catch (e) {}
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)dvbt_tx_prefs=([^;]+)/);
+    if (m) return JSON.parse(decodeURIComponent(m[1]));
+  } catch (e) {}
+  return null;
+}
+function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
+  const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
+  const mBits = { 'QPSK': 2, '16QAM': 4, '64QAM': 6 }[mod] || 2;
+  const gLen = [64, 128, 256, 512][giSel & 3] || 64;
+  const fs = Number(bw || 2) * (8e6 / 7);
+  return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[fec] || 2/3) * (188 / 204));
+}
+let fpgaHasV5 = false, savedModApplied = false;
+function syncFpgaModSupport(hasV5) {
+  fpgaHasV5 = !!hasV5;
+  const sel = document.getElementById('f-mod');
+  if (!sel) return;
+  const opt16 = sel.querySelector('option[value="16QAM"]');
+  const opt64 = sel.querySelector('option[value="64QAM"]');
+  if (opt16) {
+    opt16.disabled = !fpgaHasV5;
+    opt16.textContent = fpgaHasV5 ? '16-QAM (4 b/sym · 2×)' : '16-QAM (Requires FPGA v5)';
+  }
+  if (opt64) {
+    opt64.disabled = !fpgaHasV5;
+    opt64.textContent = fpgaHasV5 ? '64-QAM (6 b/sym · 3×)' : '64-QAM (Requires FPGA v5)';
+  }
+  if (fpgaHasV5 && !savedModApplied && savedTxPrefs && savedTxPrefs.modulation &&
+      [...sel.options].some(o => o.value === savedTxPrefs.modulation && !o.disabled)) {
+    sel.value = savedTxPrefs.modulation;
+    savedModApplied = true;
+    updateMuxLabel();
+  } else if (!fpgaHasV5 && sel.value !== 'QPSK') {
+    sel.value = 'QPSK';
+    updateMuxLabel();
+  }
+}
+function updateMuxLabel() {
+  const bw = parseFloat(document.getElementById('f-bw').value) || 2;
+  const mod = document.getElementById('f-mod').value || 'QPSK';
+  const fec = document.getElementById('f-fec').value || '2/3';
+  const gi = parseInt(document.getElementById('f-gi').value, 10) || 0;
+  const mux = calcDvbtMuxBps(bw, fec, gi, mod);
+  document.getElementById('lbl-mux-info').textContent = `${(mux / 1e6).toFixed(3)} Mbps`;
+  const clkEl = document.getElementById('lbl-clk-mode');
+  if (clkEl) clkEl.textContent = '';
+  const hint = document.getElementById('lbl-mod-hint');
+  if (hint) {
+    const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
+    const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
+    hint.textContent = `Video CBR ≤ ${recStr}`;
+    hint.style.color = 'var(--muted)';
+  }
+}
+function saveTxPrefs() {
+  const p = {
+    freq_mhz: parseFloat(document.getElementById('f-freq').value),
+    bw_mhz: document.getElementById('f-bw').value,
+    modulation: document.getElementById('f-mod').value || 'QPSK',
+    fec_rate: document.getElementById('f-fec').value,
+    gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
+    source: srcEl.value,
+    atten_db: parseFloat(attEl.value),
+    iq_gain_db: parseFloat(iqgEl.value),
+    auto_key: autoKeyEl.checked
+  };
+  try { localStorage.setItem(TX_PREFS_KEY, JSON.stringify(p)); } catch (e) {}
+  try { document.cookie = `dvbt_tx_prefs=${encodeURIComponent(JSON.stringify(p))}; Path=/; SameSite=Lax; Max-Age=31536000`; } catch (e) {}
+}
+const savedTxPrefs = loadTxPrefs();
+if (savedTxPrefs) {
+  if (savedTxPrefs.freq_mhz != null && isFinite(savedTxPrefs.freq_mhz) && Number(savedTxPrefs.freq_mhz) >= 70 && Number(savedTxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedTxPrefs.freq_mhz).toFixed(3);
+  if (savedTxPrefs.bw_mhz != null && [...document.getElementById('f-bw').options].some(o => o.value === String(savedTxPrefs.bw_mhz))) {
+    document.getElementById('f-bw').value = String(savedTxPrefs.bw_mhz);
+  }
+  if (savedTxPrefs.fec_rate && [...document.getElementById('f-fec').options].some(o => o.value === savedTxPrefs.fec_rate)) {
+    document.getElementById('f-fec').value = savedTxPrefs.fec_rate;
+  }
+  if (savedTxPrefs.gi_sel != null && [...document.getElementById('f-gi').options].some(o => o.value === String(savedTxPrefs.gi_sel))) {
+    document.getElementById('f-gi').value = String(savedTxPrefs.gi_sel);
+  }
+  if (savedTxPrefs.source && [...srcEl.options].some(o => o.value === savedTxPrefs.source)) srcEl.value = savedTxPrefs.source;
+  if (isFinite(savedTxPrefs.atten_db)) {
+    attEl.value = String(savedTxPrefs.atten_db);
+    attLbl.textContent = Number(savedTxPrefs.atten_db).toFixed(1) + ' dB';
+  }
+  if (isFinite(savedTxPrefs.iq_gain_db)) {
+    iqgEl.value = String(savedTxPrefs.iq_gain_db);
+    iqgLbl.textContent = (Number(savedTxPrefs.iq_gain_db) >= 0 ? '+' : '') + Number(savedTxPrefs.iq_gain_db).toFixed(1) + ' dB';
+  }
+  if (typeof savedTxPrefs.auto_key === 'boolean') autoKeyEl.checked = savedTxPrefs.auto_key;
+}
+['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi'].forEach(id => document.getElementById(id).addEventListener('change', () => { updateMuxLabel(); saveTxPrefs(); }));
+updateMuxLabel();
+
+let callLocked = false;
+async function loadAuthRole() {
+  try {
+    const r = await fetch(TX_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (!r.ok) return;
+    const a = await r.json();
+    if (a && a.ok && a.enabled && a.authenticated && a.role !== 'admin') {
+      callLocked = true;
+      if (a.callsign) { callEl.value = a.callsign; callSynced = true; }
+      callEl.readOnly = true;
+      callEl.style.opacity = '0.75';
+      document.getElementById('btn-call').style.display = 'none';
+      const lbl = document.getElementById('lbl-call-mode');
+      if (lbl) lbl.textContent = 'Locked to Verified Account Callsign';
+    }
+  } catch (e) {}
+}
+loadAuthRole();
+
+document.getElementById('btn-call').addEventListener('click', async () => {
+  if (callLocked) return;
+  const callVal = callEl.value.trim();
+  if (!callVal) return;
+  const r = await fetch(TX_BASE + '/api/tx/callsign', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ callsign: callVal })
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    document.getElementById('status-banner').textContent = j.error || ('Callsign update rejected (HTTP ' + r.status + ')');
+  }
+  poll();
+});
+
+function syncStartLabel(autoCheckOnNet = false) {
+  const isNet = !srcEl.value.startsWith('file');
+  autoKeyEl.disabled = !isNet;
+  if (!isNet) autoKeyEl.checked = false;
+  else if (autoCheckOnNet) autoKeyEl.checked = true;
+  startBtn.textContent = (isNet && autoKeyEl.checked) ? 'Arm Stream Auto-Key' : 'Key TX';
+}
+srcEl.addEventListener('change', () => { syncStartLabel(true); saveTxPrefs(); });
+autoKeyEl.addEventListener('change', () => { syncStartLabel(false); saveTxPrefs(); });
+syncStartLabel(!savedTxPrefs);
+
+const TX_PRESET_KEY = 'dvbt_tx_presets_v2';
+function sanitizeTxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 2;
+    const fec = ['1/2', '2/3', '3/4', '5/6', '7/8'].includes(p.fec_rate) ? p.fec_rate : '2/3';
+    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
+    const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+function loadTxPresets() {
+  try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
+}
+function saveTxPresets(arr) {
+  const clean = sanitizeTxPresets(arr);
+  try { localStorage.setItem(TX_PRESET_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+async function pushTxPresetsToSdr(arr) {
+  const clean = saveTxPresets(arr);
+  try {
+    const r = await fetch(TX_BASE + '/api/presets', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ tx: clean })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.ok && Array.isArray(j.tx)) {
+        saveTxPresets(j.tx);
+        renderTxPresets();
+      }
+    }
+  } catch (e) {}
+}
+async function syncTxPresetsFromSdr() {
+  try {
+    const r = await fetch(TX_BASE + '/api/presets', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders()
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok || !Array.isArray(j.tx)) return;
+    const sdr = sanitizeTxPresets(j.tx);
+    const local = loadTxPresets();
+    if (sdr.length > 0) {
+      saveTxPresets(sdr);
+      renderTxPresets();
+    } else if (local.length > 0) {
+      await pushTxPresetsToSdr(local);
+    }
+  } catch (e) {}
+}
+function setTxPreset(f, bw, fec, gi = 0, mod = 'QPSK') {
+  document.getElementById('f-freq').value = Number(f).toFixed(3);
+  const bwSel = document.getElementById('f-bw');
+  if ([...bwSel.options].some(o => o.value === String(bw))) bwSel.value = String(bw);
+  document.getElementById('f-fec').value = fec || '2/3';
+  document.getElementById('f-gi').value = String(gi || 0);
+  const modSel = document.getElementById('f-mod');
+  const wantMod = (mod && [...modSel.options].some(o => o.value === mod && !o.disabled)) ? mod : 'QPSK';
+  modSel.value = wantMod;
+  updateMuxLabel();
+  saveTxPrefs();
+}
+function renderTxPresets() {
+  const bar = document.getElementById('tx-preset-bar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const presets = loadTxPresets();
+  if (!presets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.style.cssText = 'font-size:0.75rem;color:var(--muted);';
+    hint.textContent = 'No saved TX presets yet — enter a frequency above and click + Add Preset.';
+    bar.appendChild(hint);
+    return;
+  }
+  presets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => setTxPreset(p.freq_mhz, p.bw_mhz, p.fec_rate, p.gi_sel, p.modulation));
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const cur = loadTxPresets();
+      cur.splice(idx, 1);
+      saveTxPresets(cur);
+      renderTxPresets();
+      pushTxPresetsToSdr(cur);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+document.getElementById('btn-add-preset').addEventListener('click', () => {
+  const freq = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freq) || freq < 70 || freq > 6000) {
+    document.getElementById('status-banner').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    return;
+  }
+  const bw = parseFloat(document.getElementById('f-bw').value) || 2;
+  const fec = document.getElementById('f-fec').value || '2/3';
+  const gi = parseInt(document.getElementById('f-gi').value, 10) || 0;
+  const mod = document.getElementById('f-mod').value || 'QPSK';
+  const nameInput = document.getElementById('f-preset-name');
+  const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
+  const cur = loadTxPresets();
+  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+  saveTxPresets(cur);
+  nameInput.value = '';
+  renderTxPresets();
+  pushTxPresetsToSdr(cur);
+  document.getElementById('status-banner').textContent = `Saved TX preset "${label}" (${freq.toFixed(3)} MHz)`;
+});
+renderTxPresets();
+syncTxPresetsFromSdr();
+
+let attDirtyUntil = 0, iqgDirtyUntil = 0;
+
+attEl.addEventListener('input', () => {
+  attDirtyUntil = Date.now() + 1500;
+  attLbl.textContent = Number(attEl.value).toFixed(1) + ' dB';
+  saveTxPrefs();
+  if (attTimer) clearTimeout(attTimer);
+  attTimer = setTimeout(async () => {
+    await fetch(TX_BASE + '/api/tx/atten', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ atten_db: parseFloat(attEl.value) })
+    });
+  }, 120);
+});
+
+iqgEl.addEventListener('input', () => {
+  iqgDirtyUntil = Date.now() + 1500;
+  const v = Number(iqgEl.value);
+  iqgLbl.textContent = (v >= 0 ? '+' : '') + v.toFixed(1) + ' dB';
+  saveTxPrefs();
+  if (iqgTimer) clearTimeout(iqgTimer);
+  iqgTimer = setTimeout(async () => {
+    await fetch(TX_BASE + '/api/tx/iq_gain', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ iq_gain_db: v })
+    });
+  }, 120);
+});
+
+startBtn.addEventListener('click', async () => {
+  const freqVal = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
+    document.getElementById('status-banner').textContent = 'Enter a valid TX frequency (70–6000 MHz) first.';
+    return;
+  }
+  saveTxPrefs();
+  const isNet = !srcEl.value.startsWith('file');
+  const r = await fetch(TX_BASE + '/api/tx/start', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      freq_mhz: freqVal,
+      bw_mhz: parseFloat(document.getElementById('f-bw').value),
+      fec_rate: document.getElementById('f-fec').value,
+      gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
+      modulation: document.getElementById('f-mod').value || 'QPSK',
+      rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
+      atten_db: parseFloat(attEl.value),
+      iq_gain_db: parseFloat(iqgEl.value),
+      callsign: callLocked ? '' : callEl.value.trim(),
+      source: srcEl.value,
+      auto_key: isNet && autoKeyEl.checked
+    })
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    document.getElementById('status-banner').textContent = j.error || ('TX start rejected (HTTP ' + r.status + ')');
+    return;
+  }
+  poll();
+});
+
+document.getElementById('btn-stop').addEventListener('click', async () => {
+  await fetch(TX_BASE + '/api/tx/stop', { method: 'POST', credentials: 'same-origin', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
+  poll();
+});
+
+document.getElementById('btn-inh').addEventListener('click', async () => {
+  const r = await fetch(TX_BASE + '/api/tx/inhibit', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ inhibit: !inhibitNow })
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    document.getElementById('status-banner').textContent = j.error || ('INHIBIT action rejected (HTTP ' + r.status + ')');
+    return;
+  }
+  poll();
+});
+
+async function poll() {
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/status', { headers: authHeaders() });
+    if (r.status === 401) { showAuthGate(true); return; }
+    showAuthGate(false);
+    const s = await r.json();
+    inhibitNow = !!s.inhibit;
+    const bState = document.getElementById('b-state');
+    const banner = document.getElementById('status-banner');
+    banner.textContent = s.summary || 'Ready';
+    if (s.inhibit) {
+      bState.textContent = 'INHIBITED'; bState.className = 'badge warn';
+      banner.className = 'banner armed';
+    } else if (s.on_air) {
+      bState.textContent = 'ON AIR'; bState.className = 'badge err';
+      banner.className = 'banner live';
+    } else if (s.armed) {
+      bState.textContent = 'STANDBY (ARMED)'; bState.className = 'badge warn';
+      banner.className = 'banner armed';
+    } else {
+      bState.textContent = 'IDLE (MUTED)'; bState.className = 'badge ok';
+      banner.className = 'banner';
+    }
+    const bInh = document.getElementById('b-inh');
+    bInh.textContent = s.inhibit ? 'INHIBIT: LOCKED' : 'INHIBIT: OFF';
+    bInh.className = 'badge ' + (s.inhibit ? 'err' : '');
+    document.getElementById('btn-inh').textContent = s.inhibit ? 'Clear INHIBIT' : 'TX INHIBIT';
+
+    const fp = s.fpga || {};
+    syncFpgaModSupport(!!fp.v5);
+    const txPortSel = document.getElementById('f-tx-port');
+    if (txPortSel) {
+      const opt2 = txPortSel.querySelector('option[value="2"]');
+      const ok2 = !!s.rf_port_select;
+      if (opt2) { opt2.disabled = !ok2; opt2.textContent = ok2 ? 'TX2' : 'TX2 (FPGA)'; }
+      if (!ok2) txPortSel.value = '1';
+      else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== txPortSel) {
+        txPortSel.value = String(s.rf_port);
+      }
+    }
+    const bFpga = document.getElementById('b-fpga');
+    const vTag = fp.v5 ? ' v5' : (fp.v4 ? ' v4' : '');
+    bFpga.textContent = fp.present ? (fp.tx_active ? `FPGA TX${vTag}: ACTIVE` : `FPGA TX${vTag}: READY`) : 'FPGA TX: N/A';
+    bFpga.className = 'badge ' + (fp.present ? 'ok' : 'warn');
+
+    const bRtmp = document.getElementById('b-rtmp');
+    bRtmp.textContent = s.rtmp_ready ? 'READY' : 'OFF';
+    bRtmp.className = 'badge ' + (s.rtmp_ready ? 'ok' : '');
+    if (!callSynced && s.callsign) { callEl.value = s.callsign; callSynced = true; }
+    const freqInput = document.getElementById('f-freq');
+    if (freqInput && !freqInput.value && document.activeElement !== freqInput && s.freq_mhz >= 70 && s.freq_mhz <= 6000) {
+      freqInput.value = Number(s.freq_mhz).toFixed(3);
+    }
+    if (s.atten_db != null && isFinite(s.atten_db) && Date.now() > attDirtyUntil) {
+      attEl.value = String(s.atten_db);
+      attLbl.textContent = Number(s.atten_db).toFixed(1) + ' dB';
+    }
+    if (s.iq_gain_db != null && isFinite(s.iq_gain_db) && Date.now() > iqgDirtyUntil) {
+      const iv = Number(s.iq_gain_db);
+      iqgEl.value = String(iv);
+      const clips = Number(fp.clip_count || 0);
+      iqgLbl.textContent = (iv >= 0 ? '+' : '') + iv.toFixed(1) + ' dB' + (clips > 0 ? ` · ${clips.toLocaleString()} clips` : '');
+      iqgLbl.style.color = clips > 0 ? 'var(--accent)' : '';
+    }
+    const hideGain = (s.can_adjust_gain === false);
+    if (attEl.parentElement) attEl.parentElement.style.display = hideGain ? 'none' : '';
+    if (iqgEl.parentElement) iqgEl.parentElement.style.display = hideGain ? 'none' : '';
+
+    const attStr = String(s.hw_atten || '--');
+    document.getElementById('s-att').textContent = attStr.includes('dB') ? attStr : `${attStr} dB`;
+    document.getElementById('s-lo').textContent = s.hw_powerdown ? 'MUTED (OFF)' : 'ACTIVE (ON)';
+    document.getElementById('s-fs').textContent = `${Number(s.hw_fs_mhz || 0).toFixed(3)} MSPS`;
+    document.getElementById('s-fpga').textContent = fp.present
+      ? (fp.tx_active ? `MODULATING (${s.modulation || 'QPSK'})` : 'IDLE')
+      : 'OFFLINE';
+    document.getElementById('s-syms').textContent = Number(fp.sym_count || 0).toLocaleString();
+    const ck = s.clkref || {};
+    const ckEl = document.getElementById('s-clkref');
+    if (!ck.hw) { ckEl.textContent = 'internal TCXO (no lock hardware)'; ckEl.style.color = ''; }
+    else if (ck.source !== '10mhz') { ckEl.textContent = `internal (input set to ${ck.source})`; ckEl.style.color = ''; }
+    else if (ck.locked) { ckEl.textContent = 'LOCKED to 10 MHz'; ckEl.style.color = 'var(--green)'; }
+    else if (ck.ref_present) { ckEl.textContent = '10 MHz present, acquiring...'; ckEl.style.color = 'var(--accent)'; }
+    else { ckEl.textContent = 'no reference (free-running)'; ckEl.style.color = ''; }
+
+    txRunningNow = !!(s.running || s.on_air || s.armed);
+    const sf = s.safety || {};
+    const sfEl = document.getElementById('s-safety');
+    if (sfEl) {
+      const fmtT = (sec) => {
+        const n = Math.max(0, Math.round(Number(sec) || 0));
+        const m = Math.floor(n / 60), r = n % 60;
+        return m > 0 ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
+      };
+      const dmStr = sf.deadman_sec > 0
+        ? (sf.deadman_active && sf.deadman_rem_s >= 0 ? `Deadman ${sf.deadman_sec}s (${sf.deadman_rem_s.toFixed(0)}s)` : `Deadman ${sf.deadman_sec}s`)
+        : 'Deadman Off';
+      const totStr = sf.max_tx_sec > 0
+        ? (s.on_air && sf.tot_rem_s >= 0 ? `TOT ${fmtT(sf.tot_rem_s)} left / ${fmtT(sf.max_tx_sec)}` : `TOT ${fmtT(sf.max_tx_sec)}`)
+        : 'TOT Off';
+      sfEl.textContent = sf.tripped === 1 ? `TRIPPED (session lost) · ${dmStr} · ${totStr}`
+        : sf.tripped === 2 ? `TRIPPED (max TX reached) · ${dmStr} · ${totStr}`
+        : `${dmStr} · ${totStr}`;
+      sfEl.style.color = (sf.tripped || (s.on_air && sf.tot_rem_s >= 0 && sf.tot_rem_s <= 15)) ? 'var(--red)' : '';
+    }
+    if (!safetyLoaded && s.can_adjust_gain !== false) loadSafetyAdmin();
+    const ss = s.session || {};
+    const ssEl = document.getElementById('s-session');
+    if (!ss.valid) { ssEl.textContent = 'none yet'; ssEl.style.color = ''; }
+    else {
+      const head = ss.active ? `ON AIR ${ss.duration_s.toFixed(0)} s` : `${ss.duration_s.toFixed(0)} s, ended ${ss.ended_ago_s.toFixed(0)} s ago (${ss.unkey_reason})`;
+      ssEl.textContent = `${head} · ${ss.modulation} ${ss.fec_rate} · payload ${ss.payload_avg_pct}% avg / ${ss.payload_max_pct}% max · queue max ${ss.backlog_max_ms} ms · ${ss.underruns} und · ${Math.round(ss.clips_per_s).toLocaleString()} clips/s`;
+      ssEl.style.color = ss.underruns > 0 ? 'var(--red)' : '';
+    }
+    const fifoEl = document.getElementById('s-fifo');
+    fifoEl.textContent = fp.v4
+      ? `${fp.fifo_level || 0}/${fp.v5 ? 512 : 256} · ${fp.underruns || 0} und · ${Number(fp.clip_count || 0).toLocaleString()} clips`
+      : `${fp.fifo_level || 0} / ${fp.underruns || 0}`;
+    fifoEl.style.color = (fp.underruns > 0) ? 'var(--red)' : ((fp.clip_count > 0) ? 'var(--accent)' : '');
+    document.getElementById('s-in').textContent = Number(s.in_pkts || 0).toLocaleString();
+    document.getElementById('s-null').textContent = Number(s.null_pkts || 0).toLocaleString();
+  } catch (e) {
+    if (IS_HTTPS) {
+      const banner = document.getElementById('status-banner');
+      banner.className = 'banner armed';
+      banner.innerHTML = `HTTPS API blocked by self-signed cert — <a href="${TX_BASE}/api/tx/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8489</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
+    }
+  }
+}
+let txRunningNow = false;
+let safetyLoaded = false;
+async function loadSafetyAdmin() {
+  safetyLoaded = true;
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok) return;
+    applyRtmpKeyInfo(j);
+    const row = document.getElementById('safety-cfg-row');
+    if (row) row.style.display = '';
+    const totSel = document.getElementById('f-tot-sel');
+    const dmSel = document.getElementById('f-dm-sel');
+    if (totSel && j.max_tx_sec != null) {
+      const sv = String(j.max_tx_sec);
+      if ([...totSel.options].some(o => o.value === sv)) {
+        totSel.value = sv;
+        document.getElementById('tot-custom-wrap').style.display = 'none';
+      } else {
+        totSel.value = 'custom';
+        document.getElementById('f-tot-custom').value = sv;
+        document.getElementById('tot-custom-wrap').style.display = 'flex';
+      }
+    }
+    if (dmSel && j.deadman_sec != null) {
+      const dv = String(j.deadman_sec);
+      if ([...dmSel.options].some(o => o.value === dv)) {
+        dmSel.value = dv;
+        document.getElementById('dm-custom-wrap').style.display = 'none';
+      } else {
+        dmSel.value = 'custom';
+        document.getElementById('f-dm-custom').value = dv;
+        document.getElementById('dm-custom-wrap').style.display = 'flex';
+      }
+    }
+  } catch (e) {}
+}
+async function saveSafetyAdmin(patch) {
+  const lbl = document.getElementById('lbl-safety-saved');
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(patch)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (lbl) lbl.textContent = (r.ok && j.ok) ? 'Saved' : (j.error || 'Error');
+    setTimeout(() => { if (lbl && lbl.textContent === 'Saved') lbl.textContent = ''; }, 2000);
+    poll();
+  } catch (e) {}
+}
+document.getElementById('f-tot-sel')?.addEventListener('change', (e) => {
+  const v = e.target.value;
+  const wrap = document.getElementById('tot-custom-wrap');
+  if (v === 'custom') { wrap.style.display = 'flex'; document.getElementById('f-tot-custom')?.focus(); return; }
+  wrap.style.display = 'none';
+  saveSafetyAdmin({ max_tx_sec: parseInt(v, 10) || 0 });
+});
+document.getElementById('btn-tot-apply')?.addEventListener('click', () => {
+  const n = parseInt(document.getElementById('f-tot-custom')?.value, 10);
+  if (!isFinite(n) || n < 10 || n > 3600) {
+    document.getElementById('lbl-safety-saved').textContent = 'Enter 10–3600 s';
+    return;
+  }
+  saveSafetyAdmin({ max_tx_sec: n });
+});
+document.getElementById('f-dm-sel')?.addEventListener('change', (e) => {
+  const v = e.target.value;
+  const wrap = document.getElementById('dm-custom-wrap');
+  if (v === 'custom') { wrap.style.display = 'flex'; document.getElementById('f-dm-custom')?.focus(); return; }
+  wrap.style.display = 'none';
+  saveSafetyAdmin({ deadman_sec: parseInt(v, 10) || 0 });
+});
+document.getElementById('btn-dm-apply')?.addEventListener('click', () => {
+  const n = parseInt(document.getElementById('f-dm-custom')?.value, 10);
+  if (!isFinite(n) || n < 5 || n > 180) {
+    document.getElementById('lbl-safety-saved').textContent = 'Enter 5–180 s';
+    return;
+  }
+  saveSafetyAdmin({ deadman_sec: n });
+});
+
+let currentRtmpKey = '';
+function applyRtmpKeyInfo(j) {
+  if (!j || !j.rtmp_key) return;
+  currentRtmpKey = String(j.rtmp_key);
+  const kEl = document.getElementById('u-rtmp-key');
+  const copyBtn = document.getElementById('btn-copy-rtmp');
+  const genBtn = document.getElementById('btn-gen-rtmp');
+  const secBadge = document.getElementById('b-rtmp-sec');
+  if (kEl) kEl.textContent = currentRtmpKey;
+  if (copyBtn) copyBtn.style.display = 'inline-block';
+  if (genBtn) genBtn.style.display = 'inline-block';
+  if (secBadge) {
+    secBadge.style.display = 'inline-block';
+    secBadge.textContent = j.rtmp_key_weak ? 'WEAK KEY' : 'STRONG';
+    secBadge.className = 'badge ' + (j.rtmp_key_weak ? 'err' : 'ok');
+    secBadge.title = j.rtmp_key_reason || '';
+  }
+  let dismissed = false;
+  try { dismissed = sessionStorage.getItem('dvbt_weak_key_dismissed') === '1'; } catch (e) {}
+  if (j.rtmp_key_weak && !dismissed && !IS_EMBED) {
+    const mask = document.getElementById('weak-key-mask');
+    const title = document.getElementById('wk-title');
+    const desc = document.getElementById('wk-desc');
+    const reason = document.getElementById('wk-reason');
+    const wrap = document.getElementById('wk-newkey-wrap');
+    const wkGen = document.getElementById('btn-wk-gen');
+    if (title) { title.textContent = 'Weak Streaming Key Detected'; title.style.color = 'var(--red)'; }
+    if (desc) desc.innerHTML = 'Your configured OBS / RTMP stream key (<code>' + currentRtmpKey.replace(/[<>&]/g, '') + '</code>) is vulnerable to brute-force attacks:';
+    if (reason) { reason.textContent = j.rtmp_key_reason || 'Matched common weak streaming key.'; reason.style.display = ''; }
+    if (wrap) wrap.style.display = 'none';
+    if (wkGen) wkGen.style.display = '';
+    if (mask) mask.style.display = 'flex';
+  }
+}
+async function generateRtmpKeyStandalone(fromModal) {
+  const wkGen = document.getElementById('btn-wk-gen');
+  if (wkGen) wkGen.disabled = true;
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ rtmp_key_generate: true })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok && j.rtmp_key) {
+      try { sessionStorage.removeItem('dvbt_weak_key_dismissed'); } catch (e) {}
+      applyRtmpKeyInfo(j);
+      const mask = document.getElementById('weak-key-mask');
+      const title = document.getElementById('wk-title');
+      const desc = document.getElementById('wk-desc');
+      const reason = document.getElementById('wk-reason');
+      const wrap = document.getElementById('wk-newkey-wrap');
+      const newKeyEl = document.getElementById('wk-newkey');
+      if (fromModal && mask) {
+        if (title) { title.textContent = 'Strong Random Stream Key Active'; title.style.color = 'var(--green)'; }
+        if (desc) desc.textContent = 'New 20-character random OBS / RTMP stream key saved and RTMP listener restarted. Copy into OBS Studio:';
+        if (reason) reason.style.display = 'none';
+        if (newKeyEl) newKeyEl.textContent = j.rtmp_key;
+        if (wrap) wrap.style.display = 'flex';
+        if (wkGen) wkGen.style.display = 'none';
+        const dis = document.getElementById('btn-wk-dismiss');
+        if (dis) dis.textContent = 'Done';
+      }
+    }
+  } catch (e) {} finally {
+    if (wkGen) wkGen.disabled = false;
+  }
+}
+document.getElementById('btn-copy-rtmp')?.addEventListener('click', () => {
+  if (!currentRtmpKey) return;
+  navigator.clipboard?.writeText(currentRtmpKey).catch(() => {});
+  const b = document.getElementById('btn-copy-rtmp');
+  if (b) { b.textContent = 'Copied!'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }
+});
+document.getElementById('btn-gen-rtmp')?.addEventListener('click', () => generateRtmpKeyStandalone(false));
+document.getElementById('btn-wk-gen')?.addEventListener('click', () => generateRtmpKeyStandalone(true));
+document.getElementById('btn-wk-copy')?.addEventListener('click', () => {
+  if (!currentRtmpKey) return;
+  navigator.clipboard?.writeText(currentRtmpKey).catch(() => {});
+  const b = document.getElementById('btn-wk-copy');
+  if (b) { b.textContent = 'Copied!'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }
+});
+document.getElementById('btn-wk-dismiss')?.addEventListener('click', () => {
+  try { sessionStorage.setItem('dvbt_weak_key_dismissed', '1'); } catch (e) {}
+  const mask = document.getElementById('weak-key-mask');
+  if (mask) mask.style.display = 'none';
+});
+
+// Control-link deadman heartbeat every 3 s while TX is active/armed
+setInterval(() => {
+  if (!txRunningNow) return;
+  fetch(TX_BASE + '/api/tx/heartbeat', {
+    method: 'POST', credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}'
+  }).catch(() => {});
+}, 3000);
+
+poll();
+setInterval(poll, 600);
+</script>
+</body>
+</html>

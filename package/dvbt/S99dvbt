@@ -1,0 +1,99 @@
+#!/bin/sh
+#
+# DVB-T RX/TX daemons for the *_dvbt board variants (package/dvbt).
+#
+# Settings persist in /boot/dvbt on the SD card (callsign, users, presets, RF).
+# Ports: RX web UI :8088, TX web UI/API :8089, TLS :8488/:8489 when the maia
+# certificate exists, RTMP :1935, SSDP discovery.
+
+IIO=/sys/bus/iio/devices/iio:device0
+CONF=/boot/dvbt
+RX_BASE=0x43C30000
+TX_BASE=0x43C40000
+RX_MAGIC=0x44564254   # "DVBT"
+TX_MAGIC=0x44565458   # "DVTX"
+
+tx_mute() {
+	[ -d "$IIO" ] || return 0
+	echo 1   > "$IIO/out_altvoltage1_TX_LO_powerdown" 2>/dev/null
+	echo -89 > "$IIO/out_voltage0_hardwaregain" 2>/dev/null
+	echo -89 > "$IIO/out_voltage1_hardwaregain" 2>/dev/null
+}
+
+rf_defaults() {
+	[ -d "$IIO" ] || return 0
+	echo fdd         > "$IIO/ensm_mode" 2>/dev/null
+	echo 0           > "$IIO/out_voltage_filter_fir_en" 2>/dev/null
+	echo 6857143     > "$IIO/in_voltage_sampling_frequency" 2>/dev/null
+	echo 6500000     > "$IIO/in_voltage_rf_bandwidth" 2>/dev/null
+	echo slow_attack > "$IIO/in_voltage0_gain_control_mode" 2>/dev/null
+}
+
+core_present() {
+	[ "$(devmem $(printf '0x%X' $(($1 + 4))) 2>/dev/null)" = "$2" ]
+}
+
+start_tls() {
+	CRT=/mnt/jffs2/maia-httpd.crt
+	KEY=/mnt/jffs2/maia-httpd.key
+	[ -f "$CRT" ] && [ -f "$KEY" ] || return 0
+	cat > /tmp/dvbt_openssl.cnf << "EOF"
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
+CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
+EOF
+	for p in 8088 8089; do
+		OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat \
+			OPENSSL-LISTEN:$((p + 400)),reuseaddr,fork,nodelay,cert=$CRT,key=$KEY,verify=0 \
+			TCP:127.0.0.1:$p,nodelay > /dev/null 2>&1 < /dev/null &
+	done
+}
+
+start() {
+	printf "Starting DVB-T: "
+	# Mute TX first: until the TX daemon owns the AD9361 it sits at its boot
+	# defaults (TX LO on, -10 dB), which an always-on PA (PlutoSky R2) amplifies.
+	tx_mute
+	grep -q " /boot " /proc/mounts && mkdir -p "$CONF"
+	# The RX core shares the AD9361 receive path with tezuka's IQ consumers.
+	killall -q classifier iio_readdev 2> /dev/null
+	rf_defaults
+	start_tls
+	/usr/bin/dvbt_ssdpd -c "$CONF" > /tmp/dvbt_ssdpd.log 2>&1 < /dev/null &
+	if core_present $TX_BASE $TX_MAGIC; then
+		TC=""
+		[ -f "$CONF/test_pattern.ts" ] && TC="-t $CONF/test_pattern.ts"
+		/usr/bin/dvbt_tx_daemon -p 8089 -f $TX_BASE -H /root/dvbt-web/tx_standalone.html $TC \
+			> /tmp/dvbt_tx.log 2>&1 < /dev/null &
+		printf "tx "
+	fi
+	if core_present $RX_BASE $RX_MAGIC; then
+		nice -n -10 /usr/bin/dvbt_rx_daemon -D -f $RX_BASE -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \
+			> /tmp/dvbt_rx.log 2>&1 < /dev/null &
+		printf "rx "
+	fi
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping DVB-T: "
+	killall -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd ffmpeg_remux 2> /dev/null
+	pkill -f "OPENSSL-LISTEN:8488" 2> /dev/null
+	pkill -f "OPENSSL-LISTEN:8489" 2> /dev/null
+	sleep 1
+	killall -9 -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd ffmpeg_remux 2> /dev/null
+	tx_mute
+	echo "OK"
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
