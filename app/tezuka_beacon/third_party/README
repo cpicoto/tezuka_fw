@@ -1,0 +1,18 @@
+Third-party sources used by tezuka_beacon (unmodified copies)
+
+ft8/      ft8_lib by Karlis Goba YL3JG, MIT license (see ft8/LICENSE)
+          https://github.com/kgoba/ft8_lib
+          commit 9fec6ca39886edbf96f4f5e71edc76da5074e871
+          Files: constants, crc, encode, message, text (+ debug.h).
+          Used for the 77-bit message packing and the FT8 LDPC/CRC encoder.
+
+q65/      Q65 QRA code from WSJT-X lib/qra/q65 by Nico Palermo IV3NWV,
+          GPL-3.0-or-later (same license as this repository)
+          https://sourceforge.net/projects/wsjt/ (mirror used:
+          https://github.com/saitohirga/WSJT-X, lib/qra/q65)
+          Files: qracodes, npfwht, pdmath, qra15_65_64_irr_e23.
+          The CRC-12 and puncturing in ../q65enc.c follow q65_encode() in
+          the same directory's q65.c.
+
+font8x8/  font8x8_basic.h by Daniel Hepper, public domain
+          https://github.com/dhepper/font8x8

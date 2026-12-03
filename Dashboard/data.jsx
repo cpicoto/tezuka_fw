@@ -15,6 +15,11 @@ function applyMqtt(prev, path, raw) {
   if (path.startsWith('caps/')) {
     return { ...prev, caps: { ...prev.caps, [path.slice(5)]: raw } };
   }
+  // Beacon scheduler (root/beacon.sh): retained JSON documents
+  // state/beacon/{config,status,bands,caps}
+  if (path.startsWith('beacon/')) {
+    try { return { ...prev, beacon: { ...prev.beacon, [path.slice(7)]: JSON.parse(raw) } }; } catch { return prev; }
+  }
   if (path.startsWith('net/')) {
     return { ...prev, net: { ...prev.net, [path.slice(4)]: raw } };
   }
@@ -185,7 +190,7 @@ function useLiveData(running = true) {
     rxRfinput: null, rxFirEnable: null, loopback: null, rxOverload: false, txOverload: false, rxUnderflow: false, txUnderflow: false, rxBufferSize: null, txBufferSize: null,
     sweepActive: false, sweepFreq: null, span: null,
     serial: null, hwModel: null, fwVersion: null, freqCorrection: null, ppbCorrection: null,
-    caps: {}, net: {}, gpio: {}, envVars: {}, envCount: null, systemLog: [], debugIio: {},
+    caps: {}, beacon: {}, net: {}, gpio: {}, envVars: {}, envCount: null, systemLog: [], debugIio: {},
     overclock: null, overclockCap: [],
     gainTableConfig: null,
     kalibrateStatus: '', kalibrateChannels: [], kalibrateResultPpm: null, kalibrateResultPpb: null, kalibrateLog: [],

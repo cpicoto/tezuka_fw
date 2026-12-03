@@ -146,7 +146,9 @@ check_tx_flux() {
     # Save the current count as history for the NEXT loop execution
     LAST_COUNT=$CURRENT_COUNT
 
-    if [ "$DELTA" -gt 0 ]; then
+    # /tmp/ptt_hold: held by tezuka_beacon while on air (keys before the
+    # first sample; cyclic DMA replay may raise no interrupts).
+    if [ "$DELTA" -gt 0 ] || [ -e /tmp/ptt_hold ]; then
         ptton
     else
         pttoff
