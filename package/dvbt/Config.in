@@ -16,7 +16,7 @@ config BR2_PACKAGE_DVBT
 	  ffmpeg is used as the RTMP/MPEG-TS remuxer (ffmpeg_remux).
 
 	  Built from app/dvbt in this tree. The DVB-T project is by
-	  Wade (ne0phaze), with contributions from cpicoto; see
+	  Wade, W7ITL (ne0phaze), with contributions from cpicoto; see
 	  app/dvbt/CREDITS.md.
 
 	  https://github.com/ne0phaze/tezuka_fw/tree/dvbt-fork

@@ -2,11 +2,11 @@
 
 The DVB-T receiver and transmitter in this tree (`app/dvbt`, `package/dvbt`,
 the `dvbt.xsa` FPGA images and the Dashboard's DVB-T pages) come from the
-WW7ATS DVB-T project, maintained by Wade (`ne0phaze`) at
+WW7ATS DVB-T project, maintained by Wade, W7ITL (`ne0phaze`), at
 [ne0phaze/tezuka_fw](https://github.com/ne0phaze/tezuka_fw), branch
 `dvbt-fork`. The sources here are taken from commit `39e67c5` of that branch.
 
-## Wade (`ne0phaze`): creator and maintainer of the DVB-T project
+## Wade, W7ITL (`ne0phaze`): creator and maintainer of the DVB-T project
 
 - The full-duplex 2K DVB-T FPGA cores: RX at `0x43C30000` and TX at
   `0x43C40000`, with in-fabric FEC (energy dispersal, RS(204,188), outer
