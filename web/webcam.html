@@ -4260,11 +4260,26 @@ async function pollLoop() {
         syncFpgaModSupport(!!(t.fpga && t.fpga.v5));
         syncRfPortSelect('f-tx-port', 'TX', !!t.rf_port_select, t.rf_port);
         const tb = $('b-tx');
-        if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)} MHz`; tb.className = 'badge err'; }
+        const sf = t.safety || {};
+        const fmtLeft = (sec) => {
+          const n = Math.max(0, Math.round(Number(sec) || 0));
+          const m = Math.floor(n / 60), r = n % 60;
+          return m > 0 ? `${m}:${String(r).padStart(2, '0')}` : `${r}s`;
+        };
+        const totTag = (t.on_air && sf.max_tx_sec > 0 && sf.tot_rem_s >= 0) ? ` · ${fmtLeft(sf.tot_rem_s)}` : '';
+        if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)} MHz${totTag}`; tb.className = 'badge err'; }
         else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
         else if (t.inhibit) { tb.textContent = 'SDR TX: INHIBITED'; tb.className = 'badge warn'; }
         else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
-        $('st-tx').textContent = t.on_air ? 'ON AIR' : (t.armed ? 'ARMED' : 'MUTED');
+        $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
+        if (sf.tripped && state && state.mode === 'streaming') {
+          const why = sf.tripped === 1
+            ? `TX stopped: control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
+            : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
+          $('err-box').textContent = why;
+          $('err-box').style.display = 'block';
+          apiPost('/api/stop', { mute_sdr: false, reason: sf.tripped === 1 ? 'deadman' : 'tot' }).then(r => applyStatus(r, false)).catch(() => {});
+        }
         const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
         $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate}${t.gi_str ? ' ' + t.gi_str : ''})`;
         const clips = t.fpga ? (t.fpga.clip_count || 0) : 0;
@@ -4414,6 +4429,11 @@ async function pollLoop() {
   pollLoop();
   syncTxPresets();
   setInterval(pollLoop, 1200);
+  // Control-link deadman heartbeat every 3 s while streaming
+  setInterval(() => {
+    if (!state || state.mode !== 'streaming') return;
+    apiPost('/proxy/tx/heartbeat', {}).catch(() => {});
+  }, 3000);
   // Auto-grab USB webcam preview once unlocked if another browser/app was holding it
   // (NEVER re-grab after the user explicitly clicked Release Cam or Stop!)
   let hideSleepTimer = null;

@@ -1902,6 +1902,19 @@ def make_handler(engine, shutdown_cb=None):
                     self._send_json({"ok": False, "error": str(e)}, 502)
                 return
 
+            if path == "/proxy/tx/heartbeat":
+                sdr_ip = engine.cfg.get("sdr_ip", "").strip()
+                sdr_tok = engine.cfg.get("sdr_token", "").strip()
+                if not sdr_ip or not SAFE_HOST_RE.match(sdr_ip):
+                    self._send_json({"ok": True})
+                    return
+                try:
+                    raw = sdr_request(sdr_ip, 8089, "/api/tx/heartbeat", method="POST", body={}, timeout=1.5, token=sdr_tok)
+                    self._send_bytes(200, "application/json", raw)
+                except Exception as e:
+                    self._send_json({"ok": False, "error": str(e)}, 502)
+                return
+
             if path == "/proxy/tx/freq":
                 sdr_ip = engine.cfg.get("sdr_ip", "").strip()
                 sdr_tok = engine.cfg.get("sdr_token", "").strip()

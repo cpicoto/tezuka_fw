@@ -829,8 +829,16 @@ typedef struct {
     int      catchup_ms;       // live catch-up: shed nulls only above this backlog (default 50; -C; 0 = off)
     double   keyup_ms;         // last key-up: first input packet -> RF unmuted
     double   last_unkey_ms;    // last unkey: last input packet -> RF muted
-    char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun
+    char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | deadman | tot
     double   keyup_t0;
+
+    // RF Safety: Control-Link Deadman's Switch (browser/app disconnect) & Max TX Time-Out Timer (TOT)
+    int      deadman_sec;      // drop TX if browser/control session heartbeat drops > N s (default 15; 5..180, 0=off on LAN only)
+    int      max_tx_sec;       // hard max continuous TX time-out timer in seconds (default 180 = 3 min; 0=off, or 10..3600)
+    int      ctrl_hb_required; // 1 when TX was started/armed from browser/app/remote control session
+    int      ctrl_is_remote;   // 1 when TX was started via Cloudflare/remote proxy (deadman always enforced <=180s)
+    double   last_ctrl_hb_ts;  // now_sec() of last operator/admin heartbeat, TX start, or WS frame
+    int      safety_tripped;   // 1 = deadman tripped, 2 = TOT tripped (cleared on explicit TX start/stop)
 
     // Per-transmission summary (key-up to unkey), kept after unkey until the next key-up
     struct {
@@ -1254,6 +1262,35 @@ static void stop_iio_writer(int* wfd, pid_t* pid) {
     }
 }
 
+static int tx_eff_deadman_sec_locked(const TxDaemon* d) {
+    int dm = d->deadman_sec;
+    if (d->ctrl_is_remote) {
+        if (dm <= 0) dm = 15;
+        if (dm > 180) dm = 180;
+    }
+    return dm;
+}
+
+// Returns 0 = OK, 1 = deadman tripped (control session dropped), 2 = max TX TOT reached.
+// Caller must hold d->lock.
+static int tx_safety_check_locked(const TxDaemon* d, int* out_limit_sec) {
+    double now = now_sec();
+    int eff_dm = tx_eff_deadman_sec_locked(d);
+    if (d->ctrl_hb_required && eff_dm > 0 && d->last_ctrl_hb_ts > 0.0) {
+        if ((now - d->last_ctrl_hb_ts) > (double)eff_dm) {
+            if (out_limit_sec) *out_limit_sec = eff_dm;
+            return 1;
+        }
+    }
+    if (d->on_air && d->sess.active && d->max_tx_sec > 0 && d->sess.t0 > 0.0) {
+        if ((now - d->sess.t0) >= (double)d->max_tx_sec) {
+            if (out_limit_sec) *out_limit_sec = d->max_tx_sec;
+            return 2;
+        }
+    }
+    return 0;
+}
+
 static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
     const uint8_t* p = (const uint8_t*)buf;
     while (len > 0 && !g_stop) {
@@ -1267,12 +1304,15 @@ static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
         }
         pthread_mutex_lock(&d->lock);
         int keep = d->want_run && !d->inhibit && !d->sdr_disarmed && !d->restart_req;
+        int trip = keep ? tx_safety_check_locked(d, NULL) : 0;
         pthread_mutex_unlock(&d->lock);
         if (!keep) return -2;
+        if (trip == 1) return -3; // deadman
+        if (trip == 2) return -4; // TOT
 
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
         int pr = poll(&pfd, 1, 50);
-        if (pr == 0) continue; // re-check stop/inhibit every 50 ms!
+        if (pr == 0) continue; // re-check stop/inhibit/deadman every 50 ms!
         if (pr < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -1302,12 +1342,15 @@ static int tx_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDae
         }
         pthread_mutex_lock(&d->lock);
         int keep = d->want_run && !d->inhibit && !d->sdr_disarmed && !d->restart_req;
+        int trip = keep ? tx_safety_check_locked(d, NULL) : 0;
         pthread_mutex_unlock(&d->lock);
         if (!keep) return -2;
+        if (trip == 1) return -3; // deadman
+        if (trip == 2) return -4; // TOT
 
         int rc = iio_dma_tx_push(dma, buf, len, 50);
         if (rc == 0) return 0;
-        if (rc == 1) continue; // 50 ms poll timeout — re-check stop/inhibit
+        if (rc == 1) continue; // 50 ms poll timeout — re-check stop/inhibit/deadman
         return -1;
     }
     return -1;
@@ -1390,6 +1433,17 @@ static void* tx_mod_thread(void* arg) {
         pthread_mutex_lock(&d->lock);
         int disarmed = d->sdr_disarmed;
         int want = d->want_run && !d->inhibit && !disarmed;
+        int safety_limit = 0;
+        int safety_trip = want ? tx_safety_check_locked(d, &safety_limit) : 0;
+        if (safety_trip != 0) {
+            // Control-link deadman's switch or Max TX TOT tripped: disarm completely so a hung stream cannot re-key!
+            d->want_run = 0;
+            d->auto_key = 0;
+            d->ctrl_hb_required = 0;
+            d->ctrl_is_remote = 0;
+            d->safety_tripped = safety_trip;
+            want = 0;
+        }
         int restart = d->restart_req;
         if (restart) d->restart_req = 0;
         int do_retune = d->retune_req;
@@ -1406,6 +1460,17 @@ static void* tx_mod_thread(void* arg) {
         strncpy(fpath, d->ts_file, sizeof(fpath) - 1);
         fpath[sizeof(fpath) - 1] = '\0';
         pthread_mutex_unlock(&d->lock);
+        if (safety_trip != 0) {
+            ts_ring_reset_vox(&d->ring);
+            char dt[128];
+            if (safety_trip == 1) {
+                snprintf(dt, sizeof(dt), "Control/browser session lost (>%ds deadman timeout) — TX muted & disarmed", safety_limit);
+                dvbt_access_log("local", "system", "system", "TX_DEADMAN_MUTE", dt);
+            } else {
+                snprintf(dt, sizeof(dt), "Max TX time-out timer reached (%ds) — TX muted & disarmed", safety_limit);
+                dvbt_access_log("local", "system", "system", "TX_TOT_MUTE", dt);
+            }
+        }
 
         // Check incoming-stream auto-key trigger if armed on RTMP/UDP/TCP.
         // Unkey when the source has been silent for unkey_idle_ms, or once a TCP
@@ -1417,7 +1482,9 @@ static void* tx_mod_thread(void* arg) {
         const char* unkey_why = "stop";
         double last_rx = 0.0;
         if (!want) {
-            unkey_why = disarmed ? "disarm" : (d->inhibit ? "inhibit" : "stop");
+            unkey_why = (safety_trip == 1) ? "deadman" :
+                        (safety_trip == 2) ? "tot" :
+                        disarmed ? "disarm" : (d->inhibit ? "inhibit" : "stop");
             eof_drain_batches = 0;
         } else if (freq < 70.0 || freq > 6000.0) {
             unkey_why = "no_freq";
@@ -1489,8 +1556,18 @@ static void* tx_mod_thread(void* arg) {
                 snprintf(d->status_msg, sizeof(d->status_msg),
                          d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
                          d->inhibit ? "TX INHIBITED (muted)" :
+                         (d->safety_tripped == 1) ? "Auto-muted: browser/control session lost (deadman timeout)" :
+                         (d->safety_tripped == 2) ? "Auto-muted: max TX time-out timer reached" :
                          (freq < 70.0 || freq > 6000.0) ? "Standby — set TX frequency (70–6000 MHz) to transmit" :
                          (want && vox ? "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002..." : "Idle (TX muted)"));
+                pthread_mutex_unlock(&d->lock);
+            } else if (safety_trip != 0) {
+                pthread_mutex_lock(&d->lock);
+                snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s", safety_trip == 1 ? "deadman" : "tot");
+                snprintf(d->status_msg, sizeof(d->status_msg),
+                         safety_trip == 1
+                             ? "Disarmed: browser/control session lost (deadman timeout)"
+                             : "Disarmed: max TX time-out timer reached");
                 pthread_mutex_unlock(&d->lock);
             } else if (!should_key && want && (freq < 70.0 || freq > 6000.0)) {
                 pthread_mutex_lock(&d->lock);
@@ -1778,12 +1855,35 @@ static void* tx_mod_thread(void* arg) {
                     if (eof_draining_now) eof_drain_batches++;
                     if (wrc != 0) {
                         rf_tx_mute();
+                        int is_dm = (wrc == -3);
+                        int is_tot = (wrc == -4);
                         pthread_mutex_lock(&d->lock);
+                        int dm_lim = tx_eff_deadman_sec_locked(d);
+                        int tot_lim = d->max_tx_sec;
+                        if (is_dm || is_tot) {
+                            d->want_run = 0;
+                            d->auto_key = 0;
+                            d->ctrl_hb_required = 0;
+                            d->ctrl_is_remote = 0;
+                            d->safety_tripped = is_dm ? 1 : 2;
+                        }
                         snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
+                                 is_dm ? "deadman" : is_tot ? "tot" :
                                  wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
                                  d->inhibit ? "inhibit" : d->restart_req ? "restart" : "stop");
                         d->last_unkey_ms = -1.0;
                         pthread_mutex_unlock(&d->lock);
+                        if (is_dm || is_tot) {
+                            ts_ring_reset_vox(&d->ring);
+                            char dt[128];
+                            if (is_dm) {
+                                snprintf(dt, sizeof(dt), "Control/browser session lost (>%ds deadman timeout) — TX muted & disarmed", dm_lim);
+                                dvbt_access_log("local", "system", "system", "TX_DEADMAN_MUTE", dt);
+                            } else {
+                                snprintf(dt, sizeof(dt), "Max TX time-out timer reached (%ds) — TX muted & disarmed", tot_lim);
+                                dvbt_access_log("local", "system", "system", "TX_TOT_MUTE", dt);
+                            }
+                        }
                         pthread_mutex_lock(&d->ring.mtx);
                         d->ring.awaiting_first = 1;
                         pthread_mutex_unlock(&d->ring.mtx);
@@ -1798,6 +1898,8 @@ static void* tx_mod_thread(void* arg) {
                         snprintf(d->dma_mode, sizeof(d->dma_mode), "idle");
                         d->dma_block_syms = 0;
                         snprintf(d->status_msg, sizeof(d->status_msg),
+                                 is_dm ? "Auto-muted: browser/control session lost (deadman timeout)" :
+                                 is_tot ? "Auto-muted: max TX time-out timer reached" :
                                  d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
                                  d->inhibit ? "TX INHIBITED (muted)" : "Idle (TX muted)");
                         pthread_mutex_unlock(&d->lock);
@@ -2007,13 +2109,14 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
 }
 
 static void tx_rf_prefs_save(const TxDaemon* d) {
-    char buf[320];
+    char buf[384];
     const char* rk = d->rtmp_key[0] ? d->rtmp_key : "obs";
     int n = snprintf(buf, sizeof(buf),
-                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f}\n",
+                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
                      d->atten_db, d->iq_gain_db, d->allow_remote_gain ? "true" : "false", rk,
                      g_tx_rf_port == 2 ? 2 : 1,
-                     (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0);
+                     (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
+                     d->deadman_sec, d->max_tx_sec);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0644, buf, (size_t)n);
     }
@@ -2054,6 +2157,16 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     double fm = 0.0;
     if (json_get_double(buf, "freq_mhz", &fm) == 0 && fm >= 70.0 && fm <= 6000.0) {
         d->freq_mhz = fm;
+    }
+    double dm = 0.0;
+    if (json_get_double(buf, "deadman_sec", &dm) == 0) {
+        int idm = (int)(dm + 0.5);
+        if (idm == 0 || (idm >= 5 && idm <= 180)) d->deadman_sec = idm;
+    }
+    double tot = 0.0;
+    if (json_get_double(buf, "max_tx_sec", &tot) == 0) {
+        int itot = (int)(tot + 0.5);
+        if (itot == 0 || (itot >= 10 && itot <= 3600)) d->max_tx_sec = itot;
     }
 }
 
@@ -2977,6 +3090,21 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
     r_tcp_live = d->ring.tcp_live;
     r_pl_pct   = d->ring.payload_pct;
     pthread_mutex_unlock(&d->ring.mtx);
+    double now_t = now_sec();
+    int eff_dm = tx_eff_deadman_sec_locked(d);
+    int dm_armed = (d->ctrl_hb_required && eff_dm > 0 && d->want_run && !d->inhibit && !d->sdr_disarmed) ? 1 : 0;
+    double dm_rem = -1.0;
+    if (dm_armed && d->last_ctrl_hb_ts > 0.0) {
+        dm_rem = (double)eff_dm - (now_t - d->last_ctrl_hb_ts);
+        if (dm_rem < 0.0) dm_rem = 0.0;
+    }
+    double on_air_s = (d->on_air && d->sess.active && d->sess.t0 > 0.0) ? (now_t - d->sess.t0) : 0.0;
+    if (on_air_s < 0.0) on_air_s = 0.0;
+    double tot_rem = -1.0;
+    if (d->on_air && d->max_tx_sec > 0) {
+        tot_rem = (double)d->max_tx_sec - on_air_s;
+        if (tot_rem < 0.0) tot_rem = 0.0;
+    }
     snprintf(out, sz,
              "{\"ok\":true,\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,"
@@ -2984,6 +3112,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
              "\"allow_remote_gain\":%s,\"can_adjust_gain\":%s,"
+             "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
              "\"hw_atten\":\"%s\",\"hw_fs_mhz\":%.3f,\"hw_powerdown\":%d,"
@@ -3004,6 +3133,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
              d->allow_remote_gain ? "true" : "false",
              can_adjust_gain ? "true" : "false",
+             eff_dm, dm_armed ? "true" : "false", dm_rem, d->max_tx_sec, tot_rem, on_air_s, d->safety_tripped,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,
              d->udp_port, d->tcp_port, d->rtmp_port, d->rtmp_ready ? "true" : "false",
              hw_atten, atof(hw_fs) / 1e6, atoi(hw_pd),
@@ -3915,7 +4045,10 @@ static void* ws_tx_ingest_thread(void* arg) {
             break;
         }
         if (opcode == 0x09U) {
-            // Ping -> Pong
+            // Ping -> Pong (also refreshes control deadman heartbeat)
+            pthread_mutex_lock(&d->lock);
+            d->last_ctrl_hb_ts = now_sec();
+            pthread_mutex_unlock(&d->lock);
             uint8_t pg[2] = {0x8A, (uint8_t)(plen < 126 ? plen : 0)};
             send_all(cfd, pg, 2);
             if (plen < 126 && plen > 0) send_all(cfd, payload, (size_t)plen);
@@ -3927,6 +4060,8 @@ static void* ws_tx_ingest_thread(void* arg) {
             pthread_mutex_lock(&d->lock);
             d->ws_frames++;
             d->ws_bytes += (uint64_t)plen;
+            d->last_ctrl_hb_ts = now_sec();
+            d->ctrl_hb_required = 1;
             int want_mux = dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code);
             int cur_tport = d->tcp_port;
             pthread_mutex_unlock(&d->lock);
@@ -4105,6 +4240,8 @@ int main(int argc, char** argv) {
     g_tx.iq_gain_db  = 9.4;
     g_tx.tx_gain_q12 = iq_gain_db_to_q12(g_tx.iq_gain_db); // ~12128 (+9.4 dB -> 6000 LSB RMS)
     g_tx.allow_remote_gain = 0; // Amp protection: remote/Cloudflare non-admins cannot alter gains by default
+    g_tx.deadman_sec = 15;      // RF Safety: drop TX if browser/control session lost > 15 s
+    g_tx.max_tx_sec  = 180;     // RF Safety: 3-minute default max TX time-out timer (FCC 97.213)
     strcpy(g_tx.rtmp_key, "obs");
     tx_rf_prefs_load(&g_tx);
     presets_load();
@@ -4960,8 +5097,12 @@ int main(int argc, char** argv) {
                     pthread_mutex_lock(&g_tx.lock);
                     int ws_disarmed = g_tx.sdr_disarmed;
                     int ws_busy = (g_tx.ws_active >= 2);
-                    if (!ws_disarmed && !cs_missing && !ws_busy && verified_cs[0]) {
-                        snprintf(g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign), "%.31s", verified_cs);
+                    if (!ws_disarmed && !cs_missing && !ws_busy) {
+                        if (verified_cs[0]) snprintf(g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign), "%.31s", verified_cs);
+                        g_tx.last_ctrl_hb_ts = now_sec();
+                        g_tx.ctrl_hb_required = 1;
+                        g_tx.ctrl_is_remote = via_cf ? 1 : 0;
+                        g_tx.safety_tripped = 0;
                     }
                     pthread_mutex_unlock(&g_tx.lock);
                     if (ws_disarmed) {
@@ -5022,12 +5163,13 @@ int main(int argc, char** argv) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    char j[320];
+                    char j[384];
                     pthread_mutex_lock(&g_tx.lock);
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\"}",
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"deadman_sec\":%d,\"max_tx_sec\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
-                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs");
+                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs",
+                             g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
                     send_json(cfd, j);
                 }
@@ -5037,16 +5179,25 @@ int main(int argc, char** argv) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
                     double att = g_tx.atten_db, iqg = g_tx.iq_gain_db;
+                    double dm_d = (double)g_tx.deadman_sec, tot_d = (double)g_tx.max_tx_sec;
                     int rem = g_tx.allow_remote_gain;
                     char rk_in[48] = "";
                     int got_att = (json_get_double(body, "atten_db", &att) == 0);
                     int got_iqg = (json_get_double(body, "iq_gain_db", &iqg) == 0);
                     int got_rem = (json_get_bool(body, "allow_remote_gain", &rem) == 0);
                     int got_rk  = (json_get_str(body, "rtmp_key", rk_in, sizeof(rk_in)) == 0 && rk_in[0]);
+                    int got_dm  = (json_get_double(body, "deadman_sec", &dm_d) == 0);
+                    int got_tot = (json_get_double(body, "max_tx_sec", &tot_d) == 0);
                     if (att > 0.0) att = -att;
                     if (att < -89.0) att = -89.0;
                     if (iqg < -12.0) iqg = -12.0;
                     if (iqg > 20.0)  iqg = 20.0;
+                    int dm_i = (int)(dm_d + 0.5);
+                    if (dm_i != 0 && dm_i < 5) dm_i = 5;
+                    if (dm_i > 180) dm_i = 180;
+                    int tot_i = (int)(tot_d + 0.5);
+                    if (tot_i != 0 && tot_i < 10) tot_i = 10;
+                    if (tot_i > 3600) tot_i = 3600;
                     pthread_mutex_lock(&g_tx.lock);
                     if (got_att) g_tx.atten_db = att;
                     if (got_iqg) {
@@ -5056,13 +5207,16 @@ int main(int argc, char** argv) {
                     }
                     if (got_rem) g_tx.allow_remote_gain = rem ? 1 : 0;
                     if (got_rk) sanitize_rtmp_key(rk_in, g_tx.rtmp_key, sizeof(g_tx.rtmp_key));
+                    if (got_dm) g_tx.deadman_sec = dm_i;
+                    if (got_tot) g_tx.max_tx_sec = tot_i;
                     int live = g_tx.on_air && !g_tx.inhibit && !g_tx.sdr_disarmed;
                     tx_rf_prefs_save(&g_tx);
-                    char j[320];
+                    char j[384];
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\"}",
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"deadman_sec\":%d,\"max_tx_sec\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
-                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs");
+                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs",
+                             g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
                     if (got_att && live) rf_tx_set_atten(att);
                     if (got_rem) {
@@ -5072,6 +5226,29 @@ int main(int argc, char** argv) {
                     if (got_rk) {
                         dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY", "Updated OBS RTMP stream key");
                     }
+                    if (got_dm || got_tot) {
+                        char dt[128];
+                        snprintf(dt, sizeof(dt), "Updated TX safety timers: deadman=%ds, max_tx=%ds", g_tx.deadman_sec, g_tx.max_tx_sec);
+                        dvbt_access_log(client_ip, req_user, "admin", "TX_SAFETY_POLICY", dt);
+                    }
+                    send_json(cfd, j);
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/heartbeat") == 0) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else {
+                    char j[256];
+                    pthread_mutex_lock(&g_tx.lock);
+                    double now_t = now_sec();
+                    g_tx.last_ctrl_hb_ts = now_t;
+                    int eff_dm = tx_eff_deadman_sec_locked(&g_tx);
+                    double on_air_s = (g_tx.on_air && g_tx.sess.active && g_tx.sess.t0 > 0.0) ? (now_t - g_tx.sess.t0) : 0.0;
+                    double tot_rem = (g_tx.on_air && g_tx.max_tx_sec > 0) ? ((double)g_tx.max_tx_sec - on_air_s) : -1.0;
+                    if (tot_rem < 0.0 && g_tx.on_air && g_tx.max_tx_sec > 0) tot_rem = 0.0;
+                    snprintf(j, sizeof(j),
+                             "{\"ok\":true,\"on_air\":%s,\"deadman_sec\":%d,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f}",
+                             g_tx.on_air ? "true" : "false", eff_dm, g_tx.max_tx_sec, tot_rem);
+                    pthread_mutex_unlock(&g_tx.lock);
                     send_json(cfd, j);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/mux/status") == 0) {
@@ -5263,6 +5440,14 @@ int main(int argc, char** argv) {
                                             (g_tx.mod_code == prev_mod) &&
                                             (tx_rf_port_active(g_tx.fpga) == g_tx_port_live);
                             g_tx.want_run = 1;
+                            g_tx.safety_tripped = 0;
+                            g_tx.last_ctrl_hb_ts = now_sec();
+                            g_tx.ctrl_is_remote = via_cf ? 1 : 0;
+                            {
+                                int req_hb = 1;
+                                if (!via_cf) (void)json_get_bool(body, "require_heartbeat", &req_hb);
+                                g_tx.ctrl_hb_required = via_cf ? 1 : (req_hb ? 1 : 0);
+                            }
                             if (same_pipe) {
                                 // Seamless live TX LO frequency hop without tearing down FPGA/DMA or clearing ring!
                                 if (fabs(g_tx.freq_mhz - prev_f) > 0.0005) g_tx.retune_req = 1;
@@ -5305,6 +5490,9 @@ int main(int argc, char** argv) {
                         // Mute immediately and return to Auto-Key Standby (only TX INHIBIT / SDR Disarm disarms auto-key!)
                         strcpy(g_tx.source, "udp");
                         g_tx.active_tx_callsign[0] = '\0';
+                        g_tx.safety_tripped = 0;
+                        g_tx.ctrl_hb_required = 0;
+                        g_tx.ctrl_is_remote = 0;
                         ts_ring_reset_vox(&g_tx.ring);
                         if (g_tx.inhibit) {
                             g_tx.want_run = 0;

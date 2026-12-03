@@ -205,6 +205,44 @@
       <label for="f-autokey" style="margin:0;color:var(--text);cursor:pointer;">Auto-Key on Incoming Stream (standby until RTMP :1935 / UDP :5000 / TCP :9002 arrives)</label>
     </div>
 
+    <div class="row" id="safety-cfg-row" style="display:none;padding:10px;border-radius:var(--r-sm);background:var(--inset);border:1px solid var(--border-soft);">
+      <label style="margin-bottom:6px;"><span>TX Safety Timers (Admin)</span><span class="mono" id="lbl-safety-saved"></span></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label style="font-size:0.72rem;margin-bottom:3px;"><span>Max TX Time-Out (TOT)</span></label>
+          <select id="f-tot-sel">
+            <option value="180" selected>3 minutes (180 s)</option>
+            <option value="300">5 minutes (300 s)</option>
+            <option value="60">1 minute (60 s)</option>
+            <option value="120">2 minutes (120 s)</option>
+            <option value="600">10 minutes (600 s)</option>
+            <option value="0">Off (Unlimited)</option>
+            <option value="custom">Custom (seconds)...</option>
+          </select>
+          <div id="tot-custom-wrap" style="display:none;margin-top:5px;gap:6px;align-items:center;">
+            <input type="number" id="f-tot-custom" min="10" max="3600" step="5" placeholder="10–3600 s" style="flex:1;">
+            <button type="button" id="btn-tot-apply" style="padding:6px 10px;font-size:0.76rem;">Set</button>
+          </div>
+        </div>
+        <div>
+          <label style="font-size:0.72rem;margin-bottom:3px;"><span>Session Drop Deadman</span></label>
+          <select id="f-dm-sel">
+            <option value="15" selected>15 seconds (Default)</option>
+            <option value="10">10 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">60 seconds</option>
+            <option value="180">3 minutes (180 s)</option>
+            <option value="0">Off (LAN only)</option>
+            <option value="custom">Custom (5–180 s)...</option>
+          </select>
+          <div id="dm-custom-wrap" style="display:none;margin-top:5px;gap:6px;align-items:center;">
+            <input type="number" id="f-dm-custom" min="5" max="180" step="1" placeholder="5–180 s" style="flex:1;">
+            <button type="button" id="btn-dm-apply" style="padding:6px 10px;font-size:0.76rem;">Set</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="btns" style="margin-top:14px;">
       <button class="onair" id="btn-start" style="flex:1;">Key TX</button>
       <button class="primary" id="btn-stop" style="flex:1;">Stop &amp; Mute</button>
@@ -219,6 +257,7 @@
       <div class="stat"><div class="k">TX LO Power</div><div class="v" id="s-lo">--</div></div>
       <div class="stat"><div class="k">Shared AD9363 Fs</div><div class="v" id="s-fs">-- MSPS</div></div>
       <div class="stat"><div class="k">10 MHz Reference</div><div class="v" id="s-clkref">--</div></div>
+      <div class="stat" style="grid-column: 1 / -1;"><div class="k">Safety Timers (Deadman / Max TX)</div><div class="v" id="s-safety">--</div></div>
       <div class="stat" style="grid-column: 1 / -1;"><div class="k">Last Transmission</div><div class="v" id="s-session">--</div></div>
       <div class="stat"><div class="k">FPGA TX Core</div><div class="v" id="s-fpga">--</div></div>
       <div class="stat"><div class="k">OFDM Symbols TX</div><div class="v" id="s-syms">0</div></div>
@@ -772,6 +811,28 @@ async function poll() {
     else if (ck.locked) { ckEl.textContent = 'LOCKED to 10 MHz'; ckEl.style.color = 'var(--green)'; }
     else if (ck.ref_present) { ckEl.textContent = '10 MHz present, acquiring...'; ckEl.style.color = 'var(--accent)'; }
     else { ckEl.textContent = 'no reference (free-running)'; ckEl.style.color = ''; }
+
+    txRunningNow = !!(s.running || s.on_air || s.armed);
+    const sf = s.safety || {};
+    const sfEl = document.getElementById('s-safety');
+    if (sfEl) {
+      const fmtT = (sec) => {
+        const n = Math.max(0, Math.round(Number(sec) || 0));
+        const m = Math.floor(n / 60), r = n % 60;
+        return m > 0 ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
+      };
+      const dmStr = sf.deadman_sec > 0
+        ? (sf.deadman_active && sf.deadman_rem_s >= 0 ? `Deadman ${sf.deadman_sec}s (${sf.deadman_rem_s.toFixed(0)}s)` : `Deadman ${sf.deadman_sec}s`)
+        : 'Deadman Off';
+      const totStr = sf.max_tx_sec > 0
+        ? (s.on_air && sf.tot_rem_s >= 0 ? `TOT ${fmtT(sf.tot_rem_s)} left / ${fmtT(sf.max_tx_sec)}` : `TOT ${fmtT(sf.max_tx_sec)}`)
+        : 'TOT Off';
+      sfEl.textContent = sf.tripped === 1 ? `TRIPPED (session lost) · ${dmStr} · ${totStr}`
+        : sf.tripped === 2 ? `TRIPPED (max TX reached) · ${dmStr} · ${totStr}`
+        : `${dmStr} · ${totStr}`;
+      sfEl.style.color = (sf.tripped || (s.on_air && sf.tot_rem_s >= 0 && sf.tot_rem_s <= 15)) ? 'var(--red)' : '';
+    }
+    if (!safetyLoaded && s.can_adjust_gain !== false) loadSafetyAdmin();
     const ss = s.session || {};
     const ssEl = document.getElementById('s-session');
     if (!ss.valid) { ssEl.textContent = 'none yet'; ssEl.style.color = ''; }
@@ -795,6 +856,98 @@ async function poll() {
     }
   }
 }
+let txRunningNow = false;
+let safetyLoaded = false;
+async function loadSafetyAdmin() {
+  safetyLoaded = true;
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok) return;
+    const row = document.getElementById('safety-cfg-row');
+    if (row) row.style.display = '';
+    const totSel = document.getElementById('f-tot-sel');
+    const dmSel = document.getElementById('f-dm-sel');
+    if (totSel && j.max_tx_sec != null) {
+      const sv = String(j.max_tx_sec);
+      if ([...totSel.options].some(o => o.value === sv)) {
+        totSel.value = sv;
+        document.getElementById('tot-custom-wrap').style.display = 'none';
+      } else {
+        totSel.value = 'custom';
+        document.getElementById('f-tot-custom').value = sv;
+        document.getElementById('tot-custom-wrap').style.display = 'flex';
+      }
+    }
+    if (dmSel && j.deadman_sec != null) {
+      const dv = String(j.deadman_sec);
+      if ([...dmSel.options].some(o => o.value === dv)) {
+        dmSel.value = dv;
+        document.getElementById('dm-custom-wrap').style.display = 'none';
+      } else {
+        dmSel.value = 'custom';
+        document.getElementById('f-dm-custom').value = dv;
+        document.getElementById('dm-custom-wrap').style.display = 'flex';
+      }
+    }
+  } catch (e) {}
+}
+async function saveSafetyAdmin(patch) {
+  const lbl = document.getElementById('lbl-safety-saved');
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(patch)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (lbl) lbl.textContent = (r.ok && j.ok) ? 'Saved' : (j.error || 'Error');
+    setTimeout(() => { if (lbl && lbl.textContent === 'Saved') lbl.textContent = ''; }, 2000);
+    poll();
+  } catch (e) {}
+}
+document.getElementById('f-tot-sel')?.addEventListener('change', (e) => {
+  const v = e.target.value;
+  const wrap = document.getElementById('tot-custom-wrap');
+  if (v === 'custom') { wrap.style.display = 'flex'; document.getElementById('f-tot-custom')?.focus(); return; }
+  wrap.style.display = 'none';
+  saveSafetyAdmin({ max_tx_sec: parseInt(v, 10) || 0 });
+});
+document.getElementById('btn-tot-apply')?.addEventListener('click', () => {
+  const n = parseInt(document.getElementById('f-tot-custom')?.value, 10);
+  if (!isFinite(n) || n < 10 || n > 3600) {
+    document.getElementById('lbl-safety-saved').textContent = 'Enter 10–3600 s';
+    return;
+  }
+  saveSafetyAdmin({ max_tx_sec: n });
+});
+document.getElementById('f-dm-sel')?.addEventListener('change', (e) => {
+  const v = e.target.value;
+  const wrap = document.getElementById('dm-custom-wrap');
+  if (v === 'custom') { wrap.style.display = 'flex'; document.getElementById('f-dm-custom')?.focus(); return; }
+  wrap.style.display = 'none';
+  saveSafetyAdmin({ deadman_sec: parseInt(v, 10) || 0 });
+});
+document.getElementById('btn-dm-apply')?.addEventListener('click', () => {
+  const n = parseInt(document.getElementById('f-dm-custom')?.value, 10);
+  if (!isFinite(n) || n < 5 || n > 180) {
+    document.getElementById('lbl-safety-saved').textContent = 'Enter 5–180 s';
+    return;
+  }
+  saveSafetyAdmin({ deadman_sec: n });
+});
+
+// Control-link deadman heartbeat every 3 s while TX is active/armed
+setInterval(() => {
+  if (!txRunningNow) return;
+  fetch(TX_BASE + '/api/tx/heartbeat', {
+    method: 'POST', credentials: 'same-origin',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}'
+  }).catch(() => {});
+}, 3000);
+
 poll();
 setInterval(poll, 600);
 </script>

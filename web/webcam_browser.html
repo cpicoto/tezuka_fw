@@ -2858,10 +2858,24 @@ async function pollSdr() {
         }
       }
       const tb = $('b-tx');
-      if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)}M`; tb.className = 'badge err'; }
+      const sf = t.safety || {};
+      const fmtLeft = (sec) => {
+        const n = Math.max(0, Math.round(Number(sec) || 0));
+        const m = Math.floor(n / 60), r = n % 60;
+        return m > 0 ? `${m}:${String(r).padStart(2, '0')}` : `${r}s`;
+      };
+      const totTag = (t.on_air && sf.max_tx_sec > 0 && sf.tot_rem_s >= 0) ? ` · ${fmtLeft(sf.tot_rem_s)}` : '';
+      if (t.on_air) { tb.textContent = `SDR TX: ON AIR ${t.freq_mhz.toFixed(2)}M${totTag}`; tb.className = 'badge err'; }
       else if (t.armed) { tb.textContent = 'SDR TX: ARMED'; tb.className = 'badge warn'; }
       else { tb.textContent = 'SDR TX: MUTED'; tb.className = 'badge ok'; }
-      $('st-tx').textContent = t.on_air ? 'ON AIR' : (t.armed ? 'ARMED' : 'MUTED');
+      $('st-tx').textContent = t.on_air ? `ON AIR${totTag}` : (t.armed ? 'ARMED' : 'MUTED');
+      if (sf.tripped && streaming) {
+        const why = sf.tripped === 1
+          ? `TX stopped: browser/control session lost (>${sf.deadman_sec || 15}s deadman timeout).`
+          : `TX stopped: max TX time-out timer reached (${fmtLeft(sf.max_tx_sec)}).`;
+        showErr(why);
+        stopStreaming(false);
+      }
       const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
       $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
       const undEl = $('st-und');
@@ -2970,6 +2984,15 @@ async function pollSdr() {
   pollSdr();
   syncTxPresetsFromSdr();
   setInterval(pollSdr, 1200);
+  // Control-link deadman heartbeat every 3 s while streaming
+  setInterval(() => {
+    if (!streaming) return;
+    fetch(TX_HTTP + '/api/tx/heartbeat', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}'
+    }).catch(() => {});
+  }, 3000);
 })();
 </script>
 </body>

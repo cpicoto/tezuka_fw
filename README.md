@@ -10,7 +10,7 @@
 > The custom FPGA bitstreams, boot scripts, and daemons introduced in this fork **replace the upstream DVB-S / DVB-S2 FPGA modulator** with dedicated DVB-T RX and TX cores and disable the stock DVB-S2 streaming services so DVB-T receive and transmit run natively on the board without GNU Radio. **The DVB-T firmware differences in this fork do not natively support DVB-S or DVB-S2.** If you want native DVB-S / DVB-S2 DATV operation, please use upstream **[F5OEO/tezuka_fw](https://github.com/F5OEO/tezuka_fw)** (or use this fork's Admin **SDR Disarm / Raw I/Q Bypass** mode to drive the SDR over `iiod` from external PC software).
 
 - **LibreSDR Rev.5 (`XC7Z020` / AD9363A) & PlutoSky R2 (`XC7Z020` / AD9361):** Full-duplex standalone DVB-T **RX + TX** with **RX1/RX2** and **TX1/TX2** RF port select and full hardware RX + TX FEC in the FPGA.
-- **Pluto+ (`XC7Z010` / AD9363):** DVB-T **transmit only** (same TX daemon, web UI, OBS/RTMP/UDP/TCP ingest, auto-key, and TX1/TX2 port select; `xc7z010` has no room for the RX core). See [Pluto+ (Transmit Only)](#pluto-transmit-only).
+- **Pluto+ (`XC7Z010` / AD9363):** Standalone on-board DVB-T **transmit** (same TX daemon, web UI, OBS/RTMP/UDP/TCP ingest, auto-key, and TX1/TX2 port select), with receive available via a host SDR app such as OnAir over `iiod` (`xc7z010` has no room for the on-board RX demodulator alongside TX). See [Pluto+ (Standalone TX)](#pluto-transmit-only).
 
 See **[CREDITS.md](CREDITS.md)** (full attribution to original `F5OEO/tezuka_fw` and DVB-T fork contributors), **[LICENSE](LICENSE)** (GPL-3.0), **[CHANGELOG.md](CHANGELOG.md)**, and **[docs/API.md](docs/API.md)**.
 
@@ -48,7 +48,7 @@ Open **Application → DVB-T Receiver** *(or `http://<sdr-ip>/DVB-T/`)*.
 
 ## 5. Transmitting (TX)
 
-TX always boots safely muted (`-89 dB` on both TX1 & TX2, TX LO powered down) and requires a valid frequency (`70–6000 MHz`) before keying.
+TX always boots safely muted (`-89 dB` on both TX1 & TX2, TX LO powered down), requires a valid frequency (`70–6000 MHz`) before keying, and includes an admin-configurable **Control-Link Deadman's Switch** (default **`15 s`** — drops & disarms TX regardless if the browser/app session drops) plus a **Max TX Time-Out Timer** (default **`3 min`**, presets for `1/2/3/5/10 min` or custom `10–3600 s`).
 
 ### Option A: Native Desktop Webcam App (Recommended — Rust, Zero External Dependencies)
 Download **`dvbt-cam-linux-x64`** (Linux, ~878 KB) or **`dvbt-cam-win-x64.exe`** (Windows, ~820 KB) from **[Releases](https://github.com/ne0phaze/tezuka_fw/releases/latest)** and double-click to run (requires `ffmpeg` on `PATH` or next to the `.exe`):

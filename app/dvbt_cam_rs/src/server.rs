@@ -906,6 +906,18 @@ fn handle_parsed_request(
                 };
                 relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/stop", "POST", "{}", 2000, &tok));
             }
+            "/proxy/tx/heartbeat" => {
+                let (ip, tok) = {
+                    let s = engine.state.lock().unwrap();
+                    (s.cfg.sdr_ip.clone(), s.cfg.sdr_token.clone())
+                };
+                if ip.is_empty() || !is_safe_host(&ip) {
+                    let mut ok = Json::object(); ok.set("ok", true);
+                    send_http_json(&mut client, &ok, 200);
+                } else {
+                    relay_resp(&mut client, sdr_http_request(&ip, 8089, "/api/tx/heartbeat", "POST", "{}", 1500, &tok));
+                }
+            }
             "/proxy/tx/freq" => {
                 let f = jbody.get("freq_mhz").as_num(0.0);
                 if !f.is_finite() || f < 70.0 || f > 6000.0 {

@@ -2163,6 +2163,11 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [allowReg, setAllowReg] = useS2(auth ? auth.allowRegister !== false : true);
   const [allowRemoteGain, setAllowRemoteGain] = useS2(false);
   const [rtmpKey, setRtmpKey] = useS2("obs");
+  const [deadmanSec, setDeadmanSec] = useS2(15);
+  const [maxTxSec, setMaxTxSec] = useS2(180);
+  const [customDm, setCustomDm] = useS2("15");
+  const [customTot, setCustomTot] = useS2("180");
+  const [safetyBusy, setSafetyBusy] = useS2(false);
   const [rtmpBusy, setRtmpBusy] = useS2(false);
   const [approveRoles, setApproveRoles] = useS2({});
   const [reqCall, setReqCall] = useS2("");
@@ -2415,6 +2420,8 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
       if (j.ok) {
         setAllowRemoteGain(!!j.allow_remote_gain);
         if (j.rtmp_key) setRtmpKey(String(j.rtmp_key));
+        if (j.deadman_sec != null) { setDeadmanSec(Number(j.deadman_sec)); setCustomDm(String(j.deadman_sec)); }
+        if (j.max_tx_sec != null) { setMaxTxSec(Number(j.max_tx_sec)); setCustomTot(String(j.max_tx_sec)); }
       }
     } catch (e) {}
   };
@@ -2609,6 +2616,40 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
         setSecErr(j.error || "Failed to update TX gain setting");
       }
     } catch (e) { setSecErr("Request failed"); }
+  };
+
+  const saveSafetyTimers = async (nextTot, nextDm) => {
+    setSecErr(""); setSecMsg("");
+    const totVal = parseInt(nextTot, 10);
+    const dmVal = parseInt(nextDm, 10);
+    if (isNaN(totVal) || (totVal !== 0 && (totVal < 10 || totVal > 3600))) {
+      setSecErr("Max TX timeout must be 0 (off) or 10–3600 seconds.");
+      return;
+    }
+    if (isNaN(dmVal) || (dmVal !== 0 && (dmVal < 5 || dmVal > 180))) {
+      setSecErr("Session deadman timeout must be 0 (LAN off) or 5–180 seconds.");
+      return;
+    }
+    setSafetyBusy(true);
+    try {
+      const r = await fetch(apiBase + "/api/admin/tx_rf", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify({ max_tx_sec: totVal, deadman_sec: dmVal }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        setMaxTxSec(Number(j.max_tx_sec));
+        setDeadmanSec(Number(j.deadman_sec));
+        setCustomTot(String(j.max_tx_sec));
+        setCustomDm(String(j.deadman_sec));
+        setSecMsg(`TX safety timers saved (Max TX: ${j.max_tx_sec ? j.max_tx_sec + "s" : "Off"} · Session deadman: ${j.deadman_sec ? j.deadman_sec + "s" : "Off on LAN / 15s remote"}).`);
+        loadAccessLog();
+      } else {
+        setSecErr(j.error || "Failed to update TX safety timers");
+      }
+    } catch (e) { setSecErr("Request failed"); } finally { setSafetyBusy(false); }
   };
 
   const saveRtmpKey = async () => {
@@ -3151,6 +3192,61 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
               </button>
               <span className="mono dim" style={{ fontSize: "0.78rem", paddingBottom: 8 }}>
                 rtmp://{window.location.hostname}:1935/live · Key: {rtmpKey || "obs"}
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 12, alignItems: "flex-end", marginTop: 14, flexWrap: "wrap", paddingTop: 14, borderTop: "1px solid var(--border)" }}>
+              <div style={{ flex: "1 1 200px", maxWidth: 260 }}>
+                <div className="field-label" style={{ marginBottom: 4 }}>Max TX Time-Out Timer (TOT)</div>
+                <select
+                  className="inp"
+                  value={[0, 60, 120, 180, 300, 600].includes(maxTxSec) ? String(maxTxSec) : "custom"}
+                  onChange={(e) => {
+                    if (e.target.value === "custom") { setMaxTxSec(-1); return; }
+                    saveSafetyTimers(e.target.value, deadmanSec < 0 ? customDm : deadmanSec);
+                  }}
+                >
+                  <option value="180">3 minutes (180 s · Recommended)</option>
+                  <option value="300">5 minutes (300 s)</option>
+                  <option value="60">1 minute (60 s)</option>
+                  <option value="120">2 minutes (120 s)</option>
+                  <option value="600">10 minutes (600 s)</option>
+                  <option value="0">Off (Unlimited)</option>
+                  <option value="custom">Custom (seconds)...</option>
+                </select>
+                {![0, 60, 120, 180, 300, 600].includes(maxTxSec) && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                    <input className="inp mono" type="number" min="10" max="3600" value={customTot} onChange={(e) => setCustomTot(e.target.value)} placeholder="10–3600 s" />
+                    <button type="button" className="btn ghost" disabled={safetyBusy} onClick={() => saveSafetyTimers(customTot, deadmanSec < 0 ? customDm : deadmanSec)}>Set</button>
+                  </div>
+                )}
+              </div>
+              <div style={{ flex: "1 1 200px", maxWidth: 260 }}>
+                <div className="field-label" style={{ marginBottom: 4 }}>Browser / Session Drop Deadman</div>
+                <select
+                  className="inp"
+                  value={[0, 10, 15, 30, 60, 180].includes(deadmanSec) ? String(deadmanSec) : "custom"}
+                  onChange={(e) => {
+                    if (e.target.value === "custom") { setDeadmanSec(-1); return; }
+                    saveSafetyTimers(maxTxSec < 0 ? customTot : maxTxSec, e.target.value);
+                  }}
+                >
+                  <option value="15">15 seconds (Default)</option>
+                  <option value="10">10 seconds</option>
+                  <option value="30">30 seconds</option>
+                  <option value="60">60 seconds</option>
+                  <option value="180">3 minutes (180 s)</option>
+                  <option value="0">Off on LAN (15 s remote min)</option>
+                  <option value="custom">Custom (5–180 s)...</option>
+                </select>
+                {![0, 10, 15, 30, 60, 180].includes(deadmanSec) && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                    <input className="inp mono" type="number" min="5" max="180" value={customDm} onChange={(e) => setCustomDm(e.target.value)} placeholder="5–180 s" />
+                    <button type="button" className="btn ghost" disabled={safetyBusy} onClick={() => saveSafetyTimers(maxTxSec < 0 ? customTot : maxTxSec, customDm)}>Set</button>
+                  </div>
+                )}
+              </div>
+              <span className="mono dim" style={{ fontSize: "0.76rem", paddingBottom: 8, flex: "1 1 220px" }}>
+                Drops &amp; disarms TX automatically if the control browser/app disconnects past the deadman timer or exceeds the max TX timer.
               </span>
             </div>
             {secMsg && <div style={{ marginTop: 12 }}><Pill tone="ok" dot>{secMsg}</Pill></div>}
