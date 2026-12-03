@@ -15,7 +15,11 @@ config BR2_PACKAGE_DVBT
 	  their web pages under /root/dvbt-web, and S99dvbt to start them.
 	  ffmpeg is used as the RTMP/MPEG-TS remuxer (ffmpeg_remux).
 
-	  Built from app/dvbt in this tree.
+	  Built from app/dvbt in this tree. The DVB-T project is by
+	  Wade (ne0phaze), with contributions from cpicoto; see
+	  app/dvbt/CREDITS.md.
+
+	  https://github.com/ne0phaze/tezuka_fw/tree/dvbt-fork
 
 comment "dvbt needs a toolchain w/ threads"
 	depends on !BR2_TOOLCHAIN_HAS_THREADS

@@ -5,6 +5,9 @@
 // Each page embeds the board's own DVB-T web UI, which package/dvbt installs
 // under /root/DVB-T and maia-httpd serves next to this dashboard. The pages
 // talk to dvbt_rx_daemon (:8088) and dvbt_tx_daemon (:8089) themselves.
+//
+// The DVB-T pages and their Dashboard integration are by Wade (ne0phaze),
+// from ne0phaze/tezuka_fw dvbt-fork; see app/dvbt/CREDITS.md.
 
 function DvbtFrame({ src, title, allow }) {
   return (

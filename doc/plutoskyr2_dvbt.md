@@ -8,6 +8,11 @@ carries `tezuka_sync`. The stock `plutoskyr2` image is unchanged.
 ./build.sh plutoskyr2_dvbt
 ```
 
+The DVB-T cores, daemons and web pages are the WW7ATS DVB-T project by Wade
+(`ne0phaze`), [ne0phaze/tezuka_fw](https://github.com/ne0phaze/tezuka_fw)
+branch `dvbt-fork`, with contributions from cpicoto. Full credits:
+[app/dvbt/CREDITS.md](../app/dvbt/CREDITS.md).
+
 ## What is on the image
 
 | Piece | Where |

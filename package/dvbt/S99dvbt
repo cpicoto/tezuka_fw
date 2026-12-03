@@ -1,6 +1,7 @@
 #!/bin/sh
 #
 # DVB-T RX/TX daemons for the *_dvbt board variants (package/dvbt).
+# DVB-T project by Wade (ne0phaze); see app/dvbt/CREDITS.md.
 #
 # Settings persist in /boot/dvbt on the SD card (callsign, users, presets, RF).
 # Ports: RX web UI :8088, TX web UI/API :8089, TLS :8488/:8489 when the maia
