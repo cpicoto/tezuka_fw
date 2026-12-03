@@ -101,6 +101,21 @@
     <div id="auth-err" class="mono" style="color:var(--red);margin-top:8px;"></div>
   </form>
 </div>
+<div id="weak-key-mask" class="auth-mask" style="display:none;">
+  <div class="auth-box" style="max-width:460px;border-color:var(--red);">
+    <h2 id="wk-title" style="color:var(--red);margin-bottom:8px;">Weak Streaming Key Detected</h2>
+    <p id="wk-desc" style="font-size:0.84rem;line-height:1.5;color:var(--text);margin:0 0 10px;"></p>
+    <div id="wk-reason" class="mono" style="font-size:0.78rem;padding:9px 11px;border-radius:8px;background:color-mix(in oklab, var(--red) 12%, transparent);border:1px solid color-mix(in oklab, var(--red) 40%, transparent);margin-bottom:12px;line-height:1.45;"></div>
+    <div id="wk-newkey-wrap" style="display:none;align-items:center;gap:8px;padding:9px 11px;border-radius:8px;background:var(--inset);border:1px solid var(--border);margin-bottom:12px;">
+      <code id="wk-newkey" class="mono" style="flex:1;font-size:0.9rem;font-weight:700;word-break:break-all;"></code>
+      <button type="button" id="btn-wk-copy" style="padding:4px 10px;font-size:0.78rem;">Copy</button>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+      <button type="button" id="btn-wk-dismiss">Dismiss</button>
+      <button type="button" class="primary" id="btn-wk-gen">Generate Strong Random Key</button>
+    </div>
+  </div>
+</div>
 <header>
   <h1>Tezuka &middot; DVB-T Transmitter</h1>
   <div class="badges">
@@ -269,7 +284,7 @@
     <hr style="border:0;border-top:1px solid var(--border);margin:16px 0;">
     <h2>Network Stream Ingest</h2>
     <div class="mono" style="line-height:1.7;">
-      <span id="u-rtmp-row"><b>RTMP Server:</b> <span id="u-rtmp"></span> &middot; <b>Key:</b> <code>obs</code> <span id="b-rtmp" class="badge" style="margin-left:4px;">--</span><br></span>
+      <span id="u-rtmp-row"><b>RTMP Server:</b> <span id="u-rtmp"></span> &middot; <b>Key:</b> <code id="u-rtmp-key">(admin only)</code> <button type="button" id="btn-copy-rtmp" style="display:none;padding:2px 7px;font-size:0.72rem;margin-left:4px;">Copy</button> <button type="button" id="btn-gen-rtmp" style="display:none;padding:2px 7px;font-size:0.72rem;margin-left:2px;">Rotate</button> <span id="b-rtmp-sec" class="badge" style="display:none;margin-left:4px;"></span> <span id="b-rtmp" class="badge" style="margin-left:4px;">--</span><br></span>
       <b>UDP MPEG-TS:</b> <span id="u-udp"></span><br>
       <b>TCP MPEG-TS:</b> <span id="u-tcp"></span><br>
       <span style="color:var(--muted);">OBS x264 options: <code>nal-hrd=cbr pic-struct=1 aud=1 slices=1 sliced-threads=0</code></span>
@@ -865,6 +880,7 @@ async function loadSafetyAdmin() {
     if (!r.ok) return;
     const j = await r.json();
     if (!j || !j.ok) return;
+    applyRtmpKeyInfo(j);
     const row = document.getElementById('safety-cfg-row');
     if (row) row.style.display = '';
     const totSel = document.getElementById('f-tot-sel');
@@ -936,6 +952,94 @@ document.getElementById('btn-dm-apply')?.addEventListener('click', () => {
     return;
   }
   saveSafetyAdmin({ deadman_sec: n });
+});
+
+let currentRtmpKey = '';
+function applyRtmpKeyInfo(j) {
+  if (!j || !j.rtmp_key) return;
+  currentRtmpKey = String(j.rtmp_key);
+  const kEl = document.getElementById('u-rtmp-key');
+  const copyBtn = document.getElementById('btn-copy-rtmp');
+  const genBtn = document.getElementById('btn-gen-rtmp');
+  const secBadge = document.getElementById('b-rtmp-sec');
+  if (kEl) kEl.textContent = currentRtmpKey;
+  if (copyBtn) copyBtn.style.display = 'inline-block';
+  if (genBtn) genBtn.style.display = 'inline-block';
+  if (secBadge) {
+    secBadge.style.display = 'inline-block';
+    secBadge.textContent = j.rtmp_key_weak ? 'WEAK KEY' : 'STRONG';
+    secBadge.className = 'badge ' + (j.rtmp_key_weak ? 'err' : 'ok');
+    secBadge.title = j.rtmp_key_reason || '';
+  }
+  let dismissed = false;
+  try { dismissed = sessionStorage.getItem('dvbt_weak_key_dismissed') === '1'; } catch (e) {}
+  if (j.rtmp_key_weak && !dismissed && !IS_EMBED) {
+    const mask = document.getElementById('weak-key-mask');
+    const title = document.getElementById('wk-title');
+    const desc = document.getElementById('wk-desc');
+    const reason = document.getElementById('wk-reason');
+    const wrap = document.getElementById('wk-newkey-wrap');
+    const wkGen = document.getElementById('btn-wk-gen');
+    if (title) { title.textContent = 'Weak Streaming Key Detected'; title.style.color = 'var(--red)'; }
+    if (desc) desc.innerHTML = 'Your configured OBS / RTMP stream key (<code>' + currentRtmpKey.replace(/[<>&]/g, '') + '</code>) is vulnerable to brute-force attacks:';
+    if (reason) { reason.textContent = j.rtmp_key_reason || 'Matched common weak streaming key.'; reason.style.display = ''; }
+    if (wrap) wrap.style.display = 'none';
+    if (wkGen) wkGen.style.display = '';
+    if (mask) mask.style.display = 'flex';
+  }
+}
+async function generateRtmpKeyStandalone(fromModal) {
+  const wkGen = document.getElementById('btn-wk-gen');
+  if (wkGen) wkGen.disabled = true;
+  try {
+    const r = await fetch(TX_BASE + '/api/admin/tx_rf', {
+      method: 'POST', credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ rtmp_key_generate: true })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok && j.rtmp_key) {
+      try { sessionStorage.removeItem('dvbt_weak_key_dismissed'); } catch (e) {}
+      applyRtmpKeyInfo(j);
+      const mask = document.getElementById('weak-key-mask');
+      const title = document.getElementById('wk-title');
+      const desc = document.getElementById('wk-desc');
+      const reason = document.getElementById('wk-reason');
+      const wrap = document.getElementById('wk-newkey-wrap');
+      const newKeyEl = document.getElementById('wk-newkey');
+      if (fromModal && mask) {
+        if (title) { title.textContent = 'Strong Random Stream Key Active'; title.style.color = 'var(--green)'; }
+        if (desc) desc.textContent = 'New 20-character random OBS / RTMP stream key saved and RTMP listener restarted. Copy into OBS Studio:';
+        if (reason) reason.style.display = 'none';
+        if (newKeyEl) newKeyEl.textContent = j.rtmp_key;
+        if (wrap) wrap.style.display = 'flex';
+        if (wkGen) wkGen.style.display = 'none';
+        const dis = document.getElementById('btn-wk-dismiss');
+        if (dis) dis.textContent = 'Done';
+      }
+    }
+  } catch (e) {} finally {
+    if (wkGen) wkGen.disabled = false;
+  }
+}
+document.getElementById('btn-copy-rtmp')?.addEventListener('click', () => {
+  if (!currentRtmpKey) return;
+  navigator.clipboard?.writeText(currentRtmpKey).catch(() => {});
+  const b = document.getElementById('btn-copy-rtmp');
+  if (b) { b.textContent = 'Copied!'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }
+});
+document.getElementById('btn-gen-rtmp')?.addEventListener('click', () => generateRtmpKeyStandalone(false));
+document.getElementById('btn-wk-gen')?.addEventListener('click', () => generateRtmpKeyStandalone(true));
+document.getElementById('btn-wk-copy')?.addEventListener('click', () => {
+  if (!currentRtmpKey) return;
+  navigator.clipboard?.writeText(currentRtmpKey).catch(() => {});
+  const b = document.getElementById('btn-wk-copy');
+  if (b) { b.textContent = 'Copied!'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); }
+});
+document.getElementById('btn-wk-dismiss')?.addEventListener('click', () => {
+  try { sessionStorage.setItem('dvbt_weak_key_dismissed', '1'); } catch (e) {}
+  const mask = document.getElementById('weak-key-mask');
+  if (mask) mask.style.display = 'none';
 });
 
 // Control-link deadman heartbeat every 3 s while TX is active/armed

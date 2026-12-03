@@ -336,6 +336,7 @@ function App() {
   const [collapsed, setCollapsed] = useA(false);
   const [auth, setAuth] = useA({ checked: false, enabled: false, allowRegister: true, authenticated: false, unreachable: false, viaCf: false, username: "", role: "admin", callsign: "", pendingCallsign: "", pendingCount: 0 });
   const [devOp, setDevOp] = useA({ loaded: false, configured: true, name: "", callsign: "", locator: "" });
+  const [weakKeyModal, setWeakKeyModal] = useA({ open: false, reason: "", code: "", key: "", generated: false, busy: false, copied: false, err: "" });
   const d = useLiveData(!singlePort);
 
   const loadOperator = () => {
@@ -411,6 +412,73 @@ function App() {
     locator: devOp.locator || d.opLocator || "",
   };
   const isAdminSession = !auth.enabled || auth.role === "admin";
+  useAE(() => {
+    if (!auth.checked || !auth.authenticated || !isAdminSession) return;
+    let dismissed = false;
+    try { dismissed = sessionStorage.getItem("dvbt_weak_key_dismissed") === "1"; } catch (e) {}
+    if (dismissed) return;
+    fetch(txApiBase() + "/api/admin/tx_rf", { cache: "no-store", credentials: "same-origin", headers: dashAuthHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j && j.ok && j.rtmp_key_weak) {
+          setWeakKeyModal({
+            open: true,
+            reason: j.rtmp_key_reason || "Weak or default streaming key detected.",
+            code: j.rtmp_key_code || "weak",
+            key: j.rtmp_key || "",
+            generated: false,
+            busy: false,
+            copied: false,
+            err: "",
+          });
+        }
+      })
+      .catch(() => {});
+  }, [auth.checked, auth.authenticated, isAdminSession]);
+
+  const generateStrongRtmpKey = async () => {
+    setWeakKeyModal((prev) => ({ ...prev, busy: true, err: "" }));
+    try {
+      const r = await fetch(txApiBase() + "/api/admin/tx_rf", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: dashAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ rtmp_key_generate: true }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok && j.rtmp_key) {
+        try { sessionStorage.removeItem("dvbt_weak_key_dismissed"); } catch (e) {}
+        setWeakKeyModal({
+          open: true,
+          reason: "",
+          code: "strong",
+          key: j.rtmp_key,
+          generated: true,
+          busy: false,
+          copied: false,
+          err: "",
+        });
+      } else {
+        setWeakKeyModal((prev) => ({ ...prev, busy: false, err: j.error || "Failed to generate new key" }));
+      }
+    } catch (e) {
+      setWeakKeyModal((prev) => ({ ...prev, busy: false, err: "Could not reach SDR service" }));
+    }
+  };
+
+  const dismissWeakKeyModal = () => {
+    try { sessionStorage.setItem("dvbt_weak_key_dismissed", "1"); } catch (e) {}
+    setWeakKeyModal((prev) => ({ ...prev, open: false }));
+  };
+
+  const copyModalKey = () => {
+    if (!weakKeyModal.key) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(weakKeyModal.key).catch(() => {});
+    }
+    setWeakKeyModal((prev) => ({ ...prev, copied: true }));
+    setTimeout(() => setWeakKeyModal((prev) => ({ ...prev, copied: false })), 1800);
+  };
   const sidebarOp = isAdminSession
     ? op
     : { name: auth.username || "Account", callsign: auth.callsign || op.callsign || "—", locator: "" };
@@ -611,6 +679,58 @@ function App() {
         <TweakToggle label="Sidebar labels" value={t.labels} onChange={(v) => setTweak("labels", v)} />
         <TweakToggle label="Mono readouts" value={t.monoReadout} onChange={(v) => setTweak("monoReadout", v)} />
       </TweaksPanel>
+
+      {weakKeyModal.open && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(0,0,0,0.74)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <div style={{ width: "100%", maxWidth: 490, background: "var(--panel)", border: `1px solid ${weakKeyModal.generated ? "var(--ok)" : "var(--bad)"}`, borderRadius: 12, padding: 22, boxShadow: "0 18px 48px rgba(0,0,0,0.6)" }}>
+            {!weakKeyModal.generated ? (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
+                  <h2 style={{ margin: 0, fontSize: "1.05rem", color: "var(--bad)" }}>Weak Streaming Key Detected</h2>
+                  <Pill tone="bad" dot>Brute-Force Risk</Pill>
+                </div>
+                <p style={{ margin: "0 0 10px", fontSize: "0.86rem", lineHeight: 1.5, color: "var(--text)" }}>
+                  Your configured OBS / RTMP stream key (<code className="mono">{weakKeyModal.key || "—"}</code>) failed security validation:
+                </p>
+                <div className="mono" style={{ fontSize: "0.8rem", padding: "10px 12px", borderRadius: 8, background: "rgba(255,90,90,0.10)", border: "1px solid rgba(255,90,90,0.35)", marginBottom: 14, lineHeight: 1.45 }}>
+                  {weakKeyModal.reason}
+                </div>
+                <p className="dim" style={{ margin: "0 0 16px", fontSize: "0.81rem", lineHeight: 1.45 }}>
+                  An attacker who guesses your RTMP stream key can hijack streaming ingest. Generate a random 20-character key now and update OBS Studio.
+                </p>
+                {weakKeyModal.err && <div style={{ marginBottom: 10 }}><Pill tone="warn" dot>{weakKeyModal.err}</Pill></div>}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                  <button type="button" className="btn ghost" onClick={dismissWeakKeyModal}>Dismiss</button>
+                  <button type="button" className="btn ghost" onClick={() => { dismissWeakKeyModal(); setRoute("operator"); }}>Security Settings</button>
+                  <button type="button" className="btn primary" disabled={weakKeyModal.busy} onClick={generateStrongRtmpKey}>
+                    {weakKeyModal.busy ? "Generating..." : "Generate Strong Random Key"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
+                  <h2 style={{ margin: 0, fontSize: "1.05rem", color: "var(--ok)" }}>Strong Stream Key Active</h2>
+                  <Pill tone="ok" dot>Protected</Pill>
+                </div>
+                <p style={{ margin: "0 0 10px", fontSize: "0.86rem", lineHeight: 1.5 }}>
+                  A new 20-character random OBS / RTMP stream key has been saved on the SDR and the RTMP listener has restarted:
+                </p>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", marginBottom: 10 }}>
+                  <code className="mono" style={{ flex: 1, fontSize: "0.95rem", fontWeight: 700, wordBreak: "break-all" }}>{weakKeyModal.key}</code>
+                  <button type="button" className="btn ghost" onClick={copyModalKey}>{weakKeyModal.copied ? "Copied!" : "Copy"}</button>
+                </div>
+                <div className="mono dim" style={{ fontSize: "0.78rem", marginBottom: 16 }}>
+                  OBS Server: rtmp://{location.hostname}:1935/live
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button type="button" className="btn primary" onClick={() => setWeakKeyModal((prev) => ({ ...prev, open: false }))}>Done</button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

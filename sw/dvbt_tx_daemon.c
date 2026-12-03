@@ -46,6 +46,7 @@
 
 #include "dvbt_tx_fec.h"
 #include "dvbt_auth.h"
+#include "dvbt_stream_key.h"
 #include "iio_dma.h"
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
@@ -794,7 +795,8 @@ typedef struct {
     double   iq_gain_db;   // -12 .. +20 dB digital IQ drive (maps to Q12 TX_REG_GAIN)
     uint16_t tx_gain_q12;  // default 12128 (+9.42 dB)
     int      allow_remote_gain; // 0 = block Cloudflare non-admin gain changes (amp protection, default OFF)
-    char     rtmp_key[48];      // Configurable OBS RTMP stream key (default "obs", persisted in tx_rf.json)
+    char     rtmp_key[48];      // Configurable OBS RTMP stream key (CSPRNG on first boot, persisted in tx_rf.json)
+    int      rtmp_key_generated; // 1 if auto-generated on first boot / via generator
     char     source[32];   // "file", "udp", "tcp"
     char     ts_file[256]; // /boot/dvbt/test_pattern.ts
     char     callsign[32]; // Station SDT Service Name (admin-owned, persisted in /boot/dvbt/operator.json & tx_callsign.txt)
@@ -2092,7 +2094,7 @@ static const char* tx_rf_prefs_path(void) {
 
 static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
     size_t j = 0;
-    if (in) {
+    if (in && out && out_sz > 0) {
         for (size_t i = 0; in[i] && j + 1 < out_sz && j < 32; ++i) {
             unsigned char c = (unsigned char)in[i];
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -2101,16 +2103,12 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
             }
         }
     }
-    if (j == 0) {
-        snprintf(out, out_sz, "obs");
-    } else {
-        out[j] = '\0';
-    }
+    if (out && out_sz > 0) out[j] = '\0';
 }
 
 static void tx_rf_prefs_save(const TxDaemon* d) {
     char buf[384];
-    const char* rk = d->rtmp_key[0] ? d->rtmp_key : "obs";
+    const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
                      "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
                      d->atten_db, d->iq_gain_db, d->allow_remote_gain ? "true" : "false", rk,
@@ -2118,7 +2116,7 @@ static void tx_rf_prefs_save(const TxDaemon* d) {
                      (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
                      d->deadman_sec, d->max_tx_sec);
     if (n > 0 && (size_t)n < sizeof(buf)) {
-        (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0644, buf, (size_t)n);
+        (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0600, buf, (size_t)n);
     }
 }
 
@@ -2712,7 +2710,12 @@ static void* rtmp_remux_thread(void* arg) {
 
     pthread_mutex_lock(&d->lock);
     d->rtmp_ready = 1;
-    snprintf(cur_key, sizeof(cur_key), "%s", d->rtmp_key[0] ? d->rtmp_key : "obs");
+    if (!d->rtmp_key[0]) {
+        dvbt_stream_key_generate(d->rtmp_key, sizeof(d->rtmp_key));
+        d->rtmp_key_generated = 1;
+        tx_rf_prefs_save(d);
+    }
+    snprintf(cur_key, sizeof(cur_key), "%s", d->rtmp_key);
     pthread_mutex_unlock(&d->lock);
     fprintf(stderr, "[rtmp] Onboard zero-transcode CBR RTMP remuxer listening on rtmp://0.0.0.0:%d/live/<key> -> %s\n",
             d->rtmp_port, tcp_url);
@@ -2721,7 +2724,7 @@ static void* rtmp_remux_thread(void* arg) {
         pthread_mutex_lock(&d->lock);
         int disarmed = d->sdr_disarmed;
         int cur_mux = dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code);
-        snprintf(cur_key, sizeof(cur_key), "%s", d->rtmp_key[0] ? d->rtmp_key : "obs");
+        snprintf(cur_key, sizeof(cur_key), "%s", d->rtmp_key);
         d->rtmp_ready = disarmed ? 0 : 1;
         pthread_mutex_unlock(&d->lock);
         if (disarmed) {
@@ -2772,7 +2775,7 @@ static void* rtmp_remux_thread(void* arg) {
                 pthread_mutex_lock(&d->lock);
                 int disarmed_now = d->sdr_disarmed;
                 int want_mux = dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code);
-                int key_changed = (strcmp(cur_key, d->rtmp_key[0] ? d->rtmp_key : "obs") != 0);
+                int key_changed = (strcmp(cur_key, d->rtmp_key) != 0);
                 pthread_mutex_unlock(&d->lock);
                 if (disarmed_now || want_mux != cur_mux || key_changed || g_mux.enabled != cur_mux_mode) {
                     kill(pid, SIGTERM);
@@ -3105,6 +3108,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
         tot_rem = (double)d->max_tx_sec - on_air_s;
         if (tot_rem < 0.0) tot_rem = 0.0;
     }
+    DvbtKeyAssessment rtmp_ka;
+    dvbt_stream_key_assess(d->rtmp_key, d->callsign, &rtmp_ka);
     snprintf(out, sz,
              "{\"ok\":true,\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,"
@@ -3115,6 +3120,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
+             "\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\",\"rtmp_key_reason\":\"%s\","
              "\"hw_atten\":\"%s\",\"hw_fs_mhz\":%.3f,\"hw_powerdown\":%d,"
              "\"dma_mode\":\"%s\",\"dma_block_syms\":%d,\"cam_claim_id\":\"%s\","
              "\"summary\":\"%s\",\"in_pkts\":%llu,\"null_pkts\":%llu,\"ring_count\":%d,\"ring_drops\":%llu,"
@@ -3136,6 +3142,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              eff_dm, dm_armed ? "true" : "false", dm_rem, d->max_tx_sec, tot_rem, on_air_s, d->safety_tripped,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,
              d->udp_port, d->tcp_port, d->rtmp_port, d->rtmp_ready ? "true" : "false",
+             rtmp_ka.weak ? "true" : "false", rtmp_ka.code, rtmp_ka.reason,
              hw_atten, atof(hw_fs) / 1e6, atoi(hw_pd),
              d->dma_mode[0] ? d->dma_mode : "idle", d->dma_block_syms, d->cam_claim_id,
              d->status_msg,
@@ -4242,7 +4249,7 @@ int main(int argc, char** argv) {
     g_tx.allow_remote_gain = 0; // Amp protection: remote/Cloudflare non-admins cannot alter gains by default
     g_tx.deadman_sec = 15;      // RF Safety: drop TX if browser/control session lost > 15 s
     g_tx.max_tx_sec  = 180;     // RF Safety: 3-minute default max TX time-out timer (FCC 97.213)
-    strcpy(g_tx.rtmp_key, "obs");
+    g_tx.rtmp_key[0] = '\0';    // Generated randomly on first boot (fresh SD) if not in tx_rf.json
     tx_rf_prefs_load(&g_tx);
     presets_load();
     if (cli_rf_port) g_tx_rf_port = cli_rf_port;
@@ -4252,6 +4259,21 @@ int main(int argc, char** argv) {
     g_tx.want_run    = (access("/tmp/dvbt_tx_inhibit", F_OK) == 0) ? 0 : 1;
     strncpy(g_tx.ts_file, ts_file, sizeof(g_tx.ts_file) - 1);
     load_operator_profile(&g_tx);
+    if (!g_tx.rtmp_key[0]) {
+        dvbt_stream_key_generate(g_tx.rtmp_key, sizeof(g_tx.rtmp_key));
+        g_tx.rtmp_key_generated = 1;
+        tx_rf_prefs_save(&g_tx);
+        fprintf(stderr, "[security] First boot: generated random %d-char OBS RTMP stream key (saved to %s)\n",
+                DVBT_STREAM_KEY_GEN_LEN, tx_rf_prefs_path());
+        dvbt_access_log("local", "system", "admin", "TX_RTMP_KEY_AUTOGEN",
+                        "Generated random first-boot OBS RTMP stream key");
+    } else {
+        DvbtKeyAssessment boot_ka;
+        if (dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &boot_ka)) {
+            fprintf(stderr, "[security] WARNING: Configured OBS RTMP stream key is weak (%s): %s\n",
+                    boot_ka.code, boot_ka.reason);
+        }
+    }
     ntp_config_load(&g_tx);
     g_tx.udp_port    = 5000;
     g_tx.tcp_port    = 9002;
@@ -5163,12 +5185,18 @@ int main(int argc, char** argv) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    char j[384];
+                    char j[768];
+                    DvbtKeyAssessment ka;
                     pthread_mutex_lock(&g_tx.lock);
+                    dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"deadman_sec\":%d,\"max_tx_sec\":%d}",
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,"
+                             "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
+                             "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
+                             "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
-                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs",
+                             g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
+                             g_tx.rtmp_key_generated ? "true" : "false",
                              g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
                     send_json(cfd, j);
@@ -5181,13 +5209,40 @@ int main(int argc, char** argv) {
                     double att = g_tx.atten_db, iqg = g_tx.iq_gain_db;
                     double dm_d = (double)g_tx.deadman_sec, tot_d = (double)g_tx.max_tx_sec;
                     int rem = g_tx.allow_remote_gain;
-                    char rk_in[48] = "";
+                    int gen_rk = 0, force_weak = 0;
+                    char rk_in[48] = "", rk_clean[48] = "";
                     int got_att = (json_get_double(body, "atten_db", &att) == 0);
                     int got_iqg = (json_get_double(body, "iq_gain_db", &iqg) == 0);
                     int got_rem = (json_get_bool(body, "allow_remote_gain", &rem) == 0);
-                    int got_rk  = (json_get_str(body, "rtmp_key", rk_in, sizeof(rk_in)) == 0 && rk_in[0]);
+                    int got_gen = (json_get_bool(body, "rtmp_key_generate", &gen_rk) == 0 && gen_rk);
+                    (void)json_get_bool(body, "force_weak", &force_weak);
+                    int got_rk  = (!got_gen && json_get_str(body, "rtmp_key", rk_in, sizeof(rk_in)) == 0);
                     int got_dm  = (json_get_double(body, "deadman_sec", &dm_d) == 0);
                     int got_tot = (json_get_double(body, "max_tx_sec", &tot_d) == 0);
+                    if (got_rk) {
+                        sanitize_rtmp_key(rk_in, rk_clean, sizeof(rk_clean));
+                        if (!rk_clean[0]) {
+                            send_json_ex(cfd, 400, "Bad Request", NULL,
+                                         "{\"ok\":false,\"error\":\"Stream key must use letters, digits, _ or -\"}");
+                            close(cfd);
+                            continue;
+                        }
+                        DvbtKeyAssessment cand_ka;
+                        pthread_mutex_lock(&g_tx.lock);
+                        int is_weak = dvbt_stream_key_assess(rk_clean, g_tx.callsign, &cand_ka);
+                        pthread_mutex_unlock(&g_tx.lock);
+                        if (is_weak && !force_weak) {
+                            char errj[640];
+                            snprintf(errj, sizeof(errj),
+                                     "{\"ok\":false,\"weak_key\":true,\"rtmp_key_weak\":true,"
+                                     "\"rtmp_key_code\":\"%s\",\"rtmp_key_reason\":\"%s\",\"error\":\"%s\"}",
+                                     cand_ka.code, cand_ka.reason, cand_ka.reason);
+                            dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY_WEAK", cand_ka.reason);
+                            send_json_ex(cfd, 400, "Bad Request", NULL, errj);
+                            close(cfd);
+                            continue;
+                        }
+                    }
                     if (att > 0.0) att = -att;
                     if (att < -89.0) att = -89.0;
                     if (iqg < -12.0) iqg = -12.0;
@@ -5198,6 +5253,7 @@ int main(int argc, char** argv) {
                     int tot_i = (int)(tot_d + 0.5);
                     if (tot_i != 0 && tot_i < 10) tot_i = 10;
                     if (tot_i > 3600) tot_i = 3600;
+                    DvbtKeyAssessment ka;
                     pthread_mutex_lock(&g_tx.lock);
                     if (got_att) g_tx.atten_db = att;
                     if (got_iqg) {
@@ -5206,16 +5262,27 @@ int main(int argc, char** argv) {
                         if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
                     }
                     if (got_rem) g_tx.allow_remote_gain = rem ? 1 : 0;
-                    if (got_rk) sanitize_rtmp_key(rk_in, g_tx.rtmp_key, sizeof(g_tx.rtmp_key));
+                    if (got_gen) {
+                        dvbt_stream_key_generate(g_tx.rtmp_key, sizeof(g_tx.rtmp_key));
+                        g_tx.rtmp_key_generated = 1;
+                    } else if (got_rk) {
+                        snprintf(g_tx.rtmp_key, sizeof(g_tx.rtmp_key), "%s", rk_clean);
+                        g_tx.rtmp_key_generated = 0;
+                    }
                     if (got_dm) g_tx.deadman_sec = dm_i;
                     if (got_tot) g_tx.max_tx_sec = tot_i;
                     int live = g_tx.on_air && !g_tx.inhibit && !g_tx.sdr_disarmed;
                     tx_rf_prefs_save(&g_tx);
-                    char j[384];
+                    dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
+                    char j[768];
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"deadman_sec\":%d,\"max_tx_sec\":%d}",
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,"
+                             "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
+                             "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
+                             "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
-                             g_tx.rtmp_key[0] ? g_tx.rtmp_key : "obs",
+                             g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
+                             g_tx.rtmp_key_generated ? "true" : "false",
                              g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
                     if (got_att && live) rf_tx_set_atten(att);
@@ -5223,8 +5290,11 @@ int main(int argc, char** argv) {
                         dvbt_access_log(client_ip, req_user, "admin", "TX_RF_POLICY",
                                         rem ? "Enabled remote TX gain adjustment" : "Locked remote TX gain adjustment");
                     }
-                    if (got_rk) {
-                        dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY", "Updated OBS RTMP stream key");
+                    if (got_gen) {
+                        dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY_GEN", "Generated new random OBS RTMP stream key");
+                    } else if (got_rk) {
+                        dvbt_access_log(client_ip, req_user, "admin", ka.weak ? "TX_RTMP_KEY_WEAK" : "TX_RTMP_KEY",
+                                        ka.weak ? "Admin saved weak OBS RTMP stream key (override)" : "Updated OBS RTMP stream key");
                     }
                     if (got_dm || got_tot) {
                         char dt[128];

@@ -467,8 +467,8 @@ def _build_sd_zip(root_dir: str, upstream_dir: str, out_zip: str, rel_dir: str, 
     shutil.copy2(bitstream_path, os.path.join(pkg_root, "sdimg", "tezuka_top.bin"))
 
     # Add SD test cards and FPGA utilization metadata under sdimg/dvbt/ (mounted at /boot/dvbt/ at runtime).
-    # Intentionally omit operator.json / tx_callsign.txt so first boot triggers
-    # the Initial Station Setup wizard asking for the station callsign.
+    # Intentionally omit operator.json / tx_callsign.txt / tx_rf.json so first boot triggers
+    # the Initial Station Setup wizard and generates a unique random CSPRNG OBS RTMP stream key.
     sd_dvbt = os.path.join(pkg_root, "sdimg", "dvbt")
     os.makedirs(sd_dvbt, exist_ok=True)
     for tc in ("test_pattern.ts", "test_smpte.ts", "test_motion.ts"):

@@ -2162,7 +2162,12 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
   const [usersList, setUsersList] = useS2([]);
   const [allowReg, setAllowReg] = useS2(auth ? auth.allowRegister !== false : true);
   const [allowRemoteGain, setAllowRemoteGain] = useS2(false);
-  const [rtmpKey, setRtmpKey] = useS2("obs");
+  const [rtmpKey, setRtmpKey] = useS2("");
+  const [rtmpKeyWeak, setRtmpKeyWeak] = useS2(false);
+  const [rtmpKeyReason, setRtmpKeyReason] = useS2("");
+  const [rtmpKeyGen, setRtmpKeyGen] = useS2(false);
+  const [rtmpCopied, setRtmpCopied] = useS2(false);
+  const [weakKeyPopup, setWeakKeyPopup] = useS2(null);
   const [deadmanSec, setDeadmanSec] = useS2(15);
   const [maxTxSec, setMaxTxSec] = useS2(180);
   const [customDm, setCustomDm] = useS2("15");
@@ -2420,6 +2425,9 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
       if (j.ok) {
         setAllowRemoteGain(!!j.allow_remote_gain);
         if (j.rtmp_key) setRtmpKey(String(j.rtmp_key));
+        setRtmpKeyWeak(!!j.rtmp_key_weak);
+        setRtmpKeyReason(j.rtmp_key_reason || "");
+        setRtmpKeyGen(!!j.rtmp_key_generated);
         if (j.deadman_sec != null) { setDeadmanSec(Number(j.deadman_sec)); setCustomDm(String(j.deadman_sec)); }
         if (j.max_tx_sec != null) { setMaxTxSec(Number(j.max_tx_sec)); setCustomTot(String(j.max_tx_sec)); }
       }
@@ -2652,22 +2660,74 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
     } catch (e) { setSecErr("Request failed"); } finally { setSafetyBusy(false); }
   };
 
-  const saveRtmpKey = async () => {
+  const copyRtmpKey = () => {
+    if (!rtmpKey) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(rtmpKey).catch(() => {});
+    }
+    setRtmpCopied(true);
+    setTimeout(() => setRtmpCopied(false), 1800);
+  };
+
+  const generateRtmpKey = async () => {
     setSecErr(""); setSecMsg("");
-    const cleaned = (rtmpKey || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
-    if (!cleaned) { setSecErr("OBS stream key must use letters, digits, _ or -."); return; }
     setRtmpBusy(true);
     try {
       const r = await fetch(apiBase + "/api/admin/tx_rf", {
         method: "POST",
         credentials: "same-origin",
         headers: authHdrs(),
-        body: JSON.stringify({ rtmp_key: cleaned }),
+        body: JSON.stringify({ rtmp_key_generate: true }),
       });
       const j = await r.json().catch(() => ({}));
-      if (r.ok && j.ok) {
+      if (r.ok && j.ok && j.rtmp_key) {
+        setRtmpKey(String(j.rtmp_key));
+        setRtmpKeyWeak(!!j.rtmp_key_weak);
+        setRtmpKeyReason(j.rtmp_key_reason || "");
+        setRtmpKeyGen(true);
+        setWeakKeyPopup(null);
+        try { sessionStorage.removeItem("dvbt_weak_key_dismissed"); } catch (e) {}
+        setSecMsg(`Generated new random OBS RTMP stream key (${j.rtmp_key}). Update OBS Studio with the new key.`);
+        loadAccessLog();
+      } else {
+        setSecErr(j.error || "Failed to generate OBS stream key");
+      }
+    } catch (e) { setSecErr("Request failed"); } finally { setRtmpBusy(false); }
+  };
+
+  const saveRtmpKey = async (forceWeak = false) => {
+    setSecErr(""); setSecMsg("");
+    const cleaned = (rtmpKey || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
+    if (!cleaned) { setSecErr("OBS stream key must use letters, digits, _ or -."); return; }
+    setRtmpBusy(true);
+    try {
+      const payload = forceWeak ? { rtmp_key: cleaned, force_weak: true } : { rtmp_key: cleaned };
+      const r = await fetch(apiBase + "/api/admin/tx_rf", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHdrs(),
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok && j.weak_key) {
+        setWeakKeyPopup({
+          candidate: cleaned,
+          code: j.rtmp_key_code || "weak",
+          reason: j.rtmp_key_reason || j.error || "Streaming key is too weak and vulnerable to brute-force attacks.",
+        });
+        loadAccessLog();
+      } else if (r.ok && j.ok) {
         setRtmpKey(j.rtmp_key || cleaned);
-        setSecMsg(`OBS RTMP stream key updated (rtmp://<sdr-ip>:1935/live/${j.rtmp_key || cleaned}).`);
+        setRtmpKeyWeak(!!j.rtmp_key_weak);
+        setRtmpKeyReason(j.rtmp_key_reason || "");
+        setRtmpKeyGen(!!j.rtmp_key_generated);
+        setWeakKeyPopup(null);
+        if (!j.rtmp_key_weak) {
+          try { sessionStorage.removeItem("dvbt_weak_key_dismissed"); } catch (e) {}
+        }
+        setSecMsg(j.rtmp_key_weak
+          ? `Saved weak OBS RTMP stream key (override active — replace with a random key when possible).`
+          : `OBS RTMP stream key updated (rtmp://${window.location.hostname}:1935/live · Key: ${j.rtmp_key || cleaned}).`);
         loadAccessLog();
       } else {
         setSecErr(j.error || "Failed to update OBS stream key");
@@ -2968,6 +3028,18 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                 </td>
               </tr>
               <tr><td className="dim">RF Safety</td><td className="mono">TX boots muted (−89 dB, LO off)</td></tr>
+              {isAdmin && rtmpKey && (
+                <tr>
+                  <td className="dim">OBS RTMP Key</td>
+                  <td className="mono" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <code style={{ wordBreak: "break-all" }}>{rtmpKey}</code>
+                    <button type="button" className="btn ghost" style={{ padding: "2px 8px", fontSize: "0.72rem" }} onClick={copyRtmpKey}>
+                      {rtmpCopied ? "Copied!" : "Copy"}
+                    </button>
+                    <Pill tone={rtmpKeyWeak ? "bad" : "ok"}>{rtmpKeyWeak ? "Weak" : (rtmpKeyGen ? "Auto-Generated" : "Strong")}</Pill>
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </Card>
@@ -3178,22 +3250,40 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
               </label>
             </div>
             <div style={{ display: "flex", gap: 10, alignItems: "flex-end", marginTop: 14, flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 220px", maxWidth: 320 }}>
-                <div className="field-label" style={{ marginBottom: 4 }}>OBS Local RTMP Stream Key</div>
+              <div style={{ flex: "1 1 240px", maxWidth: 340 }}>
+                <div className="field-label" style={{ marginBottom: 4, display: "flex", alignItems: "center", gap: 8 }}>
+                  <span>OBS Local RTMP Stream Key</span>
+                  {rtmpKey && (
+                    <Pill tone={rtmpKeyWeak ? "bad" : "ok"} dot>
+                      {rtmpKeyWeak ? "Weak — Brute-Force Risk" : "Strong"}
+                    </Pill>
+                  )}
+                </div>
                 <input
                   className="input mono"
                   value={rtmpKey}
                   onChange={(e) => setRtmpKey(e.target.value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32))}
-                  placeholder="obs"
+                  placeholder="20-char random stream key"
                 />
               </div>
-              <button type="button" className="btn ghost" disabled={rtmpBusy} onClick={saveRtmpKey}>
+              <button type="button" className="btn ghost" disabled={rtmpBusy} onClick={() => saveRtmpKey(false)}>
                 {rtmpBusy ? "Saving..." : "Save OBS Key"}
               </button>
+              <button type="button" className="btn primary" disabled={rtmpBusy} onClick={generateRtmpKey} title="Generate a cryptographically random 20-character key on the SDR">
+                Generate Random Key
+              </button>
+              <button type="button" className="btn ghost" disabled={!rtmpKey} onClick={copyRtmpKey}>
+                {rtmpCopied ? "Copied!" : "Copy"}
+              </button>
               <span className="mono dim" style={{ fontSize: "0.78rem", paddingBottom: 8 }}>
-                rtmp://{window.location.hostname}:1935/live · Key: {rtmpKey || "obs"}
+                rtmp://{window.location.hostname}:1935/live · Key: {rtmpKey || "—"}
               </span>
             </div>
+            {rtmpKeyWeak && rtmpKeyReason && (
+              <div style={{ marginTop: 10, padding: "8px 12px", borderRadius: 8, background: "rgba(255,90,90,0.10)", border: "1px solid rgba(255,90,90,0.35)", fontSize: "0.8rem", lineHeight: 1.45 }}>
+                <b style={{ color: "var(--bad)" }}>Weak stream key warning:</b> {rtmpKeyReason}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 12, alignItems: "flex-end", marginTop: 14, flexWrap: "wrap", paddingTop: 14, borderTop: "1px solid var(--border)" }}>
               <div style={{ flex: "1 1 200px", maxWidth: 260 }}>
                 <div className="field-label" style={{ marginBottom: 4 }}>Max TX Time-Out Timer (TOT)</div>
@@ -3589,7 +3679,7 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
                         return [e.event, e.user, e.role, e.ip, e.detail].some(x => String(x || "").toLowerCase().includes(q));
                       })
                       .map((e, idx) => {
-                        const warnEv = /FAIL|BLOCKED|FORBIDDEN/.test(e.event || "");
+                        const warnEv = /FAIL|BLOCKED|FORBIDDEN|WEAK/.test(e.event || "");
                         return (
                           <tr key={idx}>
                             <td className="mono dim" style={{ whiteSpace: "nowrap" }}>{e.ts ? new Date(e.ts * 1000).toLocaleString() : "—"}</td>
@@ -3608,6 +3698,37 @@ function Operator({ d, operator, firstRun = false, apiBase = null, auth = null, 
           </Card>
         )}
       </div>
+
+      {weakKeyPopup && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(0,0,0,0.74)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <div style={{ width: "100%", maxWidth: 490, background: "var(--panel)", border: "1px solid var(--bad)", borderRadius: 12, padding: 22, boxShadow: "0 18px 48px rgba(0,0,0,0.6)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: "1.05rem", color: "var(--bad)" }}>Unsafe Streaming Key Rejected</h2>
+              <Pill tone="bad" dot>Security Warning</Pill>
+            </div>
+            <p style={{ margin: "0 0 10px", fontSize: "0.86rem", lineHeight: 1.5 }}>
+              The streaming key <code className="mono">{weakKeyPopup.candidate}</code> failed the weak-key hash table &amp; strength check:
+            </p>
+            <div className="mono" style={{ fontSize: "0.8rem", padding: "10px 12px", borderRadius: 8, background: "rgba(255,90,90,0.10)", border: "1px solid rgba(255,90,90,0.35)", marginBottom: 14, lineHeight: 1.45 }}>
+              {weakKeyPopup.reason}
+            </div>
+            <p className="dim" style={{ margin: "0 0 16px", fontSize: "0.81rem", lineHeight: 1.45 }}>
+              Using common or short keys (such as <code>obs</code>, <code>1234</code>, <code>qwerty</code>) allows attackers to brute-force RTMP ingest and key your transmitter. Generate a random 20-character key instead.
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <button type="button" className="btn ghost" style={{ borderColor: "var(--warn)", color: "var(--warn)" }} disabled={rtmpBusy} onClick={() => saveRtmpKey(true)}>
+                Keep Weak Key Anyway
+              </button>
+              <button type="button" className="btn ghost" onClick={() => setWeakKeyPopup(null)}>
+                Edit Key
+              </button>
+              <button type="button" className="btn primary" disabled={rtmpBusy} onClick={generateRtmpKey}>
+                {rtmpBusy ? "Generating..." : "Generate Strong Random Key"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
