@@ -58,7 +58,7 @@ gh pr create -R ne0phaze/tezuka_fw -B dvbt-fork -H cpicoto:feat/<topic>
 - Never start an F5OEO branch from `dvbt-fork`: the PR would carry the whole DVB-T tree with it.
 - A change useful beyond DVB-T (board fixes, build or CI support for variants) goes to F5OEO first. Wade then merges F5OEO `main` into `dvbt-fork` and it arrives there too.
 - Rebase on the PR's base right before opening it.
-- The fork's own `main` holds personal work (FM ATV) and is not a base for either upstream.
+- The fork's own `main` mirrors F5OEO `main`; keep work on topic branches. FM ATV lives on `feat/plutoskyr2-dvbt` (the old `main` commits are kept on `archive/fmatv-main`).
 
 ## DVB-T as board variants
 
