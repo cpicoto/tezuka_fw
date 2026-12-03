@@ -158,6 +158,8 @@ BR2_PACKAGE_BOARD_FPGA_PROJECT="dvbt"
 
 # BR2_PACKAGE_DATV is not set
 BR2_PACKAGE_DVBT=y
+BR2_PACKAGE_FMATV=y
+BR2_PACKAGE_FMATV_TS=y
 
 # Buildroot >= 2026.05 moved mosquitto's websocket support into a choice
 # (see package/mosquitto/Config.in) that defaults to "none". A plain
