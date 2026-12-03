@@ -132,7 +132,7 @@ On boards fitted with the always-on PA, the boot hook mutes both TX ports (`-89 
 | `firmware/` | Prebuilt LibreSDR & PlutoSky R2 deployment artifacts (`system_top_v7.bin`, `system_top_v7_plutoskyr2.bin`, `fpga_util*.json`, ARM daemons, SD test cards, `SHA256SUMS.txt`) used by `install.sh` & `build_sd_release.py` |
 | `sim/` | Verilator RX/TX/FEC/QAM testbenches (`tb_dvbt_rx_axi.cpp`, `tb_dvbt_rx_fec.cpp`, `tb_dvbt_rx_rs204.cpp`, `tb_dvbt_tx_fec.cpp`, `tb_dvbt_tx_qam.cpp`, `tb_mux.c`) and multi-viewer load simulator (`load_sim.py`) |
 | `tools/` | On-board hardware tester (`board_test.py`), link/latency/IQ/SI measurement tools, repeater color calibration scripts, SSDP discovery (`dvbt_discover.py`), plus upstream Tezuka utilities |
-| `docs/` | [API Reference](docs/API.md), [Repeater Mux](docs/mux.md), [CI & Bench](docs/ci.md), [Perf Baseline](docs/perf_baseline.md), [Vivado Build Guide](docs/vivado_integration.md), [HDL Map](docs/tezuka_hdl_map.md), [Architecture](docs/ARCHITECTURE.md) |
+| `docs/` | [API Reference](docs/API.md), [Repeater Mux](docs/mux.md), [CI & Bench](docs/ci.md), [Perf Baseline](docs/perf_baseline.md), [Vivado Build Guide](docs/vivado_integration.md), [HDL Map](docs/tezuka_hdl_map.md), [Architecture](docs/ARCHITECTURE.md), [Upstream Workflow](docs/upstream_workflow.md) |
 | `board/`, `configs/`, `package/`, `patches/`, `Dashboard/`, `build.sh` | Upstream `F5OEO/tezuka_fw` Buildroot firmware distribution tree preserved as the base OS |
 
 ## Build Commands
