@@ -59,6 +59,11 @@ module dvbt_rx_core #(
     output wire [4:0]  agc_shift,
     output wire [31:0] corr_peak_mag,
     output wire [31:0] sym_count,
+    // MER telemetry from pilot_eq (see the MER block there)
+    output wire [31:0] mer_sum_zz,
+    output wire [31:0] mer_sum_zh,
+    output wire [31:0] mer_sum_hh,
+    output wire [15:0] mer_count,
 
     // Hardware FEC status / telemetry
     output wire        ts_locked,
@@ -135,7 +140,11 @@ module dvbt_rx_core #(
         .eq_locked     (eq_locked),
         .icfo_shift    (icfo_shift),
         .l_mod4_out    (l_mod4),
-        .agc_shift_out (agc_shift)
+        .agc_shift_out (agc_shift),
+        .mer_sum_zz    (mer_sum_zz),
+        .mer_sum_zh    (mer_sum_zh),
+        .mer_sum_hh    (mer_sum_hh),
+        .mer_count     (mer_count)
     );
 
     // Block 4: 2K Symbol De-interleaver + QPSK Bit De-interleaver + 32-bit DMA Packer

@@ -37,10 +37,18 @@
 //   0x14 SYM_COUNT   (RO) : 32-bit OFDM symbols emitted by gi_sync
 //   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
 //   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
-//   0x20 CAP_VER     (RO) : 32'h00060007 (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC)
+//   0x20 CAP_VER     (RO) : 32'h0006000F (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
+//                           bit3=MER telemetry at 0x30..0x3C)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
+//   0x30 MER_ZZ      (RO) : MER sum ZZ, bits [47:16] (pilot_eq MER block)
+//   0x34 MER_ZH      (RO) : MER sum ZH, bits [47:16]
+//   0x38 MER_HH      (RO) : MER sum HH, bits [47:16]
+//   0x3C MER_COUNT   (RO) : [15:0] readings so far; a new set of sums each 64 symbols
+//                           (cleared while EQ is unlocked). MER = ZH^2 / (2 ZZ HH - ZH^2).
+//                           The four registers are read separately, so read MER_COUNT
+//                           before and after the sums and retry if it changed.
 // ============================================================================
 
 module dvbt_rx_axi #(
@@ -104,7 +112,8 @@ module dvbt_rx_axi #(
 );
 
     localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
-    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_0007 : 32'h0004_0003;
+    // bit 3: MER telemetry registers 0x30..0x3C
+    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_000F : 32'h0004_000B;
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -142,6 +151,10 @@ module dvbt_rx_axi #(
     reg [31:0] axi_ts_ok_snap;
     reg [31:0] axi_ts_bad_snap;
     reg [31:0] axi_ts_fix_snap;
+    reg [31:0] axi_mer_zz_snap;
+    reg [31:0] axi_mer_zh_snap;
+    reg [31:0] axi_mer_hh_snap;
+    reg [15:0] axi_mer_cnt_snap;
 
     // Signals driven from iq_clk domain (declared here for forward visibility)
     reg        cdc_ctrl_ack_iq;
@@ -154,6 +167,10 @@ module dvbt_rx_axi #(
     reg [31:0] cdc_snap_ts_ok_iq;
     reg [31:0] cdc_snap_ts_bad_iq;
     reg [31:0] cdc_snap_ts_fix_iq;
+    reg [31:0] cdc_snap_mer_zz_iq;
+    reg [31:0] cdc_snap_mer_zh_iq;
+    reg [31:0] cdc_snap_mer_hh_iq;
+    reg [15:0] cdc_snap_mer_cnt_iq;
 
     reg        aw_hold;
     reg [C_S_AXI_ADDR_WIDTH-1:0] aw_addr_hold;
@@ -215,6 +232,10 @@ module dvbt_rx_axi #(
             axi_ts_ok_snap       <= 32'd0;
             axi_ts_bad_snap      <= 32'd0;
             axi_ts_fix_snap      <= 32'd0;
+            axi_mer_zz_snap      <= 32'd0;
+            axi_mer_zh_snap      <= 32'd0;
+            axi_mer_hh_snap      <= 32'd0;
+            axi_mer_cnt_snap     <= 16'd0;
         end else begin
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
@@ -243,6 +264,10 @@ module dvbt_rx_axi #(
                 axi_ts_ok_snap   <= cdc_snap_ts_ok_iq;
                 axi_ts_bad_snap  <= cdc_snap_ts_bad_iq;
                 axi_ts_fix_snap  <= cdc_snap_ts_fix_iq;
+                axi_mer_zz_snap  <= cdc_snap_mer_zz_iq;
+                axi_mer_zh_snap  <= cdc_snap_mer_zh_iq;
+                axi_mer_hh_snap  <= cdc_snap_mer_hh_iq;
+                axi_mer_cnt_snap <= cdc_snap_mer_cnt_iq;
                 cdc_snap_req_axi <= ~cdc_snap_req_axi;
             end
 
@@ -321,7 +346,10 @@ module dvbt_rx_axi #(
                     4'h9: s_axi_rdata <= axi_ts_ok_snap;
                     4'hA: s_axi_rdata <= axi_ts_bad_snap;
                     4'hB: s_axi_rdata <= axi_ts_fix_snap;
-                    default: s_axi_rdata <= 32'd0;
+                    4'hC: s_axi_rdata <= axi_mer_zz_snap;
+                    4'hD: s_axi_rdata <= axi_mer_zh_snap;
+                    4'hE: s_axi_rdata <= axi_mer_hh_snap;
+                    4'hF: s_axi_rdata <= {16'd0, axi_mer_cnt_snap};
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
                 s_axi_rvalid  <= 1'b0;
@@ -375,6 +403,10 @@ module dvbt_rx_axi #(
     wire [31:0] w_ts_ok_pkts;
     wire [31:0] w_ts_bad_pkts;
     wire [31:0] w_ts_rs_fixes;
+    wire [31:0] w_mer_zz;
+    wire [31:0] w_mer_zh;
+    wire [31:0] w_mer_hh;
+    wire [15:0] w_mer_cnt;
 
     // RF channel select (RX1 / RX2): only the demodulator input switches; the
     // disabled bypass always forwards RX1 exactly as stock.
@@ -414,6 +446,10 @@ module dvbt_rx_axi #(
         .agc_shift         (w_agc_shift),
         .corr_peak_mag     (w_corr_peak),
         .sym_count         (w_sym_count),
+        .mer_sum_zz        (w_mer_zz),
+        .mer_sum_zh        (w_mer_zh),
+        .mer_sum_hh        (w_mer_hh),
+        .mer_count         (w_mer_cnt),
         .ts_locked         (w_ts_locked),
         .active_fec_23     (w_active_fec_23),
         .active_punc_phase (w_active_punc_phase),
@@ -455,6 +491,10 @@ module dvbt_rx_axi #(
             cdc_snap_ts_ok_iq     <= 32'd0;
             cdc_snap_ts_bad_iq    <= 32'd0;
             cdc_snap_ts_fix_iq    <= 32'd0;
+            cdc_snap_mer_zz_iq    <= 32'd0;
+            cdc_snap_mer_zh_iq    <= 32'd0;
+            cdc_snap_mer_hh_iq    <= 32'd0;
+            cdc_snap_mer_cnt_iq   <= 16'd0;
         end else begin
             // 2-FF sync request toggles from s_axi_aclk
             cdc_ctrl_req_iq1 <= cdc_ctrl_req_tog;
@@ -491,6 +531,10 @@ module dvbt_rx_axi #(
                 cdc_snap_ts_ok_iq  <= w_ts_ok_pkts;
                 cdc_snap_ts_bad_iq <= w_ts_bad_pkts;
                 cdc_snap_ts_fix_iq <= w_ts_rs_fixes;
+                cdc_snap_mer_zz_iq <= w_mer_zz;
+                cdc_snap_mer_zh_iq <= w_mer_zh;
+                cdc_snap_mer_hh_iq <= w_mer_hh;
+                cdc_snap_mer_cnt_iq <= w_mer_cnt;
                 cdc_snap_ack_iq    <= cdc_snap_req_iq2;
             end
         end

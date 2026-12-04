@@ -45,7 +45,14 @@ module pilot_eq (
     output reg         eq_locked,
     output reg  signed [6:0] icfo_shift,
     output reg  [1:0]  l_mod4_out,
-    output reg  [4:0]  agc_shift_out
+    output reg  [4:0]  agc_shift_out,
+
+    // MER telemetry: three sums over MER_SYMS data symbols, updated together
+    // (see "MER telemetry" below); mer_count advances once per new set.
+    output reg  [31:0] mer_sum_zz,
+    output reg  [31:0] mer_sum_zh,
+    output reg  [31:0] mer_sum_hh,
+    output reg  [15:0] mer_count
 );
 
     localparam integer K_MAX = 1704;
@@ -844,6 +851,114 @@ module pilot_eq (
                     end
                     state <= ST_RUN_IDLE;
                 end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // MER telemetry (decision-directed, divider-free)
+    // ------------------------------------------------------------------------
+    // Z = Y * conj(H) is the QPSK point scaled by |H|^2, so on every data carrier the
+    // folded components |Z_re| and |Z_im| should both equal a * |H|^2 for one constant a
+    // (set by the pilot boost and the FFT scaling). With zs = Z and hs = |H|^2 taken in
+    // the same per-symbol AGC scale (2 extra fraction bits, clamped), we sum over
+    // MER_SYMS symbols:
+    //   ZZ = sum(zs_re^2 + zs_im^2)            received power
+    //   ZH = sum((|zs_re| + |zs_im|) * hs)     projection on the ideal points
+    //   HH = sum(hs^2)                         ideal-point power / (2 a^2)
+    // Software then fits a = ZH / (2 HH) and takes
+    //   MER = ZH^2 / (2 ZZ HH - ZH^2)
+    // so the unknown scale cancels. Each carrier counts in proportion to |H|^2 (as the
+    // CSI-weighted soft bits do), which equals the usual MER on a flat channel and reads
+    // somewhat high on a frequency-selective one. Decisions are the QPSK quadrant, so the
+    // figure is trustworthy above about 5 dB. Everything is cleared while !eq_locked.
+    // Outputs are bits [47:16] of the 48-bit sums.
+    localparam integer MER_SYMS_LOG2 = 6;   // 64 symbols per reading
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] mer_h_pwr_s = (eq2_hr * eq2_hr) + (eq2_hi * eq2_hi);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        [34:0] mer_h_x4    = {mer_h_pwr_s[32:0], 2'b00} >> agc_shift;
+    // ($signed: a concatenation is unsigned, and >>> must shift in the sign bit)
+    wire signed [34:0] mer_zr_x4   = $signed({z_re_full, 2'b00}) >>> agc_shift;
+    wire signed [34:0] mer_zi_x4   = $signed({z_im_full, 2'b00}) >>> agc_shift;
+
+    // |zs| clamped to 4095, |H|^2 clamped to 16383
+    wire [34:0] mer_azr_full = mer_zr_x4[34] ? (~mer_zr_x4 + 35'd1) : mer_zr_x4;
+    wire [34:0] mer_azi_full = mer_zi_x4[34] ? (~mer_zi_x4 + 35'd1) : mer_zi_x4;
+    wire [11:0] mer_azr_c    = (mer_azr_full > 35'd4095)  ? 12'd4095  : mer_azr_full[11:0];
+    wire [11:0] mer_azi_c    = (mer_azi_full > 35'd4095)  ? 12'd4095  : mer_azi_full[11:0];
+    wire [13:0] mer_hs_c     = (mer_h_x4     > 35'd16383) ? 14'd16383 : mer_h_x4[13:0];
+
+    reg        mer_m1_v, mer_m1_last, mer_m2_v, mer_m2_last;
+    reg [11:0] mer_m1_azr, mer_m1_azi;
+    reg [13:0] mer_m1_hs;
+    reg [24:0] mer_m2_zz;
+    reg [26:0] mer_m2_zh;
+    reg [27:0] mer_m2_hh;
+    reg [47:0] mer_acc_zz, mer_acc_zh, mer_acc_hh;
+    reg [MER_SYMS_LOG2-1:0] mer_sym_cnt;
+    wire [12:0] mer_m1_asum = {1'b0, mer_m1_azr} + {1'b0, mer_m1_azi};
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            mer_m1_v    <= 1'b0;
+            mer_m1_last <= 1'b0;
+            mer_m2_v    <= 1'b0;
+            mer_m2_last <= 1'b0;
+            mer_m1_azr  <= 12'd0;
+            mer_m1_azi  <= 12'd0;
+            mer_m1_hs   <= 14'd0;
+            mer_m2_zz   <= 25'd0;
+            mer_m2_zh   <= 27'd0;
+            mer_m2_hh   <= 28'd0;
+            mer_acc_zz  <= 48'd0;
+            mer_acc_zh  <= 48'd0;
+            mer_acc_hh  <= 48'd0;
+            mer_sym_cnt <= {MER_SYMS_LOG2{1'b0}};
+            mer_sum_zz  <= 32'd0;
+            mer_sum_zh  <= 32'd0;
+            mer_sum_hh  <= 32'd0;
+            mer_count   <= 16'd0;
+        end else begin
+            // m1: scale and clamp (same AGC shift as the soft bits of this symbol)
+            mer_m1_v    <= eq2_v && eq2_is_data;
+            mer_m1_last <= eq2_v && eq2_sym_last;
+            if (eq2_v && eq2_is_data) begin
+                mer_m1_azr <= mer_azr_c;
+                mer_m1_azi <= mer_azi_c;
+                mer_m1_hs  <= mer_hs_c;
+            end
+            // m2: products
+            mer_m2_v    <= mer_m1_v;
+            mer_m2_last <= mer_m1_last;
+            if (mer_m1_v) begin
+                mer_m2_zz <= ({13'd0, mer_m1_azr} * {13'd0, mer_m1_azr}) + ({13'd0, mer_m1_azi} * {13'd0, mer_m1_azi});
+                mer_m2_zh <= {14'd0, mer_m1_asum} * {13'd0, mer_m1_hs};
+                mer_m2_hh <= mer_m1_hs * mer_m1_hs;
+            end
+            // accumulate; the symbol's last carrier (k = 1704) is a continual pilot,
+            // so mer_m2_last never arrives together with a data carrier
+            if (!eq_locked) begin
+                mer_acc_zz  <= 48'd0;
+                mer_acc_zh  <= 48'd0;
+                mer_acc_hh  <= 48'd0;
+                mer_sym_cnt <= {MER_SYMS_LOG2{1'b0}};
+            end else if (mer_m2_last) begin
+                mer_sym_cnt <= mer_sym_cnt + 1'b1;
+                if (&mer_sym_cnt) begin
+                    mer_sum_zz <= mer_acc_zz[47:16];
+                    mer_sum_zh <= mer_acc_zh[47:16];
+                    mer_sum_hh <= mer_acc_hh[47:16];
+                    mer_count  <= mer_count + 16'd1;
+                    mer_acc_zz <= 48'd0;
+                    mer_acc_zh <= 48'd0;
+                    mer_acc_hh <= 48'd0;
+                end
+            end else if (mer_m2_v) begin
+                mer_acc_zz <= mer_acc_zz + {23'd0, mer_m2_zz};
+                mer_acc_zh <= mer_acc_zh + {21'd0, mer_m2_zh};
+                mer_acc_hh <= mer_acc_hh + {20'd0, mer_m2_hh};
             end
         end
     end

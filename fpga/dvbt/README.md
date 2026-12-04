@@ -6,6 +6,7 @@ are in `app/dvbt/src`.
 
 Copied from `feat/dvbt-board-variants` (commit `7305948`), where the same cores also serve the
 LibreSDR and the Pluto+. A fix made there or here has to be carried to the other copy by hand.
+Since the copy, this tree adds the RX MER telemetry (see below).
 
 ## Layout
 
@@ -15,18 +16,21 @@ LibreSDR and the Pluto+. A fix made there or here has to be carried to the other
 | `vivado/` | Tcl that adds the cores to the maia-sdr / Tezuka block design, CDC and timing constraints |
 | `scripts/build_bitstream.sh` | Builds the bitstream with Vivado 2023.2 on a maia-sdr checkout |
 | `scripts/fpga_util_json.py`, `fpga_util_hier.tcl` | Utilisation report to `/boot/dvbt/fpga_util.json` (the daemon's `/api/perf`) |
-| `sim/` | Verilator benches |
+| `sim/` | Verilator benches; `run_checks.sh` runs the self-contained ones |
 | `docs/` | `vivado_integration.md` (register maps, block-design changes), `tezuka_hdl_map.md` |
 
 ## Checks (no Vivado needed)
 
-Linux or WSL with Verilator 5, for example the RX lint:
+Linux or WSL with Verilator 5 and python3 with numpy:
 
 ```bash
-cd fpga/dvbt && verilator --lint-only -Wall -Irtl rtl/dvbt_rx_*.v rtl/decim3_fir.v rtl/gi_sync.v   rtl/pilot_eq.v rtl/sym_deinterleaver.v --top-module dvbt_rx_axi
+fpga/dvbt/sim/run_checks.sh
 ```
 
-The TX benches take the golden FEC model from `app/dvbt/src/dvbt_tx_fec.h`.
+It lints both cores with and without the HW FEC, runs the TX FEC and RS(204,188) benches, and
+sends the TX core's own 6 MHz output with 20 dB of white noise through the receiver, checking lock,
+0 bad packets and the MER reading (core and AXI level). The TX benches take the golden FEC model
+from `app/dvbt/src/dvbt_tx_fec.h`.
 
 ## Building the PlutoSky R2 bitstream
 
@@ -43,3 +47,13 @@ cp /path/to/maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa \
 The script also writes `fpga/dvbt/build/bitstream-plutoskyr2/system_top.bin` (for loading by hand
 as `/boot/system_top.bin`) and `timing_impl.log`; check that timing is met before using it. The
 previous build met it with WNS +0.100 ns, WHS +0.022 ns, LUT 74 %, DSP 82 %, BRAM 62 %.
+
+## RX MER telemetry
+
+`pilot_eq.v` sums, over 64 OFDM symbols, the received power of the equalized QPSK carriers, their
+projection on the ideal points and the ideal-point power; `dvbt_rx_axi.v` exposes the sums at
+`0x30`..`0x38`, a reading counter at `0x3C`, and sets `CAP_VER` bit 3 (RX `CAP_VER` `0x0006000F`).
+`dvbt_rx_daemon` reports `MER = ZH^2 / (2 ZZ HH - ZH^2)` as `mer_db` in `/api/status`, in both FEC
+modes; it is `-1` with an older bitstream. In simulation it agrees with an offline MER analysis
+(lin1 estimator) within 0.3 dB from 8 to 28 dB SNR, and reads 12.0 dB on a B210 recording of a
+PlutoSky R2 where the analysis gives 12.0 dB.
