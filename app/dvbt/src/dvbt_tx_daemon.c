@@ -794,13 +794,12 @@ typedef struct {
     double   atten_db;     // -89 .. 0 (persisted in /boot/dvbt/tx_rf.json)
     double   iq_gain_db;   // -12 .. +20 dB digital IQ drive (maps to Q12 TX_REG_GAIN)
     uint16_t tx_gain_q12;  // default 12128 (+9.42 dB)
-    int      allow_remote_gain; // 0 = block Cloudflare non-admin gain changes (amp protection, default OFF)
     char     rtmp_key[48];      // Configurable OBS RTMP stream key (CSPRNG on first boot, persisted in tx_rf.json)
     int      rtmp_key_generated; // 1 if auto-generated on first boot / via generator
     char     source[32];   // "file", "udp", "tcp"
     char     ts_file[256]; // /boot/dvbt/test_pattern.ts
     char     callsign[32]; // Station SDT Service Name (admin-owned, persisted in /boot/dvbt/operator.json & tx_callsign.txt)
-    char     active_tx_callsign[32]; // Per-session active TX SDT callsign (locked to user's verified callsign for non-admins)
+    char     active_tx_callsign[32]; // Callsign sent in the SDT for the current transmission
     char     op_name[64];  // Operator display name
     char     op_locator[16]; // Maidenhead grid locator (e.g. CN87)
     int      op_configured;  // 0 until first-run setup completed or tx_callsign.txt exists
@@ -838,7 +837,6 @@ typedef struct {
     int      deadman_sec;      // drop TX if browser/control session heartbeat drops > N s (default 15; 5..180, 0=off on LAN only)
     int      max_tx_sec;       // hard max continuous TX time-out timer in seconds (default 180 = 3 min; 0=off, or 10..3600)
     int      ctrl_hb_required; // 1 when TX was started/armed from browser/app/remote control session
-    int      ctrl_is_remote;   // 1 when TX was started via Cloudflare/remote proxy (deadman always enforced <=180s)
     double   last_ctrl_hb_ts;  // now_sec() of last operator/admin heartbeat, TX start, or WS frame
     int      safety_tripped;   // 1 = deadman tripped, 2 = TOT tripped (cleared on explicit TX start/stop)
 
@@ -864,8 +862,7 @@ typedef struct {
     int      ws_last_muxrate;
 
     // Auth rate-limiting & connection caps
-    DvbtRateTable login_rl;
-    DvbtRateTable reg_rl;
+    DvbtRateTable pair_rl;
     int           rx_proxy_active;
 
     // Built-in SNTP time sync (persisted in /boot/dvbt/ntp.json, default pool.ntp.org)
@@ -1265,12 +1262,7 @@ static void stop_iio_writer(int* wfd, pid_t* pid) {
 }
 
 static int tx_eff_deadman_sec_locked(const TxDaemon* d) {
-    int dm = d->deadman_sec;
-    if (d->ctrl_is_remote) {
-        if (dm <= 0) dm = 15;
-        if (dm > 180) dm = 180;
-    }
-    return dm;
+    return d->deadman_sec;
 }
 
 // Returns 0 = OK, 1 = deadman tripped (control session dropped), 2 = max TX TOT reached.
@@ -1442,7 +1434,6 @@ static void* tx_mod_thread(void* arg) {
             d->want_run = 0;
             d->auto_key = 0;
             d->ctrl_hb_required = 0;
-            d->ctrl_is_remote = 0;
             d->safety_tripped = safety_trip;
             want = 0;
         }
@@ -1866,7 +1857,6 @@ static void* tx_mod_thread(void* arg) {
                             d->want_run = 0;
                             d->auto_key = 0;
                             d->ctrl_hb_required = 0;
-                            d->ctrl_is_remote = 0;
                             d->safety_tripped = is_dm ? 1 : 2;
                         }
                         snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
@@ -2110,8 +2100,8 @@ static void tx_rf_prefs_save(const TxDaemon* d) {
     char buf[384];
     const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
-                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"allow_remote_gain\":%s,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
-                     d->atten_db, d->iq_gain_db, d->allow_remote_gain ? "true" : "false", rk,
+                     "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d}\n",
+                     d->atten_db, d->iq_gain_db, rk,
                      g_tx_rf_port == 2 ? 2 : 1,
                      (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
                      d->deadman_sec, d->max_tx_sec);
@@ -2129,7 +2119,6 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     fclose(f);
     buf[n] = '\0';
     double att = d->atten_db, iqg = d->iq_gain_db;
-    int rem = d->allow_remote_gain;
     char rk[48] = "";
     if (json_get_double(buf, "atten_db", &att) == 0) {
         if (att > 0.0) att = -att;
@@ -2141,9 +2130,6 @@ static void tx_rf_prefs_load(TxDaemon* d) {
         if (iqg > 20.0)  iqg = 20.0;
         d->iq_gain_db  = iqg;
         d->tx_gain_q12 = iq_gain_db_to_q12(iqg);
-    }
-    if (json_get_bool(buf, "allow_remote_gain", &rem) == 0) {
-        d->allow_remote_gain = rem ? 1 : 0;
     }
     if (json_get_str(buf, "rtmp_key", rk, sizeof(rk)) == 0 && rk[0]) {
         sanitize_rtmp_key(rk, d->rtmp_key, sizeof(d->rtmp_key));
@@ -2520,14 +2506,9 @@ static int resolve_host_ipv4(const char* host, struct in_addr* out_addr) {
 }
 
 static int sntp_apply_epoch(TxDaemon* d, time_t unix_sec, long unix_nsec, const char* source_label) {
-    time_t before = time(NULL);
     struct timespec ts = {.tv_sec = unix_sec, .tv_nsec = unix_nsec};
     int set_rc = clock_settime(CLOCK_REALTIME, &ts);
     int set_err = errno;
-    if (set_rc == 0) {
-        long long delta = (long long)unix_sec - (long long)before;
-        if (delta > 86400LL) dvbt_auth_sessions_shift_from_epoch(delta);
-    }
     pthread_mutex_lock(&d->lock);
     d->ntp_synced = (set_rc == 0 || time(NULL) >= 1700000000L) ? 1 : 0;
     d->ntp_last_sync = (long long)unix_sec;
@@ -2609,9 +2590,9 @@ static int sntp_sync_once(TxDaemon* d, const char* server, char* err_out, size_t
     // Direct IPv4 anycast NTP fallbacks (works with zero DNS when using default pool.ntp.org or DNS failure)
     if (strcasecmp(server, "pool.ntp.org") == 0 || !resolved) {
         static const char* fallback_ips[4] = {
-            "162.159.200.1",   // Cloudflare anycast NTP
+            "216.239.35.4",    // Google Public NTP 2
             "216.239.35.0",    // Google Public NTP
-            "162.159.200.123", // Cloudflare anycast NTP 2
+            "129.6.15.29",     // NIST NTP 2
             "129.6.15.28"      // NIST NTP
         };
         for (int i = 0; i < 4; ++i) {
@@ -3037,7 +3018,7 @@ static void* mux_udp_ingest_thread(void* arg) {
     return NULL;
 }
 
-static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_adjust_gain) {
+static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     char hw_atten[32] = "-89.00", hw_fs[32] = "6857143", hw_pd[16] = "1";
     int st_port = tx_rf_port_active(d->fpga);
     int st_port_sel = (d->fpga && d->fpga->regs && d->fpga->chan_sel_ok) ? 1 : 0;
@@ -3116,7 +3097,6 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
-             "\"allow_remote_gain\":%s,\"can_adjust_gain\":%s,"
              "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
@@ -3137,8 +3117,6 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
              d->freq_mhz, d->bw_mhz, fec_code_to_str(d->fec_code), d->gi_sel, gi_sel_to_str(d->gi_sel),
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
-             d->allow_remote_gain ? "true" : "false",
-             can_adjust_gain ? "true" : "false",
              eff_dm, dm_armed ? "true" : "false", dm_rem, d->max_tx_sec, tot_rem, on_air_s, d->safety_tripped,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,
              d->udp_port, d->tcp_port, d->rtmp_port, d->rtmp_ready ? "true" : "false",
@@ -3170,7 +3148,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz, int can_a
 }
 
 static void build_tx_status_json(TxDaemon* d, char* out, size_t sz) {
-    build_tx_status_json_ex(d, out, sz, 1);
+    build_tx_status_json_ex(d, out, sz);
 }
 
 // ============================================================================
@@ -3380,9 +3358,7 @@ static void serve_static_file(int fd, const char* path, const char* ctype, int i
             size_t nr = fread(data, 1, (size_t)sz, f);
             fclose(f);
             data[nr] = '\0';
-            const char* tag = (inject_flags & 2)
-                ? "<script>window.__DVBT_SINGLE_PORT__=1;window.__DVBT_VIA_CF__=1;</script>"
-                : "<script>window.__DVBT_SINGLE_PORT__=1;</script>";
+            const char* tag = "<script>window.__DVBT_SINGLE_PORT__=1;</script>";
             size_t tag_len = strlen(tag);
             const char* ins = strcasestr(data, "<head>");
             size_t split = ins ? (size_t)((ins + 6) - data) : 0;
@@ -3415,82 +3391,100 @@ static void serve_static_file(int fd, const char* path, const char* ctype, int i
     fclose(f);
 }
 
-static void serve_login_page(int fd, int allow_register) {
-    char html[8192];
-    int n = snprintf(html, sizeof(html),
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>Tezuka · DVB-T Sign In</title>"
-        "<style>"
-        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;"
-        "background:#111214;color:#f1f2f4;font-family:system-ui,-apple-system,sans-serif;}"
-        ".box{width:100%%;max-width:390px;background:#1b1d20;border:1px solid #30343a;border-radius:12px;"
-        "padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.45);}"
-        "h1{margin:0 0 4px;font-size:1.1rem;}p{margin:0 0 14px;font-size:.82rem;color:#9aa0a8;}"
-        ".tabs{display:%s;gap:6px;margin-bottom:16px;}"
-        ".tab{flex:1;background:#141518;color:#9aa0a8;border:1px solid #30343a;border-radius:8px;padding:8px;"
-        "font-size:.84rem;font-weight:600;cursor:pointer;}"
-        ".tab.on{background:#F5B301;color:#1a1500;border-color:#F5B301;}"
-        "label{display:block;font-size:.76rem;color:#9aa0a8;margin-bottom:4px;}"
-        "input[type=text],input[type=password]{width:100%%;box-sizing:border-box;background:#121316;color:#f1f2f4;"
-        "border:1px solid #363b42;border-radius:8px;padding:9px 11px;font-size:.9rem;margin-bottom:11px;}"
-        ".rem{display:flex;align-items:center;gap:8px;font-size:.82rem;color:#9aa0a8;margin-bottom:14px;cursor:pointer;}"
-        "button.sub{width:100%%;background:#F5B301;color:#1a1500;border:0;border-radius:8px;padding:10px 14px;"
-        "font-size:.92rem;font-weight:700;cursor:pointer;}button:disabled{opacity:.6;}"
-        ".hint{font-size:.75rem;color:#9aa0a8;margin:-6px 0 11px;}"
-        ".err{margin-top:10px;font-size:.82rem;color:#ff6b5b;min-height:1.1em;}"
-        ".ok{margin-top:10px;font-size:.82rem;color:#46d39a;}"
-        "</style></head><body><div class=\"box\">"
-        "<h1>Tezuka &middot; DVB-T</h1><p>Sign in to continue</p>"
-        "<div class=\"tabs\"><button type=\"button\" class=\"tab on\" id=\"t-in\">Sign In</button>"
-        "<button type=\"button\" class=\"tab\" id=\"t-reg\">Request Account</button></div>"
-        "<form id=\"f-in\">"
-        "<label>Username</label><input type=\"text\" id=\"u\" autocomplete=\"username\" required autofocus>"
-        "<label>Password</label><input type=\"password\" id=\"p\" autocomplete=\"current-password\" required>"
-        "<label class=\"rem\"><input type=\"checkbox\" id=\"r\" checked> Remember this browser (7 days)</label>"
-        "<button type=\"submit\" class=\"sub\" id=\"b\">Sign In</button><div class=\"err\" id=\"e\"></div></form>"
-        "<form id=\"f-reg\" style=\"display:none;\">"
-        "<label>Username (3–24 chars)</label><input type=\"text\" id=\"ru\" autocomplete=\"username\" required>"
-        "<label>Callsign (required)</label><input type=\"text\" id=\"rc\" placeholder=\"e.g. W7ABC\" required>"
-        "<label>Name (required)</label><input type=\"text\" id=\"rn\" placeholder=\"First name\" required>"
-        "<label>Password</label><input type=\"password\" id=\"rp\" autocomplete=\"new-password\" required>"
-        "<div class=\"hint\">8+ chars with uppercase, lowercase, and a number</div>"
-        "<label>Confirm Password</label><input type=\"password\" id=\"rp2\" autocomplete=\"new-password\" required>"
-        "<button type=\"submit\" class=\"sub\" id=\"rb\">Submit Access Request</button>"
-        "<div class=\"err\" id=\"re\"></div><div class=\"ok\" id=\"ro\"></div></form>"
-        "</div><script>"
-        "const fin=document.getElementById('f-in'),freg=document.getElementById('f-reg');"
-        "const tin=document.getElementById('t-in'),treg=document.getElementById('t-reg');"
-        "tin.onclick=()=>{fin.style.display='block';freg.style.display='none';tin.classList.add('on');treg.classList.remove('on');};"
-        "treg.onclick=()=>{fin.style.display='none';freg.style.display='block';treg.classList.add('on');tin.classList.remove('on');};"
-        "fin.onsubmit=async(ev)=>{ev.preventDefault();const b=document.getElementById('b'),e=document.getElementById('e');"
-        "b.disabled=true;e.textContent='';try{const res=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},"
-        "body:JSON.stringify({username:document.getElementById('u').value.trim(),password:document.getElementById('p').value,remember:document.getElementById('r').checked})});"
-        "const j=await res.json().catch(()=>({}));if(!res.ok||!j.ok){e.textContent=j.error||'Invalid username or password';b.disabled=false;return;}"
-        "try{if(j.token)localStorage.setItem('dvbt_auth_token',j.token);}catch(_){}location.reload();"
-        "}catch(ex){e.textContent='Sign in failed: '+ex.message;b.disabled=false;}};"
-        "freg.onsubmit=async(ev)=>{ev.preventDefault();const rb=document.getElementById('rb'),re=document.getElementById('re'),ro=document.getElementById('ro');"
-        "re.textContent='';ro.textContent='';const pw=document.getElementById('rp').value,pw2=document.getElementById('rp2').value;"
-        "if(pw!==pw2){re.textContent='Passwords do not match';return;}rb.disabled=true;"
-        "try{const res=await fetch('/api/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},"
-        "body:JSON.stringify({username:document.getElementById('ru').value.trim(),callsign:document.getElementById('rc').value.trim(),"
-        "note:document.getElementById('rn').value.trim(),password:pw})});const j=await res.json().catch(()=>({}));"
-        "if(!res.ok||!j.ok){re.textContent=j.error||'Registration failed';rb.disabled=false;return;}"
-        "ro.textContent=j.message||'Request submitted — awaiting admin approval.';freg.reset();rb.disabled=false;"
-        "}catch(ex){re.textContent='Request failed: '+ex.message;rb.disabled=false;}};"
-        "</script></body></html>",
-        allow_register ? "flex" : "none");
-    if (n < 0) return;
-    if ((size_t)n >= sizeof(html)) n = (int)(sizeof(html) - 1);
+static void send_html(int fd, const char* html) {
     char hdr[512];
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                       DVBT_SEC_HDRS
-                      "Content-Length: %d\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
-                      "Connection: close\r\n\r\n", n);
+                      "Content-Length: %zu\r\nCache-Control: no-store, no-cache, must-revalidate, private\r\n"
+                      "Connection: close\r\n\r\n", strlen(html));
     send_all(fd, hdr, (size_t)hl);
-    send_all(fd, html, (size_t)n);
+    send_all(fd, html, strlen(html));
 }
+
+// Shown in place of a page to a browser that is not paired yet.
+static const char PAIR_GATE_HTML[] =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>Tezuka DVB-T Pairing</title><style>"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#111214;color:#f1f2f4;font-family:system-ui,-apple-system,sans-serif;}"
+    ".box{width:100%;max-width:420px;background:#1b1d20;border:1px solid #30343a;border-radius:12px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.45);}"
+    "h1{margin:0 0 4px;font-size:1.1rem;}h2{margin:18px 0 8px;font-size:.9rem;}p{margin:0 0 14px;font-size:.82rem;color:#9aa0a8;}"
+    "label{display:block;font-size:.76rem;color:#9aa0a8;margin-bottom:4px;}"
+    "input[type=text]{width:100%;box-sizing:border-box;background:#121316;color:#f1f2f4;border:1px solid #363b42;border-radius:8px;padding:9px 11px;font-size:.9rem;margin-bottom:11px;}"
+    "button.sub{width:100%;background:#F5B301;color:#1a1500;border:0;border-radius:8px;padding:10px 14px;font-size:.92rem;font-weight:700;cursor:pointer;}button:disabled{opacity:.6;}"
+    ".err{margin-top:10px;font-size:.82rem;color:#ff6b5b;min-height:1.1em;}"
+    ".code{font:700 2.6rem ui-monospace,monospace;letter-spacing:.25em;text-align:center;margin:14px 0;color:#F5B301;}"
+    ".row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:.82rem;padding:6px 0;border-top:1px solid #30343a;}"
+    ".row button{background:#141518;color:#f1f2f4;border:1px solid #30343a;border-radius:6px;padding:4px 10px;cursor:pointer;}"
+    "a{color:#F5B301;}"
+    "</style></head><body><div class=\"box\">"
+    "<h1>Tezuka &middot; DVB-T</h1><p id=\"h\">Pair this browser with the board. It is done once.</p>"
+    "<form id=\"f\">"
+    "<label>Name of this device</label><input type=\"text\" id=\"n\" maxlength=\"39\" required>"
+    "<div id=\"cr\" style=\"display:none;\"><label>Pairing code</label>"
+    "<input type=\"text\" id=\"c\" inputmode=\"numeric\" maxlength=\"6\" autocomplete=\"off\" placeholder=\"6 digits\"></div>"
+    "<button type=\"submit\" class=\"sub\" id=\"b\">Pair</button><div class=\"err\" id=\"e\"></div></form>"
+    "</div><script>"
+    "const $=id=>document.getElementById(id);"
+    "const u=navigator.userAgent,has=s=>u.indexOf(s)>=0;"
+    "const os=has('Windows')?'Windows':has('Android')?'Android':(has('iPhone')||has('iPad'))?'iOS':has('Mac')?'Mac':has('Linux')?'Linux':'device';"
+    "const br=has('Edg/')?'Edge':has('Chrome/')?'Chrome':has('Firefox/')?'Firefox':has('Safari/')?'Safari':'Browser';"
+    "$('n').value=br+' on '+os;"
+    "fetch('/api/pair/status',{cache:'no-store'}).then(r=>r.json()).then(s=>{"
+    "if(s.code_required){$('cr').style.display='block';$('h').textContent='Enter the 6-digit code shown at http://'+location.hostname+':8089/pair';}"
+    "else $('h').textContent='No device is paired yet: this one becomes the first, no code needed.';}).catch(()=>{});"
+    "$('f').onsubmit=async ev=>{ev.preventDefault();const e=$('e'),b=$('b');b.disabled=true;e.textContent='';"
+    "try{const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},"
+    "body:JSON.stringify({name:$('n').value.trim(),code:$('c').value.trim()})});"
+    "const j=await r.json().catch(()=>({}));"
+    "if(!r.ok||!j.ok){e.textContent=j.error||'Pairing failed';if(j.code_required)$('cr').style.display='block';b.disabled=false;return;}"
+    "try{localStorage.setItem('dvbt_auth_token',j.token);}catch(_){}"
+    "location.reload();}catch(x){e.textContent='Pairing failed: '+x.message;b.disabled=false;}};"
+    "</script></body></html>";
+
+// GET /pair: the pairing code, and for a paired browser the list of devices.
+static const char PAIR_CODE_HTML[] =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>Tezuka DVB-T Pairing Code</title><style>"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#111214;color:#f1f2f4;font-family:system-ui,-apple-system,sans-serif;}"
+    ".box{width:100%;max-width:420px;background:#1b1d20;border:1px solid #30343a;border-radius:12px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.45);}"
+    "h1{margin:0 0 4px;font-size:1.1rem;}h2{margin:18px 0 8px;font-size:.9rem;}p{margin:0 0 14px;font-size:.82rem;color:#9aa0a8;}"
+    "label{display:block;font-size:.76rem;color:#9aa0a8;margin-bottom:4px;}"
+    "input[type=text]{width:100%;box-sizing:border-box;background:#121316;color:#f1f2f4;border:1px solid #363b42;border-radius:8px;padding:9px 11px;font-size:.9rem;margin-bottom:11px;}"
+    "button.sub{width:100%;background:#F5B301;color:#1a1500;border:0;border-radius:8px;padding:10px 14px;font-size:.92rem;font-weight:700;cursor:pointer;}button:disabled{opacity:.6;}"
+    ".err{margin-top:10px;font-size:.82rem;color:#ff6b5b;min-height:1.1em;}"
+    ".code{font:700 2.6rem ui-monospace,monospace;letter-spacing:.25em;text-align:center;margin:14px 0;color:#F5B301;}"
+    ".row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:.82rem;padding:6px 0;border-top:1px solid #30343a;}"
+    ".row button{background:#141518;color:#f1f2f4;border:1px solid #30343a;border-radius:6px;padding:4px 10px;cursor:pointer;}"
+    "a{color:#F5B301;}"
+    "</style></head><body><div class=\"box\">"
+    "<h1>Tezuka &middot; DVB-T pairing code</h1>"
+    "<div class=\"code\" id=\"code\">------</div><p id=\"t\"></p>"
+    "<h2>Paired devices</h2><div id=\"dl\"></div>"
+    "</div><script>"
+    "const $=id=>document.getElementById(id);"
+    "let tok='';try{tok=localStorage.getItem('dvbt_auth_token')||'';}catch(_){}"
+    "const H=tok?{Authorization:'Bearer '+tok}:{};"
+    "async function code(){try{const r=await fetch('/api/pair/code',{cache:'no-store',headers:H});const j=await r.json();"
+    "if(!r.ok||!j.ok){$('code').textContent='------';$('t').textContent=j.error||'Not available';return;}"
+    "if(!j.code_required){$('code').textContent='------';$('t').textContent='No device is paired yet: the first app or browser that connects is paired without a code.';return;}"
+    "$('code').textContent=j.code;"
+    "$('t').textContent='Type this code in the app or browser to pair. It works once and changes every 10 minutes ('+Math.ceil(j.expires_in/60)+' min left).';"
+    "}catch(x){$('t').textContent='Board not reachable';}}"
+    "async function devs(){const el=$('dl');try{const r=await fetch('/api/pair/devices',{cache:'no-store',headers:H});"
+    "if(!r.ok){el.textContent='Open this page from a paired browser to list and remove devices.';return;}"
+    "const j=await r.json();el.textContent='';"
+    "(j.devices||[]).forEach(d=>{const row=document.createElement('div');row.className='row';"
+    "const sp=document.createElement('span');sp.textContent=d.name+(d.self?' (this browser)':'');"
+    "const bt=document.createElement('button');bt.textContent='Unpair';"
+    "bt.onclick=async()=>{if(!confirm('Unpair '+d.name+'?'))return;"
+    "await fetch('/api/pair/unpair',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},H),body:JSON.stringify({id:d.id})});devs();code();};"
+    "row.appendChild(sp);row.appendChild(bt);el.appendChild(row);});"
+    "}catch(x){el.textContent='';}}"
+    "code();devs();setInterval(code,5000);"
+    "</script></body></html>";
 
 static const char* first_existing(const char* a, const char* b, const char* c) {
     if (a && access(a, R_OK) == 0) return a;
@@ -3507,24 +3501,6 @@ typedef struct {
     char*     fwd_req;
     size_t    fwd_len;
 } RxProxyArg;
-
-static int is_admin_or_station_callsign(const TxDaemon* d, const char* cs_clean) {
-    if (!cs_clean || !cs_clean[0]) return 0;
-    char st_call[32] = "";
-    pthread_mutex_lock((pthread_mutex_t*)&d->lock);
-    snprintf(st_call, sizeof(st_call), "%.31s", d->callsign);
-    pthread_mutex_unlock((pthread_mutex_t*)&d->lock);
-    if (st_call[0] && strcasecmp(st_call, cs_clean) == 0) return 1;
-    DvbtUser users[DVBT_AUTH_MAX_USERS];
-    int ucnt = dvbt_users_load(users);
-    for (int i = 0; i < ucnt; ++i) {
-        if (strcmp(users[i].role, "admin") == 0 && users[i].callsign[0] &&
-            strcasecmp(users[i].callsign, cs_clean) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
 
 static int is_maia_path(const char* path) {
     if (strcmp(path, "/waterfall") == 0 || strncmp(path, "/waterfall/", 11) == 0) return 1;
@@ -3685,7 +3661,7 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
     copy_hdr_line(req, hdr_end, "\r\nCookie:", ck_hdr, sizeof(ck_hdr));
     copy_hdr_line(req, hdr_end, "\r\nContent-Type:", ct_hdr, sizeof(ct_hdr));
     if (client_ip && client_ip[0]) {
-        snprintf(ip_hdr, sizeof(ip_hdr), "CF-Connecting-IP: %.47s\r\n", client_ip);
+        snprintf(ip_hdr, sizeof(ip_hdr), "X-DVBT-Client-IP: %.47s\r\n", client_ip);
     }
 
     size_t cap = 1280 + body_len;
@@ -3695,7 +3671,7 @@ static int launch_rx_proxy(int cfd, TxDaemon* d, const char* method, const char*
         return 0;
     }
     // Always use Connection: close (bidi=0) on /rx/* reverse-proxy sockets!
-    // Never pin a client/cloudflared pooled Keep-Alive socket to :8088 across
+    // Never pin a client's pooled Keep-Alive socket to :8088 across
     // multiple HTTP requests, or subsequent requests for "/" or "/DVB-T/*" on
     // the same pooled connection would be misrouted to dvbt_rx_daemon (:8088)
     // and return 404 Not Found!
@@ -4190,7 +4166,7 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
 
 // /api/perf sampler callback: the same JSON /api/tx/status serves (gain fields included, read-only here)
 static void perf_tx_status_cb(char* out, size_t sz) {
-    build_tx_status_json_ex(&g_tx, out, sz, 1);
+    build_tx_status_json_ex(&g_tx, out, sz);
 }
 
 int main(int argc, char** argv) {
@@ -4246,7 +4222,6 @@ int main(int argc, char** argv) {
     g_tx.atten_db    = -5.0;
     g_tx.iq_gain_db  = 9.4;
     g_tx.tx_gain_q12 = iq_gain_db_to_q12(g_tx.iq_gain_db); // ~12128 (+9.4 dB -> 6000 LSB RMS)
-    g_tx.allow_remote_gain = 0; // Amp protection: remote/Cloudflare non-admins cannot alter gains by default
     g_tx.deadman_sec = 15;      // RF Safety: drop TX if browser/control session lost > 15 s
     g_tx.max_tx_sec  = 180;     // RF Safety: 3-minute default max TX time-out timer (FCC 97.213)
     g_tx.rtmp_key[0] = '\0';    // Generated randomly on first boot (fresh SD) if not in tx_rf.json
@@ -4304,6 +4279,12 @@ int main(int argc, char** argv) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    // This loop serves one request at a time, and it is how the transmitter is
+    // unkeyed. Only hand it connections that have already sent something: a
+    // client that connects and stays silent is left to the kernel, which drops
+    // it after a few seconds, instead of holding up everybody else.
+    int defer_s = 3;
+    setsockopt(sfd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_s, sizeof(defer_s));
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
@@ -4333,7 +4314,14 @@ int main(int argc, char** argv) {
         size_t tot = 0;
         const char* hdr_end = NULL;
         size_t content_len = 0;
+        // The 2 s timeout above is per recv(): bound the whole request too, so a
+        // client that sends a byte now and then cannot hold the loop for long.
+        struct timespec rd_t0;
+        clock_gettime(CLOCK_MONOTONIC, &rd_t0);
         while (tot < req_cap - 1) {
+            struct timespec rd_now;
+            clock_gettime(CLOCK_MONOTONIC, &rd_now);
+            if (rd_now.tv_sec - rd_t0.tv_sec >= 4) break;
             ssize_t n = recv(cfd, req + tot, req_cap - 1 - tot, 0);
             if (n <= 0) break;
             tot += (size_t)n;
@@ -4368,8 +4356,7 @@ int main(int argc, char** argv) {
         DvbtAuthConfig ac_cur;
         dvbt_auth_load(&ac_cur);
 
-        int via_cf = dvbt_req_is_cloudflare(req);
-        int inj_flags = via_cf ? 3 : 1;
+        int inj_flags = 1;
 
         if (strcmp(method, "OPTIONS") == 0) {
             const char* r204 =
@@ -4380,8 +4367,8 @@ int main(int argc, char** argv) {
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(cfd, r204, strlen(r204));
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
-            if (!dvbt_auth_check_request(req, raw_path, NULL, NULL, 0)) {
-                serve_login_page(cfd, ac_cur.allow_register);
+            if (!dvbt_auth_check_request(req, raw_path)) {
+                send_html(cfd, PAIR_GATE_HTML);
             } else {
                 const char* dash = first_existing("/root/index.html", "/boot/dvbt/tezuka_index.html", html_path);
                 serve_static_file(cfd, dash, "text/html; charset=utf-8", inj_flags);
@@ -4389,21 +4376,18 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/tx") == 0 || strcmp(path, "/tx.html") == 0 || strcmp(path, "/DVB-T/tx.html") == 0)) {
             int p_role = DVBT_ROLE_NONE;
             char p_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, p_user, sizeof(p_user), &p_role)) {
-                serve_login_page(cfd, ac_cur.allow_register);
+            if (!dvbt_auth_check_request_role(req, raw_path, p_user, sizeof(p_user), &p_role)) {
+                send_html(cfd, PAIR_GATE_HTML);
             } else if (!dvbt_role_can_tx(p_role)) {
                 dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked access to /DVB-T/tx.html");
                 send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to access DVB-T Transmitter\"}");
-            } else if (via_cf && !dvbt_role_is_admin(p_role)) {
-                dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked remote Cloudflare access to /DVB-T/tx.html");
-                send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"DVB-T Transmitter is available on the local network only; use DVB-T Webcam remotely.\"}");
             } else {
                 const char* tf = first_existing(html_path, "/root/DVB-T/tx.html", "/root/dvbt-web/tx_standalone.html");
                 serve_static_file(cfd, tf, "text/html; charset=utf-8", inj_flags);
             }
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/") == 0 || strcmp(path, "/DVB-T/index.html") == 0)) {
-            if (!dvbt_auth_check_request(req, raw_path, NULL, NULL, 0)) {
-                serve_login_page(cfd, ac_cur.allow_register);
+            if (!dvbt_auth_check_request(req, raw_path)) {
+                send_html(cfd, PAIR_GATE_HTML);
             } else {
                 const char* rf = first_existing("/root/DVB-T/index.html", "/root/dvbt-web/index.html", "/boot/dvbt/web/index.html");
                 serve_static_file(cfd, rf, "text/html; charset=utf-8", inj_flags);
@@ -4411,8 +4395,8 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/webcam.html") == 0 || strcmp(path, "/DVB-T/webcam_browser.html") == 0 || strcmp(path, "/webcam.html") == 0)) {
             int p_role = DVBT_ROLE_NONE;
             char p_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, p_user, sizeof(p_user), &p_role)) {
-                serve_login_page(cfd, ac_cur.allow_register);
+            if (!dvbt_auth_check_request_role(req, raw_path, p_user, sizeof(p_user), &p_role)) {
+                send_html(cfd, PAIR_GATE_HTML);
             } else if (!dvbt_role_can_tx(p_role)) {
                 dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked access to /DVB-T/webcam.html");
                 send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to access DVB-T Webcam\"}");
@@ -4436,498 +4420,159 @@ int main(int argc, char** argv) {
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ca.crt") == 0) {
             serve_static_file(cfd, "/mnt/jffs2/maia-sdr-ca.crt", "application/x-x509-ca-cert", 0);
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/status") == 0) {
-            int auth_en = 0, auth_role = DVBT_ROLE_NONE;
-            char auth_user[32] = {0}, u_call[24] = {0}, u_pend_call[24] = {0};
-            int authed = dvbt_auth_check_request_role(req, raw_path, &auth_en, auth_user, sizeof(auth_user), &auth_role);
-            int pend = (auth_en && authed && auth_role >= DVBT_ROLE_ADMIN) ? dvbt_users_count_pending() : 0;
-            if (auth_en && authed && auth_user[0]) {
-                (void)dvbt_users_get_callsign(auth_user, u_call, sizeof(u_call), u_pend_call, sizeof(u_pend_call));
-            }
-            if (!u_call[0] && authed && auth_role >= DVBT_ROLE_ADMIN) {
+            // Who am I, for the pages. A paired device is the admin; there are no accounts.
+            int auth_role = DVBT_ROLE_NONE;
+            char auth_user[40] = {0}, u_call[24] = {0};
+            int authed = dvbt_auth_check_request_role(req, raw_path, auth_user, sizeof(auth_user), &auth_role);
+            if (authed) {
                 pthread_mutex_lock(&g_tx.lock);
                 snprintf(u_call, sizeof(u_call), "%.23s", g_tx.callsign);
                 pthread_mutex_unlock(&g_tx.lock);
             }
-            char j[448];
+            char j[320];
             snprintf(j, sizeof(j),
-                     "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"authenticated\":%s,\"via_cf\":%s,"
-                     "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\",\"pending_callsign\":\"%s\",\"pending_count\":%d}",
-                     auth_en ? "true" : "false",
-                     ac_cur.allow_register ? "true" : "false",
+                     "{\"ok\":true,\"authenticated\":%s,\"pairing\":%s,"
+                     "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\"}",
                      authed ? "true" : "false",
-                     via_cf ? "true" : "false",
-                     (auth_en && authed) ? auth_user : "",
+                     ac_cur.pairing ? "true" : "false",
+                     authed ? auth_user : "",
                      authed ? dvbt_role_to_str(auth_role) : "none",
-                     u_call, u_pend_call, pend);
+                     u_call);
             send_json(cfd, j);
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/login") == 0) {
-            long wait_s = 0;
-            pthread_mutex_lock(&g_tx.lock);
-            int rl_ok = dvbt_rl_check(&g_tx.login_rl, client_ip, &wait_s);
-            pthread_mutex_unlock(&g_tx.lock);
-            if (!rl_ok) {
-                char j[160];
-                snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"Too many failed attempts — wait %ld s\"}", wait_s);
-                send_json_ex(cfd, 429, "Too Many Requests", NULL, j);
-            } else if (!ac_cur.enabled) {
-                send_json(cfd, "{\"ok\":true,\"enabled\":false,\"authenticated\":true,\"role\":\"admin\",\"token\":\"\"}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/pair") == 0) {
+            send_html(cfd, PAIR_CODE_HTML);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/status") == 0) {
+            char p_tok[65], p_name[40] = "", p_id[12] = "";
+            int paired = dvbt_auth_extract_token(req, raw_path, p_tok) &&
+                         dvbt_pair_token_valid(p_tok, p_name, sizeof(p_name), p_id, sizeof(p_id));
+            int ndev = dvbt_pair_count();
+            char j[384];
+            snprintf(j, sizeof(j),
+                     "{\"ok\":true,\"pairing\":%s,\"paired\":%s,\"devices\":%d,\"code_required\":%s,"
+                     "\"id\":\"%s\",\"name\":\"%s\"}",
+                     ac_cur.pairing ? "true" : "false", paired ? "true" : "false", ndev,
+                     (ac_cur.pairing && !paired && ndev > 0) ? "true" : "false",
+                     p_id, p_name);
+            send_json(cfd, j);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/code") == 0) {
+            // The code is for the people at home: a paired device may read it, and
+            // so may anybody who reaches this plain-HTTP port from a private network.
+            char p_tok[65];
+            int paired = dvbt_auth_extract_token(req, raw_path, p_tok) &&
+                         dvbt_pair_token_valid(p_tok, NULL, 0, NULL, 0);
+            char code[8] = "";
+            long ttl = 0;
+            int ndev = dvbt_pair_count();
+            if (!ac_cur.pairing) {
+                send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Pairing is turned off on this board\"}");
+            } else if (!paired && !dvbt_peer_is_lan(peer_ip)) {
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"error\":\"The pairing code is shown only on the local network, at http://<board>:8089/pair\"}");
+            } else if (ndev == 0) {
+                send_json(cfd, "{\"ok\":true,\"code_required\":false,\"code\":\"\",\"expires_in\":0,\"devices\":0}");
+            } else if (dvbt_pair_code_get(code, &ttl) != 0) {
+                send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not make a pairing code\"}");
             } else {
-                char u_in[64] = "", pw_in[136] = "";
-                int remember = 1;
-                (void)dvbt_auth_jstr(body, "username", u_in, sizeof(u_in));
-                (void)dvbt_auth_jstr(body, "password", pw_in, sizeof(pw_in));
-                (void)dvbt_auth_jbool(body, "remember", &remember);
-
-                DvbtUser users[DVBT_AUTH_MAX_USERS];
-                int ucnt = dvbt_users_load(users);
-                int idx = dvbt_users_find(users, ucnt, u_in);
-                int pw_ok = 0;
-                if (idx >= 0 && strlen(users[idx].salt) >= 8 && strlen(users[idx].hash) == 64) {
-                    char calc[65];
-                    dvbt_auth_hash_pw(users[idx].salt, pw_in, calc);
-                    pw_ok = dvbt_ct_eq(calc, users[idx].hash);
-                } else {
-                    // Constant-work dummy hash so unknown usernames take identical CPU time
-                    char dummy[65];
-                    dvbt_auth_hash_pw("00000000000000000000000000000000", pw_in, dummy);
-                }
-                if (idx >= 0 && pw_ok) {
-                    if (strcmp(users[idx].status, "pending") == 0) {
-                        dvbt_access_log(client_ip, users[idx].username, users[idx].role, "LOGIN_BLOCKED", "Account pending approval");
-                        send_json_ex(cfd, 403, "Forbidden", NULL,
-                                     "{\"ok\":false,\"error\":\"Account is pending admin approval\"}");
-                    } else if (strcmp(users[idx].status, "active") != 0) {
-                        dvbt_access_log(client_ip, users[idx].username, users[idx].role, "LOGIN_BLOCKED", "Account disabled");
-                        send_json_ex(cfd, 403, "Forbidden", NULL,
-                                     "{\"ok\":false,\"error\":\"Account is disabled\"}");
-                    } else {
-                        pthread_mutex_lock(&g_tx.lock);
-                        dvbt_rl_clear(&g_tx.login_rl, client_ip);
-                        pthread_mutex_unlock(&g_tx.lock);
-                        long ttl = remember ? (7L * 86400L) : (12L * 3600L);
-                        char tok[65];
-                        dvbt_auth_session_create(users[idx].username, users[idx].role, ttl, tok);
-                        dvbt_access_log(client_ip, users[idx].username, users[idx].role, "LOGIN_OK", "Signed in");
-                        char ck[240], j[320];
-                        snprintf(ck, sizeof(ck),
-                                 "Set-Cookie: dvbt_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
-                                 tok, sec_ck, ttl);
-                        snprintf(j, sizeof(j),
-                                 "{\"ok\":true,\"enabled\":true,\"authenticated\":true,\"token\":\"%s\","
-                                 "\"username\":\"%s\",\"role\":\"%s\",\"expires_in\":%ld}",
-                                 tok, users[idx].username, users[idx].role, ttl);
-                        send_json_ex(cfd, 200, "OK", ck, j);
-                    }
-                } else {
-                    pthread_mutex_lock(&g_tx.lock);
-                    dvbt_rl_record_fail(&g_tx.login_rl, client_ip, 5, 60);
-                    pthread_mutex_unlock(&g_tx.lock);
-                    dvbt_access_log(client_ip, u_in, "none", "LOGIN_FAIL", "Invalid credentials");
-                    send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"error\":\"Invalid username or password\"}");
-                }
+                char j[160];
+                snprintf(j, sizeof(j), "{\"ok\":true,\"code_required\":true,\"code\":\"%s\",\"expires_in\":%ld,\"devices\":%d}", code, ttl, ndev);
+                send_json(cfd, j);
             }
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/register") == 0) {
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pair") == 0) {
             long wait_s = 0;
             pthread_mutex_lock(&g_tx.lock);
-            int rl_ok = dvbt_rl_check(&g_tx.reg_rl, client_ip, &wait_s);
+            int rl_ok = dvbt_rl_check(&g_tx.pair_rl, client_ip, &wait_s);
             pthread_mutex_unlock(&g_tx.lock);
-            if (!ac_cur.enabled || !ac_cur.allow_register) {
-                send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Account registration is currently disabled\"}");
+            char name_in[64] = "", code_in[16] = "";
+            (void)dvbt_auth_jstr(body, "name", name_in, sizeof(name_in));
+            if (dvbt_auth_jstr(body, "code", code_in, sizeof(code_in)) != 0) {
+                long long code_num = -1;   // a client may send the code as a number
+                if (dvbt_auth_jll(body, "code", &code_num) == 0 && code_num >= 0 && code_num <= 999999)
+                    snprintf(code_in, sizeof(code_in), "%06lld", code_num);
+            }
+            int ndev = dvbt_pair_count();
+            if (!ac_cur.pairing) {
+                send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Pairing is turned off on this board\"}");
             } else if (!rl_ok) {
                 char j[160];
-                snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"Too many registration attempts — wait %ld s\"}", wait_s);
+                snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"Too many wrong codes, wait %ld s\"}", wait_s);
                 send_json_ex(cfd, 429, "Too Many Requests", NULL, j);
+            } else if (ndev >= DVBT_PAIR_MAX) {
+                send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"Too many paired devices: unpair one first\"}");
+            } else if (ndev > 0 && !code_in[0]) {
+                // No code given: tell the client it needs one, without counting a wrong try.
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"code_required\":true,\"error\":\"Pairing code required\"}");
+            } else if (ndev > 0 && !dvbt_pair_code_check(code_in)) {
+                pthread_mutex_lock(&g_tx.lock);
+                dvbt_rl_record_fail(&g_tx.pair_rl, client_ip, 5, 60);
+                pthread_mutex_unlock(&g_tx.lock);
+                dvbt_access_log(client_ip, name_in, "none", "PAIR_FAIL", "Wrong or expired pairing code");
+                send_json_ex(cfd, 403, "Forbidden", NULL,
+                             "{\"ok\":false,\"code_required\":true,\"error\":\"Wrong or expired pairing code\"}");
             } else {
-                char u_raw[64] = "", u_clean[32] = "", cs_raw[32] = "", cs_clean[24] = "", note_raw[128] = "", note_clean[96] = "", pw_in[136] = "";
-                (void)dvbt_auth_jstr(body, "username", u_raw, sizeof(u_raw));
-                (void)dvbt_auth_jstr(body, "callsign", cs_raw, sizeof(cs_raw));
-                if (dvbt_auth_jstr(body, "note", note_raw, sizeof(note_raw)) != 0) {
-                    (void)dvbt_auth_jstr(body, "name", note_raw, sizeof(note_raw));
-                }
-                (void)dvbt_auth_jstr(body, "password", pw_in, sizeof(pw_in));
-                dvbt_auth_sanitize_user(u_raw, u_clean, sizeof(u_clean));
-                dvbt_auth_sanitize_text(note_raw, note_clean, sizeof(note_clean));
-                // Trim leading spaces from name
-                const char* np = note_clean;
-                while (*np == ' ') np++;
-                if (np != note_clean) memmove(note_clean, np, strlen(np) + 1);
-
-                char pw_err[128] = "";
-                DvbtUser users[DVBT_AUTH_MAX_USERS];
-                int ucnt = dvbt_users_load(users);
-                int pend = 0;
-                for (int i = 0; i < ucnt; ++i) if (strcmp(users[i].status, "pending") == 0) pend++;
-
-                // Validate required amateur radio callsign (3-12 chars, A-Z/0-9/-, must contain >=1 letter and >=1 digit)
-                int cs_valid = dvbt_auth_validate_callsign(cs_raw, cs_clean, sizeof(cs_clean));
-
-                if (strlen(u_clean) < 3 || strlen(u_clean) > 24 || strcmp(u_clean, u_raw) != 0) {
-                    send_json_ex(cfd, 400, "Bad Request", NULL,
-                                 "{\"ok\":false,\"error\":\"Username must be 3-24 characters (letters, digits, _, -, .)\"}");
-                } else if (!cs_valid) {
-                    send_json_ex(cfd, 400, "Bad Request", NULL,
-                                 "{\"ok\":false,\"error\":\"Valid amateur radio callsign is required (3-12 chars, letters + number, e.g. W7ABC)\"}");
-                } else if (is_admin_or_station_callsign(&g_tx, cs_clean)) {
-                    char dt[96];
-                    snprintf(dt, sizeof(dt), "Blocked registration using admin/station callsign %s", cs_clean);
-                    dvbt_access_log(client_ip, u_clean, "none", "CALLSIGN_BLOCKED", dt);
-                    send_json_ex(cfd, 403, "Forbidden", NULL,
-                                 "{\"ok\":false,\"error\":\"Warning: Registering with the station or administrator callsign is prohibited. This attempt has been logged.\"}");
-                } else if (strlen(note_clean) < 2) {
-                    send_json_ex(cfd, 400, "Bad Request", NULL,
-                                 "{\"ok\":false,\"error\":\"Name is required (at least 2 characters)\"}");
-                } else if (!dvbt_auth_validate_password(u_clean, pw_in, pw_err, sizeof(pw_err))) {
-                    char j[200];
-                    snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"%s\"}", pw_err);
-                    send_json_ex(cfd, 400, "Bad Request", NULL, j);
-                } else if (dvbt_users_find(users, ucnt, u_clean) >= 0) {
-                    send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"Username is already taken\"}");
-                } else if (ucnt >= DVBT_AUTH_MAX_USERS || pend >= DVBT_AUTH_MAX_PENDING) {
-                    send_json_ex(cfd, 429, "Too Many Requests", NULL,
-                                 "{\"ok\":false,\"error\":\"Pending review queue is full — contact station admin\"}");
+                char new_tok[65], new_id[12];
+                if (dvbt_pair_add(name_in, new_tok, new_id) != 0) {
+                    send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not store the pairing\"}");
                 } else {
-                    DvbtUser nu;
-                    memset(&nu, 0, sizeof(nu));
-                    snprintf(nu.username, sizeof(nu.username), "%s", u_clean);
-                    snprintf(nu.callsign, sizeof(nu.callsign), "%s", cs_clean);
-                    snprintf(nu.note, sizeof(nu.note), "%s", note_clean);
-                    snprintf(nu.role, sizeof(nu.role), "viewer");
-                    snprintf(nu.status, sizeof(nu.status), "pending");
-                    dvbt_rand_hex(16, nu.salt);
-                    dvbt_auth_hash_pw(nu.salt, pw_in, nu.hash);
-                    nu.created = (long long)time(NULL);
-                    users[ucnt++] = nu;
-                    if (dvbt_users_save(users, ucnt) != 0) {
-                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Failed to save account request\"}");
-                    } else {
-                        pthread_mutex_lock(&g_tx.lock);
-                        dvbt_rl_record_fail(&g_tx.reg_rl, client_ip, 3, 300);
-                        pthread_mutex_unlock(&g_tx.lock);
-                        char dt[160];
-                        snprintf(dt, sizeof(dt), "Account request callsign=%.23s name=%.60s", nu.callsign, nu.note);
-                        dvbt_access_log(client_ip, nu.username, "pending", "REGISTER_REQ", dt);
-                        fprintf(stderr, "[auth] New pending registration '%s' (call='%s') from %s\n",
-                                nu.username, nu.callsign, client_ip);
-                        send_json_ex(cfd, 201, "Created", NULL,
-                                     "{\"ok\":true,\"status\":\"pending\",\"message\":\"Access request submitted — awaiting admin approval.\"}");
-                    }
-                }
-            }
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/logout") == 0) {
-            char tok[65], out_u[32] = "";
-            int out_r = DVBT_ROLE_NONE;
-            if (dvbt_auth_extract_token(req, raw_path, tok)) {
-                (void)dvbt_auth_session_valid(tok, out_u, sizeof(out_u), &out_r);
-                dvbt_auth_session_revoke(tok);
-                dvbt_access_log(client_ip, out_u, dvbt_role_to_str(out_r), "LOGOUT", "Signed out");
-            }
-            char ck[160];
-            snprintf(ck, sizeof(ck), "Set-Cookie: dvbt_auth=; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=0\r\n", sec_ck);
-            send_json_ex(cfd, 200, "OK", ck, "{\"ok\":true,\"authenticated\":false}");
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/config") == 0) {
-            int cur_en = 0, cur_role = DVBT_ROLE_NONE;
-            char cur_user[32] = {0};
-            int authed = dvbt_auth_check_request_role(req, raw_path, &cur_en, cur_user, sizeof(cur_user), &cur_role);
-            if (cur_en && !authed) {
-                send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
-            } else if (cur_en && cur_role < DVBT_ROLE_ADMIN) {
-                send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
-            } else {
-                int want_en = 1;
-                char u_in[64] = "", pw_in[136] = "", cur_pw[136] = "";
-                (void)dvbt_auth_jbool(body, "enabled", &want_en);
-                (void)dvbt_auth_jstr(body, "username", u_in, sizeof(u_in));
-                (void)dvbt_auth_jstr(body, "password", pw_in, sizeof(pw_in));
-                (void)dvbt_auth_jstr(body, "current_password", cur_pw, sizeof(cur_pw));
-
-                DvbtUser users[DVBT_AUTH_MAX_USERS];
-                int ucnt = dvbt_users_load(users);
-                int cur_idx = cur_en ? dvbt_users_find(users, ucnt, cur_user[0] ? cur_user : ac_cur.username) : -1;
-                int cur_pw_ok = 1;
-                if (cur_en) {
-                    const char* s = (cur_idx >= 0) ? users[cur_idx].salt : ac_cur.salt;
-                    const char* h = (cur_idx >= 0) ? users[cur_idx].hash : ac_cur.hash;
-                    char calc[65];
-                    dvbt_auth_hash_pw(s, cur_pw, calc);
-                    cur_pw_ok = dvbt_ct_eq(calc, h);
-                }
-                char pw_err[128] = "";
-                char clean_u[32] = "";
-                dvbt_auth_sanitize_user(u_in[0] ? u_in : (cur_user[0] ? cur_user : ac_cur.username), clean_u, sizeof(clean_u));
-                if (!clean_u[0]) snprintf(clean_u, sizeof(clean_u), "admin");
-
-                if (!cur_pw_ok) {
-                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Current password is incorrect\"}");
-                } else if (!want_en) {
-                    ac_cur.enabled = 0;
-                    dvbt_auth_save(&ac_cur);
-                    dvbt_auth_sessions_clear();
-                    char ck[160];
-                    snprintf(ck, sizeof(ck), "Set-Cookie: dvbt_auth=; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=0\r\n", sec_ck);
-                    send_json_ex(cfd, 200, "OK", ck,
-                                 "{\"ok\":true,\"enabled\":false,\"authenticated\":true,\"role\":\"admin\",\"token\":\"\"}");
-                } else if (strlen(clean_u) < 3) {
-                    send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Username must be at least 3 characters\"}");
-                } else if (!dvbt_auth_validate_password(clean_u, pw_in, pw_err, sizeof(pw_err))) {
-                    char j[200];
-                    snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"%s\"}", pw_err);
-                    send_json_ex(cfd, 400, "Bad Request", NULL, j);
-                } else {
-                    char salt[40], hash[65];
-                    dvbt_rand_hex(16, salt);
-                    dvbt_auth_hash_pw(salt, pw_in, hash);
-
-                    int tidx = (cur_idx >= 0) ? cur_idx : dvbt_users_find(users, ucnt, clean_u);
-                    if (tidx < 0 && ucnt < DVBT_AUTH_MAX_USERS) {
-                        tidx = ucnt++;
-                        memset(&users[tidx], 0, sizeof(users[tidx]));
-                        users[tidx].created = (long long)time(NULL);
-                        snprintf(users[tidx].note, sizeof(users[tidx].note), "Primary administrator");
-                    }
-                    if (tidx >= 0) {
-                        snprintf(users[tidx].username, sizeof(users[tidx].username), "%s", clean_u);
-                        snprintf(users[tidx].role, sizeof(users[tidx].role), "admin");
-                        snprintf(users[tidx].status, sizeof(users[tidx].status), "active");
-                        snprintf(users[tidx].salt, sizeof(users[tidx].salt), "%s", salt);
-                        snprintf(users[tidx].hash, sizeof(users[tidx].hash), "%s", hash);
-                    }
-                    ac_cur.enabled = 1;
-                    snprintf(ac_cur.username, sizeof(ac_cur.username), "%s", clean_u);
-                    snprintf(ac_cur.salt, sizeof(ac_cur.salt), "%s", salt);
-                    snprintf(ac_cur.hash, sizeof(ac_cur.hash), "%s", hash);
-
-                    if (dvbt_auth_save(&ac_cur) != 0 || dvbt_users_save(users, ucnt) != 0) {
-                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Failed to save credentials\"}");
-                    } else {
-                        dvbt_auth_sessions_clear();
-                        char tok[65];
-                        long ttl = 7L * 86400L;
-                        dvbt_auth_session_create(clean_u, "admin", ttl, tok);
-                        char ck[240], j[320];
-                        snprintf(ck, sizeof(ck),
-                                 "Set-Cookie: dvbt_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
-                                 tok, sec_ck, ttl);
-                        snprintf(j, sizeof(j),
-                                 "{\"ok\":true,\"enabled\":true,\"authenticated\":true,\"token\":\"%s\",\"username\":\"%s\",\"role\":\"admin\"}",
-                                 tok, clean_u);
-                        send_json_ex(cfd, 200, "OK", ck, j);
-                    }
+                    pthread_mutex_lock(&g_tx.lock);
+                    dvbt_rl_clear(&g_tx.pair_rl, client_ip);
+                    pthread_mutex_unlock(&g_tx.lock);
+                    dvbt_access_log(client_ip, name_in, "admin", "PAIR_OK", ndev == 0 ? "First device paired" : "Device paired with code");
+                    char ck[240], j[256];
+                    // No expiry: a paired device stays paired until it is unpaired.
+                    snprintf(ck, sizeof(ck),
+                             "Set-Cookie: dvbt_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=315360000\r\n",
+                             new_tok, sec_ck);
+                    snprintf(j, sizeof(j), "{\"ok\":true,\"token\":\"%s\",\"id\":\"%s\",\"first\":%s}",
+                             new_tok, new_id, ndev == 0 ? "true" : "false");
+                    send_json_ex(cfd, 200, "OK", ck, j);
                 }
             }
         } else {
-            // All remaining endpoints require authentication + role enforcement
+            // All remaining endpoints are for paired devices only
             int req_role = DVBT_ROLE_NONE;
             char req_user[32] = {0};
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, req_user, sizeof(req_user), &req_role)) {
+            if (!dvbt_auth_check_request_role(req, raw_path, req_user, sizeof(req_user), &req_role)) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
-            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/users") == 0) {
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/devices") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    DvbtUser users[DVBT_AUTH_MAX_USERS];
-                    int ucnt = dvbt_users_load(users);
-                    char* out = (char*)malloc(16384);
-                    if (!out) {
-                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"oom\"}");
-                    } else {
-                        size_t pos = (size_t)snprintf(out, 16384, "{\"ok\":true,\"allow_register\":%s,\"users\":[",
-                                                      ac_cur.allow_register ? "true" : "false");
-                        for (int i = 0; i < ucnt && pos + 360 < 16384; ++i) {
-                            pos += (size_t)snprintf(out + pos, 16384 - pos,
-                                                    "%s{\"username\":\"%s\",\"callsign\":\"%s\",\"pending_callsign\":\"%s\","
-                                                    "\"role\":\"%s\",\"status\":\"%s\",\"note\":\"%s\",\"created\":%lld}",
-                                                    (i > 0) ? "," : "",
-                                                    users[i].username, users[i].callsign, users[i].pending_callsign,
-                                                    users[i].role, users[i].status, users[i].note, users[i].created);
-                        }
-                        snprintf(out + pos, 16384 - pos, "]}");
-                        send_json(cfd, out);
-                        free(out);
+                    char self_tok[65], self_id[12] = "";
+                    if (dvbt_auth_extract_token(req, raw_path, self_tok))
+                        (void)dvbt_pair_token_valid(self_tok, NULL, 0, self_id, sizeof(self_id));
+                    DvbtPairDev devs[DVBT_PAIR_MAX];
+                    int cnt = dvbt_pair_load(devs);
+                    char j[DVBT_PAIR_MAX * 128 + 64];
+                    size_t off = (size_t)snprintf(j, sizeof(j), "{\"ok\":true,\"devices\":[");
+                    for (int i = 0; i < cnt; ++i) {
+                        int n = snprintf(j + off, sizeof(j) - off, "%s{\"id\":\"%s\",\"name\":\"%s\",\"created\":%lld,\"self\":%s}",
+                                         i ? "," : "", devs[i].id, devs[i].name, devs[i].created,
+                                         (self_id[0] && strcmp(self_id, devs[i].id) == 0) ? "true" : "false");
+                        if (n <= 0 || (size_t)n >= sizeof(j) - off - 4) break;
+                        off += (size_t)n;
                     }
-                }
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/callsign_request") == 0) {
-                if (!ac_cur.enabled || !req_user[0]) {
-                    send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Sign in to a user account to request a callsign change\"}");
-                } else {
-                    char cs_raw[32] = "", cs_clean[24] = "";
-                    (void)dvbt_auth_jstr(body, "callsign", cs_raw, sizeof(cs_raw));
-                    if (!dvbt_auth_validate_callsign(cs_raw, cs_clean, sizeof(cs_clean))) {
-                        send_json_ex(cfd, 400, "Bad Request", NULL,
-                                     "{\"ok\":false,\"error\":\"Valid amateur radio callsign is required (3-12 chars, letters + number, e.g. W7ABC)\"}");
-                    } else if (!dvbt_role_is_admin(req_role) && is_admin_or_station_callsign(&g_tx, cs_clean)) {
-                        char dt[112];
-                        snprintf(dt, sizeof(dt), "Blocked callsign change attempt to admin/station callsign %s", cs_clean);
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "CALLSIGN_BLOCKED", dt);
-                        send_json_ex(cfd, 403, "Forbidden", NULL,
-                                     "{\"ok\":false,\"error\":\"Warning: You cannot change your callsign to the station or administrator callsign. This attempt has been logged.\"}");
-                    } else {
-                        DvbtUser users[DVBT_AUTH_MAX_USERS];
-                        int ucnt = dvbt_users_load(users);
-                        int idx = dvbt_users_find(users, ucnt, req_user);
-                        if (idx < 0) {
-                            send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"Account not found\"}");
-                        } else if (strcasecmp(users[idx].callsign, cs_clean) == 0) {
-                            send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"That is already your verified callsign\"}");
-                        } else {
-                            snprintf(users[idx].pending_callsign, sizeof(users[idx].pending_callsign), "%s", cs_clean);
-                            if (dvbt_users_save(users, ucnt) != 0) {
-                                send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Failed to save request\"}");
-                            } else {
-                                char dt[96];
-                                snprintf(dt, sizeof(dt), "Requested callsign change %s -> %s", users[idx].callsign, cs_clean);
-                                dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "CALLSIGN_REQ", dt);
-                                char j[320];
-                                snprintf(j, sizeof(j),
-                                         "{\"ok\":true,\"callsign\":\"%s\",\"pending_callsign\":\"%s\","
-                                         "\"message\":\"Callsign change to %s submitted for admin review. Your verified callsign (%s) remains locked until approved.\"}",
-                                         users[idx].callsign, cs_clean, cs_clean, users[idx].callsign);
-                                send_json(cfd, j);
-                            }
-                        }
-                    }
-                }
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/register_toggle") == 0) {
-                if (!dvbt_role_is_admin(req_role)) {
-                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
-                } else {
-                    int allow = 1;
-                    (void)dvbt_auth_jbool(body, "allow_register", &allow);
-                    ac_cur.allow_register = allow ? 1 : 0;
-                    dvbt_auth_save(&ac_cur);
-                    dvbt_access_log(client_ip, req_user, "admin", "AUTH_CONFIG",
-                                    ac_cur.allow_register ? "Public registration enabled" : "Public registration closed");
-                    char j[128];
-                    snprintf(j, sizeof(j), "{\"ok\":true,\"allow_register\":%s}", ac_cur.allow_register ? "true" : "false");
+                    snprintf(j + off, sizeof(j) - off, "]}");
                     send_json(cfd, j);
                 }
-            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/users/review") == 0) {
-                if (!dvbt_role_is_admin(req_role)) {
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pair/unpair") == 0) {
+                if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    char target[32] = "", action[24] = "", role_s[20] = "viewer", cs_raw[32] = "";
-                    (void)dvbt_auth_jstr(body, "username", target, sizeof(target));
-                    (void)dvbt_auth_jstr(body, "action", action, sizeof(action));
-                    (void)dvbt_auth_jstr(body, "role", role_s, sizeof(role_s));
-                    (void)dvbt_auth_jstr(body, "callsign", cs_raw, sizeof(cs_raw));
-                    if (strcmp(role_s, "admin") != 0 && strcmp(role_s, "operator_maia") != 0 &&
-                        strcmp(role_s, "operator") != 0 && strcmp(role_s, "maia") != 0) {
-                        snprintf(role_s, sizeof(role_s), "viewer");
+                    // No id: the device unpairs itself.
+                    char un_id[12] = "", self_tok[65];
+                    if (dvbt_auth_jstr(body, "id", un_id, sizeof(un_id)) != 0 || !un_id[0]) {
+                        if (dvbt_auth_extract_token(req, raw_path, self_tok))
+                            (void)dvbt_pair_token_valid(self_tok, NULL, 0, un_id, sizeof(un_id));
                     }
-
-                    DvbtUser users[DVBT_AUTH_MAX_USERS];
-                    int ucnt = dvbt_users_load(users);
-                    int idx = dvbt_users_find(users, ucnt, target);
-                    int active_admins = 0;
-                    for (int i = 0; i < ucnt; ++i) {
-                        if (strcmp(users[i].status, "active") == 0 && strcmp(users[i].role, "admin") == 0) active_admins++;
-                    }
-                    int is_last_admin = (idx >= 0 && strcmp(users[idx].status, "active") == 0 &&
-                                         strcmp(users[idx].role, "admin") == 0 && active_admins <= 1);
-                    int is_primary_admin = (idx >= 0 && ac_cur.username[0] && strcasecmp(users[idx].username, ac_cur.username) == 0);
-                    int is_admin_acct = (idx >= 0 && (strcmp(users[idx].role, "admin") == 0 || is_primary_admin));
-                    int is_self = (idx >= 0 && req_user[0] && strcasecmp(users[idx].username, req_user) == 0);
-
-                    if (idx < 0) {
-                        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"User not found\"}");
-                    } else if (strcmp(action, "approve") == 0) {
-                        if (strcmp(role_s, "admin") == 0 && ac_cur.username[0] && strcasecmp(req_user, ac_cur.username) != 0) {
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW_BLOCKED", "Only primary admin may grant admin role");
-                            send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Only the primary administrator can grant the admin role.\"}");
-                        } else {
-                            snprintf(users[idx].status, sizeof(users[idx].status), "active");
-                            snprintf(users[idx].role, sizeof(users[idx].role), "%s", role_s);
-                            dvbt_users_save(users, ucnt);
-                            char dt[96]; snprintf(dt, sizeof(dt), "Approved %s as %s", users[idx].username, role_s);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true,\"status\":\"active\"}");
-                        }
-                    } else if (strcmp(action, "reject") == 0 || strcmp(action, "delete") == 0) {
-                        if (is_admin_acct || is_self) {
-                            char dt[96]; snprintf(dt, sizeof(dt), "Blocked deletion of protected admin account %s", users[idx].username);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW_BLOCKED", dt);
-                            send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Admin accounts are protected and cannot be deleted.\"}");
-                        } else {
-                            char del_u[32];
-                            snprintf(del_u, sizeof(del_u), "%s", users[idx].username);
-                            for (int i = idx; i + 1 < ucnt; ++i) users[i] = users[i + 1];
-                            ucnt--;
-                            dvbt_users_save(users, ucnt);
-                            dvbt_auth_session_revoke_user(del_u);
-                            char dt[96]; snprintf(dt, sizeof(dt), "%s user %s", action, del_u);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true,\"deleted\":true}");
-                        }
-                    } else if (strcmp(action, "disable") == 0) {
-                        if (is_last_admin || is_primary_admin || is_self) {
-                            send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Primary or current admin account cannot be disabled.\"}");
-                        } else {
-                            snprintf(users[idx].status, sizeof(users[idx].status), "disabled");
-                            dvbt_users_save(users, ucnt);
-                            dvbt_auth_session_revoke_user(users[idx].username);
-                            char dt[96]; snprintf(dt, sizeof(dt), "Disabled user %s", users[idx].username);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true,\"status\":\"disabled\"}");
-                        }
-                    } else if (strcmp(action, "enable") == 0) {
-                        snprintf(users[idx].status, sizeof(users[idx].status), "active");
-                        dvbt_users_save(users, ucnt);
-                        char dt[96]; snprintf(dt, sizeof(dt), "Enabled user %s", users[idx].username);
-                        dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                        send_json(cfd, "{\"ok\":true,\"status\":\"active\"}");
-                    } else if (strcmp(action, "role") == 0) {
-                        if (is_admin_acct || is_last_admin || is_primary_admin) {
-                            char dt[96]; snprintf(dt, sizeof(dt), "Blocked role change on protected admin account %s", users[idx].username);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW_BLOCKED", dt);
-                            send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Admin role is protected and cannot be changed.\"}");
-                        } else if (strcmp(role_s, "admin") == 0 && ac_cur.username[0] && strcasecmp(req_user, ac_cur.username) != 0) {
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW_BLOCKED", "Only primary admin may grant admin role");
-                            send_json_ex(cfd, 403, "Forbidden", NULL,
-                                         "{\"ok\":false,\"error\":\"Only the primary administrator can grant the admin role.\"}");
-                        } else {
-                            snprintf(users[idx].role, sizeof(users[idx].role), "%s", role_s);
-                            dvbt_users_save(users, ucnt);
-                            char dt[96]; snprintf(dt, sizeof(dt), "Set role of %s to %s", users[idx].username, role_s);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true}");
-                        }
-                    } else if (strcmp(action, "approve_callsign") == 0) {
-                        if (!users[idx].pending_callsign[0]) {
-                            send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"No pending callsign change for this user\"}");
-                        } else {
-                            char approved_cs[24];
-                            snprintf(approved_cs, sizeof(approved_cs), "%.23s", users[idx].pending_callsign);
-                            snprintf(users[idx].callsign, sizeof(users[idx].callsign), "%s", approved_cs);
-                            users[idx].pending_callsign[0] = '\0';
-                            dvbt_users_save(users, ucnt);
-                            char dt[96]; snprintf(dt, sizeof(dt), "Approved callsign %s for %s", approved_cs, users[idx].username);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true,\"callsign_approved\":true}");
-                        }
-                    } else if (strcmp(action, "reject_callsign") == 0) {
-                        char dt[96]; snprintf(dt, sizeof(dt), "Rejected callsign %s for %s", users[idx].pending_callsign, users[idx].username);
-                        users[idx].pending_callsign[0] = '\0';
-                        dvbt_users_save(users, ucnt);
-                        dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                        send_json(cfd, "{\"ok\":true,\"callsign_rejected\":true}");
-                    } else if (strcmp(action, "set_callsign") == 0) {
-                        char cs_clean[24] = "";
-                        if (!dvbt_auth_validate_callsign(cs_raw, cs_clean, sizeof(cs_clean))) {
-                            send_json_ex(cfd, 400, "Bad Request", NULL,
-                                         "{\"ok\":false,\"error\":\"Valid amateur radio callsign is required (3-12 chars, letters + number)\"}");
-                        } else {
-                            snprintf(users[idx].callsign, sizeof(users[idx].callsign), "%s", cs_clean);
-                            users[idx].pending_callsign[0] = '\0';
-                            dvbt_users_save(users, ucnt);
-                            char dt[96]; snprintf(dt, sizeof(dt), "Set callsign %s for %s", cs_clean, users[idx].username);
-                            dvbt_access_log(client_ip, req_user, "admin", "USER_REVIEW", dt);
-                            send_json(cfd, "{\"ok\":true,\"callsign_updated\":true}");
-                        }
+                    int rc = dvbt_pair_remove(un_id);
+                    if (rc == 1) {
+                        dvbt_access_log(client_ip, req_user, "admin", "UNPAIR", un_id);
+                        send_json(cfd, "{\"ok\":true}");
+                    } else if (rc == 0) {
+                        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such paired device\"}");
                     } else {
-                        send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Invalid review action\"}");
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not store the pairing list\"}");
                     }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/net_lock") == 0) {
@@ -5047,7 +4692,7 @@ int main(int argc, char** argv) {
                     send_json(cfd, "{\"ok\":true}");
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/sdr_mode") == 0) {
-                if (!dvbt_role_is_admin(req_role) || (via_cf && !ac_cur.enabled)) {
+                if (!dvbt_role_is_admin(req_role)) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized GET /api/admin/sdr_mode");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
@@ -5056,7 +4701,7 @@ int main(int argc, char** argv) {
                     send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/sdr_mode") == 0) {
-                if (!dvbt_role_is_admin(req_role) || (via_cf && !ac_cur.enabled)) {
+                if (!dvbt_role_is_admin(req_role)) {
                     dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized POST /api/admin/sdr_mode");
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
@@ -5109,28 +4754,17 @@ int main(int argc, char** argv) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to transmit\"}");
                 } else {
-                    char verified_cs[24] = "";
-                    int cs_missing = 0;
-                    if (ac_cur.enabled && req_role < DVBT_ROLE_ADMIN) {
-                        if (!dvbt_users_get_callsign(req_user, verified_cs, sizeof(verified_cs), NULL, 0) || !verified_cs[0]) {
-                            cs_missing = 1;
-                        }
-                    }
                     pthread_mutex_lock(&g_tx.lock);
                     int ws_disarmed = g_tx.sdr_disarmed;
                     int ws_busy = (g_tx.ws_active >= 2);
-                    if (!ws_disarmed && !cs_missing && !ws_busy) {
-                        if (verified_cs[0]) snprintf(g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign), "%.31s", verified_cs);
+                    if (!ws_disarmed && !ws_busy) {
                         g_tx.last_ctrl_hb_ts = now_sec();
                         g_tx.ctrl_hb_required = 1;
-                        g_tx.ctrl_is_remote = via_cf ? 1 : 0;
                         g_tx.safety_tripped = 0;
                     }
                     pthread_mutex_unlock(&g_tx.lock);
                     if (ws_disarmed) {
                         send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"DVB-T services are disarmed (External SDR mode). Re-arm in the Admin panel first.\"}");
-                    } else if (cs_missing) {
-                        send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Account does not have an admin-verified callsign\"}");
                     } else if (ws_busy) {
                         send_json_ex(cfd, 503, "Service Unavailable", NULL, "{\"ok\":false,\"error\":\"TX WebSocket already in use\"}");
                     } else if (try_handle_ws_upgrade(cfd, req, &g_tx)) {
@@ -5190,11 +4824,11 @@ int main(int argc, char** argv) {
                     pthread_mutex_lock(&g_tx.lock);
                     dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,"
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,"
                              "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
                              "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
                              "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
-                             g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
+                             g_tx.atten_db, g_tx.iq_gain_db,
                              g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
                              g_tx.rtmp_key_generated ? "true" : "false",
                              g_tx.deadman_sec, g_tx.max_tx_sec);
@@ -5208,12 +4842,10 @@ int main(int argc, char** argv) {
                 } else {
                     double att = g_tx.atten_db, iqg = g_tx.iq_gain_db;
                     double dm_d = (double)g_tx.deadman_sec, tot_d = (double)g_tx.max_tx_sec;
-                    int rem = g_tx.allow_remote_gain;
                     int gen_rk = 0, force_weak = 0;
                     char rk_in[48] = "", rk_clean[48] = "";
                     int got_att = (json_get_double(body, "atten_db", &att) == 0);
                     int got_iqg = (json_get_double(body, "iq_gain_db", &iqg) == 0);
-                    int got_rem = (json_get_bool(body, "allow_remote_gain", &rem) == 0);
                     int got_gen = (json_get_bool(body, "rtmp_key_generate", &gen_rk) == 0 && gen_rk);
                     (void)json_get_bool(body, "force_weak", &force_weak);
                     int got_rk  = (!got_gen && json_get_str(body, "rtmp_key", rk_in, sizeof(rk_in)) == 0);
@@ -5261,7 +4893,6 @@ int main(int argc, char** argv) {
                         g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg);
                         if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
                     }
-                    if (got_rem) g_tx.allow_remote_gain = rem ? 1 : 0;
                     if (got_gen) {
                         dvbt_stream_key_generate(g_tx.rtmp_key, sizeof(g_tx.rtmp_key));
                         g_tx.rtmp_key_generated = 1;
@@ -5276,20 +4907,16 @@ int main(int argc, char** argv) {
                     dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
                     char j[768];
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"allow_remote_gain\":%s,"
+                             "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,"
                              "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
                              "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
                              "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
-                             g_tx.atten_db, g_tx.iq_gain_db, g_tx.allow_remote_gain ? "true" : "false",
+                             g_tx.atten_db, g_tx.iq_gain_db,
                              g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
                              g_tx.rtmp_key_generated ? "true" : "false",
                              g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
                     if (got_att && live) rf_tx_set_atten(att);
-                    if (got_rem) {
-                        dvbt_access_log(client_ip, req_user, "admin", "TX_RF_POLICY",
-                                        rem ? "Enabled remote TX gain adjustment" : "Locked remote TX gain adjustment");
-                    }
                     if (got_gen) {
                         dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY_GEN", "Generated new random OBS RTMP stream key");
                     } else if (got_rk) {
@@ -5351,10 +4978,7 @@ int main(int argc, char** argv) {
                 if (perf_handle_stream(cfd, raw_path)) continue;  // cfd now owned by the perf stream thread
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/status") == 0) {
                 char j[4096];
-                pthread_mutex_lock(&g_tx.lock);
-                int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
-                pthread_mutex_unlock(&g_tx.lock);
-                build_tx_status_json_ex(&g_tx, j, sizeof(j), can_gain);
+                build_tx_status_json_ex(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/cam/claim") == 0) {
                 char cid[48] = "";
@@ -5389,16 +5013,7 @@ int main(int argc, char** argv) {
                 } else if (tx_disarmed) {
                     send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"DVB-T services are disarmed (External SDR mode). Re-arm DVB-T services in the Admin panel first.\"}");
                 } else {
-                    char verified_cs[24] = "";
-                    int cs_missing = 0;
-                    if (ac_cur.enabled && req_role < DVBT_ROLE_ADMIN) {
-                        if (!dvbt_users_get_callsign(req_user, verified_cs, sizeof(verified_cs), NULL, 0) || !verified_cs[0]) {
-                            cs_missing = 1;
-                        }
-                    }
-                    if (cs_missing) {
-                        send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Account does not have an admin-verified callsign\"}");
-                    } else {
+                    {
                         char mod_s[16] = "";
                         double mod_d = -1.0;
                         int has_mod_s = (json_get_str(body, "modulation", mod_s, sizeof(mod_s)) == 0 && mod_s[0]);
@@ -5423,17 +5038,14 @@ int main(int argc, char** argv) {
                             double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.iq_gain_db, gi_d = (double)g_tx.gi_sel;
                             int vox = 0;
                             char src[128] = "", fec_s[16] = "", gi_s[16] = "", cs[32] = "";
-                            int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
                             (void)json_get_double(body, "freq_mhz", &f);
                             if (f < 70.0 || f > 6000.0) {
                                 bad_freq = 1;
                             }
                             if (!bad_freq) {
                             (void)json_get_double(body, "bw_mhz", &bw);
-                            if (can_gain) {
-                                (void)json_get_double(body, "atten_db", &att);
-                                (void)json_get_double(body, "iq_gain_db", &iqg);
-                            }
+                            (void)json_get_double(body, "atten_db", &att);
+                            (void)json_get_double(body, "iq_gain_db", &iqg);
                             (void)json_get_bool(body, "auto_key", &vox);
                             (void)json_get_str(body, "source", src, sizeof(src));
                             (void)json_get_str(body, "fec_rate", fec_s, sizeof(fec_s));
@@ -5467,11 +5079,7 @@ int main(int argc, char** argv) {
                             g_tx.iq_gain_db  = iqg;
                             g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg);
                             if (rf_changed) tx_rf_prefs_save(&g_tx);
-                            if (via_cf && !dvbt_role_is_admin(req_role)) {
-                                // Remote non-admins may only key TX via the authenticated browser webcam (/ws/tx)
-                                g_tx.auto_key = 1;
-                                strcpy(g_tx.source, "udp");
-                            } else {
+                            {
                                 g_tx.auto_key = vox;
                                 if (strncmp(src, "file:/boot/dvbt/test_", 21) == 0 && strstr(src, "..") == NULL) {
                                     int safe_path = 1;
@@ -5494,11 +5102,7 @@ int main(int argc, char** argv) {
                             if (fec_s[0]) g_tx.fec_code = parse_fec_code(fec_s, g_tx.fec_code);
                             if (gi_s[0]) g_tx.gi_sel = parse_gi_sel(gi_s, g_tx.gi_sel);
                             else if (has_gi_num) g_tx.gi_sel = ((int)gi_d) & 3;
-                            if (ac_cur.enabled && req_role < DVBT_ROLE_ADMIN) {
-                                // Non-admin operator: strictly lock TX SDT to their admin-verified callsign;
-                                // NEVER modify admin/station g_tx.callsign, operator.json, or tx_callsign.txt!
-                                snprintf(g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign), "%.31s", verified_cs);
-                            } else if (cs[0]) {
+                            if (cs[0]) {
                                 sanitize_callsign(cs, g_tx.active_tx_callsign, sizeof(g_tx.active_tx_callsign));
                             } else {
                                 g_tx.active_tx_callsign[0] = '\0';
@@ -5512,11 +5116,10 @@ int main(int argc, char** argv) {
                             g_tx.want_run = 1;
                             g_tx.safety_tripped = 0;
                             g_tx.last_ctrl_hb_ts = now_sec();
-                            g_tx.ctrl_is_remote = via_cf ? 1 : 0;
                             {
                                 int req_hb = 1;
-                                if (!via_cf) (void)json_get_bool(body, "require_heartbeat", &req_hb);
-                                g_tx.ctrl_hb_required = via_cf ? 1 : (req_hb ? 1 : 0);
+                                (void)json_get_bool(body, "require_heartbeat", &req_hb);
+                                g_tx.ctrl_hb_required = req_hb ? 1 : 0;
                             }
                             if (same_pipe) {
                                 // Seamless live TX LO frequency hop without tearing down FPGA/DMA or clearing ring!
@@ -5562,7 +5165,6 @@ int main(int argc, char** argv) {
                         g_tx.active_tx_callsign[0] = '\0';
                         g_tx.safety_tripped = 0;
                         g_tx.ctrl_hb_required = 0;
-                        g_tx.ctrl_is_remote = 0;
                         ts_ring_reset_vox(&g_tx.ring);
                         if (g_tx.inhibit) {
                             g_tx.want_run = 0;
@@ -5582,14 +5184,8 @@ int main(int argc, char** argv) {
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/iq_gain") == 0) {
-                pthread_mutex_lock(&g_tx.lock);
-                int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
-                pthread_mutex_unlock(&g_tx.lock);
                 if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
-                } else if (!can_gain) {
-                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/iq_gain");
-                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
                     double iqg = g_tx.iq_gain_db;
                     if (json_get_double(body, "iq_gain_db", &iqg) == 0) {
@@ -5603,17 +5199,11 @@ int main(int argc, char** argv) {
                         tx_rf_prefs_save(&g_tx);
                         pthread_mutex_unlock(&g_tx.lock);
                     }
-                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j), can_gain); send_json(cfd, j);
+                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/atten") == 0) {
-                pthread_mutex_lock(&g_tx.lock);
-                int can_gain = (!via_cf || dvbt_role_is_admin(req_role) || g_tx.allow_remote_gain) ? 1 : 0;
-                pthread_mutex_unlock(&g_tx.lock);
                 if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
-                } else if (!can_gain) {
-                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Blocked remote /api/tx/atten");
-                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Permission denied\"}");
                 } else {
                     double att = g_tx.atten_db;
                     if (json_get_double(body, "atten_db", &att) == 0) {
@@ -5626,7 +5216,7 @@ int main(int argc, char** argv) {
                         pthread_mutex_unlock(&g_tx.lock);
                         if (live) rf_tx_set_atten(att);
                     }
-                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j), can_gain); send_json(cfd, j);
+                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/operator") == 0) {
                 char j[512];
@@ -5664,7 +5254,7 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/callsign") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL,
-                                 "{\"ok\":false,\"error\":\"Callsign is locked to your admin-verified account callsign — submit a callsign change request under Operator for admin review\"}");
+                                 "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
                     char cs[32] = "";
                     if (json_get_str(body, "callsign", cs, sizeof(cs)) == 0 && cs[0]) {

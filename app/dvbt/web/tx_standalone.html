@@ -63,7 +63,7 @@
   .banner { padding: 10px 12px; border-radius: var(--r-sm); margin-bottom: 12px; font-size: 0.84rem; font-weight: 600; background: var(--inset); border: 1px solid var(--border-soft); }
   .banner.live { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 55%, transparent); color: var(--red); }
   .banner.armed { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 55%, transparent); color: var(--yellow); }
-  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; flex-direction: column; gap: 12px; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
   .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
   .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
   .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
@@ -92,13 +92,13 @@
 </head>
 <body>
 <div id="auth-mask" class="auth-mask">
-  <form id="auth-form" class="auth-box">
-    <h2>Tezuka DVB-T Sign In</h2>
-    <input type="text" id="auth-u" placeholder="Username" autocomplete="username" required>
-    <input type="password" id="auth-p" placeholder="Password" autocomplete="current-password" required>
-    <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:var(--muted);margin-bottom:12px;cursor:pointer;"><input type="checkbox" id="auth-rem" checked> Remember me (7 days)</label>
-    <button type="submit" class="primary" style="width:100%;">Sign In</button>
-    <div id="auth-err" class="mono" style="color:var(--red);margin-top:8px;"></div>
+  <form id="pair-form" class="auth-box">
+    <h2>Pair this browser</h2>
+    <div id="pair-hint" style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;"></div>
+    <input type="text" id="pair-name" placeholder="Name of this device" maxlength="39" required>
+    <input type="text" id="pair-code" placeholder="6-digit pairing code" inputmode="numeric" maxlength="6" autocomplete="off" style="display:none;">
+    <button type="submit" class="primary" style="width:100%;">Pair</button>
+    <div id="pair-err" style="color:var(--red);margin-top:8px;font-size:0.8rem;"></div>
   </form>
 </div>
 <div id="weak-key-mask" class="auth-mask" style="display:none;">
@@ -323,7 +323,7 @@ const callEl = document.getElementById('f-call');
 const startBtn = document.getElementById('btn-start');
 let attTimer = null, inhibitNow = false, callSynced = false;
 
-// Shared auth token helper (localStorage + cookie fallback)
+// The pairing token of this browser (localStorage + cookie fallback)
 function getAuthToken() {
   try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
   const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
@@ -342,33 +342,59 @@ function authHeaders(extra = {}) {
   const t = getAuthToken();
   return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
 }
+// Pairing: the board gives this browser a permanent token, once (POST /api/pair).
+// The first browser or app pairs freely; later ones need the code from /pair.
+let pairGateShown = false;
+async function refreshPairGate() {
+  const pf = document.getElementById('pair-form');
+  pf.style.display = '';
+  try {
+    const r = await fetch(TX_BASE + '/api/pair/status', { cache: 'no-store', headers: authHeaders() });
+    const s = await r.json();
+    document.getElementById('pair-code').style.display = s.code_required ? '' : 'none';
+    document.getElementById('pair-hint').textContent = s.code_required
+      ? `Enter the 6-digit code shown at http://${location.hostname}:8089/pair`
+      : 'No device is paired yet: this one becomes the first, no code needed.';
+  } catch (e) {
+    document.getElementById('pair-hint').textContent = 'The board did not answer; try again in a moment.';
+  }
+  const nm = document.getElementById('pair-name');
+  if (!nm.value) {
+    const u = navigator.userAgent, has = (x) => u.indexOf(x) >= 0;
+    const os = has('Windows') ? 'Windows' : has('Android') ? 'Android' : (has('iPhone') || has('iPad')) ? 'iOS' : has('Mac') ? 'Mac' : has('Linux') ? 'Linux' : 'device';
+    const br = has('Edg/') ? 'Edge' : has('Chrome/') ? 'Chrome' : has('Firefox/') ? 'Firefox' : has('Safari/') ? 'Safari' : 'Browser';
+    nm.value = br + ' on ' + os;
+  }
+}
 function showAuthGate(show) {
   const el = document.getElementById('auth-mask');
   if (el) el.style.display = show ? 'flex' : 'none';
+  if (show && !pairGateShown) refreshPairGate();
+  pairGateShown = !!show;
 }
-document.getElementById('auth-form').addEventListener('submit', async (e) => {
+document.getElementById('pair-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const errEl = document.getElementById('auth-err');
-  errEl.textContent = 'Signing in...';
+  const errEl = document.getElementById('pair-err');
+  errEl.textContent = 'Pairing...';
   try {
-    const r = await fetch(TX_BASE + '/api/auth/login', {
+    const r = await fetch(TX_BASE + '/api/pair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        username: document.getElementById('auth-u').value.trim(),
-        password: document.getElementById('auth-p').value,
-        remember: document.getElementById('auth-rem').checked
+        name: document.getElementById('pair-name').value.trim(),
+        code: document.getElementById('pair-code').value.trim()
       })
     });
     const j = await r.json();
-    if (!r.ok || !j.ok) { errEl.textContent = j.error || 'Sign in failed'; return; }
-    setAuthToken(j.token || '', j.expires_in || 604800);
-    errEl.textContent = '';
-    showAuthGate(false);
-    poll();
-    syncTxPresetsFromSdr();
+    if (!r.ok || !j.ok) {
+      errEl.textContent = j.error || 'Pairing failed';
+      if (j.code_required) document.getElementById('pair-code').style.display = '';
+      return;
+    }
+    setAuthToken(j.token, 315360000);   // kept for good: a paired browser stays paired
+    location.reload();
   } catch (err) {
-    errEl.textContent = 'Login failed: ' + err.message;
+    errEl.textContent = 'Pairing failed: ' + err.message;
   }
 });
 
@@ -807,9 +833,6 @@ async function poll() {
       iqgLbl.textContent = (iv >= 0 ? '+' : '') + iv.toFixed(1) + ' dB' + (clips > 0 ? ` · ${clips.toLocaleString()} clips` : '');
       iqgLbl.style.color = clips > 0 ? 'var(--accent)' : '';
     }
-    const hideGain = (s.can_adjust_gain === false);
-    if (attEl.parentElement) attEl.parentElement.style.display = hideGain ? 'none' : '';
-    if (iqgEl.parentElement) iqgEl.parentElement.style.display = hideGain ? 'none' : '';
 
     const attStr = String(s.hw_atten || '--');
     document.getElementById('s-att').textContent = attStr.includes('dB') ? attStr : `${attStr} dB`;
@@ -847,7 +870,7 @@ async function poll() {
         : `${dmStr} · ${totStr}`;
       sfEl.style.color = (sf.tripped || (s.on_air && sf.tot_rem_s >= 0 && sf.tot_rem_s <= 15)) ? 'var(--red)' : '';
     }
-    if (!safetyLoaded && s.can_adjust_gain !== false) loadSafetyAdmin();
+    if (!safetyLoaded) loadSafetyAdmin();
     const ss = s.session || {};
     const ssEl = document.getElementById('s-session');
     if (!ss.valid) { ssEl.textContent = 'none yet'; ssEl.style.color = ''; }

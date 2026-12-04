@@ -48,10 +48,12 @@ system_default = system_default_sect
 Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
 CipherString = ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
 EOF
+	# Connect from 127.0.0.2: the daemons believe an X-DVBT-Client-IP header only
+	# from 127.0.0.1 (the TX daemon's own /rx proxy), and a TLS client is anybody.
 	for p in 8088 8089; do
 		OPENSSL_CONF=/tmp/dvbt_openssl.cnf socat \
 			OPENSSL-LISTEN:$((p + 400)),reuseaddr,fork,nodelay,cert=$CRT,key=$KEY,verify=0 \
-			TCP:127.0.0.1:$p,nodelay > /dev/null 2>&1 < /dev/null &
+			TCP:127.0.0.1:$p,bind=127.0.0.2,nodelay > /dev/null 2>&1 < /dev/null &
 	done
 }
 
@@ -79,6 +81,11 @@ start() {
 		printf "rx "
 	fi
 	echo "OK"
+	# Clients must pair with the board (http://<board>:8089/pair shows the code).
+	# With pairing turned off, everybody is an administrator.
+	if grep -q '"pairing" *: *false' "$CONF/auth.json" 2> /dev/null; then
+		echo "DVB-T: WARNING pairing is off, the TX/RX web ports are open to the network"
+	fi
 }
 
 stop() {

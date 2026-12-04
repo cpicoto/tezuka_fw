@@ -230,7 +230,7 @@
     font-family: "IBM Plex Mono", ui-monospace, monospace;
   }
   .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--muted); }
-  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; flex-direction: column; gap: 12px; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
   .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
   .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
   .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
@@ -238,13 +238,13 @@
 </head>
 <body>
 <div id="auth-mask" class="auth-mask">
-  <form id="auth-form" class="auth-box">
-    <h2>Tezuka DVB-T Sign In</h2>
-    <input type="text" id="auth-u" placeholder="Username" autocomplete="username" required>
-    <input type="password" id="auth-p" placeholder="Password" autocomplete="current-password" required>
-    <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:var(--muted);margin-bottom:12px;cursor:pointer;"><input type="checkbox" id="auth-rem" checked> Remember me (7 days)</label>
-    <button type="submit" class="primary" style="width:100%;">Sign In</button>
-    <div id="auth-err" class="msg" style="color:var(--red);"></div>
+  <form id="pair-form" class="auth-box">
+    <h2>Pair this browser</h2>
+    <div id="pair-hint" style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;"></div>
+    <input type="text" id="pair-name" placeholder="Name of this device" maxlength="39" required>
+    <input type="text" id="pair-code" placeholder="6-digit pairing code" inputmode="numeric" maxlength="6" autocomplete="off" style="display:none;">
+    <button type="submit" class="primary" style="width:100%;">Pair</button>
+    <div id="pair-err" style="color:var(--red);margin-top:8px;font-size:0.8rem;"></div>
   </form>
 </div>
 
@@ -379,7 +379,7 @@ if (IS_EMBED) {
 const IS_HTTPS = window.location.protocol === 'https:';
 const IS_PRIVATE_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(window.location.hostname);
 const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489' || !IS_PRIVATE_HOST;
-const VIA_CF = !!window.__DVBT_VIA_CF__ || !IS_PRIVATE_HOST;
+const WAN_HOST = !IS_PRIVATE_HOST;  // reached through a public hostname: buffer more
 const RX_BASE = SINGLE_PORT
   ? (window.location.origin + '/rx')
   : ((window.location.port === '8088' || window.location.port === '8488')
@@ -389,7 +389,7 @@ const TX_AUTH_BASE = SINGLE_PORT
   ? ''
   : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}`;
 
-// Shared auth token helper (localStorage + cookie fallback across pages on same host)
+// The pairing token of this browser (localStorage + cookie fallback across pages on same host)
 function getAuthToken() {
   try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
   const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
@@ -408,34 +408,59 @@ function authHeaders(extra = {}) {
   const t = getAuthToken();
   return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
 }
+// Pairing: the board gives this browser a permanent token, once (POST /api/pair).
+// The first browser or app pairs freely; later ones need the code from /pair.
+let pairGateShown = false;
+async function refreshPairGate() {
+  const pf = document.getElementById('pair-form');
+  pf.style.display = '';
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/pair/status', { cache: 'no-store', headers: authHeaders() });
+    const s = await r.json();
+    document.getElementById('pair-code').style.display = s.code_required ? '' : 'none';
+    document.getElementById('pair-hint').textContent = s.code_required
+      ? `Enter the 6-digit code shown at http://${location.hostname}:8089/pair`
+      : 'No device is paired yet: this one becomes the first, no code needed.';
+  } catch (e) {
+    document.getElementById('pair-hint').textContent = 'The board did not answer; try again in a moment.';
+  }
+  const nm = document.getElementById('pair-name');
+  if (!nm.value) {
+    const u = navigator.userAgent, has = (x) => u.indexOf(x) >= 0;
+    const os = has('Windows') ? 'Windows' : has('Android') ? 'Android' : (has('iPhone') || has('iPad')) ? 'iOS' : has('Mac') ? 'Mac' : has('Linux') ? 'Linux' : 'device';
+    const br = has('Edg/') ? 'Edge' : has('Chrome/') ? 'Chrome' : has('Firefox/') ? 'Firefox' : has('Safari/') ? 'Safari' : 'Browser';
+    nm.value = br + ' on ' + os;
+  }
+}
 function showAuthGate(show) {
   const el = document.getElementById('auth-mask');
   if (el) el.style.display = show ? 'flex' : 'none';
+  if (show && !pairGateShown) refreshPairGate();
+  pairGateShown = !!show;
 }
-document.getElementById('auth-form').addEventListener('submit', async (e) => {
+document.getElementById('pair-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const errEl = document.getElementById('auth-err');
-  errEl.textContent = 'Signing in...';
+  const errEl = document.getElementById('pair-err');
+  errEl.textContent = 'Pairing...';
   try {
-    const r = await fetch(TX_AUTH_BASE + '/api/auth/login', {
+    const r = await fetch(TX_AUTH_BASE + '/api/pair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        username: document.getElementById('auth-u').value.trim(),
-        password: document.getElementById('auth-p').value,
-        remember: document.getElementById('auth-rem').checked
+        name: document.getElementById('pair-name').value.trim(),
+        code: document.getElementById('pair-code').value.trim()
       })
     });
     const j = await r.json();
-    if (!r.ok || !j.ok) { errEl.textContent = j.error || 'Sign in failed'; return; }
-    setAuthToken(j.token || '', j.expires_in || 604800);
-    errEl.textContent = '';
-    showAuthGate(false);
-    pollStatus();
-    syncRxPresetsFromSdr();
-    if (wantPlay) startPlayerInternal();
+    if (!r.ok || !j.ok) {
+      errEl.textContent = j.error || 'Pairing failed';
+      if (j.code_required) document.getElementById('pair-code').style.display = '';
+      return;
+    }
+    setAuthToken(j.token, 315360000);   // kept for good: a paired browser stays paired
+    location.reload();
   } catch (err) {
-    errEl.textContent = 'Login failed: ' + err.message;
+    errEl.textContent = 'Pairing failed: ' + err.message;
   }
 });
 
@@ -680,11 +705,11 @@ function startPlayerInternal() {
     {
       enableWorker: true,
       enableStashBuffer: false,
-      stashInitialSize: (VIA_CF ? 128 : 64) * 1024,
+      stashInitialSize: (WAN_HOST ? 128 : 64) * 1024,
       liveBufferLatencyChasing: true,
-      // Low latency: chase down to ~0.3 s of buffer (vs 0.9 s, 1.5 s via Cloudflare); stutters more on a weak signal
-      liveBufferLatencyMaxLatency: lowLatency() ? 0.35 : (VIA_CF ? 1.5 : 0.9),
-      liveBufferLatencyMinRemain: lowLatency() ? 0.1 : (VIA_CF ? 0.35 : 0.25),
+      // Low latency: chase down to ~0.3 s of buffer (vs 0.9 s, 1.5 s over the internet); stutters more on a weak signal
+      liveBufferLatencyMaxLatency: lowLatency() ? 0.35 : (WAN_HOST ? 1.5 : 0.9),
+      liveBufferLatencyMinRemain: lowLatency() ? 0.1 : (WAN_HOST ? 0.35 : 0.25),
       liveSync: true,
       autoCleanupSourceBuffer: true,
       autoCleanupMaxBackwardDuration: 8,
@@ -780,7 +805,7 @@ async function applyConfig() {
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload)
     });
-    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Sign in required.'; return; }
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
     const j = await r.json();
     const d3 = (j.fpga && j.fpga.decim3) ? ' · 3× HW FIR' : '';
     msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}, FEC ${j.fec_rate})` : (`Error: ${j.error || 'failed'}`);
@@ -807,9 +832,7 @@ async function loadRxRole() {
       rxAuthEnabled = !!a.enabled;
       rxUserRole = a.role || 'admin';
       const canTx = !rxAuthEnabled || rxUserRole === 'admin' || rxUserRole === 'operator' || rxUserRole === 'operator_maia';
-      const isPrivateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
-      const viaCf = !!window.__DVBT_VIA_CF__ || !!a.via_cf || !isPrivateHost;
-      if (!canTx || (viaCf && rxUserRole !== 'admin')) {
+      if (!canTx) {
         const txLnk = document.getElementById('lnk-tx');
         if (txLnk) txLnk.style.display = 'none';
       }

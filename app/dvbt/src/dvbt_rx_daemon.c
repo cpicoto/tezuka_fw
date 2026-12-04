@@ -1044,13 +1044,13 @@ static void* http_worker_fn(void* arg) {
                               keep_alive ? "Keep-Alive: timeout=15, max=200\r\n" : "");
             send_rc = send_all_blocking(cfd, r204, (size_t)hl);
         } else {
-            // Enforce shared session auth + RBAC (viewer/maia: status/stream/metrics; operator+: /api/config)
+            // Paired devices only (dvbt_auth.h); a paired device holds the admin role
             int req_role = DVBT_ROLE_NONE;
             char req_user[32] = {0};
             char client_ip[48] = "local";
             dvbt_auth_client_ip(req, peer_ip, client_ip);
 
-            if (!dvbt_auth_check_request_role(req, raw_path, NULL, req_user, sizeof(req_user), &req_role)) {
+            if (!dvbt_auth_check_request_role(req, raw_path, req_user, sizeof(req_user), &req_role)) {
                 send_rc = send_json_resp(cfd, 401, "Unauthorized",
                                          "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}",
                                          keep_alive, 1);

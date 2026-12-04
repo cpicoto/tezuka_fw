@@ -18,8 +18,8 @@
 //   DNS-SD: writes /etc/avahi/services/tezuka-dvbt.service (_tezuka-dvbt._tcp,
 //           port 8087) and SIGHUPs avahi-daemon, if avahi is present.
 //
-// No secrets are ever published: only whether login is enabled and where the
-// upstream session-auth endpoints are (/api/auth/login, /api/auth/status).
+// No secrets are ever published: only whether clients must pair and where the
+// pairing endpoints are (/api/pair, /api/pair/status, the /pair code page).
 //
 // Build (ARM): arm-linux-gnueabihf-gcc -O2 -static -Wall -Wextra -Werror
 //                  sw/dvbt_ssdpd.c -o sw/dvbt_ssdpd_arm   (or: make arm)
@@ -247,13 +247,13 @@ static void station_callsign(char* out, size_t sz) {
     if (read_line_file(p, cs, sizeof(cs)) == 0) sanitize(cs, out, sz);
 }
 
-// Whether the daemons require a login (upstream session auth, auth.json).
-// Only the enabled flag is read; nothing from auth.json is published.
+// Whether clients must pair with the board: yes unless auth.json holds
+// "pairing":false. Only that flag is read; nothing from auth.json is published.
 static int auth_enabled(void) {
     char p[300], buf[512];
-    int en = 0;
+    int en = 1;
     snprintf(p, sizeof(p), "%s/auth.json", O.cfg_dir);
-    if (read_small_file(p, buf, sizeof(buf)) == 0) (void)json_bool(buf, "enabled", &en);
+    if (read_small_file(p, buf, sizeof(buf)) == 0) (void)json_bool(buf, "pairing", &en);
     return en;
 }
 
@@ -493,14 +493,15 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              "\"tx\":{\"present\":%s,\"port\":%d,\"status\":\"http://%s:%d/api/tx/status\","
              "\"api_base\":\"http://%s:%d/api/tx/\",\"auth_header\":\"Authorization\",\"web\":\"http://%s/DVB-T/tx.html\"},"
              "\"ingest\":{\"rtmp\":\"rtmp://%s:1935/live\",\"udp\":\"udp://%s:5000\"}},"
-             "\"auth\":{\"type\":\"session\",\"enabled\":%s,\"login\":\"http://%s:%d/api/auth/login\","
-             "\"status\":\"http://%s:%d/api/auth/status\",\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
+             "\"auth\":{\"type\":\"pairing\",\"enabled\":%s,\"pair\":\"http://%s:%d/api/pair\","
+             "\"status\":\"http://%s:%d/api/pair/status\",\"code_page\":\"http://%s:%d/pair\","
+             "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
              g_uuid, name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
              ip,
              rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
              tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,
              ip, ip,
-             auth_enabled() ? "true" : "false", ip, O.tx_port, ip, O.tx_port);
+             auth_enabled() ? "true" : "false", ip, O.tx_port, ip, O.tx_port, ip, O.tx_port);
 }
 
 static void handle_http(int cfd) {
