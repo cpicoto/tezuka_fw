@@ -10,3 +10,8 @@ u_uac2.h
 board/tezuka/common/uboot-env.config
 Dashboard/node_modules/
 Dashboard/vendor/
+
+# DVB-T FPGA build products and a local maia-sdr checkout (fpga/dvbt/scripts/build_bitstream.sh)
+/fpga/dvbt/build/
+/fpga/dvbt/maia-sdr/
+/fpga/maia-sdr/

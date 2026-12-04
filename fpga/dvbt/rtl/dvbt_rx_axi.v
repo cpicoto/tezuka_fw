@@ -1,0 +1,499 @@
+`timescale 1ns / 1ps
+
+// ============================================================================
+// AXI4-Lite Wrapper for DVB-T 2K QPSK RX Core (Tezuka LibreSDR Integration)
+// ============================================================================
+// Matches Tezuka's inline RX accelerator slot (between mux_decim_{i,q} and
+// cs12_8mux_chan0 / util_ad9361_adc_pack), with safe CDC between:
+//   - s_axi_aclk (100 MHz Zynq FCLK_CLK0)
+//   - iq_clk     (AD9361 divclk baseband sample clock, 6.857143 MHz)
+//
+// Clock-Domain Crossing (CDC):
+//   - Control (s_axi_aclk -> iq_clk): Coalescing req/ack toggle handshake with
+//     stable shadow registers (zero torn buses, zero dropped writes, zero stall).
+//   - Status  (iq_clk -> s_axi_aclk): Free-running coherent snapshot handshake
+//     (atomic multi-register telemetry capture with zero torn 32-bit reads).
+//
+// Register Map (4 KB window, e.g. 0x43C30000):
+//   0x00 CTRL        (R/W): [0] enable (0=raw IQ bypass, 1=DVB-T RX)
+//                           [2:1] gi_sel (00=1/32, 01=1/16, 10=1/8, 11=1/4)
+//                           [3] soft_reset (1=hold DVB-T core in reset)
+//                           [4] decim3_en (0=1x 6MHz, 1=3x Remez FIR 2MHz)
+//                           [5] rx_chan2 (0=RX1: I0/Q0, 1=RX2: I1/Q1)
+//                           [6] hw_fec_en (0=packed soft bits, 1=HW FEC 188B TS)
+//                           [7] fec_rate_23 (0=Rate 1/2, 1=Rate 2/3)
+//                           [8] fec_auto (1=auto-search Rate 1/2 <-> 2/3)
+//                           [10:9] pilot_smooth: smoothing of the scattered-pilot channel
+//                             estimate across frequency (00=off, 01=3, 10=5, 11=7 taps).
+//                             Reset value 00 = the original single-symbol estimator.
+//                             Software detects support by reading the bits back.
+//   0x04 MAGIC       (RO) : 32'h44564254 ("DVBT")
+//   0x08 STATUS      (RO) : [0] gi_locked, [1] eq_locked, [3:2] l_mod4,
+//                           [8:4] agc_shift, [15:9] icfo_shift (signed 7-bit),
+//                           [16] ts_locked, [17] active_fec_23,
+//                           [19:18] active_punc_phase
+//   0x0C CFO_INC     (RO) : signed 32-bit fractional CFO NCO phase increment
+//   0x10 CORR_PEAK   (RO) : 32-bit GI correlation peak magnitude
+//   0x14 SYM_COUNT   (RO) : 32-bit OFDM symbols emitted by gi_sync
+//   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
+//   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
+//   0x20 CAP_VER     (RO) : 32'h00060007 (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC)
+//   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
+//   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
+//   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
+// ============================================================================
+
+module dvbt_rx_axi #(
+    parameter integer C_S_AXI_ADDR_WIDTH = 6,
+    parameter integer C_S_AXI_DATA_WIDTH = 32,
+    parameter integer ENABLE_HW_FEC      = 1
+) (
+    // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
+    input  wire                          s_axi_aclk,
+    input  wire                          s_axi_aresetn,
+    input  wire [C_S_AXI_ADDR_WIDTH-1:0] s_axi_awaddr,
+    input  wire                          s_axi_awvalid,
+    output reg                           s_axi_awready,
+    input  wire [C_S_AXI_DATA_WIDTH-1:0] s_axi_wdata,
+    input  wire [3:0]                    s_axi_wstrb,
+    input  wire                          s_axi_wvalid,
+    output reg                           s_axi_wready,
+    output reg  [1:0]                    s_axi_bresp,
+    output reg                           s_axi_bvalid,
+    input  wire                          s_axi_bready,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire [C_S_AXI_ADDR_WIDTH-1:0] s_axi_araddr,
+    /* verilator lint_on UNUSEDSIGNAL */
+    input  wire                          s_axi_arvalid,
+    output reg                           s_axi_arready,
+    output reg  [C_S_AXI_DATA_WIDTH-1:0] s_axi_rdata,
+    output reg  [1:0]                    s_axi_rresp,
+    output reg                           s_axi_rvalid,
+    input  wire                          s_axi_rready,
+
+    // Baseband IQ Stream Interface (iq_clk = util_ad9361_divclk_clk_out)
+    input  wire                          iq_clk,
+    input  wire                          iq_rst_n,
+    input  wire                          strobe_in,
+    input  wire signed [15:0]            re_in,
+    input  wire signed [15:0]            im_in,
+    // Channel 2 (RX2) samples: util_ad9361_adc_fifo dout_data_2/3 (same strobe)
+    input  wire signed [15:0]            re2_in,
+    input  wire signed [15:0]            im2_in,
+    output wire                          strobe_out,
+    output wire [15:0]                   re_out,
+    output wire [15:0]                   im_out,
+
+    // Synchronized reset output for external Xilinx xfft_dvbt_2k IP
+    output wire                          fft_aresetn,
+
+    // External Xilinx xfft v9.1 2K IP Interface (iq_clk domain)
+    output reg                           m_axis_fft_cfg_tvalid,
+    output reg  [15:0]                   m_axis_fft_cfg_tdata,
+    input  wire                          m_axis_fft_cfg_tready,
+
+    output wire                          m_axis_fft_tvalid,
+    output wire [31:0]                   m_axis_fft_tdata,
+    output wire                          m_axis_fft_tlast,
+    input  wire                          m_axis_fft_tready,
+
+    input  wire                          s_axis_fft_tvalid,
+    input  wire [31:0]                   s_axis_fft_tdata,
+    input  wire                          s_axis_fft_tlast,
+    output wire                          s_axis_fft_tready
+);
+
+    localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
+    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_0007 : 32'h0004_0003;
+
+    // ------------------------------------------------------------------------
+    // AXI4-Lite Control Registers (s_axi_aclk domain)
+    // ------------------------------------------------------------------------
+    reg        reg_enable;
+    reg [1:0]  reg_gi_sel;
+    reg        reg_soft_rst;
+    reg        reg_decim3;
+    reg        reg_chan2;
+    reg [1:0]  reg_sp_smooth;
+    reg        reg_hw_fec_en;
+    reg        reg_fec_rate_23;
+    reg        reg_fec_auto;
+    reg [15:0] reg_fft_cfg;
+
+    // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
+    reg [10:0] cdc_ctrl_shadow;
+    reg [15:0] cdc_fft_shadow;
+    reg        cdc_fft_pulse_shadow;
+    reg        cdc_ctrl_req_tog;
+    reg        cdc_ctrl_dirty;
+    reg        cdc_fft_dirty;
+    (* ASYNC_REG = "TRUE" *) reg cdc_ctrl_ack_s1;
+    (* ASYNC_REG = "TRUE" *) reg cdc_ctrl_ack_s2;
+
+    // CDC Telemetry Snapshot Registers (iq_clk -> s_axi_aclk coherent handshake)
+    reg        cdc_snap_req_axi;
+    (* ASYNC_REG = "TRUE" *) reg cdc_snap_ack_s1;
+    (* ASYNC_REG = "TRUE" *) reg cdc_snap_ack_s2;
+    reg [19:0] axi_stat_snap;
+    reg [31:0] axi_cfo_snap;
+    reg [31:0] axi_peak_snap;
+    reg [31:0] axi_sym_snap;
+    reg [31:0] axi_dma_snap;
+    reg [31:0] axi_ts_ok_snap;
+    reg [31:0] axi_ts_bad_snap;
+    reg [31:0] axi_ts_fix_snap;
+
+    // Signals driven from iq_clk domain (declared here for forward visibility)
+    reg        cdc_ctrl_ack_iq;
+    reg        cdc_snap_ack_iq;
+    reg [19:0] cdc_snap_stat_iq;
+    reg [31:0] cdc_snap_cfo_iq;
+    reg [31:0] cdc_snap_peak_iq;
+    reg [31:0] cdc_snap_sym_iq;
+    reg [31:0] cdc_snap_dma_iq;
+    reg [31:0] cdc_snap_ts_ok_iq;
+    reg [31:0] cdc_snap_ts_bad_iq;
+    reg [31:0] cdc_snap_ts_fix_iq;
+
+    reg        aw_hold;
+    reg [C_S_AXI_ADDR_WIDTH-1:0] aw_addr_hold;
+    reg        w_hold;
+    reg [31:0] w_data_hold;
+    reg [3:0]  w_strb_hold;
+
+    wire do_write = (aw_hold || (s_axi_awvalid && s_axi_awready)) &&
+                    (w_hold  || (s_axi_wvalid  && s_axi_wready));
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [C_S_AXI_ADDR_WIDTH-1:0] wr_addr_eff = aw_hold ? aw_addr_hold : s_axi_awaddr;
+    wire [31:0]                   wr_data_eff = w_hold  ? w_data_hold  : s_axi_wdata;
+    wire [3:0]                    wr_strb_eff = w_hold  ? w_strb_hold  : s_axi_wstrb;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    always @(posedge s_axi_aclk) begin
+        if (!s_axi_aresetn) begin
+            s_axi_awready        <= 1'b1;
+            s_axi_wready         <= 1'b1;
+            s_axi_bvalid         <= 1'b0;
+            s_axi_bresp          <= 2'b00;
+            s_axi_arready        <= 1'b1;
+            s_axi_rvalid         <= 1'b0;
+            s_axi_rresp          <= 2'b00;
+            s_axi_rdata          <= 32'd0;
+            aw_hold              <= 1'b0;
+            aw_addr_hold         <= {C_S_AXI_ADDR_WIDTH{1'b0}};
+            w_hold               <= 1'b0;
+            w_data_hold          <= 32'd0;
+            w_strb_hold          <= 4'd0;
+            reg_enable           <= 1'b0;       // Boot in raw IQ bypass!
+            reg_gi_sel           <= 2'b00;      // Default GI = 1/32
+            reg_soft_rst         <= 1'b0;
+            reg_decim3           <= 1'b0;       // Default 1x (6 MHz)
+            reg_chan2            <= 1'b0;       // Default RX1
+            reg_sp_smooth        <= 2'b00;      // Default: no pilot smoothing
+            reg_hw_fec_en        <= 1'b0;       // Default legacy soft-bit mode
+            reg_fec_rate_23      <= 1'b0;       // Default Rate 1/2
+            reg_fec_auto         <= 1'b0;       // Default manual rate
+            reg_fft_cfg          <= 16'h0AAB;   // FWD=1, SCALE_SCH=12'h555 (/64)
+
+            cdc_ctrl_shadow      <= 11'd0;
+            cdc_fft_shadow       <= 16'h0AAB;
+            cdc_fft_pulse_shadow <= 1'b0;
+            cdc_ctrl_req_tog     <= 1'b0;
+            cdc_ctrl_dirty       <= 1'b0;
+            cdc_fft_dirty        <= 1'b0;
+            cdc_ctrl_ack_s1      <= 1'b0;
+            cdc_ctrl_ack_s2      <= 1'b0;
+
+            cdc_snap_req_axi     <= 1'b1;       // Start free-running telemetry snapshots
+            cdc_snap_ack_s1      <= 1'b0;
+            cdc_snap_ack_s2      <= 1'b0;
+            axi_stat_snap        <= 20'd0;
+            axi_cfo_snap         <= 32'd0;
+            axi_peak_snap        <= 32'd0;
+            axi_sym_snap         <= 32'd0;
+            axi_dma_snap         <= 32'd0;
+            axi_ts_ok_snap       <= 32'd0;
+            axi_ts_bad_snap      <= 32'd0;
+            axi_ts_fix_snap      <= 32'd0;
+        end else begin
+            // 2-FF sync handshake acks from iq_clk
+            cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
+            cdc_ctrl_ack_s2 <= cdc_ctrl_ack_s1;
+            cdc_snap_ack_s1 <= cdc_snap_ack_iq;
+            cdc_snap_ack_s2 <= cdc_snap_ack_s1;
+
+            // Launch coalesced control shadow transfer when previous req has been acked
+            if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
+                cdc_ctrl_shadow      <= {reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                                         reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_fft_shadow       <= reg_fft_cfg;
+                cdc_fft_pulse_shadow <= cdc_fft_dirty;
+                cdc_ctrl_req_tog     <= ~cdc_ctrl_req_tog;
+                cdc_ctrl_dirty       <= 1'b0;
+                cdc_fft_dirty        <= 1'b0;
+            end
+
+            // Atomically copy completed coherent telemetry snapshot from iq_clk and trigger next
+            if (cdc_snap_ack_s2 == cdc_snap_req_axi) begin
+                axi_stat_snap    <= cdc_snap_stat_iq;
+                axi_cfo_snap     <= cdc_snap_cfo_iq;
+                axi_peak_snap    <= cdc_snap_peak_iq;
+                axi_sym_snap     <= cdc_snap_sym_iq;
+                axi_dma_snap     <= cdc_snap_dma_iq;
+                axi_ts_ok_snap   <= cdc_snap_ts_ok_iq;
+                axi_ts_bad_snap  <= cdc_snap_ts_bad_iq;
+                axi_ts_fix_snap  <= cdc_snap_ts_fix_iq;
+                cdc_snap_req_axi <= ~cdc_snap_req_axi;
+            end
+
+            // Capture AW/W channels independently
+            if (s_axi_awvalid && s_axi_awready) begin
+                aw_addr_hold  <= s_axi_awaddr;
+                aw_hold       <= 1'b1;
+                s_axi_awready <= 1'b0;
+            end
+            if (s_axi_wvalid && s_axi_wready) begin
+                w_data_hold  <= s_axi_wdata;
+                w_strb_hold  <= s_axi_wstrb;
+                w_hold       <= 1'b1;
+                s_axi_wready <= 1'b0;
+            end
+
+            // Execute write once both AW and W are received and B channel is clear
+            if (do_write && !s_axi_bvalid) begin
+                aw_hold       <= 1'b0;
+                w_hold        <= 1'b0;
+                s_axi_bvalid  <= 1'b1;
+                s_axi_bresp   <= 2'b00;
+                case (wr_addr_eff[5:2])
+                    4'h0: begin
+                        if (wr_strb_eff[0]) begin
+                            reg_enable      <= wr_data_eff[0];
+                            reg_gi_sel      <= wr_data_eff[2:1];
+                            reg_soft_rst    <= wr_data_eff[3];
+                            reg_decim3      <= wr_data_eff[4];
+                            reg_chan2       <= wr_data_eff[5];
+                            reg_hw_fec_en   <= (ENABLE_HW_FEC != 0) ? wr_data_eff[6] : 1'b0;
+                            reg_fec_rate_23 <= (ENABLE_HW_FEC != 0) ? wr_data_eff[7] : 1'b0;
+                            cdc_ctrl_dirty  <= 1'b1;
+                            cdc_fft_dirty   <= 1'b1;
+                        end
+                        if (wr_strb_eff[1]) begin
+                            reg_fec_auto    <= (ENABLE_HW_FEC != 0) ? wr_data_eff[8] : 1'b0;
+                            reg_sp_smooth   <= wr_data_eff[10:9];
+                            cdc_ctrl_dirty  <= 1'b1;
+                        end
+                    end
+                    4'h7: begin
+                        if (wr_strb_eff[0]) reg_fft_cfg[7:0]  <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_fft_cfg[15:8] <= wr_data_eff[15:8];
+                        if (wr_strb_eff[0] || wr_strb_eff[1]) begin
+                            cdc_ctrl_dirty <= 1'b1;
+                            cdc_fft_dirty  <= 1'b1;
+                        end
+                    end
+                    default: ;
+                endcase
+            end
+
+            if (s_axi_bvalid && s_axi_bready) begin
+                s_axi_bvalid  <= 1'b0;
+                s_axi_awready <= 1'b1;
+                s_axi_wready  <= 1'b1;
+            end
+
+            // Read channel
+            if (s_axi_arvalid && s_axi_arready) begin
+                s_axi_arready <= 1'b0;
+                s_axi_rvalid  <= 1'b1;
+                s_axi_rresp   <= 2'b00;
+                case (s_axi_araddr[5:2])
+                    4'h0: s_axi_rdata <= {21'd0, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
+                    4'h1: s_axi_rdata <= CORE_MAGIC;
+                    4'h2: s_axi_rdata <= {12'd0, axi_stat_snap};
+                    4'h3: s_axi_rdata <= axi_cfo_snap;
+                    4'h4: s_axi_rdata <= axi_peak_snap;
+                    4'h5: s_axi_rdata <= axi_sym_snap;
+                    4'h6: s_axi_rdata <= axi_dma_snap;
+                    4'h7: s_axi_rdata <= {16'd0, reg_fft_cfg};
+                    4'h8: s_axi_rdata <= CAP_VER;
+                    4'h9: s_axi_rdata <= axi_ts_ok_snap;
+                    4'hA: s_axi_rdata <= axi_ts_bad_snap;
+                    4'hB: s_axi_rdata <= axi_ts_fix_snap;
+                    default: s_axi_rdata <= 32'd0;
+                endcase
+            end else if (s_axi_rvalid && s_axi_rready) begin
+                s_axi_rvalid  <= 1'b0;
+                s_axi_arready <= 1'b1;
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // CDC: Control Receive (iq_clk domain) & Coherent Snapshot Capture
+    // ------------------------------------------------------------------------
+    (* ASYNC_REG = "TRUE" *) reg cdc_ctrl_req_iq1;
+    (* ASYNC_REG = "TRUE" *) reg cdc_ctrl_req_iq2;
+    (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
+    (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
+
+    reg [10:0] iq_ctrl;
+    reg [15:0] iq_fft_cfg;
+
+    wire       iq_enable      = iq_ctrl[0];
+    wire [1:0] iq_gi_sel      = iq_ctrl[2:1];
+    wire       iq_soft_rst    = iq_ctrl[3];
+    wire       iq_decim3      = iq_ctrl[4];
+    wire       iq_chan2       = iq_ctrl[5];
+    wire       iq_hw_fec_en   = iq_ctrl[6];
+    wire       iq_fec_rate_23 = iq_ctrl[7];
+    wire       iq_fec_auto    = iq_ctrl[8];
+    wire [1:0] iq_sp_smooth   = iq_ctrl[10:9];
+
+    assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
+
+    // ------------------------------------------------------------------------
+    // DVB-T 2K QPSK RX Core Instantiation (iq_clk domain)
+    // ------------------------------------------------------------------------
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_fft_tready = m_axis_fft_tready;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign s_axis_fft_tready = 1'b1; // pilot_eq accepts FFT bins at 100% line rate
+
+    wire        w_gi_locked;
+    wire        w_eq_locked;
+    wire signed [31:0] w_cfo_inc;
+    wire signed [6:0]  w_icfo_shift;
+    wire [1:0]  w_l_mod4;
+    wire [4:0]  w_agc_shift;
+    wire [31:0] w_corr_peak;
+    wire [31:0] w_sym_count;
+    wire        w_ts_locked;
+    wire        w_active_fec_23;
+    wire [1:0]  w_active_punc_phase;
+    wire [31:0] w_ts_ok_pkts;
+    wire [31:0] w_ts_bad_pkts;
+    wire [31:0] w_ts_rs_fixes;
+
+    // RF channel select (RX1 / RX2): only the demodulator input switches; the
+    // disabled bypass always forwards RX1 exactly as stock.
+    wire               sel2       = iq_enable && iq_chan2;
+    wire signed [15:0] core_re_in = sel2 ? re2_in : re_in;
+    wire signed [15:0] core_im_in = sel2 ? im2_in : im_in;
+
+    dvbt_rx_core #(
+        .ENABLE_HW_FEC(ENABLE_HW_FEC)
+    ) u_dvbt_rx_core (
+        .clk               (iq_clk),
+        .rst_n             (iq_rst_n && !iq_soft_rst),
+        .enable            (iq_enable),
+        .gi_sel            (iq_gi_sel),
+        .decim3_en         (iq_decim3),
+        .sp_smooth         (iq_sp_smooth),
+        .hw_fec_en         (iq_hw_fec_en),
+        .fec_rate_23       (iq_fec_rate_23),
+        .fec_auto          (iq_fec_auto),
+        .in_valid          (strobe_in),
+        .in_i              (core_re_in),
+        .in_q              (core_im_in),
+        .out_valid         (strobe_out),
+        .out_i             (re_out),
+        .out_q             (im_out),
+        .m_axis_fft_tvalid (m_axis_fft_tvalid),
+        .m_axis_fft_tdata  (m_axis_fft_tdata),
+        .m_axis_fft_tlast  (m_axis_fft_tlast),
+        .s_axis_fft_tvalid (s_axis_fft_tvalid),
+        .s_axis_fft_tdata  (s_axis_fft_tdata),
+        .s_axis_fft_tlast  (s_axis_fft_tlast),
+        .gi_locked         (w_gi_locked),
+        .eq_locked         (w_eq_locked),
+        .cfo_phase_inc     (w_cfo_inc),
+        .icfo_shift        (w_icfo_shift),
+        .l_mod4            (w_l_mod4),
+        .agc_shift         (w_agc_shift),
+        .corr_peak_mag     (w_corr_peak),
+        .sym_count         (w_sym_count),
+        .ts_locked         (w_ts_locked),
+        .active_fec_23     (w_active_fec_23),
+        .active_punc_phase (w_active_punc_phase),
+        .ts_ok_pkts        (w_ts_ok_pkts),
+        .ts_bad_pkts       (w_ts_bad_pkts),
+        .ts_rs_fixes       (w_ts_rs_fixes)
+    );
+
+    // Count emitted DMA words (iq_clk domain)
+    reg [31:0] dma_word_cnt;
+    always @(posedge iq_clk) begin
+        if (!iq_rst_n || !iq_enable || iq_soft_rst)
+            dma_word_cnt <= 32'd0;
+        else if (strobe_out)
+            dma_word_cnt <= dma_word_cnt + 32'd1;
+    end
+
+    wire [19:0] status_word_iq = {w_active_punc_phase, w_active_fec_23, w_ts_locked,
+                                  w_icfo_shift, w_agc_shift, w_l_mod4, w_eq_locked, w_gi_locked};
+
+    always @(posedge iq_clk) begin
+        if (!iq_rst_n) begin
+            cdc_ctrl_req_iq1      <= 1'b0;
+            cdc_ctrl_req_iq2      <= 1'b0;
+            cdc_ctrl_ack_iq       <= 1'b0;
+            iq_ctrl               <= 11'd0;
+            iq_fft_cfg            <= 16'h0AAB;
+            m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
+            m_axis_fft_cfg_tdata  <= 16'h0AAB;
+
+            cdc_snap_req_iq1      <= 1'b0;
+            cdc_snap_req_iq2      <= 1'b0;
+            cdc_snap_ack_iq       <= 1'b0;
+            cdc_snap_stat_iq      <= 20'd0;
+            cdc_snap_cfo_iq       <= 32'd0;
+            cdc_snap_peak_iq      <= 32'd0;
+            cdc_snap_sym_iq       <= 32'd0;
+            cdc_snap_dma_iq       <= 32'd0;
+            cdc_snap_ts_ok_iq     <= 32'd0;
+            cdc_snap_ts_bad_iq    <= 32'd0;
+            cdc_snap_ts_fix_iq    <= 32'd0;
+        end else begin
+            // 2-FF sync request toggles from s_axi_aclk
+            cdc_ctrl_req_iq1 <= cdc_ctrl_req_tog;
+            cdc_ctrl_req_iq2 <= cdc_ctrl_req_iq1;
+            cdc_snap_req_iq1 <= cdc_snap_req_axi;
+            cdc_snap_req_iq2 <= cdc_snap_req_iq1;
+
+            // Default FFT config handshake progression
+            if (!fft_aresetn) begin
+                m_axis_fft_cfg_tvalid <= 1'b1;
+                m_axis_fft_cfg_tdata  <= iq_fft_cfg;
+            end else if (m_axis_fft_cfg_tvalid && m_axis_fft_cfg_tready) begin
+                m_axis_fft_cfg_tvalid <= 1'b0;
+            end
+
+            // Atomically latch stable control shadow registers on toggle arrival
+            if (cdc_ctrl_req_iq2 != cdc_ctrl_ack_iq) begin
+                iq_ctrl         <= cdc_ctrl_shadow;
+                iq_fft_cfg      <= cdc_fft_shadow;
+                cdc_ctrl_ack_iq <= cdc_ctrl_req_iq2;
+                if (cdc_fft_pulse_shadow) begin
+                    m_axis_fft_cfg_tvalid <= 1'b1;
+                    m_axis_fft_cfg_tdata  <= cdc_fft_shadow;
+                end
+            end
+
+            // Atomically snapshot telemetry when requested by s_axi_aclk
+            if (cdc_snap_req_iq2 != cdc_snap_ack_iq) begin
+                cdc_snap_stat_iq   <= status_word_iq;
+                cdc_snap_cfo_iq    <= w_cfo_inc;
+                cdc_snap_peak_iq   <= w_corr_peak;
+                cdc_snap_sym_iq    <= w_sym_count;
+                cdc_snap_dma_iq    <= dma_word_cnt;
+                cdc_snap_ts_ok_iq  <= w_ts_ok_pkts;
+                cdc_snap_ts_bad_iq <= w_ts_bad_pkts;
+                cdc_snap_ts_fix_iq <= w_ts_rs_fixes;
+                cdc_snap_ack_iq    <= cdc_snap_req_iq2;
+            end
+        end
+    end
+
+endmodule

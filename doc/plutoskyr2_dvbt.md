@@ -19,7 +19,7 @@ branch `dvbt-fork`, with contributions from cpicoto. Full credits:
 
 | Piece | Where |
 |---|---|
-| FPGA | `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, loaded by U-Boot as `system_top.bin` (also shipped as `dvbt_top.bin`; the stock one as `tezuka_top.bin`) |
+| FPGA | `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, loaded by U-Boot as `system_top.bin` (also shipped as `dvbt_top.bin`; the stock one as `tezuka_top.bin`). Built from `fpga/dvbt` (Verilog, Vivado scripts, benches; see its README) |
 | DVB-T daemons | `package/dvbt`, built from `app/dvbt`: `dvbt_rx_daemon` (:8088), `dvbt_tx_daemon` (:8089, RTMP :1935), `dvbt_ssdpd`, started by `S99dvbt` |
 | Web pages | `/root/DVB-T`, served by maia-httpd; the Dashboard shows DVB-T Transmitter, Receiver and Webcam in place of the DATV Controller |
 | FM ATV | `package/fmatv` and its MPEG-TS bridge |

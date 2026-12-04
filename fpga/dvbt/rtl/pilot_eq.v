@@ -1,0 +1,851 @@
+`timescale 1ns / 1ps
+
+// ============================================================================
+// Block 3: DVB-T 2K Integer CFO Finder + Scattered/Continual Pilot Equalizer
+// ============================================================================
+// Accepts natural-order 2048-pt FFT frames from Xilinx xfft (tdata={Im,Re}),
+// performs:
+//   1. Free fftshift on write via (wr_cnt ^ 11'd1024) into ping-pong BRAMs
+//   2. Integer CFO search across [-32, +31] carriers (+/-107 kHz) using
+//      temporal correlation of the 45 continual pilots over 15 symbol diffs
+//   3. Scattered-pilot l mod 4 sync (4 symbols) via +2.5 dB boosted pilot power
+//   4. Single-symbol scattered-pilot channel estimate, optionally smoothed across
+//      frequency in-line while the pilots are extracted (sp_smooth: off / 3 / 5 / 7
+//      taps, power-of-2 FIR, no extra cycles), then linear interpolation + divider-free
+//      CSI-weighted matched-filter QPSK equalization: Z = Y[k] * conj(H[k])
+//   5. Automatic power-of-2 barrel-shift AGC to signed 8-bit soft bits [-127..127]
+// Emits exactly 1512 data-carrier soft pairs (out_re, out_im) per OFDM symbol.
+// ============================================================================
+
+module pilot_eq (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // Upstream lock from gi_sync (dropping gi_locked resets acquisition)
+    input  wire        gi_locked,
+
+    // Pilot channel-estimate smoothing across frequency, latched per symbol:
+    //   0 = off (original estimator), 1 = [1 2 1]/4, 2 = [1 2 2 2 1]/8, 3 = [1 2 3 4 3 2 1]/16
+    input  wire [1:0]  sp_smooth,
+
+    // Natural-order 2K FFT stream (tdata = {Im[15:0], Re[15:0]})
+    input  wire        s_axis_tvalid,
+    input  wire [31:0] s_axis_tdata,
+    input  wire        s_axis_tlast,
+
+    // Equalized CSI-weighted QPSK soft bits (1512 carriers/symbol)
+    output reg         out_valid,
+    output reg  signed [7:0] out_re,
+    output reg  signed [7:0] out_im,
+    output reg  [10:0] out_q,
+    output reg         out_sym_odd,
+    output reg         out_last,
+
+    // Status / telemetry
+    output reg         eq_locked,
+    output reg  signed [6:0] icfo_shift,
+    output reg  [1:0]  l_mod4_out,
+    output reg  [4:0]  agc_shift_out
+);
+
+    localparam integer K_MAX = 1704;
+
+    // ------------------------------------------------------------------------
+    // ETSI EN 300 744 2K Tables: Continual Pilots (45), CP|TPS mask (62), PRBS
+    // ------------------------------------------------------------------------
+    function [10:0] cp_index;
+        input [5:0] idx;
+        begin
+            case (idx)
+                6'd0:  cp_index = 11'd0;    6'd1:  cp_index = 11'd48;   6'd2:  cp_index = 11'd54;
+                6'd3:  cp_index = 11'd87;   6'd4:  cp_index = 11'd141;  6'd5:  cp_index = 11'd156;
+                6'd6:  cp_index = 11'd192;  6'd7:  cp_index = 11'd201;  6'd8:  cp_index = 11'd255;
+                6'd9:  cp_index = 11'd279;  6'd10: cp_index = 11'd282;  6'd11: cp_index = 11'd333;
+                6'd12: cp_index = 11'd432;  6'd13: cp_index = 11'd450;  6'd14: cp_index = 11'd483;
+                6'd15: cp_index = 11'd525;  6'd16: cp_index = 11'd531;  6'd17: cp_index = 11'd618;
+                6'd18: cp_index = 11'd636;  6'd19: cp_index = 11'd714;  6'd20: cp_index = 11'd759;
+                6'd21: cp_index = 11'd765;  6'd22: cp_index = 11'd780;  6'd23: cp_index = 11'd804;
+                6'd24: cp_index = 11'd873;  6'd25: cp_index = 11'd888;  6'd26: cp_index = 11'd918;
+                6'd27: cp_index = 11'd939;  6'd28: cp_index = 11'd942;  6'd29: cp_index = 11'd969;
+                6'd30: cp_index = 11'd984;  6'd31: cp_index = 11'd1050; 6'd32: cp_index = 11'd1101;
+                6'd33: cp_index = 11'd1107; 6'd34: cp_index = 11'd1110; 6'd35: cp_index = 11'd1137;
+                6'd36: cp_index = 11'd1140; 6'd37: cp_index = 11'd1146; 6'd38: cp_index = 11'd1206;
+                6'd39: cp_index = 11'd1269; 6'd40: cp_index = 11'd1323; 6'd41: cp_index = 11'd1377;
+                6'd42: cp_index = 11'd1491; 6'd43: cp_index = 11'd1683; default: cp_index = 11'd1704;
+            endcase
+        end
+    endfunction
+
+    function is_cp_or_tps;
+        input [10:0] k;
+        begin
+            case (k)
+                // 45 Continual Pilots
+                11'd0,    11'd48,   11'd54,   11'd87,   11'd141,  11'd156,  11'd192,  11'd201,  11'd255,
+                11'd279,  11'd282,  11'd333,  11'd432,  11'd450,  11'd483,  11'd525,  11'd531,  11'd618,
+                11'd636,  11'd714,  11'd759,  11'd765,  11'd780,  11'd804,  11'd873,  11'd888,  11'd918,
+                11'd939,  11'd942,  11'd969,  11'd984,  11'd1050, 11'd1101, 11'd1107, 11'd1110, 11'd1137,
+                11'd1140, 11'd1146, 11'd1206, 11'd1269, 11'd1323, 11'd1377, 11'd1491, 11'd1683, 11'd1704,
+                // 17 TPS Carriers
+                11'd34,   11'd50,   11'd209,  11'd346,  11'd413,  11'd569,  11'd595,  11'd688,  11'd790,
+                11'd901,  11'd1073, 11'd1219, 11'd1262, 11'd1286, 11'd1469, 11'd1594, 11'd1687:
+                    is_cp_or_tps = 1'b1;
+                default:
+                    is_cp_or_tps = 1'b0;
+            endcase
+        end
+    endfunction
+
+    // Linear interpolation weight round(d * 256 / 12) for d = 0..11
+    function [8:0] interp_w;
+        input [3:0] d;
+        begin
+            case (d)
+                4'd0:  interp_w = 9'd0;
+                4'd1:  interp_w = 9'd21;
+                4'd2:  interp_w = 9'd43;
+                4'd3:  interp_w = 9'd64;
+                4'd4:  interp_w = 9'd85;
+                4'd5:  interp_w = 9'd107;
+                4'd6:  interp_w = 9'd128;
+                4'd7:  interp_w = 9'd149;
+                4'd8:  interp_w = 9'd171;
+                4'd9:  interp_w = 9'd192;
+                4'd10: interp_w = 9'd213;
+                default: interp_w = 9'd235;
+            endcase
+        end
+    endfunction
+
+    // PRBS table prbs_neg[0:2047]
+    reg prbs_neg [0:2047];
+    `include "dvbt_2k_prbs_init.vh"
+
+    // ------------------------------------------------------------------------
+    // Ping-pong FFT symbol buffer (single 4K x 32 Simple Dual-Port BRAM!) + prev_mem + icfo_acc
+    // ------------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] fft_mem  [0:4095];
+    (* ram_style = "block" *) reg [31:0] prev_mem [0:2047];
+    (* ram_style = "block" *) reg [47:0] icfo_acc [0:2047]; // {acc_im[23:0], acc_re[23:0]}
+
+    integer init_i;
+    initial begin
+        for (init_i = 0; init_i < 4096; init_i = init_i + 1)
+            fft_mem[init_i] = 32'd0;
+        for (init_i = 0; init_i < 2048; init_i = init_i + 1) begin
+            prev_mem[init_i] = 32'd0;
+            icfo_acc[init_i] = 48'd0;
+        end
+    end
+
+    // Scattered pilot buffer per symbol (up to 143 pilots: p = 0..142): raw estimates
+    // and the frequency-smoothed copy the equalizer reads (identical when smoothing is off).
+    reg [31:0] sp_h_mem  [0:143];
+    reg [31:0] sp_hs_mem [0:143];
+    initial begin
+        for (init_i = 0; init_i < 144; init_i = init_i + 1) begin
+            sp_h_mem[init_i]  = 32'd0;
+            sp_hs_mem[init_i] = 32'd0;
+        end
+    end
+
+    // One smoothing tap: centre-weighted power-of-2 FIR over 3/5/7 consecutive pilots
+    // (a0 = newest). Rounded arithmetic shift; the weights sum to 4/8/16 so the result
+    // always fits back in 16 bits.
+    function signed [15:0] sp_smooth_comp;
+        input [1:0]         sel;
+        input signed [15:0] a0, a1, a2, a3, a4, a5, a6;
+        reg signed [20:0] e0, e1, e2, e3, e4, e5, e6;
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg signed [20:0] acc;   // only [15:0] is used: the weights sum to 4/8/16
+        /* verilator lint_on UNUSEDSIGNAL */
+        begin
+            e0 = {{5{a0[15]}}, a0}; e1 = {{5{a1[15]}}, a1}; e2 = {{5{a2[15]}}, a2};
+            e3 = {{5{a3[15]}}, a3}; e4 = {{5{a4[15]}}, a4}; e5 = {{5{a5[15]}}, a5};
+            e6 = {{5{a6[15]}}, a6};
+            case (sel)
+                2'd1:    acc = (e0 + (e1 <<< 1) + e2 + 21'sd2) >>> 2;
+                2'd2:    acc = (e0 + ((e1 + e2 + e3) <<< 1) + e4 + 21'sd4) >>> 3;
+                default: acc = (e0 + (e1 <<< 1) + (e2 + (e2 <<< 1)) + (e3 <<< 2)
+                                + (e4 + (e4 <<< 1)) + (e5 <<< 1) + e6 + 21'sd8) >>> 4;
+            endcase
+            sp_smooth_comp = acc[15:0];
+        end
+    endfunction
+
+    // ------------------------------------------------------------------------
+    // FSM States
+    // ------------------------------------------------------------------------
+    localparam [2:0] ST_ICFO_ACC  = 3'd0;
+    localparam [2:0] ST_ICFO_SRCH = 3'd1;
+    localparam [2:0] ST_SP_SYNC   = 3'd2;
+    localparam [2:0] ST_RUN_SP    = 3'd3;
+    localparam [2:0] ST_RUN_EQ    = 3'd4;
+    localparam [2:0] ST_RUN_IDLE  = 3'd5;
+
+    reg [2:0]  state;
+    reg [10:0] wr_cnt;
+    reg        wr_bank;
+    reg        rd_bank;
+    reg        sym_ready;
+    reg [4:0]  acc_sym_cnt;
+
+    // ------------------------------------------------------------------------
+    // Incoming FFT Write + Inline Temporal Correlation Accumulator (ST_ICFO_ACC)
+    // ------------------------------------------------------------------------
+    wire [10:0] wr_addr = wr_cnt ^ 11'd1024; // natural order -> fftshift!
+
+    // 1-cycle pipelined read of prev_mem & icfo_acc for ST_ICFO_ACC
+    reg        acc_p1_en;
+    reg        acc_p1_clr;
+    reg [10:0] acc_p1_addr;
+    reg [31:0] acc_p1_cur;
+    reg [31:0] acc_p1_prev;
+
+    wire signed [15:0] p1_cr = acc_p1_cur[15:0];
+    wire signed [15:0] p1_ci = acc_p1_cur[31:16];
+    // Keep boundary prevents Vivado DSP48 packing from stealing prev_mem's BRAM output reg
+    (* keep = "true" *) wire [31:0] acc_p1_prev_keep = acc_p1_prev;
+    wire signed [15:0] p1_pr = acc_p1_prev_keep[15:0];
+    wire signed [15:0] p1_pi = acc_p1_prev_keep[31:16];
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] tdiff_re_full = (p1_cr * p1_pr) + (p1_ci * p1_pi);
+    wire signed [32:0] tdiff_im_full = (p1_ci * p1_pr) - (p1_cr * p1_pi);
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // Search/EQ BRAM registered read data (addresses driven combinationally for 1-cycle BRAM latency)
+    reg [47:0] icfo_rd_data;
+    reg [31:0] fft_rd_data;
+
+    wire signed [23:0] old_re = icfo_rd_data[23:0];
+    wire signed [23:0] old_im = icfo_rd_data[47:24];
+    wire signed [23:0] new_re = acc_p1_clr ? 24'sd0 : (old_re + {{1{tdiff_re_full[32]}}, tdiff_re_full[32:10]});
+    wire signed [23:0] new_im = acc_p1_clr ? 24'sd0 : (old_im + {{1{tdiff_im_full[32]}}, tdiff_im_full[32:10]});
+
+    // ICFO search registers
+    reg signed [6:0] srch_dk;      // -32 .. +31
+    reg [5:0]        srch_cp_idx;  // 0 .. 44
+    reg              srch_pipe_v;
+    reg              srch_pipe_last;
+    reg signed [6:0] srch_pipe_dk;
+    reg [31:0]       srch_cur_sum;
+    reg [31:0]       srch_best_sum;
+    reg [37:0]       srch_tot_sum;
+    reg signed [6:0] srch_best_dk;
+
+    wire signed [23:0] srch_re = icfo_rd_data[23:0];
+    wire signed [23:0] srch_im = icfo_rd_data[47:24];
+    wire [23:0] srch_abs_re = srch_re[23] ? (~srch_re + 24'd1) : srch_re;
+    wire [23:0] srch_abs_im = srch_im[23] ? (~srch_im + 24'd1) : srch_im;
+    wire [23:0] srch_max    = (srch_abs_re >= srch_abs_im) ? srch_abs_re : srch_abs_im;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [23:0] srch_min    = (srch_abs_re >= srch_abs_im) ? srch_abs_im : srch_abs_re;
+    wire [24:0] srch_mag    = {1'b0, srch_max} + {3'b0, srch_min[23:2]} + {4'b0, srch_min[23:3]};
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // Scattered-pilot l mod 4 sync registers
+    reg [1:0]  sp_sym_cnt;
+    reg        sp_scan_active;
+    reg [10:0] sp_scan_k;
+    reg [3:0]  sp_mod12;
+    reg        sp_p1_v;
+    reg [3:0]  sp_p1_mod12;
+    reg        sp_p1_last;
+    reg [39:0] sp_pwr_acc [0:3];
+
+    // Keep boundary prevents Vivado DSP48 packing from stealing fft_mem's BRAM output reg
+    (* keep = "true" *) wire [31:0] fft_rd_keep = fft_rd_data;
+    wire signed [15:0] fft_rd_re = fft_rd_keep[15:0];
+    wire signed [15:0] fft_rd_im = fft_rd_keep[31:16];
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [32:0] fft_rd_pwr_full  = (fft_rd_re * fft_rd_re) + (fft_rd_im * fft_rd_im);
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // Steady-state equalizer registers
+    reg [1:0]  cur_l_mod4;
+    reg [7:0]  sp_ext_p;
+    reg [10:0] sp_ext_k;
+    reg        sp_ext_p1_v;
+    reg [7:0]  sp_ext_p1_idx;
+    reg [10:0] sp_ext_p1_k;
+    reg        sp_ext_p1_last;
+    reg [7:0]  sp_last_p;
+    reg [10:0] sp_last_k;
+
+    // Pilot smoothing: per-symbol selection, half-width h (0..3) and the last 6 pilots
+    reg [1:0]  sm_sel;
+    reg [31:0] spw1, spw2, spw3, spw4, spw5, spw6;
+    wire [7:0] sm_h = {6'd0, sm_sel};
+
+    reg [10:0] eq_k;
+    reg [3:0]  eq_mod12;
+    reg [7:0]  eq_p_idx;
+    reg [3:0]  eq_d_off;
+    reg [10:0] eq_next_sp_k;
+
+    // Continuous scattered-pilot l mod 4 slip detector (auto-recovers in 4 symbols!)
+    reg [3:0]  eq1_mod12;
+    reg [35:0] run_sp_pwr [0:3];
+    reg [2:0]  sp_slip_cnt;
+
+    // Equalizer 3-stage pipeline:
+    //   Stage 1: BRAM read Y[k], H0, H1
+    //   Stage 2: Linear interpolate H_est
+    //   Stage 3: Complex multiply Z = Y * conj(H_est) + AGC shift + saturate
+    reg        eq1_v, eq1_is_data, eq1_sym_last;
+    reg [3:0]  eq1_d;
+    reg        eq1_edge;
+    reg [31:0] eq1_h0, eq1_h1;
+
+    reg        eq2_v, eq2_is_data, eq2_sym_last;
+    reg signed [15:0] eq2_yr, eq2_yi;
+    reg signed [15:0] eq2_hr, eq2_hi;
+
+    reg [10:0] eq_q_cnt;
+    reg [4:0]  agc_shift;
+    reg [43:0] agc_abs_sum;
+
+    // Raw pilot estimate being extracted this cycle: H[p] = Y[k] * w_k (w_k = +/-1)
+    wire [31:0] sp_raw_new = prbs_neg[sp_ext_p1_k] ? {-fft_rd_im, -fft_rd_re} : {fft_rd_im, fft_rd_re};
+    wire signed [15:0] sp_sm_re = sp_smooth_comp(sm_sel, sp_raw_new[15:0], spw1[15:0], spw2[15:0],
+                                                  spw3[15:0], spw4[15:0], spw5[15:0], spw6[15:0]);
+    wire signed [15:0] sp_sm_im = sp_smooth_comp(sm_sel, sp_raw_new[31:16], spw1[31:16], spw2[31:16],
+                                                  spw3[31:16], spw4[31:16], spw5[31:16], spw6[31:16]);
+
+    // Equalizer channel reads: the smoothed copy, except the last h pilots (no full window)
+    wire [7:0]  eq_pa = eq_p_idx;
+    wire [7:0]  eq_pb = eq_p_idx + 8'd1;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [8:0]  eq_pa_h = {1'b0, eq_pa} + {1'b0, sm_h};
+    wire [8:0]  eq_pb_h = {1'b0, eq_pb} + {1'b0, sm_h};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [31:0] h_rd_a    = (eq_pa_h > {1'b0, sp_last_p}) ? sp_h_mem[eq_pa] : sp_hs_mem[eq_pa];
+    wire [31:0] h_rd_b    = (eq_pb_h > {1'b0, sp_last_p}) ? sp_h_mem[eq_pb] : sp_hs_mem[eq_pb];
+    wire [31:0] h_rd_0    = sp_hs_mem[8'd0];
+    wire [31:0] h_rd_last = sp_h_mem[sp_last_p];
+
+    wire signed [15:0] eq1_h0r = eq1_h0[15:0];
+    wire signed [15:0] eq1_h0i = eq1_h0[31:16];
+    wire signed [15:0] eq1_h1r = eq1_h1[15:0];
+    wire signed [15:0] eq1_h1i = eq1_h1[31:16];
+
+    wire signed [9:0] w1_s = $signed({1'b0, interp_w(eq1_d)});
+    wire signed [9:0] w0_s = 10'sd256 - w1_s;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [25:0] interp_r_full = (w0_s * eq1_h0r) + (w1_s * eq1_h1r) + 26'sd128;
+    wire signed [25:0] interp_i_full = (w0_s * eq1_h0i) + (w1_s * eq1_h1i) + 26'sd128;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    wire signed [32:0] z_re_full = (eq2_yr * eq2_hr) + (eq2_yi * eq2_hi);
+    wire signed [32:0] z_im_full = (eq2_yi * eq2_hr) - (eq2_yr * eq2_hi);
+
+    wire [32:0] z_abs_re = z_re_full[32] ? (~z_re_full + 33'd1) : z_re_full;
+    wire [32:0] z_abs_im = z_im_full[32] ? (~z_im_full + 33'd1) : z_im_full;
+
+    wire signed [32:0] z_re_sh = z_re_full >>> agc_shift;
+    wire signed [32:0] z_im_sh = z_im_full >>> agc_shift;
+
+    function signed [7:0] sat8;
+        input signed [32:0] val;
+        begin
+            if (val > 33'sd127)
+                sat8 = 8'sd127;
+            else if (val < -33'sd127)
+                sat8 = -8'sd127;
+            else
+                sat8 = val[7:0];
+        end
+    endfunction
+
+    // Priority encoder for 44-bit AGC sum -> optimal power-of-2 shift
+    // Target sum = 48 * 3024 ~= 2^17.15 => shift = max(0, msb - 17)
+    reg [5:0] agc_msb;
+    integer   agc_b;
+    always @(*) begin
+        agc_msb = 6'd0;
+        for (agc_b = 0; agc_b < 44; agc_b = agc_b + 1) begin
+            if (agc_abs_sum[agc_b]) agc_msb = agc_b[5:0];
+        end
+    end
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [5:0] agc_sub = agc_msb - 6'd17;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [4:0] next_agc_shift = (agc_msb > 6'd17) ? agc_sub[4:0] : 5'd0;
+
+    // Helper: base bin address (172 + icfo_shift)
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [11:0] act_base_s  = 12'sd172 + {{5{icfo_shift[6]}}, icfo_shift};
+    wire signed [11:0] srch_addr_s = 12'sd172 + {{5{srch_dk[6]}}, srch_dk} + {1'b0, cp_index(srch_cp_idx)};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [10:0] act_base = act_base_s[10:0];
+
+    // Combinational best scattered-pilot phase
+    reg [1:0]  best_sp_l0;
+    reg [39:0] best_sp_val;
+    integer sp_i;
+    always @(*) begin
+        best_sp_l0  = 2'd0;
+        best_sp_val = sp_pwr_acc[0];
+        for (sp_i = 1; sp_i < 4; sp_i = sp_i + 1) begin
+            if (sp_pwr_acc[sp_i] > best_sp_val) begin
+                best_sp_val = sp_pwr_acc[sp_i];
+                best_sp_l0  = sp_i[1:0];
+            end
+        end
+    end
+
+    // Combinational best scattered-pilot phase (steady-state slip monitor)
+    reg [1:0]  best_run_l;
+    reg [35:0] best_run_val;
+    wire [37:0] sum_run_val = {2'b0, run_sp_pwr[0]} + {2'b0, run_sp_pwr[1]} +
+                              {2'b0, run_sp_pwr[2]} + {2'b0, run_sp_pwr[3]};
+    always @(*) begin
+        best_run_l   = 2'd0;
+        best_run_val = run_sp_pwr[0];
+        for (sp_i = 1; sp_i < 4; sp_i = sp_i + 1) begin
+            if (run_sp_pwr[sp_i] > best_run_val) begin
+                best_run_val = run_sp_pwr[sp_i];
+                best_run_l   = sp_i[1:0];
+            end
+        end
+    end
+    // True boosted scattered pilots (+2.5 dB = 1.78x) exceed 1.125x mean across the 4 phases
+    wire run_sp_strong = ({best_run_val, 2'b00} > (sum_run_val + {3'b0, sum_run_val[37:3]}));
+
+    // Combinational BRAM read address mux (exact 1-cycle synchronous BRAM latency)
+    reg [10:0] fft_rd_addr_comb;
+    always @(*) begin
+        case (state)
+            ST_SP_SYNC: fft_rd_addr_comb = act_base + sp_scan_k;
+            ST_RUN_SP:  fft_rd_addr_comb = act_base + sp_ext_k;
+            ST_RUN_EQ:  fft_rd_addr_comb = act_base + eq_k;
+            default:    fft_rd_addr_comb = 11'd0;
+        endcase
+    end
+
+    // Dedicated reset-free synchronous Block RAM read/write blocks (exact 1-cycle latency)
+    always @(posedge clk) begin
+        if (rst_n && gi_locked && s_axis_tvalid) begin
+            fft_mem[{wr_bank, wr_addr}] <= s_axis_tdata;
+        end
+        fft_rd_data <= fft_mem[{rd_bank, fft_rd_addr_comb}];
+    end
+
+    always @(posedge clk) begin
+        if (rst_n && gi_locked && s_axis_tvalid && (state == ST_ICFO_ACC)) begin
+            acc_p1_prev       <= prev_mem[wr_addr];
+            prev_mem[wr_addr] <= s_axis_tdata;
+        end
+    end
+
+    // Single-read / single-write SDP BRAM for icfo_acc (2048x48 -> 3x RAMB36E1 instead of 3,840 LUTRAMs!)
+    wire [10:0] icfo_rd_addr = (state == ST_ICFO_ACC) ? wr_addr : srch_addr_s[10:0];
+    always @(posedge clk) begin
+        if (rst_n && gi_locked && acc_p1_en) begin
+            icfo_acc[acc_p1_addr] <= {new_im, new_re};
+        end
+        icfo_rd_data <= icfo_acc[icfo_rd_addr];
+    end
+
+    // Main sequential logic
+    wire [10:0] sp_first_k = {7'd0, cur_l_mod4, 2'b00} - {9'd0, cur_l_mod4}; // 3 * cur_l_mod4
+
+    always @(posedge clk) begin
+        if (!rst_n || !gi_locked) begin
+            state          <= ST_ICFO_ACC;
+            sm_sel         <= 2'd0;
+            wr_cnt         <= 11'd0;
+            wr_bank        <= 1'b0;
+            rd_bank        <= 1'b0;
+            sym_ready      <= 1'b0;
+            acc_sym_cnt    <= 5'd0;
+            acc_p1_en      <= 1'b0;
+            acc_p1_clr     <= 1'b0;
+            acc_p1_addr    <= 11'd0;
+            acc_p1_cur     <= 32'd0;
+            srch_dk        <= -7'sd32;
+            srch_cp_idx    <= 6'd0;
+            srch_pipe_v    <= 1'b0;
+            srch_pipe_last <= 1'b0;
+            srch_pipe_dk   <= 7'sd0;
+            srch_cur_sum   <= 32'd0;
+            srch_best_sum  <= 32'd0;
+            srch_tot_sum   <= 38'd0;
+            srch_best_dk   <= 7'sd0;
+            sp_sym_cnt     <= 2'd0;
+            sp_scan_active <= 1'b0;
+            sp_scan_k      <= 11'd0;
+            sp_mod12       <= 4'd0;
+            sp_p1_v        <= 1'b0;
+            sp_p1_mod12    <= 4'd0;
+            sp_p1_last     <= 1'b0;
+            sp_pwr_acc[0]  <= 40'd0;
+            sp_pwr_acc[1]  <= 40'd0;
+            sp_pwr_acc[2]  <= 40'd0;
+            sp_pwr_acc[3]  <= 40'd0;
+            cur_l_mod4     <= 2'd0;
+            sp_ext_p       <= 8'd0;
+            sp_ext_k       <= 11'd0;
+            sp_ext_p1_v    <= 1'b0;
+            sp_ext_p1_idx  <= 8'd0;
+            sp_ext_p1_k    <= 11'd0;
+            sp_ext_p1_last <= 1'b0;
+            sp_last_p      <= 8'd0;
+            sp_last_k      <= 11'd0;
+            eq_k           <= 11'd0;
+            eq_mod12       <= 4'd0;
+            eq1_mod12      <= 4'd0;
+            run_sp_pwr[0]  <= 36'd0;
+            run_sp_pwr[1]  <= 36'd0;
+            run_sp_pwr[2]  <= 36'd0;
+            run_sp_pwr[3]  <= 36'd0;
+            sp_slip_cnt    <= 3'd0;
+            eq_p_idx       <= 8'd0;
+            eq_d_off       <= 4'd0;
+            eq_next_sp_k   <= 11'd0;
+            eq1_v          <= 1'b0;
+            eq1_is_data    <= 1'b0;
+            eq1_sym_last   <= 1'b0;
+            eq1_d          <= 4'd0;
+            eq1_edge       <= 1'b0;
+            eq1_h0         <= 32'd0;
+            eq1_h1         <= 32'd0;
+            eq2_v          <= 1'b0;
+            eq2_is_data    <= 1'b0;
+            eq2_sym_last   <= 1'b0;
+            eq2_yr         <= 16'sd0;
+            eq2_yi         <= 16'sd0;
+            eq2_hr         <= 16'sd0;
+            eq2_hi         <= 16'sd0;
+            eq_q_cnt       <= 11'd0;
+            agc_shift      <= 5'd14;
+            agc_abs_sum    <= 44'd0;
+            out_valid      <= 1'b0;
+            out_re         <= 8'sd0;
+            out_im         <= 8'sd0;
+            out_q          <= 11'd0;
+            out_sym_odd    <= 1'b0;
+            out_last       <= 1'b0;
+            eq_locked      <= 1'b0;
+            icfo_shift     <= 7'sd0;
+            l_mod4_out     <= 2'd0;
+            agc_shift_out  <= 5'd14;
+        end else begin
+            sym_ready   <= 1'b0;
+            acc_p1_en   <= 1'b0;
+            srch_pipe_v <= 1'b0;
+            sp_p1_v     <= 1'b0;
+            sp_ext_p1_v <= 1'b0;
+            eq1_v       <= 1'b0;
+            eq2_v       <= 1'b0;
+            out_valid   <= 1'b0;
+            out_last    <= 1'b0;
+
+            // ----------------------------------------------------------------
+            // Incoming FFT Write Port (always active)
+            // ----------------------------------------------------------------
+            if (s_axis_tvalid) begin
+                // Inline temporal-correlation accumulation during ST_ICFO_ACC
+                if (state == ST_ICFO_ACC) begin
+                    acc_p1_en   <= 1'b1;
+                    acc_p1_clr  <= (acc_sym_cnt == 5'd0);
+                    acc_p1_addr <= wr_addr;
+                    acc_p1_cur  <= s_axis_tdata;
+                end
+
+                if (s_axis_tlast || (wr_cnt == 11'd2047)) begin
+                    wr_cnt    <= 11'd0;
+                    wr_bank   <= ~wr_bank;
+                    rd_bank   <= wr_bank;
+                    sym_ready <= 1'b1;
+                end else begin
+                    wr_cnt <= wr_cnt + 11'd1;
+                end
+            end
+
+            // ----------------------------------------------------------------
+            // Main Acquisition & Equalization FSM
+            // ----------------------------------------------------------------
+            case (state)
+                // ------------------------------------------------------------
+                // 1. Accumulate 15 symbol diffs (after skipping 2 initial settle syms)
+                // ------------------------------------------------------------
+                ST_ICFO_ACC: begin
+                    if (sym_ready) begin
+                        if (acc_sym_cnt == 5'd16) begin
+                            // Start searching dk = -32 .. +31
+                            state         <= ST_ICFO_SRCH;
+                            srch_dk       <= -7'sd32;
+                            srch_cp_idx   <= 6'd0;
+                            srch_cur_sum  <= 32'd0;
+                            srch_best_sum <= 32'd0;
+                            srch_tot_sum  <= 38'd0;
+                            srch_best_dk  <= 7'sd0;
+                        end else begin
+                            acc_sym_cnt <= acc_sym_cnt + 5'd1;
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 2. Search 64 candidate integer CFO shifts x 45 continual pilots
+                // ------------------------------------------------------------
+                ST_ICFO_SRCH: begin
+                    srch_pipe_v    <= 1'b1;
+                    srch_pipe_dk   <= srch_dk;
+                    srch_pipe_last <= (srch_cp_idx == 6'd44);
+
+                    if (srch_cp_idx == 6'd44) begin
+                        srch_cp_idx <= 6'd0;
+                        srch_dk     <= srch_dk + 7'sd1;
+                    end else begin
+                        srch_cp_idx <= srch_cp_idx + 6'd1;
+                    end
+
+                    if (srch_pipe_v) begin
+                        if (srch_pipe_last) begin
+                            if ((srch_cur_sum + {7'd0, srch_mag}) > srch_best_sum) begin
+                                srch_best_sum <= srch_cur_sum + {7'd0, srch_mag};
+                                srch_best_dk  <= srch_pipe_dk;
+                            end
+                            srch_tot_sum <= srch_tot_sum + {6'd0, srch_cur_sum + {7'd0, srch_mag}};
+                            srch_cur_sum <= 32'd0;
+
+                            if (srch_pipe_dk == 7'sd31) begin
+                                // Done with all 64 shifts! Check peak > 4x average
+                                if (({6'd0, srch_best_sum} << 4) > srch_tot_sum && srch_best_sum > 32'd1024) begin
+                                    icfo_shift     <= srch_best_dk;
+                                    state          <= ST_SP_SYNC;
+                                    sp_sym_cnt     <= 2'd0;
+                                    sp_scan_active <= 1'b0;
+                                    sp_pwr_acc[0]  <= 40'd0;
+                                    sp_pwr_acc[1]  <= 40'd0;
+                                    sp_pwr_acc[2]  <= 40'd0;
+                                    sp_pwr_acc[3]  <= 40'd0;
+                                end else begin
+                                    // Retry accumulation
+                                    state       <= ST_ICFO_ACC;
+                                    acc_sym_cnt <= 5'd0;
+                                end
+                            end
+                        end else begin
+                            srch_cur_sum <= srch_cur_sum + {7'd0, srch_mag};
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 3. Synchronize scattered pilot l mod 4 over 4 symbols
+                // ------------------------------------------------------------
+                ST_SP_SYNC: begin
+                    if (sym_ready) begin
+                        sp_scan_active <= 1'b1;
+                        sp_scan_k      <= 11'd0;
+                        sp_mod12       <= 4'd0;
+                    end else if (sp_scan_active) begin
+                        sp_p1_v     <= 1'b1;
+                        sp_p1_mod12 <= sp_mod12;
+                        sp_p1_last  <= (sp_scan_k == K_MAX[10:0]);
+
+                        if (sp_scan_k == K_MAX[10:0]) begin
+                            sp_scan_active <= 1'b0;
+                        end else begin
+                            sp_scan_k <= sp_scan_k + 11'd1;
+                            sp_mod12  <= (sp_mod12 == 4'd11) ? 4'd0 : (sp_mod12 + 4'd1);
+                        end
+                    end
+
+                    if (sp_p1_v) begin
+                        case (sp_p1_mod12)
+                            4'd0: sp_pwr_acc[(2'd0 - sp_sym_cnt) & 2'd3] <=
+                                  sp_pwr_acc[(2'd0 - sp_sym_cnt) & 2'd3] + {15'd0, fft_rd_pwr_full[32:8]};
+                            4'd3: sp_pwr_acc[(2'd1 - sp_sym_cnt) & 2'd3] <=
+                                  sp_pwr_acc[(2'd1 - sp_sym_cnt) & 2'd3] + {15'd0, fft_rd_pwr_full[32:8]};
+                            4'd6: sp_pwr_acc[(2'd2 - sp_sym_cnt) & 2'd3] <=
+                                  sp_pwr_acc[(2'd2 - sp_sym_cnt) & 2'd3] + {15'd0, fft_rd_pwr_full[32:8]};
+                            4'd9: sp_pwr_acc[(2'd3 - sp_sym_cnt) & 2'd3] <=
+                                  sp_pwr_acc[(2'd3 - sp_sym_cnt) & 2'd3] + {15'd0, fft_rd_pwr_full[32:8]};
+                            default: ;
+                        endcase
+
+                        if (sp_p1_last) begin
+                            if (sp_sym_cnt == 2'd3) begin
+                                cur_l_mod4 <= best_sp_l0;
+                                l_mod4_out <= best_sp_l0;
+                                eq_locked  <= 1'b1;
+                                state      <= ST_RUN_IDLE;
+                            end else begin
+                                sp_sym_cnt <= sp_sym_cnt + 2'd1;
+                            end
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 4. Steady-State Idle: Wait for next completed FFT symbol
+                // ------------------------------------------------------------
+                ST_RUN_IDLE: begin
+                    if (sym_ready) begin
+                        l_mod4_out <= cur_l_mod4;
+                        sm_sel     <= sp_smooth;
+                        sp_ext_p   <= 8'd0;
+                        sp_ext_k   <= sp_first_k;
+                        state      <= ST_RUN_SP;
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 5. Sub-pass A: Extract ~142 scattered pilots H[p] = Y[k]*w[k]
+                // ------------------------------------------------------------
+                ST_RUN_SP: begin
+                    if (sp_ext_k <= K_MAX[10:0]) begin
+                        sp_ext_p1_v    <= 1'b1;
+                        sp_ext_p1_idx  <= sp_ext_p;
+                        sp_ext_p1_k    <= sp_ext_k;
+                        sp_ext_p1_last <= ((sp_ext_k + 11'd12) > K_MAX[10:0]);
+                        sp_ext_p       <= sp_ext_p + 8'd1;
+                        sp_ext_k       <= sp_ext_k + 11'd12;
+                    end
+
+                    if (sp_ext_p1_v) begin
+                        // w_k = +1 (prbs_neg=0) or -1 (prbs_neg=1)
+                        sp_h_mem[sp_ext_p1_idx] <= sp_raw_new;
+                        spw1 <= sp_raw_new;
+                        spw2 <= spw1;
+                        spw3 <= spw2;
+                        spw4 <= spw3;
+                        spw5 <= spw4;
+                        spw6 <= spw5;
+                        // Smoothed copy: the first h pilots keep their raw value; from pilot 2h
+                        // on, the window is full and pilot (p - h) gets its smoothed value.
+                        if (sm_h == 8'd0 || sp_ext_p1_idx < sm_h)
+                            sp_hs_mem[sp_ext_p1_idx] <= sp_raw_new;
+                        else if (sp_ext_p1_idx >= (sm_h << 1))
+                            sp_hs_mem[sp_ext_p1_idx - sm_h] <= {sp_sm_im, sp_sm_re};
+
+                        if (sp_ext_p1_last) begin
+                            sp_last_p     <= sp_ext_p1_idx;
+                            sp_last_k     <= sp_ext_p1_k;
+                            eq_k          <= 11'd0;
+                            eq_mod12      <= 4'd0;
+                            run_sp_pwr[0] <= 36'd0;
+                            run_sp_pwr[1] <= 36'd0;
+                            run_sp_pwr[2] <= 36'd0;
+                            run_sp_pwr[3] <= 36'd0;
+                            eq_p_idx      <= 8'd0;
+                            eq_d_off      <= 4'd0;
+                            eq_next_sp_k  <= sp_first_k;
+                            eq_q_cnt      <= 11'd0;
+                            agc_abs_sum   <= 44'd0;
+                            state         <= ST_RUN_EQ;
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 6. Sub-pass B: Linear interp + CSI EQ (1705 cycles)
+                // ------------------------------------------------------------
+                ST_RUN_EQ: begin
+                    if (eq_k <= K_MAX[10:0]) begin
+                        eq1_v        <= 1'b1;
+                        eq1_mod12    <= eq_mod12;
+                        eq1_sym_last <= (eq_k == K_MAX[10:0]);
+                        eq1_is_data  <= (!is_cp_or_tps(eq_k)) && (eq_k != eq_next_sp_k);
+
+                        if (eq_k < sp_first_k) begin
+                            eq1_edge <= 1'b1;
+                            eq1_d    <= 4'd0;
+                            eq1_h0   <= h_rd_0;
+                            eq1_h1   <= h_rd_0;
+                        end else if (eq_k >= sp_last_k) begin
+                            eq1_edge <= 1'b1;
+                            eq1_d    <= 4'd0;
+                            eq1_h0   <= h_rd_last;
+                            eq1_h1   <= h_rd_last;
+                        end else begin
+                            eq1_edge <= 1'b0;
+                            eq1_d    <= eq_d_off;
+                            eq1_h0   <= h_rd_a;
+                            eq1_h1   <= h_rd_b;
+                        end
+
+                        // Advance scattered-pilot segment trackers
+                        if (eq_k == eq_next_sp_k) begin
+                            eq_next_sp_k <= eq_next_sp_k + 11'd12;
+                            if (eq_k > sp_first_k && eq_k < sp_last_k) begin
+                                eq_p_idx <= eq_p_idx + 8'd1;
+                            end
+                            eq_d_off <= 4'd1;
+                        end else if (eq_k > sp_first_k && eq_k < sp_last_k) begin
+                            eq_d_off <= eq_d_off + 4'd1;
+                        end
+
+                        eq_k     <= eq_k + 11'd1;
+                        eq_mod12 <= (eq_mod12 == 4'd11) ? 4'd0 : (eq_mod12 + 4'd1);
+                    end
+                end
+
+                default: state <= ST_ICFO_ACC;
+            endcase
+
+            // ----------------------------------------------------------------
+            // Equalizer Pipeline Stages 1 -> 2 -> 3 (runs during ST_RUN_EQ)
+            // ----------------------------------------------------------------
+            if (eq1_v) begin
+                case (eq1_mod12)
+                    4'd0: run_sp_pwr[0] <= run_sp_pwr[0] + {11'd0, fft_rd_pwr_full[32:8]};
+                    4'd3: run_sp_pwr[1] <= run_sp_pwr[1] + {11'd0, fft_rd_pwr_full[32:8]};
+                    4'd6: run_sp_pwr[2] <= run_sp_pwr[2] + {11'd0, fft_rd_pwr_full[32:8]};
+                    4'd9: run_sp_pwr[3] <= run_sp_pwr[3] + {11'd0, fft_rd_pwr_full[32:8]};
+                    default: ;
+                endcase
+                eq2_v        <= 1'b1;
+                eq2_is_data  <= eq1_is_data;
+                eq2_sym_last <= eq1_sym_last;
+                eq2_yr       <= fft_rd_re;
+                eq2_yi       <= fft_rd_im;
+                if (eq1_edge || eq1_d == 4'd0) begin
+                    eq2_hr <= eq1_h0r;
+                    eq2_hi <= eq1_h0i;
+                end else begin
+                    eq2_hr <= interp_r_full[23:8];
+                    eq2_hi <= interp_i_full[23:8];
+                end
+            end
+
+            if (eq2_v) begin
+                if (eq2_is_data) begin
+                    out_valid   <= 1'b1;
+                    out_re      <= sat8(z_re_sh);
+                    out_im      <= sat8(z_im_sh);
+                    out_q       <= eq_q_cnt;
+                    out_sym_odd <= cur_l_mod4[0];
+                    out_last    <= (eq_q_cnt == 11'd1511);
+                    eq_q_cnt    <= eq_q_cnt + 11'd1;
+                    agc_abs_sum <= agc_abs_sum + {11'd0, z_abs_re} + {11'd0, z_abs_im};
+                end
+
+                if (eq2_sym_last) begin
+                    // Update AGC shift for next symbol & advance l_mod4 (auto-correct on 4-sym SP slip)
+                    agc_shift     <= next_agc_shift;
+                    agc_shift_out <= next_agc_shift;
+                    if (run_sp_strong && (best_run_l != cur_l_mod4)) begin
+                        if (sp_slip_cnt == 3'd3) begin
+                            cur_l_mod4  <= best_run_l + 2'd1;
+                            sp_slip_cnt <= 3'd0;
+                        end else begin
+                            cur_l_mod4  <= cur_l_mod4 + 2'd1;
+                            sp_slip_cnt <= sp_slip_cnt + 3'd1;
+                        end
+                    end else begin
+                        cur_l_mod4  <= cur_l_mod4 + 2'd1;
+                        sp_slip_cnt <= 3'd0;
+                    end
+                    state <= ST_RUN_IDLE;
+                end
+            end
+        end
+    end
+
+endmodule

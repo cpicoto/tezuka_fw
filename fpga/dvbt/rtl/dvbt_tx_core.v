@@ -1,0 +1,822 @@
+`timescale 1ns / 1ps
+
+// ============================================================================
+// DVB-T 2K QPSK / 16-QAM / 64-QAM TX FPGA Core (OFDM + IFFT + GI + 3x FIR)
+// ============================================================================
+// Consumes packed 32-bit symbol words from util_ad9361_dac_upack:
+//   - QPSK   (mod_sel=00):  96 words/sym (1 hdr +  95 data, 16x 2b/word, last=8)
+//   - 16-QAM (mod_sel=01): 190 words/sym (1 hdr + 189 data,  8x 4b/word, exact)
+//   - 64-QAM (mod_sel=10): 304 words/sym (1 hdr + 303 data,  5x 6b/word, last=2)
+//   - word[0] : Header ([31:16] = 16'hD7BF superframe sync or 16'hD7B7 normal,
+//               [9:2] = sym_idx 0..67, [1:0] = frame_num 0..3 when sync)
+//
+// Builds exact ETSI EN 300 744 2K active carriers (45 continual pilots, 142
+// scattered pilots, 17 DBPSK BCH-protected TPS carriers, 1512 Gray-mapped
+// QPSK / 16-QAM / 64-QAM data carriers), runs external Xilinx xfft v9.1 2K
+// IFFT, inserts Guard Interval (1/32..1/4), applies optional raised-cosine
+// edge windowing, scales by programmable Q12 tx_gain, and upsamples 3x via
+// 57-tap -67.6 dB Remez polyphase FIR for fixed-clock full-duplex!
+// ============================================================================
+
+module dvbt_tx_core #(
+    // 1: the xfft IP emits bit-reversed order and the core writes each sample to its
+    // bit-reversed time_mem address. That removes the IP's natural-order reorder pass
+    // (~2048 cycles of latency and its reorder BRAM), which the 1x rate (3..8 MHz,
+    // one iq_clk per output sample) needs to keep the 4-bank ring ahead of the readout.
+    // Must match CONFIG.output_ordering in vivado/integrate_dvbt_tx.tcl.
+    parameter integer FFT_OUT_BITREV = 1,
+    parameter integer ENABLE_HW_FEC  = 1
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // Control inputs (iq_clk domain)
+    input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T TX modulator
+    input  wire [1:0]  gi_sel,       // 00=1/32 (64), 01=1/16 (128), 10=1/8 (256), 11=1/4 (512)
+    input  wire        interp3_en,   // 0 = 1x (3..8 MHz), 1 = 3x 67.6 dB polyphase FIR (1..2 MHz)
+    input  wire [2:0]  fec_code,     // TPS code rate: 000=1/2, 001=2/3, 010=3/4, 011=5/6, 100=7/8
+    input  wire [1:0]  win_sel,      // Symbol-edge RC window: 00=off, 01=8-samp, 10/11=16-samp
+    input  wire [1:0]  mod_sel,      // Constellation: 00=QPSK, 01=16-QAM, 10=64-QAM
+    input  wire        hw_fec_en,    // 0 = packed 32b symbol words, 1 = raw 188B MPEG-TS HW TX FEC
+    input  wire [15:0] tx_gain,      // Q12 digital output scale (4096 = 1.0x)
+
+    // Upstream interface from util_ad9361_dac_upack
+    output wire        upack_rd_en,
+    input  wire        upack_rd_valid,
+    input  wire [15:0] upack_i_in,
+    input  wire [15:0] upack_q_in,
+
+    // Downstream interface to tx_fir_interpolator / iq_xo_corrector / dac_fifo
+    input  wire        dac_rd_req,
+    output wire        dac_valid_out,
+    output wire [15:0] dac_i_out,
+    output wire [15:0] dac_q_out,
+
+    // External Xilinx xfft v9.1 2K IFFT interface (FWD_INV = 0)
+    output reg         m_axis_fft_tvalid,
+    output reg  [31:0] m_axis_fft_tdata,
+    output reg         m_axis_fft_tlast,
+    input  wire        m_axis_fft_tready,
+
+    input  wire        s_axis_fft_tvalid,
+    input  wire [31:0] s_axis_fft_tdata,
+    input  wire        s_axis_fft_tlast,
+
+    // Telemetry
+    output wire        tx_active,
+    output wire        fifo_underrun,
+    output reg  [6:0]  cur_sym_idx,
+    output reg  [1:0]  cur_frame_num,
+    output wire [9:0]  fifo_level,
+    output reg  [31:0] sym_count,
+    output reg  [31:0] underrun_count,
+    output reg  [31:0] clip_count,
+    output reg  [15:0] hdr_err_count,
+    output reg  [15:0] seq_err_count
+);
+
+    localparam integer K_MAX = 1704;
+    // Exact ETSI EN 300 744 relative amplitudes (all data constellations normalized to RMS = 12000):
+    //   Pilots (CP/SP) = 4/3          = 16000
+    //   TPS            = 1.0          = 12000
+    //   QPSK   (1/sqrt(2))            =  8485
+    //   16-QAM (1/sqrt(10)): +/-1,3   =  3795, 11384
+    //   64-QAM (1/sqrt(42)): +/-1,3,5,7 = 1852, 5555, 9258, 12961
+    localparam signed [15:0] AMP_PILOT = 16'sd16000;
+    localparam signed [15:0] AMP_TPS   = 16'sd12000;
+    localparam signed [15:0] AMP_QPSK  = 16'sd8485;
+
+    wire core_rst_n = rst_n & enable;
+
+    // GI length decode
+    reg [9:0] gi_len;
+    always @(*) begin
+        case (gi_sel)
+            2'b00:   gi_len = 10'd64;
+            2'b01:   gi_len = 10'd128;
+            2'b10:   gi_len = 10'd256;
+            default: gi_len = 10'd512;
+        endcase
+    end
+
+    // Modulation framing decode (words/symbol and symbols/word - 1)
+    reg [8:0] sym_words;
+    reg [3:0] syms_per_word_m1;
+    always @(*) begin
+        case (mod_sel)
+            2'b01:   begin sym_words = 9'd190; syms_per_word_m1 = 4'd7;  end // 16-QAM: 1 + 189x8
+            2'b10:   begin sym_words = 9'd304; syms_per_word_m1 = 4'd4;  end // 64-QAM: 1 + 303x5 (last=2)
+            default: begin sym_words = 9'd96;  syms_per_word_m1 = 4'd15; end // QPSK  : 1 +  95x16 (last=8)
+        endcase
+    end
+
+    // ------------------------------------------------------------------------
+    // ETSI EN 300 744 2K Tables: PRBS, Continual Pilots (45), TPS (17)
+    // ------------------------------------------------------------------------
+    reg prbs_neg [0:2047];
+    `include "dvbt_2k_prbs_init.vh"
+
+    function is_cp;
+        input [10:0] k;
+        begin
+            case (k)
+                11'd0,    11'd48,   11'd54,   11'd87,   11'd141,  11'd156,  11'd192,  11'd201,  11'd255,
+                11'd279,  11'd282,  11'd333,  11'd432,  11'd450,  11'd483,  11'd525,  11'd531,  11'd618,
+                11'd636,  11'd714,  11'd759,  11'd765,  11'd780,  11'd804,  11'd873,  11'd888,  11'd918,
+                11'd939,  11'd942,  11'd969,  11'd984,  11'd1050, 11'd1101, 11'd1107, 11'd1110, 11'd1137,
+                11'd1140, 11'd1146, 11'd1206, 11'd1269, 11'd1323, 11'd1377, 11'd1491, 11'd1683, 11'd1704:
+                    is_cp = 1'b1;
+                default:
+                    is_cp = 1'b0;
+            endcase
+        end
+    endfunction
+
+    function is_tps;
+        input [10:0] k;
+        begin
+            case (k)
+                11'd34,   11'd50,   11'd209,  11'd346,  11'd413,  11'd569,  11'd595,  11'd688,  11'd790,
+                11'd901,  11'd1073, 11'd1219, 11'd1262, 11'd1286, 11'd1469, 11'd1594, 11'd1687:
+                    is_tps = 1'b1;
+                default:
+                    is_tps = 1'b0;
+            endcase
+        end
+    endfunction
+
+    // ------------------------------------------------------------------------
+    // Stage 1: 512 x 32-bit Input Word FIFO (1x RAMB18E1; holds full 64-QAM sym)
+    // ------------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] in_fifo [0:511];
+    reg [8:0]  fifo_wr_ptr;
+    reg [8:0]  fifo_rd_ptr;
+    reg [9:0]  fifo_cnt;
+    reg [31:0] fifo_rd_data;
+
+    integer init_i;
+    initial begin
+        for (init_i = 0; init_i < 512; init_i = init_i + 1)
+            in_fifo[init_i] = 32'd0;
+    end
+
+    // Optional Hardware TX FEC Frontend (raw 188B MPEG-TS -> packed 32b OFDM symbol words)
+    wire        fec_upack_req;
+    wire        fec_word_valid;
+    wire [31:0] fec_word_data;
+    wire        use_hw_fec;
+
+    generate
+        if (ENABLE_HW_FEC != 0) begin : gen_hw_tx_fec
+            assign use_hw_fec = hw_fec_en;
+            dvbt_tx_fec u_dvbt_tx_fec (
+                .clk            (clk),
+                .rst_n          (core_rst_n & hw_fec_en),
+                .fec_code       (fec_code),
+                .mod_sel        (mod_sel),
+                .upack_rd_en    (fec_upack_req),
+                .upack_rd_valid (upack_rd_valid),
+                .upack_i_in     (upack_i_in),
+                .upack_q_in     (upack_q_in),
+                .out_ready      (fifo_cnt < 10'd192), // 320 words headroom > max 304w 64-QAM sym
+                .out_valid      (fec_word_valid),
+                .out_word       (fec_word_data)
+            );
+        end else begin : gen_no_hw_tx_fec
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_tx_fec = hw_fec_en;
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign use_hw_fec     = 1'b0;
+            assign fec_upack_req  = 1'b0;
+            assign fec_word_valid = 1'b0;
+            assign fec_word_data  = 32'd0;
+        end
+    endgenerate
+
+    wire        fifo_push    = core_rst_n && (use_hw_fec ? fec_word_valid : upack_rd_valid) && (fifo_cnt < 10'd511);
+    wire [31:0] fifo_wr_word = use_hw_fec ? fec_word_data : {upack_q_in, upack_i_in};
+    reg         fifo_pop;
+
+    // Pull from DMA unpacker whenever FIFO (or HW TX FEC skid) has headroom
+    wire tx_upack_req = core_rst_n && (use_hw_fec ? fec_upack_req : (fifo_cnt < 10'd448));
+    assign upack_rd_en = enable ? tx_upack_req : dac_rd_req;
+    assign fifo_level  = fifo_cnt;
+
+    wire [8:0] fifo_rd_addr_next = fifo_pop ? (fifo_rd_ptr + 9'd1) : fifo_rd_ptr;
+
+    // Dedicated reset-free Simple Dual-Port FWFT BRAM block for in_fifo
+    always @(posedge clk) begin
+        if (fifo_push)
+            in_fifo[fifo_wr_ptr] <= fifo_wr_word;
+        fifo_rd_data <= in_fifo[fifo_rd_addr_next];
+    end
+
+    always @(posedge clk) begin
+        if (!core_rst_n) begin
+            fifo_wr_ptr <= 9'd0;
+            fifo_rd_ptr <= 9'd0;
+            fifo_cnt    <= 10'd0;
+        end else begin
+            if (fifo_push) fifo_wr_ptr <= fifo_wr_ptr + 9'd1;
+            if (fifo_pop)  fifo_rd_ptr <= fifo_rd_ptr + 9'd1;
+            case ({fifo_push, fifo_pop})
+                2'b10: fifo_cnt <= fifo_cnt + 10'd1;
+                2'b01: fifo_cnt <= fifo_cnt - 10'd1;
+                default: ;
+            endcase
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Stage 2: 2K Carrier Mapper -> Ping-Pong 4096 x 32 Frequency BRAM
+    // ------------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] freq_mem [0:4095];
+    initial begin
+        for (init_i = 0; init_i < 4096; init_i = init_i + 1)
+            freq_mem[init_i] = 32'd0;
+    end
+
+    localparam [1:0] MP_IDLE   = 2'd0;
+    localparam [1:0] MP_W0_USE = 2'd1;
+    localparam [1:0] MP_RUN    = 2'd2;
+
+    reg [1:0]  mp_state;
+    reg        freq_wr_bank;
+    reg        freq_rd_bank;
+    reg [1:0]  freq_avail;      // 0, 1, or 2 mapped symbols ready for IFFT
+    reg [10:0] mp_k;            // 0 .. 1704
+    reg [10:0] mp_next_sp;      // next scattered pilot carrier index
+    reg [31:0] mp_word;         // current packed constellation shift register
+    reg [3:0]  mp_dibit_rem;    // symbols left in mp_word (0..15/7/4)
+    reg [8:0]  mp_words_popped; // words popped for this symbol (0..96/190/304)
+    reg        mp_tps_phase;    // DBPSK TPS carrier polarity
+    reg        mp_seen_first;   // 1 after first valid header synced (enables seq_err tracking)
+
+    reg        freq_wr_en;
+    reg        freq_wr_bank_d;
+    reg [10:0] freq_wr_addr;
+    reg [31:0] freq_wr_data;
+    reg [31:0] freq_rd_data;
+
+    // TPS generator for current symbol
+    wire tps_cur_bit;
+    dvbt_tx_tps u_tps (
+        .mod_sel   (mod_sel),
+        .fec_code  (fec_code),
+        .gi_sel    (gi_sel),
+        .frame_num (cur_frame_num),
+        .sym_idx   (cur_sym_idx),
+        .tps_bit   (tps_cur_bit)
+    );
+
+    // Carrier classification for current mp_k
+    wire mp_is_pilot = is_cp(mp_k) || (mp_k == mp_next_sp);
+    wire mp_is_tps   = !mp_is_pilot && is_tps(mp_k);
+    wire mp_is_data  = !mp_is_pilot && !mp_is_tps;
+
+    // ETSI EN 300 744 Figure 9 Gray-mapped PAM levels (normalized so E[|I+jQ|^2] = 12000^2)
+    function signed [15:0] qam_axis_amp;
+        input [1:0] msel;
+        input [2:0] bits; // {b_sign, b_mid, b_lsb} -> {y0,y2,y4} for I, {y1,y3,y5} for Q
+        begin
+            case (msel)
+                2'b01: begin // 16-QAM: uses bits[2:1] = {y0,y2} or {y1,y3}
+                    case (bits[2:1])
+                        2'b00:   qam_axis_amp =  16'sd11384; // +3 / sqrt(10)
+                        2'b01:   qam_axis_amp =  16'sd3795;  // +1 / sqrt(10)
+                        2'b11:   qam_axis_amp = -16'sd3795;  // -1 / sqrt(10)
+                        default: qam_axis_amp = -16'sd11384; // -3 / sqrt(10)
+                    endcase
+                end
+                2'b10: begin // 64-QAM: uses bits[2:0] = {y0,y2,y4} or {y1,y3,y5}
+                    case (bits)
+                        3'b000:  qam_axis_amp =  16'sd12961; // +7 / sqrt(42)
+                        3'b001:  qam_axis_amp =  16'sd9258;  // +5 / sqrt(42)
+                        3'b011:  qam_axis_amp =  16'sd5555;  // +3 / sqrt(42)
+                        3'b010:  qam_axis_amp =  16'sd1852;  // +1 / sqrt(42)
+                        3'b110:  qam_axis_amp = -16'sd1852;  // -1 / sqrt(42)
+                        3'b111:  qam_axis_amp = -16'sd5555;  // -3 / sqrt(42)
+                        3'b101:  qam_axis_amp = -16'sd9258;  // -5 / sqrt(42)
+                        default: qam_axis_amp = -16'sd12961; // -7 / sqrt(42)
+                    endcase
+                end
+                default: begin // QPSK: uses bits[2] = y0 or y1
+                    qam_axis_amp = bits[2] ? -AMP_QPSK : AMP_QPSK;
+                end
+            endcase
+        end
+    endfunction
+
+    wire signed [15:0] mp_pilot_re = prbs_neg[mp_k] ? -AMP_PILOT : AMP_PILOT;
+    wire               mp_tps_neg  = prbs_neg[mp_k] ^ mp_tps_phase;
+    wire signed [15:0] mp_tps_re   = mp_tps_neg ? -AMP_TPS : AMP_TPS;
+    wire signed [15:0] mp_data_re  = qam_axis_amp(mod_sel, {mp_word[0], mp_word[2], mp_word[4]});
+    wire signed [15:0] mp_data_im  = qam_axis_amp(mod_sel, {mp_word[1], mp_word[3], mp_word[5]});
+
+    wire [10:0] mp_fft_bin = (mp_k + 11'd172) ^ 11'd1024; // natural IFFT order!
+
+    // IFFT input streamer state (reads freq_mem[{freq_rd_bank, 0..2047}])
+    reg        iff_active;
+    reg [10:0] iff_cnt;
+    reg        iff_p1_valid;
+    reg        iff_p1_last;
+    reg        iff_p1_guard;
+
+    wire [10:0] iff_shifted = iff_cnt ^ 11'd1024;
+    wire        iff_is_guard = (iff_shifted < 11'd172) || (iff_shifted > 11'd1876);
+
+    // Track number of time-domain banks available (4-bank ring) & IFFT frames in flight
+    reg [2:0]  time_avail;     // 0 .. 4 completed symbols in time_mem
+    reg [2:0]  ifft_inflight;  // symbols currently inside xfft pipeline
+    // Symbols from IFFT start to end of readout: at most 4, one time_mem bank each, so a bank is
+    // never overwritten. At 1x rate the IFFT holds ~2 symbol periods, so all 4 are needed.
+    wire [3:0] time_pipeline_load = {1'b0, time_avail} + {1'b0, ifft_inflight};
+
+    // Dedicated reset-free Simple Dual-Port BRAM block for freq_mem
+    // Gate read on iff_step so backpressure (m_axis_fft_tready == 0) never
+    // overwrites freq_rd_data with bin n+1 while iff_p1_* still holds bin n!
+    always @(posedge clk) begin
+        if (core_rst_n && freq_wr_en)
+            freq_mem[{freq_wr_bank_d, freq_wr_addr}] <= freq_wr_data;
+        if (core_rst_n && iff_step)
+            freq_rd_data <= freq_mem[{freq_rd_bank, iff_cnt}];
+    end
+
+    wire mp_hdr_sync  = (fifo_rd_data[31:16] == 16'hD7BF);
+    wire mp_hdr_norm  = (fifo_rd_data[31:16] == 16'hD7B7);
+    wire mp_hdr_valid = mp_hdr_sync || mp_hdr_norm;
+
+    // Combinational next-pop request for FWFT in_fifo (96/190/304 words exact per symbol, with header resync)
+    // Require fifo_cnt >= 2 before checking !mp_hdr_valid so BRAM read-before-write latency
+    // on the 0 -> 1 empty transition never discards a valid word[0] header!
+    always @(*) begin
+        fifo_pop = 1'b0;
+        if (core_rst_n) begin
+            case (mp_state)
+                MP_IDLE: begin
+                    if ((fifo_cnt >= 10'd2) && !mp_hdr_valid)
+                        fifo_pop = 1'b1; // discard misaligned word until 0xD7BF/0xD7B7 header resyncs
+                    else if (mp_hdr_valid && (fifo_cnt >= {1'b0, sym_words}) && (freq_avail < 2'd2))
+                        fifo_pop = 1'b1; // pop word[0] (header) -> fifo_rd_data becomes word[1]
+                end
+                MP_W0_USE: begin
+                    fifo_pop = 1'b1; // pop word[1] -> fifo_rd_data becomes word[2]
+                end
+                MP_RUN: begin
+                    // Pop remaining data words on the last constellation symbol of each 32-bit word
+                    if (mp_is_data && (mp_dibit_rem == 4'd0) && (mp_words_popped < sym_words))
+                        fifo_pop = 1'b1;
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // Stage 3: GI Inserter (4-Bank Ring 8192 x 32 Time-Domain BRAM)
+    // ------------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] time_mem [0:8191];
+    initial begin
+        for (init_i = 0; init_i < 8192; init_i = init_i + 1)
+            time_mem[init_i] = 32'd0;
+    end
+
+    reg [1:0]  t_wr_bank;
+    reg [10:0] t_wr_cnt;
+    // Output sample n of a bit-reversed xfft frame is time sample bitrev11(n)
+    wire [10:0] t_wr_addr = (FFT_OUT_BITREV != 0)
+        ? {t_wr_cnt[0], t_wr_cnt[1], t_wr_cnt[2], t_wr_cnt[3], t_wr_cnt[4], t_wr_cnt[5],
+           t_wr_cnt[6], t_wr_cnt[7], t_wr_cnt[8], t_wr_cnt[9], t_wr_cnt[10]}
+        : t_wr_cnt;
+    reg [1:0]  t_rd_bank;
+    reg        t_rd_active;
+    reg [11:0] t_rd_pos;    // 0 .. (2048 + gi_len - 1)
+    reg [31:0] t_rd_data;
+
+    wire [11:0] sym_total_m1 = 12'd2047 + {2'b0, gi_len};
+    // Map symbol read position [0 .. gi_len-1] -> [2048-gi_len .. 2047], [gi_len .. end] -> [0 .. 2047]
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [11:0] t_rd_addr_full = (t_rd_pos < {2'b0, gi_len}) ?
+                                 (12'd2048 - {2'b0, gi_len} + t_rd_pos) :
+                                 (t_rd_pos - {2'b0, gi_len});
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [10:0] t_rd_addr = t_rd_addr_full[10:0];
+
+    // Pull signal from 3x upsampler
+    wire interp_in_req;
+    reg  gi_p1_valid;
+    reg  gi_p1_zero;
+    reg [11:0] gi_p1_pos;
+
+    // Raised-cosine symbol-edge windowing (overlap-and-add over first 8 or 16 GI samples)
+    // Stores the 16-sample cyclic postfix (x_{n-1}[0..15]) captured at gi_p1_pos = gi_len..gi_len+15
+    // so zero extra BRAM ports are needed and the 2048-sample useful FFT window is 100% untouched!
+    reg signed [15:0] prev_post_i [0:15];
+    reg signed [15:0] prev_post_q [0:15];
+    reg               prev_sym_valid;
+
+    // Q15 raised-cosine weight: w[m] = round(32768 * 0.5 * (1 - cos(pi * (m + 0.5) / W)))
+    function [15:0] rc_weight;
+        input [1:0] sel;
+        input [3:0] m;
+        begin
+            if (sel == 2'd1) begin
+                case (m[2:0])
+                    3'd0: rc_weight = 16'd315;
+                    3'd1: rc_weight = 16'd2761;
+                    3'd2: rc_weight = 16'd7282;
+                    3'd3: rc_weight = 16'd13188;
+                    3'd4: rc_weight = 16'd19580;
+                    3'd5: rc_weight = 16'd25486;
+                    3'd6: rc_weight = 16'd30007;
+                    default: rc_weight = 16'd32453;
+                endcase
+            end else begin
+                case (m)
+                    4'd0:  rc_weight = 16'd79;
+                    4'd1:  rc_weight = 16'd705;
+                    4'd2:  rc_weight = 16'd1935;
+                    4'd3:  rc_weight = 16'd3719;
+                    4'd4:  rc_weight = 16'd5990;
+                    4'd5:  rc_weight = 16'd8661;
+                    4'd6:  rc_weight = 16'd11628;
+                    4'd7:  rc_weight = 16'd14778;
+                    4'd8:  rc_weight = 16'd17990;
+                    4'd9:  rc_weight = 16'd21140;
+                    4'd10: rc_weight = 16'd24107;
+                    4'd11: rc_weight = 16'd26778;
+                    4'd12: rc_weight = 16'd29049;
+                    4'd13: rc_weight = 16'd30833;
+                    4'd14: rc_weight = 16'd32063;
+                    default: rc_weight = 16'd32689;
+                endcase
+            end
+        end
+    endfunction
+
+    // Dedicated reset-free Simple Dual-Port BRAM block for time_mem
+    always @(posedge clk) begin
+        if (core_rst_n && s_axis_fft_tvalid)
+            time_mem[{t_wr_bank, t_wr_addr}] <= s_axis_fft_tdata;
+        if (core_rst_n && interp_in_req)
+            t_rd_data <= time_mem[{t_rd_bank, t_rd_addr}];
+    end
+
+    // Raised-cosine symbol-edge blend + programmable Q12 digital output gain (4096 = 1.0x)
+    wire signed [15:0] gi_raw_i = gi_p1_zero ? 16'sd0 : $signed(t_rd_data[15:0]);
+    wire signed [15:0] gi_raw_q = gi_p1_zero ? 16'sd0 : $signed(t_rd_data[31:16]);
+
+    wire win_active_samp = !gi_p1_zero && (
+        ((win_sel == 2'd1) && (gi_p1_pos < 12'd8)) ||
+        ((win_sel >= 2'd2) && (gi_p1_pos < 12'd16))
+    );
+    wire [15:0]        w_cur_u = rc_weight(win_sel, gi_p1_pos[3:0]);
+    wire signed [16:0] w_cur_s = $signed({1'b0, w_cur_u});
+    wire signed [15:0] prv_i   = prev_sym_valid ? prev_post_i[gi_p1_pos[3:0]] : 16'sd0;
+    wire signed [15:0] prv_q   = prev_sym_valid ? prev_post_q[gi_p1_pos[3:0]] : 16'sd0;
+    wire signed [16:0] win_di  = $signed({gi_raw_i[15], gi_raw_i}) - $signed({prv_i[15], prv_i});
+    wire signed [16:0] win_dq  = $signed({gi_raw_q[15], gi_raw_q}) - $signed({prv_q[15], prv_q});
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [33:0] win_i_full = $signed({{3{prv_i[15]}}, prv_i, 15'd0}) + (win_di * w_cur_s) + 34'sd16384;
+    wire signed [33:0] win_q_full = $signed({{3{prv_q[15]}}, prv_q, 15'd0}) + (win_dq * w_cur_s) + 34'sd16384;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire signed [15:0] gi_win_i = win_active_samp ? win_i_full[30:15] : gi_raw_i;
+    wire signed [15:0] gi_win_q = win_active_samp ? win_q_full[30:15] : gi_raw_q;
+
+    wire signed [16:0] gain_s   = $signed({1'b0, tx_gain});
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] sc_i_full = (gi_win_i * gain_s) + 33'sd2048;
+    wire signed [32:0] sc_q_full = (gi_win_q * gain_s) + 33'sd2048;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire signed [20:0] sc_i_21   = sc_i_full[32:12];
+    wire signed [20:0] sc_q_21   = sc_q_full[32:12];
+    wire               sc_clip_i = (sc_i_21 > 21'sd32767) || (sc_i_21 < -21'sd32768);
+    wire               sc_clip_q = (sc_q_21 > 21'sd32767) || (sc_q_21 < -21'sd32768);
+
+    function signed [15:0] sat16_21;
+        input signed [20:0] v;
+        begin
+            if (v > 21'sd32767)
+                sat16_21 = 16'sd32767;
+            else if (v < -21'sd32768)
+                sat16_21 = -16'sd32768;
+            else
+                sat16_21 = v[15:0];
+        end
+    endfunction
+
+    reg               gi_out_valid;
+    reg               gi_out_clip;
+    reg signed [15:0] gi_out_i;
+    reg signed [15:0] gi_out_q;
+    reg               underrun_latched;
+
+    // ------------------------------------------------------------------------
+    // Stage 4: 57-Tap -67.6 dB Polyphase 3x Upsampler (2.286 -> 6.857 MSPS)
+    // ------------------------------------------------------------------------
+    wire               tx_fir_valid;
+    wire               tx_fir_clip;
+    wire signed [15:0] tx_fir_i;
+    wire signed [15:0] tx_fir_q;
+
+    interp3_fir u_interp3_fir (
+        .clk        (clk),
+        .rst_n      (core_rst_n),
+        .interp3_en (interp3_en),
+        .in_req     (interp_in_req),
+        .in_valid   (gi_out_valid),
+        .in_i       (gi_out_i),
+        .in_q       (gi_out_q),
+        .out_req    (dac_rd_req),
+        .out_valid  (tx_fir_valid),
+        .out_i      (tx_fir_i),
+        .out_q      (tx_fir_q),
+        .out_clip   (tx_fir_clip)
+    );
+
+    // ------------------------------------------------------------------------
+    // Main Sequential Control Logic
+    // ------------------------------------------------------------------------
+    wire freq_push_done = (mp_state == MP_RUN) && (mp_k == K_MAX[10:0]);
+    wire iff_start      = !iff_active && (freq_avail > 2'd0) && (time_pipeline_load < 4'd4);
+    wire iff_step       = iff_active && (!m_axis_fft_tvalid || m_axis_fft_tready);
+    wire iff_finish     = iff_step && (iff_cnt == 11'd2047);
+
+    wire t_wr_done = s_axis_fft_tvalid && (s_axis_fft_tlast || (t_wr_cnt == 11'd2047));
+    wire t_rd_done = t_rd_active && interp_in_req && (t_rd_pos == sym_total_m1);
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [11:0] gi_post_off = gi_p1_pos - {2'b0, gi_len};
+    /* verilator lint_on UNUSEDSIGNAL */
+    integer pi;
+
+    always @(posedge clk) begin
+        if (!core_rst_n) begin
+            mp_state         <= MP_IDLE;
+            freq_wr_bank     <= 1'b0;
+            freq_rd_bank     <= 1'b0;
+            freq_avail       <= 2'd0;
+            mp_k             <= 11'd0;
+            mp_next_sp       <= 11'd0;
+            mp_word          <= 32'd0;
+            mp_dibit_rem     <= 4'd0;
+            mp_words_popped  <= 9'd0;
+            mp_tps_phase     <= 1'b0;
+            mp_seen_first    <= 1'b0;
+            cur_sym_idx      <= 7'd0;
+            cur_frame_num    <= 2'd0;
+            freq_wr_en       <= 1'b0;
+            freq_wr_bank_d   <= 1'b0;
+            freq_wr_addr     <= 11'd0;
+            freq_wr_data     <= 32'd0;
+
+            iff_active       <= 1'b0;
+            iff_cnt          <= 11'd0;
+            iff_p1_valid     <= 1'b0;
+            iff_p1_last      <= 1'b0;
+            iff_p1_guard     <= 1'b0;
+            m_axis_fft_tvalid <= 1'b0;
+            m_axis_fft_tdata  <= 32'd0;
+            m_axis_fft_tlast  <= 1'b0;
+
+            t_wr_bank        <= 2'd0;
+            t_wr_cnt         <= 11'd0;
+            t_rd_bank        <= 2'd0;
+            t_rd_active      <= 1'b0;
+            t_rd_pos         <= 12'd0;
+            time_avail       <= 3'd0;
+            ifft_inflight    <= 3'd0;
+            gi_p1_valid      <= 1'b0;
+            gi_p1_zero       <= 1'b1;
+            gi_p1_pos        <= 12'd0;
+            prev_sym_valid   <= 1'b0;
+            for (pi = 0; pi < 16; pi = pi + 1) begin
+                prev_post_i[pi] <= 16'sd0;
+                prev_post_q[pi] <= 16'sd0;
+            end
+            gi_out_valid     <= 1'b0;
+            gi_out_clip      <= 1'b0;
+            gi_out_i         <= 16'sd0;
+            gi_out_q         <= 16'sd0;
+            underrun_latched <= 1'b0;
+            sym_count        <= 32'd0;
+            underrun_count   <= 32'd0;
+            clip_count       <= 32'd0;
+            hdr_err_count    <= 16'd0;
+            seq_err_count    <= 16'd0;
+        end else begin
+            freq_wr_en <= 1'b0;
+
+            // ----------------------------------------------------------------
+            // 1. Carrier Mapper FSM (reads 96/190/304 words/sym -> freq_mem)
+            // ----------------------------------------------------------------
+            case (mp_state)
+                MP_IDLE: begin
+                    if ((fifo_cnt >= 10'd2) && !mp_hdr_valid) begin
+                        // Misaligned DMA word discarded during header resync
+                        hdr_err_count <= hdr_err_count + 16'd1;
+                    end else if (mp_hdr_valid && (fifo_cnt >= {1'b0, sym_words}) && (freq_avail < 2'd2)) begin
+                        // FWFT: fifo_rd_data ALREADY holds valid word[0] (header)!
+                        if (mp_seen_first && (fifo_rd_data[8:2] != cur_sym_idx))
+                            seq_err_count <= seq_err_count + 16'd1;
+                        mp_seen_first <= 1'b1;
+                        if (mp_hdr_sync) begin
+                            cur_sym_idx   <= fifo_rd_data[8:2];
+                            cur_frame_num <= fifo_rd_data[1:0];
+                            mp_next_sp    <= {7'd0, fifo_rd_data[3:2], 2'b00} - {9'd0, fifo_rd_data[3:2]};
+                        end else begin
+                            cur_sym_idx   <= fifo_rd_data[8:2];
+                            mp_next_sp    <= {7'd0, fifo_rd_data[3:2], 2'b00} - {9'd0, fifo_rd_data[3:2]};
+                        end
+                        mp_words_popped <= 9'd1;
+                        mp_state        <= MP_W0_USE;
+                    end
+                end
+
+                MP_W0_USE: begin
+                    // FWFT: fifo_rd_data holds word[1]; cur_sym_idx/cur_frame_num now settled for u_tps!
+                    if (cur_sym_idx == 7'd0)
+                        mp_tps_phase <= 1'b0; // s0 init bit -> reference polarity w_k
+                    else
+                        mp_tps_phase <= mp_tps_phase ^ tps_cur_bit;
+
+                    mp_word         <= fifo_rd_data;
+                    mp_dibit_rem    <= syms_per_word_m1;
+                    mp_words_popped <= 9'd2;
+                    mp_k            <= 11'd0;
+                    mp_state        <= MP_RUN;
+                end
+
+                MP_RUN: begin
+                    freq_wr_en     <= 1'b1;
+                    freq_wr_bank_d <= freq_wr_bank;
+                    freq_wr_addr   <= mp_fft_bin;
+                    if (mp_is_pilot) begin
+                        freq_wr_data <= {16'sd0, mp_pilot_re};
+                    end else if (mp_is_tps) begin
+                        freq_wr_data <= {16'sd0, mp_tps_re};
+                    end else begin
+                        freq_wr_data <= {mp_data_im, mp_data_re};
+                        if (mp_dibit_rem == 4'd0) begin
+                            mp_word      <= fifo_rd_data;
+                            mp_dibit_rem <= syms_per_word_m1;
+                            if (mp_words_popped < sym_words)
+                                mp_words_popped <= mp_words_popped + 9'd1;
+                        end else begin
+                            case (mod_sel)
+                                2'b01:   mp_word <= {4'b0000,   mp_word[31:4]};
+                                2'b10:   mp_word <= {6'b000000, mp_word[31:6]};
+                                default: mp_word <= {2'b00,     mp_word[31:2]};
+                            endcase
+                            mp_dibit_rem <= mp_dibit_rem - 4'd1;
+                        end
+                    end
+
+                    if (mp_k == mp_next_sp)
+                        mp_next_sp <= mp_next_sp + 11'd12;
+
+                    if (mp_k == K_MAX[10:0]) begin
+                        freq_wr_bank <= ~freq_wr_bank;
+                        if (cur_sym_idx == 7'd67) begin
+                            cur_sym_idx   <= 7'd0;
+                            cur_frame_num <= cur_frame_num + 2'd1;
+                        end else begin
+                            cur_sym_idx <= cur_sym_idx + 7'd1;
+                        end
+                        mp_state <= MP_IDLE;
+                    end else begin
+                        mp_k <= mp_k + 11'd1;
+                    end
+                end
+
+                default: mp_state <= MP_IDLE;
+            endcase
+
+            // Update freq_avail counter
+            case ({freq_push_done, iff_finish})
+                2'b10: freq_avail <= freq_avail + 2'd1;
+                2'b01: freq_avail <= freq_avail - 2'd1;
+                default: ;
+            endcase
+
+            // ----------------------------------------------------------------
+            // 2. Frequency BRAM -> Xilinx 2K IFFT Streamer
+            // ----------------------------------------------------------------
+            if (!m_axis_fft_tvalid || m_axis_fft_tready) begin
+                m_axis_fft_tvalid <= iff_p1_valid;
+                m_axis_fft_tlast  <= iff_p1_last;
+                m_axis_fft_tdata  <= iff_p1_guard ? 32'd0 : freq_rd_data;
+                iff_p1_valid      <= 1'b0;
+                iff_p1_last       <= 1'b0;
+            end
+
+            if (iff_start) begin
+                iff_active <= 1'b1;
+                iff_cnt    <= 11'd0;
+            end else if (iff_step) begin
+                iff_p1_valid <= 1'b1;
+                iff_p1_last  <= (iff_cnt == 11'd2047);
+                iff_p1_guard <= iff_is_guard;
+                if (iff_cnt == 11'd2047) begin
+                    iff_active   <= 1'b0;
+                    freq_rd_bank <= ~freq_rd_bank;
+                end else begin
+                    iff_cnt <= iff_cnt + 11'd1;
+                end
+            end
+
+            // Track IFFT in-flight frames
+            case ({iff_start, t_wr_done})
+                2'b10: ifft_inflight <= ifft_inflight + 3'd1;
+                2'b01: ifft_inflight <= ifft_inflight - 3'd1;
+                default: ;
+            endcase
+
+            // ----------------------------------------------------------------
+            // 3. IFFT Output Capture -> 4-Bank time_mem
+            // ----------------------------------------------------------------
+            if (s_axis_fft_tvalid) begin
+                if (s_axis_fft_tlast || (t_wr_cnt == 11'd2047)) begin
+                    t_wr_cnt  <= 11'd0;
+                    t_wr_bank <= t_wr_bank + 2'd1;
+                end else begin
+                    t_wr_cnt <= t_wr_cnt + 11'd1;
+                end
+            end
+
+            case ({t_wr_done, t_rd_done})
+                2'b10: time_avail <= time_avail + 3'd1;
+                2'b01: time_avail <= time_avail - 3'd1;
+                default: ;
+            endcase
+
+            // ----------------------------------------------------------------
+            // 4. GI Inserter Readout (paced by interp_in_req)
+            // ----------------------------------------------------------------
+            gi_p1_valid <= 1'b0;
+            if (interp_in_req) begin
+                gi_p1_valid <= 1'b1;
+                if (t_rd_active) begin
+                    gi_p1_zero <= 1'b0;
+                    gi_p1_pos  <= t_rd_pos;
+                    if (t_rd_pos == sym_total_m1) begin
+                        sym_count <= sym_count + 32'd1;
+                        t_rd_bank <= t_rd_bank + 2'd1;
+                        t_rd_pos  <= 12'd0;
+                        // Stay active if another symbol is already buffered (or arriving right now)
+                        if (time_avail > 3'd1 || t_wr_done) begin
+                            t_rd_active <= 1'b1;
+                        end else begin
+                            t_rd_active      <= 1'b0;
+                            underrun_latched <= 1'b1;
+                            underrun_count   <= underrun_count + 32'd1;
+                        end
+                    end else begin
+                        t_rd_pos <= t_rd_pos + 12'd1;
+                    end
+                end else begin
+                    // Pre-check next-cycle startup without emitting an extra silent sample
+                    if (time_avail > 3'd0) begin
+                        t_rd_active <= 1'b1;
+                        t_rd_pos    <= 12'd1; // sample 0 is being read right now!
+                        gi_p1_pos   <= 12'd0;
+                        gi_p1_zero  <= 1'b0;
+                    end else begin
+                        gi_p1_pos  <= 12'd0;
+                        gi_p1_zero <= 1'b1;
+                    end
+                end
+            end
+
+            // Stage 4b: Capture 16-sample cyclic postfix (x[0..15] at gi_p1_pos = gi_len..gi_len+15)
+            // and register windowed + scaled GI output -> interp3_fir
+            gi_out_valid <= gi_p1_valid;
+            gi_out_clip  <= gi_p1_valid && (sc_clip_i || sc_clip_q);
+            if (gi_p1_valid) begin
+                gi_out_i <= sat16_21(sc_i_21);
+                gi_out_q <= sat16_21(sc_q_21);
+                if (gi_p1_zero) begin
+                    prev_sym_valid <= 1'b0;
+                end else if ((gi_p1_pos >= {2'b0, gi_len}) && (gi_p1_pos < ({2'b0, gi_len} + 12'd16))) begin
+                    prev_post_i[gi_post_off[3:0]] <= $signed(t_rd_data[15:0]);
+                    prev_post_q[gi_post_off[3:0]] <= $signed(t_rd_data[31:16]);
+                    if (gi_post_off[3:0] == 4'd15)
+                        prev_sym_valid <= 1'b1;
+                end
+            end
+
+            // Count clipped output samples across baseband gain & 3x polyphase FIR stages
+            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip))
+                clip_count <= clip_count + 32'd1;
+        end
+    end
+
+    assign tx_active     = core_rst_n && t_rd_active;
+    assign fifo_underrun = underrun_latched;
+
+    // Bypass mux: enable=0 -> stock Tezuka raw IQ TX; enable=1 -> FPGA DVB-T TX
+    assign dac_valid_out = enable ? tx_fir_valid     : upack_rd_valid;
+    assign dac_i_out     = enable ? tx_fir_i         : upack_i_in;
+    assign dac_q_out     = enable ? tx_fir_q         : upack_q_in;
+
+endmodule
