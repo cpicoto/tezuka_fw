@@ -20,7 +20,7 @@ const FEATURES = window.TEZUKA_FEATURES || [];
 const HAS_DVBT = FEATURES.includes("dvbt");
 
 const DATV_ITEMS = HAS_DVBT
-  ? [["dvbt_tx", "DVB-T Transmitter", "datv"], ["dvbt_rx", "DVB-T Receiver", "play"], ["dvbt_webcam", "DVB-T Webcam", "monitor"]]
+  ? [["dvbt_tx", "DVB-T Transmitter", "datv"], ["dvbt_rx", "DVB-T Receiver", "play"], ["dvbt_webcam", "DVB-T Webcam", "webcam"]]
   : [["datv", "DATV Controller", "datv", [["obs", "OBS Encoder", "monitor"]]], ["webtioune", "Webtioune", "play", [["analysis", "Analysis", "analysis"]]]];
 
 const NAV = [
