@@ -3,7 +3,8 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "${DIR}/../.." && pwd)"
+# ROOT is app/dvbt: this script lives in app/dvbt/wasm_h264, the output goes to app/dvbt/web.
+ROOT="$(cd "${DIR}/.." && pwd)"
 OUT_JS="${ROOT}/web/h264_1slice.js"
 
 EMCC_FLAGS=(
@@ -27,7 +28,7 @@ if command -v emcc >/dev/null 2>&1; then
   emcc "${DIR}/h264_1slice.c" "${EMCC_FLAGS[@]}" -o "${OUT_JS}"
 else
   podman run --rm -v "${ROOT}:/src:Z" -w /src docker.io/emscripten/emsdk:latest \
-    emcc sw/wasm_h264/h264_1slice.c "${EMCC_FLAGS[@]}" -o web/h264_1slice.js
+    emcc wasm_h264/h264_1slice.c "${EMCC_FLAGS[@]}" -o web/h264_1slice.js
 fi
 
 ls -lh "${ROOT}/web/h264_1slice.js" "${ROOT}/web/h264_1slice.wasm"
