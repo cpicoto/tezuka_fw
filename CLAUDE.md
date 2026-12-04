@@ -125,6 +125,14 @@ A new board needs, in the maia-sdr checkout:
 - `maia-hdl/projects/tezuka/system_bd.tcl`: a matching `switch` case (even if empty) setting any board flags it needs (`lvds`, `vctcxo`, `txfir`, `dac_dds`, `dvb`, `uartlite` — see existing boards for what each enables); a board with no case here falls through to `default` and aborts with "project name not recognized".
 - `maia-hdl/projects/boards/<board>/`: `ps7.tcl` (PS7 IP config — DDR/UART/USB/SD/ENET/etc.), `ports.tcl` (board-specific block-design ports/IP instances), `system_top.v` (top-level Verilog port list matching `ports.tcl`), `system_constr.xdc` (pin LOCs/IOSTANDARDs + timing constraints). Clone the closest existing board electrically and adjust pin-by-pin from the schematic — `boards/plutoskyr2` is the reference for RGMII-over-EMIO (PL-pin-attached Ethernet PHY, vs. the `MIO 16..27` PS-pin attachment every other board uses).
 
+#### PlutoSky R2 DVB-T image and bitstream (Windows workstation)
+
+The `plutoskyr2_dvbt` image's DVB-T cores are built from `fpga/dvbt` (not the maia-sdr flow above).
+**Read `doc/plutoskyr2_dvbt_build.md` before building or loading it.** In short: Vivado 2023.2 is at
+`D:\Xilinx\Vivado\2023.2` (on D:, not C:); launch the bitstream build from PowerShell through
+`C:\msys64\usr\bin\bash.exe`, never from Git Bash (Vivado exits silently there); the Buildroot image
+is built in WSL under `/root/tezuka`; boards are loaded over SSH by checksum-verified staging in `/boot`.
+
 ### DATV backend (pluto-ori-ps)
 
 The DATV/DVB-S2 MQTT command and streaming backend behind the Dashboard's DATV Controller page (`cmd/pluto/<call>/...` / `dt/pluto/<call>/...` topics) is a separate project, not part of this repo: `pluto-ori-ps`, branch `tezukadvb` (https://github.com/F5OEO/pluto-ori-ps/tree/tezukadvb), checked out at `/home/hp-z2-dev/prog/pluto-ori-ps`. It builds `pluto_mqtt_ctrl` (generic IIO/MQTT control) and `pluto_stream` (DVB-S2 TX/RX streaming), started at boot by `S96plutostream`. `board/tezuka/common/overlay_tezuka/root/api_controller.sh` is a separate, unrelated MQTT handler for the non-call-rooted `cmd/#`/`state/#` tree (rx/tx frequency, gain, sweep, etc.) — it does not touch the DATV topic tree.

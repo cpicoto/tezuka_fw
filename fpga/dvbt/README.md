@@ -34,6 +34,9 @@ from `app/dvbt/src/dvbt_tx_fec.h`.
 
 ## Building the PlutoSky R2 bitstream
 
+On the Windows workstation, follow `doc/plutoskyr2_dvbt_build.md`: it has the build-folder setup,
+the PowerShell + MSYS2 launch that Vivado needs there, and the traps that broke earlier attempts.
+
 Needs Vivado 2023.2, `bootgen`, and python3 with `amaranth>=0.5,<0.6`, numpy and scipy (maia-hdl
 generates its IP cores with Amaranth). The script clones F5OEO/maia-sdr if `MAIA_DIR` does not exist.
 The current `dvbt.xsa` was built on maia-sdr `ba62a78`:
