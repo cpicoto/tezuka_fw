@@ -74,6 +74,7 @@ typedef struct {
     int sp_smooth;    // CTRL[10:9]: pilot channel-estimate smoothing, 0=off, 1/2/3 = 3/5/7 taps
     int smooth_ok;    // bitstream supports CTRL[10:9] (read-back probe in fpga_open)
     int hw_fec_ok;    // CAP_VER[2]: bitstream includes Phase 2 HW RX FEC core
+    int mer_ok;       // CAP_VER[3]: bitstream has the MER telemetry registers 0x30..0x3C
     int hw_fec_en;    // CTRL[6]: 1 = HW FEC 188B MPEG-TS DMA mode active
     int fec_rate_23;  // CTRL[7]: 0 = Rate 1/2, 1 = Rate 2/3
     int fec_auto;     // CTRL[8]: 1 = HW auto-search Rate 1/2 <-> 2/3
@@ -132,8 +133,13 @@ static volatile int g_fec_rate_23 = 0;
 #define REG_TS_OK_PKTS  (0x24 / 4)
 #define REG_TS_BAD_PKTS (0x28 / 4)
 #define REG_TS_RS_FIXES (0x2C / 4)
+#define REG_MER_ZZ      (0x30 / 4)
+#define REG_MER_ZH      (0x34 / 4)
+#define REG_MER_HH      (0x38 / 4)
+#define REG_MER_COUNT   (0x3C / 4)
 #define DVBT_MAGIC      0x44564254U
 #define CAP_HW_FEC_BIT  (1U << 2)
+#define CAP_MER_BIT     (1U << 3)
 
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
@@ -151,6 +157,30 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // truncate a 2048-sample FFT frame and permanently misalign xfft. Writing CTRL
     // directly lets gi_sync finish the active frame cleanly and unlock at s5_idx==4.
     f->regs[REG_CTRL] = ctrl;
+}
+
+// MER in dB from the equalizer's sums (pilot_eq MER block, CAP_VER[3]): a new set every
+// 64 OFDM symbols, MER = ZH^2 / (2 ZZ HH - ZH^2). Works in HW-FEC mode, where the BER
+// and SNR estimate stay empty. Returns -1 when the bitstream lacks it or no reading
+// exists yet; the caller also gates it on EQ lock, since the last set stays in the
+// registers after lock is lost. The registers are read one by one, so MER_COUNT is read
+// before and after the sums and the read is retried if a new set arrived in between.
+static double fpga_read_mer(const FpgaCtrl* f) {
+    if (!f || !f->regs || !f->mer_ok) return -1.0;
+    for (int tries = 0; tries < 3; ++tries) {
+        uint32_t c0 = f->regs[REG_MER_COUNT] & 0xFFFFU;
+        double zz = (double)f->regs[REG_MER_ZZ];
+        double zh = (double)f->regs[REG_MER_ZH];
+        double hh = (double)f->regs[REG_MER_HH];
+        uint32_t c1 = f->regs[REG_MER_COUNT] & 0xFFFFU;
+        if (c0 != c1) continue;
+        if (c1 == 0 || zh <= 0.0 || hh <= 0.0) return -1.0;
+        double den = 2.0 * zz * hh - zh * zh;
+        if (den <= 0.0) return 50.0;
+        double m = 10.0 * log10(zh * zh / den);
+        return (m > 50.0) ? 50.0 : m;
+    }
+    return -1.0;
 }
 
 static void fpga_apply_gi(FpgaCtrl* f, int gi_sel) {
@@ -186,6 +216,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     }
     uint32_t cap = f->regs[REG_CAP_VER];
     f->hw_fec_ok = (cap & CAP_HW_FEC_BIT) ? 1 : 0;
+    f->mer_ok    = (cap & CAP_MER_BIT) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     f->fec_auto  = (f->hw_fec_en && fec_auto) ? 1 : 0;
     // Channel-select probe: CTRL[5] reads back only on bitstreams that have it.
@@ -671,8 +702,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     }
     int smooth_taps = smooth_ok ? pilot_sel_to_taps(w->fpga->sp_smooth) : 1;
 
-    int fpga_present = 0, gi_l = 0, eq_l = 0, agc = 0, icfo = 0, decim3 = 0, hw_fec = 0;
-    double fcfo = 0.0;
+    int fpga_present = 0, gi_l = 0, eq_l = 0, agc = 0, icfo = 0, decim3 = 0, hw_fec = 0, mer_ok = 0;
+    double fcfo = 0.0, mer_db = -1.0;
     uint32_t dma_w = 0;
     if (w->fpga && w->fpga->regs) {
         fpga_present = 1;
@@ -688,6 +719,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
         if (icfo & 0x40) icfo -= 128;
         double eff_fs = decim3 ? ((double)fs_hz / 3.0) : (double)fs_hz;
         fcfo = (double)cfo / 4294967296.0 * eff_fs;
+        mer_ok = w->fpga->mer_ok ? 1 : 0;
+        if (eq_l) mer_db = fpga_read_mer(w->fpga);
     }
 
     pthread_mutex_lock(&w->stats_lock);
@@ -722,10 +755,10 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"gain_mode\":\"%s\",\"gain_db\":%.2f,\"rssi_db\":%.2f,\"gi_sel\":%d,"
              "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
-             "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,"
+             "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
              "\"fpga\":{\"present\":%s,\"hw_fec\":%s,\"gi_locked\":%s,\"eq_locked\":%s,\"decim3\":%s,"
-             "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u}}",
+             "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u,\"mer\":%s}}",
              ok_flag ? "true" : "false", err_msg ? err_msg : "", arch,
              g_rx_direct_dma ? "direct_mmap" : "pipe",
              net_lock_active ? "true" : "false",
@@ -738,14 +771,14 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              rf_port, port_sel_ok ? "true" : "false",
              smooth_taps, smooth_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
-             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0,
+             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db,
              cpu_tot, cpu_main, cpu_acs, cpu_ber, cpu_st2, g_pv_every,
              fpga_present ? "true" : "false",
              hw_fec ? "true" : "false",
              gi_l ? "true" : "false",
              eq_l ? "true" : "false",
              decim3 ? "true" : "false",
-             icfo, fcfo, agc, dma_w);
+             icfo, fcfo, agc, dma_w, mer_ok ? "true" : "false");
 }
 
 static void build_metrics_json(WebServer* w, char* out, size_t out_sz) {

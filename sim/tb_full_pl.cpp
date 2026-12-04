@@ -107,6 +107,13 @@ int main(int argc, char** argv) {
 
     bool saw_gi_lock = false;
     bool saw_eq_lock = false;
+    // MER telemetry: one reading per 64 symbols (pilot_eq MER block)
+    uint16_t last_mer_cnt = 0;
+    std::vector<double> mer_db;
+    auto mer_from_sums = [](double zz, double zh, double hh) {
+        double den = 2.0 * zz * hh - zh * zh;
+        return (den > 0.0 && zh > 0.0) ? 10.0 * std::log10(zh * zh / den) : 99.0;
+    };
     int fft_sym_num = 0;
     size_t out_words = 0;
     std::vector<uint8_t> out_bytes;
@@ -170,6 +177,13 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (dut->mer_count != last_mer_cnt) {
+            last_mer_cnt = dut->mer_count;
+            double m = mer_from_sums(dut->mer_sum_zz, dut->mer_sum_zh, dut->mer_sum_hh);
+            mer_db.push_back(m);
+            std::printf("[pl] MER reading %u: %.2f dB (ZZ=%u ZH=%u HH=%u)\n", (unsigned)last_mer_cnt, m,
+                        (unsigned)dut->mer_sum_zz, (unsigned)dut->mer_sum_zh, (unsigned)dut->mer_sum_hh);
+        }
         if (!saw_gi_lock && dut->gi_locked) {
             saw_gi_lock = true;
             std::printf("[pl] GI LOCKED at sample %zu (%.2f ms)\n", n, 1000.0 * n / FS);
@@ -215,6 +229,17 @@ int main(int argc, char** argv) {
     std::printf("Emitted DMA words: %zu (%zu soft-bit bytes, %.1f symbols)\n",
                 out_words, out_words * 4, (out_words * 4) / 3024.0);
     std::printf("Soft bits file   : %s\n", out_path);
+    if (!mer_db.empty()) {
+        // mean of the readings in the linear domain, the first one excluded when there are
+        // several (it may start right after lock)
+        size_t first = mer_db.size() > 1 ? 1 : 0;
+        double lin = 0.0;
+        for (size_t i = first; i < mer_db.size(); ++i) lin += std::pow(10.0, -mer_db[i] / 10.0);
+        lin /= static_cast<double>(mer_db.size() - first);
+        std::printf("MER (FPGA)       : %.2f dB over %zu readings\n", -10.0 * std::log10(lin), mer_db.size() - first);
+    } else {
+        std::printf("MER (FPGA)       : no reading\n");
+    }
 
     delete dut;
     return (saw_gi_lock && saw_eq_lock && out_words > 50000) ? 0 : 1;

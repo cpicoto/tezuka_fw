@@ -46,10 +46,12 @@ static inline int16_t sat16(double x) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     const char* in_path = (argc > 1) ? argv[1] : "captures/repeater_6m_qpsk.cs16";
+    // start sample in the capture (default 2.0 s into the repeater capture)
+    const unsigned long long start = (argc > 2) ? std::strtoull(argv[2], nullptr, 10) : 13714286ULL;
 
     FILE* fin = std::fopen(in_path, "rb");
     if (!fin) { std::perror("fopen"); return 1; }
-    std::fseek(fin, static_cast<long>(13714286ULL * 4), SEEK_SET);
+    std::fseek(fin, static_cast<long>(start * 4), SEEK_SET);
     const size_t n_samp = 150000;
     std::vector<int16_t> iq(n_samp * 2);
     if (std::fread(iq.data(), sizeof(int16_t), n_samp * 2, fin) != n_samp * 2) {
@@ -275,7 +277,7 @@ int main(int argc, char** argv) {
         std::vector<int16_t> iq2(n_fec * 2);
         bool rd_ok = false;
         if (f2) {
-            std::fseek(f2, static_cast<long>(13714286ULL * 4), SEEK_SET);
+            std::fseek(f2, static_cast<long>(start * 4), SEEK_SET);
             rd_ok = (std::fread(iq2.data(), sizeof(int16_t), n_fec * 2, f2) == n_fec * 2);
             std::fclose(f2);
         }
@@ -337,9 +339,18 @@ int main(int argc, char** argv) {
             for (size_t p = 0; p < np; ++p) if (ts_bytes[p * 188] == 0x47) s47++;
             std::printf("[axi][HW_FEC] ts_locked=%d act_r23=%d ok_pkts=%u bad_pkts=%u rs_fixes=%u dwords=%u (ts_pkts=%zu, 0x47=%zu/%zu)\n",
                         ts_lck, act_23, ok_p, bad_p, rs_f, dwords, np, s47, np);
+            // MER telemetry through the AXI snapshot (CAP_VER bit 3): count before and after
+            uint32_t mer_c0 = axi_read(0x3C) & 0xFFFFU;
+            double mer_zz = axi_read(0x30), mer_zh = axi_read(0x34), mer_hh = axi_read(0x38);
+            uint32_t mer_c1 = axi_read(0x3C) & 0xFFFFU;
+            double mer_den = 2.0 * mer_zz * mer_hh - mer_zh * mer_zh;
+            double mer = (mer_den > 0.0 && mer_zh > 0.0) ? 10.0 * std::log10(mer_zh * mer_zh / mer_den) : -1.0;
+            bool mer_ok = ((cap >> 3) & 1U) && (mer_c0 == mer_c1) && (mer_c1 > 0) && (mer > 0.0);
+            std::printf("[axi][HW_FEC] MER readings=%u ZZ=%.0f ZH=%.0f HH=%.0f -> MER %.2f dB: %s\n",
+                        mer_c1, mer_zz, mer_zh, mer_hh, mer, mer_ok ? "PASS" : "FAIL");
             ok_hwfec = (ctrl_rb == 0x141U) && (ts_lck == 1) && (act_23 == 0) &&
                        (ok_p > 100) && (bad_p == 0) && (dwords == ok_p * 47U) &&
-                       (ts_bytes.size() == ok_p * 188U) && (s47 == np);
+                       (ts_bytes.size() == ok_p * 188U) && (s47 == np) && mer_ok;
         }
     }
 

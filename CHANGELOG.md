@@ -4,6 +4,17 @@ All notable changes to the **Tezuka DVB-T fork of `F5OEO/tezuka_fw`** and compan
 
 ---
 
+## [Unreleased]
+
+### RX MER telemetry in the FPGA (`rtl/pilot_eq.v`, `rtl/dvbt_rx_core.v`, `rtl/dvbt_rx_axi.v`, `sw/dvbt_rx_daemon.c`)
+- The equalizer measures the modulation error ratio of the received QPSK carriers: three sums over 64 OFDM symbols at RX `0x30`..`0x38`, a reading counter at `0x3C`, and `CAP_VER` bit 3 (RX `CAP_VER` `0x0006000F`). Decision-directed and divider-free: `MER = ZH^2 / (2 ZZ HH - ZH^2)`, so the pilot boost and FFT scaling cancel; carriers count in proportion to their channel power, as the CSI-weighted soft bits do.
+- `dvbt_rx_daemon` reports it as `mer_db` in `/api/status` (`fpga.mer` = supported), in both FEC modes. In HW-FEC mode it is the only signal-quality figure: `pre_vit_ber` and `snr_est_db` need the software Viterbi.
+- Verified in simulation (`tb_full_pl`, `tb_dvbt_rx_axi`): on the TX core's own output with white noise it agrees with `tools/iq_analyze.py` (lin1 estimator) within 0.3 dB from 8 to 28 dB SNR, and on a B210 recording of a PlutoSky R2 at 2 MHz it reads 12.01 dB against the analyzer's 11.98 dB. About six more DSP slices; not yet built with Vivado or run on hardware.
+- `install.sh` treats RX `CAP_VER` `0x0006000F` as the current v7 bitstream.
+- `tb_dvbt_rx_axi` takes the capture start sample as its 2nd argument and checks the MER registers; `tb_full_pl` prints each reading.
+
+---
+
 ## [v1.11] — 2026-12-02
 
 ### Admin SDR Hardware Mode (Arm / Disarm for External SDR Apps) & AD9363A Clock Restore (`sw/dvbt_tx_daemon.c`, `sw/dvbt_rx_daemon.c`, `sw/iio_dma.h`, `web/dashboard/pages2.jsx`)

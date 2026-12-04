@@ -123,7 +123,9 @@ if [ "${BOARD}" = "plutoskyr2" ]; then
     [ -f "${BITSTREAM}" ] || { echo "Error: ${BITSTREAM} not found" >&2; exit 1; }
 fi
 
-if [ "${RX_MAGIC}" = "0x44564254" ] && [ "${TX_MAGIC}" = "0x44565458" ] && [ "${TX_CAP}" = "0x0006003F" ] && [ "${RX_CAP}" = "0x00060007" ]; then
+# RX CAP_VER 0x0006000F = v7 plus the MER telemetry registers (bit 3)
+if [ "${RX_MAGIC}" = "0x44564254" ] && [ "${TX_MAGIC}" = "0x44565458" ] && [ "${TX_CAP}" = "0x0006003F" ] && \
+   { [ "${RX_CAP}" = "0x00060007" ] || [ "${RX_CAP}" = "0x0006000F" ]; }; then
     echo "Detected existing FPGA v7 bitstream (RX=${RX_CAP}, TX=${TX_CAP})."
     read -r -p "Re-flash FPGA v7 bitstream (system_top_v7.bin)? [y/N]: " FLASH_ANS
     FLASH_FPGA=0
