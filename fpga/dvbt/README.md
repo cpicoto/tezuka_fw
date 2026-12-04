@@ -61,3 +61,10 @@ projection on the ideal points and the ideal-point power; `dvbt_rx_axi.v` expose
 modes; it is `-1` with an older bitstream. In simulation it agrees with an offline MER analysis
 (lin1 estimator) within 0.3 dB from 8 to 28 dB SNR, and reads 12.0 dB on a B210 recording of a
 PlutoSky R2 where the analysis gives 12.0 dB.
+
+The reading has a ceiling. On the TX core's own noise-free output the receiver reads 37.0 dB with
+the default 5-tap pilot smoothing and 41.7 dB with smoothing off (the offline analysis gives 72.9 dB):
+the limit comes from the smoothed channel estimate and the equalizer's fixed-point precision. A
+reading of about 35 dB or more therefore means "at least that", not an exact value. On a PlutoSky R2
+looped from its own TX2 to RX2 (906 MHz, -30 dB, 2 MHz QPSK 2/3; 4 Dec 2026) it read 36.1 to 38.5 dB,
+mean 37.4 dB, over 30 s, i.e. at the ceiling.
