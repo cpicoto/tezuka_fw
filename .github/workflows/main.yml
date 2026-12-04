@@ -1,14 +1,17 @@
 name: CI
 
 on:
-  # Tag pushes publish a GitHub release with git-cliff notes and per-board
-  # zips. SemVer pattern (v-prefixed) triggers the release pipeline.
+  # SemVer tags publish full releases. The PlutoSky DVB-T feature branch
+  # publishes a rolling prerelease containing only that board, so every
+  # branch head has an installable image without rebuilding all hardware.
   push:
+    branches:
+      - "feat/plutoskyr2-dvbt"
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
       - "v[0-9]*.[0-9]*.[0-9]*-*"
-  # Manual dispatch for smoke testing. The release job is skipped for
-  # dispatch runs; only artifacts are produced.
+  # Manual dispatch can build arbitrary boards. On the PlutoSky DVB-T branch,
+  # release=true also updates the same rolling prerelease as a branch push.
   workflow_dispatch:
     inputs:
       boards:
@@ -17,24 +20,25 @@ on:
         required: false
         default: "all"
       release:
-        description: "Create a draft release (for testing)"
+        description: "Publish/update the rolling branch prerelease"
         type: boolean
         required: false
         default: false
 
-# Cancel in-progress dispatch runs on new dispatch of the same ref, but
-# never cancel a tag-push release build (a half-published release is worse
-# than a queued one).
+# Cancel superseded branch/dispatch builds, but never a SemVer tag release
+# (a half-published release is worse than a queued one).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
 
 permissions:
   contents: read
 
 run-name: >-
-  ${{ github.event_name == 'push'
+  ${{ startsWith(github.ref, 'refs/tags/')
       && format('Release {0}', github.ref_name)
+      || github.ref == 'refs/heads/feat/plutoskyr2-dvbt'
+      && format('PlutoSky R2 DVB-T branch release ({0})', github.sha)
       || format('CI ({0})', inputs.boards || 'all') }}
 
 jobs:
@@ -54,7 +58,7 @@ jobs:
       - name: Resolve build matrix
         id: set-matrix
         env:
-          INPUT: ${{ inputs.boards || 'all' }}
+          INPUT: ${{ github.ref == 'refs/heads/feat/plutoskyr2-dvbt' && github.event_name == 'push' && 'plutoskyr2_dvbt' || inputs.boards || 'all' }}
         run: |
           set -euo pipefail
           if [ "$INPUT" = "all" ]; then
@@ -392,12 +396,16 @@ jobs:
           name: tezuka-${{ matrix.board }}
           path: artifacts/tezuka-${{ matrix.board }}/
           if-no-files-found: error
+          retention-days: 7
 
   release:
     needs: tezuka
     if: |
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-      || github.event_name == 'workflow_dispatch' && inputs.release
+      github.event_name == 'push'
+      && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/feat/plutoskyr2-dvbt')
+      || github.event_name == 'workflow_dispatch'
+      && inputs.release
+      && github.ref == 'refs/heads/feat/plutoskyr2-dvbt'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -412,22 +420,21 @@ jobs:
       - name: Compute changelog range
         id: cliff-range
         env:
-          TAG: ${{ github.ref_name }}
+          END_REF: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
           FALLBACK_BASE: 365ea2e
         run: |
           set -euo pipefail
           PREV_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname \
-            | grep -v "^${TAG}$" | head -1 || true)
+            | grep -v "^${END_REF}$" | head -1 || true)
           if [ -n "$PREV_TAG" ]; then
-            RANGE="${PREV_TAG}..${TAG}"
+            RANGE="${PREV_TAG}..${END_REF}"
           else
-            RANGE="${FALLBACK_BASE}..${TAG}"
+            RANGE="${FALLBACK_BASE}..${END_REF}"
           fi
           echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
           echo "Changelog range: ${RANGE}"
 
       - name: Generate release notes
-        if: github.event_name == 'push'
         continue-on-error: true
         uses: orhun/git-cliff-action@v4
         with:
@@ -514,24 +521,31 @@ jobs:
 
       - name: Package release zips
         env:
-          TAG: ${{ github.event_name == 'push' && github.ref_name || format('ci-test-{0}', github.sha) }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'plutoskyr2-dvbt-latest' }}
         run: |
           set -euo pipefail
           REV="${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            SUFFIX="${TAG}-${REV}"
+          else
+            # A stable filename lets the rolling prerelease replace its asset
+            # instead of accumulating one large zip per branch commit.
+            SUFFIX="${TAG}"
+          fi
           # Works with both flat (single artifact) and subdirectory layout
           if ls artifacts/tezuka-*/ >/dev/null 2>&1; then
             for dir in artifacts/tezuka-*/; do
               board="$(basename "${dir%/}")"
               board="${board#tezuka-}"
-              mv "${dir%/}" "artifacts/tezuka-${board}-${TAG}-${REV}"
-              (cd artifacts && zip -rq "../tezuka-${board}-${TAG}-${REV}.zip" "tezuka-${board}-${TAG}-${REV}")
+              mv "${dir%/}" "artifacts/tezuka-${board}-${SUFFIX}"
+              (cd artifacts && zip -rq "../tezuka-${board}-${SUFFIX}.zip" "tezuka-${board}-${SUFFIX}")
             done
           else
             # Flat download — rename and zip the whole tree
-            mv artifacts "tezuka-${TAG}-${REV}"
-            zip -rq "tezuka-${TAG}-${REV}.zip" "tezuka-${TAG}-${REV}"
+            mv artifacts "tezuka-${SUFFIX}"
+            zip -rq "tezuka-${SUFFIX}.zip" "tezuka-${SUFFIX}"
             mkdir artifacts
-            mv "tezuka-${TAG}-${REV}" artifacts/
+            mv "tezuka-${SUFFIX}" artifacts/
           fi
 
       - name: Publish release
@@ -545,7 +559,36 @@ jobs:
           [[ "$TAG" == *-* ]] && flags="--prerelease"
           gh release create "$TAG" $flags --draft --title "$TAG" --notes-file NOTES.md tezuka-*.zip
 
+      - name: Publish rolling PlutoSky DVB-T prerelease
+        if: github.ref == 'refs/heads/feat/plutoskyr2-dvbt'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: plutoskyr2-dvbt-latest
+          TITLE: PlutoSky R2 DVB-T — latest branch build
+        run: |
+          set -euo pipefail
+
+          # Keep one stable prerelease and one stable asset. Moving the tag
+          # makes the release resolve to the exact branch commit just built.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -F sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file NOTES.md --prerelease
+            gh release upload "${TAG}" --clobber tezuka-*.zip
+          else
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --prerelease \
+              --title "${TITLE}" --notes-file NOTES.md tezuka-*.zip
+          fi
+
       - name: Release summary
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'plutoskyr2-dvbt-latest' }}
         run: |
           {
             echo "## Release ${TAG}"
