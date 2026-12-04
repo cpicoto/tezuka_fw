@@ -1,8 +1,9 @@
 # CLAUDE.md
 
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 ## Communication
 - Always respond in English, even if the prompt is written in French.
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project overview
 
@@ -219,7 +220,6 @@ To smoke-test a PR's changes, dispatch `main.yml` on the PR's branch (`gh workfl
 - The Buildroot version is pinned in `buildroot.version`; bump `BR_VERSION`, `BR_SHA256`, and `BR_SHA256_GITHUB` together (the latter pins `getbuildroot.sh`'s GitHub-mirror fallback, used when buildroot.org itself is unreachable — a stale `BR_SHA256_GITHUB` means the fallback only breaks during an actual outage, so don't forget it on a version bump).
 
 ## Verification (always do this before marking a task done)
-## Verification (always do this before marking a task done)
 
 - Kernel/rootfs: confirm `make` completes without errors AND the generated
   image has the expected size (Buildroot post-image failures are often silent)
@@ -231,6 +231,3 @@ To smoke-test a PR's changes, dispatch `main.yml` on the PR's branch (`gh workfl
   "Co-Authored-By: Claude" trailer, no "Generated with Claude Code" line).
 - Stage only files you changed. Commit/push only when asked.
 - ASCII, no embedded double-quotes
-
-
-
