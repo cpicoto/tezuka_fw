@@ -1,168 +1,105 @@
 #!/bin/sh
 #https://www.analog.com/media/cn/technical-documentation/user-guides/AD9364_Register_Map_Reference_Manual_UG-672.pdf
+#
+# PTT follower: drives AD9361 GPO0 (register 0x27 bit 4) and the ptt LED from
+# TX DMA activity (the 7c420000.dma interrupt count). Checked once a second.
+#
+# The loop is fork-free (busybox ash builtins only) and touches the register
+# only when the PTT state changes, plus a re-assert every 30 s in case
+# something else rewrote 0x27. The log line in /tmp/lnb.txt is written on
+# changes only; it used to be appended every second, which grew tmpfs (RAM)
+# by about 4 MB a day.
 
-adphys="$(cat /sys/bus/iio/devices/iio:device0/name)"
-tx_power_save=$(fw_printenv -n tx_power_save)
-
-
-ptton()
-{
-    #PTT on GPIO 0  (GPIO 1 should be not touched)
-        # Get the current register value
-        if [ "$adphys" = "ad9361-phy" ] ; then
-
-                echo 0x27 > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-                CURRENT_VALUE=$(cat  /sys/kernel/debug/iio/iio:device0/direct_reg_access | grep -o '0x[0-9a-fA-F]\+')
-                if [ "$tx_power_save" = "yes" ] ; then
-                        echo 0 > /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown  
-                fi
-        else
-
-                echo 0x27 > /sys/kernel/debug/iio/iio:device1/direct_reg_access
-                CURRENT_VALUE=$(cat  /sys/kernel/debug/iio/iio:device1/direct_reg_access | grep -o '0x[0-9a-fA-F]\+')
-                if [ "$tx_power_save" = "yes" ] ; then
-                        echo 0 > /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown  
-                fi
-        fi
-        
-        if [ -z "$CURRENT_VALUE" ]; then
-                echo "Failed to retrieve the current register value." >> /tmp/watch.txt
-                exit 1
-        fi
-
-        # Convert the current value from hex to decimal
-        CURRENT_VALUE_DEC=$((CURRENT_VALUE))
-
-        # Clear the bits corresponding to the PARAM_VALUE before setting the new value
-        CLEAR_MASK=$((~0x10))
-        CURRENT_VALUE_CLEARED=$((CURRENT_VALUE_DEC & CLEAR_MASK))
-
-        # Perform bitwise OR with the parameter value
-        RESULT_VALUE=$((CURRENT_VALUE_CLEARED |0x10))
-
-        # Convert the result back to hex
-        RESULT_VALUE_HEX=$(printf "0x%X" $RESULT_VALUE)
-
-        # Pass the result to the direct register access, keeping the address 0x27
-
-        #echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-    if [ "$adphys" = "ad9361-phy" ] ; then
-                echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-    else
-                echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device1/direct_reg_access
-    fi
-
-    #echo 1 > /sys/class/gpio/gpio906/value
-    #gpioset  gpiochip0 80=1
-    echo 1 > /sys/class/leds/ptt/brightness
-    echo "$(date) watchconsoleTX PTT_ON" >> /tmp/lnb.txt    
-
-
-
-}
-
-pttoff()
-{
-    # Get the current register value
-               if [ "$adphys" = "ad9361-phy" ] ; then
-
-                echo 0x27 > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-                CURRENT_VALUE=$(cat  /sys/kernel/debug/iio/iio:device0/direct_reg_access | grep -o '0x[0-9a-fA-F]\+')
-                if [ "$tx_power_save" = "yes" ] ; then
-                        echo 1 > /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown  
-                fi
-                
-        else
-
-                echo 0x27 > /sys/kernel/debug/iio/iio:device1/direct_reg_access
-                CURRENT_VALUE=$(cat  /sys/kernel/debug/iio/iio:device1/direct_reg_access | grep -o '0x[0-9a-fA-F]\+')
-                if [ "$tx_power_save" = "yes" ] ; then
-                        echo 1 > /sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown  
-                fi
-                
-        fi
-
-
-        if [ -z "$CURRENT_VALUE" ]; then
-                 echo "Failed to retrieve the current register value." >> /tmp/watch.txt
-                exit 1
-        fi
-
-        # Convert the current value from hex to decimal
-        CURRENT_VALUE_DEC=$((CURRENT_VALUE))
-
-        # Clear the bits corresponding to the PARAM_VALUE before setting the new value
-        CLEAR_MASK=$((~0x10))
-        CURRENT_VALUE_CLEARED=$((CURRENT_VALUE_DEC & CLEAR_MASK))
-
-        # Perform bitwise OR with the parameter value
-        RESULT_VALUE=$((CURRENT_VALUE_CLEARED |0x00))
-
-        # Convert the result back to hex
-        RESULT_VALUE_HEX=$(printf "0x%X" $RESULT_VALUE)
-
-        # Pass the result to the direct register access, keeping the address 0x27
-        #echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-
-
-    if [ "$adphys" = "ad9361-phy" ] ; then
-            echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device0/direct_reg_access
-    else
-        echo "0x27 $RESULT_VALUE_HEX" > /sys/kernel/debug/iio/iio:device1/direct_reg_access
-    fi
-    #echo 0 > /sys/class/gpio/gpio906/value
-    #gpioset  gpiochip0 80=0
-    echo 0 > /sys/class/leds/ptt/brightness
-    echo "$(date) watchconsoleTX PTT_OFF" >> /tmp/lnb.txt
-}
-
+read -r adphys < /sys/bus/iio/devices/iio:device0/name
+tx_power_save=$(fw_printenv -n tx_power_save 2>/dev/null)
 
 if [ "$adphys" = "ad9361-phy" ] ; then
-        echo manual_tx_quad > /sys/bus/iio/devices/iio:device0/calib_mode
-        #Manual GPIO
-        echo 0x26 0x10 > /sys/kernel/debug/iio/iio:device0/direct_reg_access
+        REG=/sys/kernel/debug/iio/iio:device0/direct_reg_access
+        PHY=/sys/bus/iio/devices/iio:device0
 else
-        echo manual_tx_quad > /sys/bus/iio/devices/iio:device1/calib_mode
-        #Manual GPIO
-        echo 0x26 0x10 > /sys/kernel/debug/iio/iio:device1/direct_reg_access
+        REG=/sys/kernel/debug/iio/iio:device1/direct_reg_access
+        PHY=/sys/bus/iio/devices/iio:device1
 fi
+LO_PD=/sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown
+
+# set_ptt 1|0: read-modify-write bit 4 of register 0x27 (GPO outputs; the
+# other bits belong to the LNB control in switch_lnb.sh and are kept).
+set_ptt()
+{
+        echo 0x27 > "$REG"
+        CURRENT_VALUE=""
+        read -r CURRENT_VALUE < "$REG"
+        case "$CURRENT_VALUE" in
+                0x[0-9a-fA-F]*) ;;
+                *)
+                        echo "Failed to retrieve the current register value." >> /tmp/watch.txt
+                        exit 1 ;;
+        esac
+
+        if [ "$1" = 1 ] ; then
+                RESULT_VALUE=$(( (CURRENT_VALUE & ~0x10) | 0x10 ))
+        else
+                RESULT_VALUE=$(( CURRENT_VALUE & ~0x10 ))
+        fi
+        # the IIO debugfs register write parses "%i %i", so decimal is fine
+        echo "0x27 $RESULT_VALUE" > "$REG"
+
+        if [ "$tx_power_save" = "yes" ] ; then
+                if [ "$1" = 1 ] ; then echo 0 > "$LO_PD"; else echo 1 > "$LO_PD"; fi
+        fi
+        [ -e /sys/class/leds/ptt/brightness ] && echo "$1" > /sys/class/leds/ptt/brightness
+}
+
+ptt_log()
+{
+        echo "$(date) watchconsoleTX $1" >> /tmp/lnb.txt
+}
+
+# TX DMA interrupt count (sum of the per-CPU columns) into COUNT, no forks
+read_tx_count()
+{
+        COUNT=0
+        while read -r _irq _c0 _c1 _rest; do
+                case "$_rest" in
+                        *7c42*)
+                                case "$_c0" in *[!0-9]*|"") _c0=0 ;; esac
+                                case "$_c1" in *[!0-9]*|"") _c1=0 ;; esac
+                                COUNT=$(( _c0 + _c1 ))
+                                return ;;
+                esac
+        done < /proc/interrupts
+}
+
+echo manual_tx_quad > "$PHY/calib_mode"
+#Manual GPIO
+echo 0x26 0x10 > "$REG"
 
 #MIO for plutoplus : MIO start at 906, EMIO at 960
 #echo "906" > /sys/class/gpio/export
 #echo out > /sys/class/gpio/gpio906/direction
 
-pttoff
+set_ptt 0
+ptt_log PTT_OFF
+PTT=0
+TICK=0
 
-# Initialize the history variable before starting the loop
-LAST_COUNT=$(grep "7c42" /proc/interrupts | awk '{print $2 + $3}')
-
-check_tx_flux() {
-  # Get the current absolute count immediately
-    CURRENT_COUNT=$(grep "7c42" /proc/interrupts | awk '{print $2 + $3}')
-    
-    # Compare it directly to the previous loop's count
-    DELTA=$((CURRENT_COUNT - LAST_COUNT))
-    
-    # Save the current count as history for the NEXT loop execution
-    LAST_COUNT=$CURRENT_COUNT
-
-    if [ "$DELTA" -gt 0 ]; then
-        ptton
-    else
-        pttoff
-    fi
-}
-
-
-loop()
-{
-
+read_tx_count
+LAST_COUNT=$COUNT
 
 while :
 do
-        check_tx_flux
         sleep 1
+        read_tx_count
+        if [ "$COUNT" -gt "$LAST_COUNT" ]; then NEW=1; else NEW=0; fi
+        LAST_COUNT=$COUNT
+        TICK=$(( TICK + 1 ))
+        if [ "$NEW" != "$PTT" ]; then
+                PTT=$NEW
+                TICK=0
+                set_ptt "$PTT"
+                if [ "$PTT" = 1 ]; then ptt_log PTT_ON; else ptt_log PTT_OFF; fi
+        elif [ "$TICK" -ge 30 ]; then
+                TICK=0
+                set_ptt "$PTT"
+        fi
 done
-}
-
-loop

@@ -100,14 +100,14 @@ refclk_read () {
   return 0
 }
 
-# auto | external | internal, from the u-boot environment (see S22refclk)
-refclk_mode () {
-  local a s
-  a=$(fw_printenv -n refclk_auto 2>/dev/null | tr -cd '[a-zA-Z0-9]')
-  s=$(fw_printenv -n refclk_source 2>/dev/null | tr -cd '[a-zA-Z0-9]')
+# auto | external | internal, from the u-boot environment (see S22refclk),
+# into REPLY. Uses the FWENV copy loaded by load_fwenv, so no process starts.
+refclk_mode_v () {
+  local a=${FWENV[refclk_auto]} s=${FWENV[refclk_source]}
+  a=${a//[^a-zA-Z0-9]/}; s=${s//[^a-zA-Z0-9]/}
   case "$a" in
-    off|no|0) if [ "$s" = external ]; then echo external; else echo internal; fi ;;
-    *) echo auto ;;
+    off|no|0) if [ "$s" = external ]; then REPLY=external; else REPLY=internal; fi ;;
+    *) REPLY=auto ;;
   esac
 }
 
@@ -236,9 +236,24 @@ serial_publish () {
   [ -n "$SERIAL_FD" ] && echo "${1} ${2}" >&5
 }
 
+# MQTT state is retained, so the 2 s loop only needs to send a value when it
+# changes. PUB_ALL=1 sends everything anyway: the command handler runs with it
+# (its echoes always go out), and the main loop sets it for a full refresh
+# every 30 s and after each command (see the main loop). Topics the Dashboard
+# plots as a time series get a point per message, so they go out every cycle.
+declare -A MCACHE
+declare -A PUB_EVERY=(
+  [main/cpu]=1 [main/mem]=1 [main/temp]=1 [main/fpga_temp]=1 [main/uptime]=1
+  [rx/rate]=1 [tx/rate]=1 [system/clkref/correction]=1
+)
+PUB_ALL=1
+
 publish () {
   local key="$1" val="$2"
-  mqtt_publish "$key" "$val"
+  if [ "$PUB_ALL" = 1 ] || [ -n "${PUB_EVERY[$key]}" ] || [ "${MCACHE[$key]+set}" != set ] || [ "${MCACHE[$key]}" != "$val" ]; then
+    MCACHE[$key]="$val"
+    mqtt_publish "$key" "$val"
+  fi
   if [ "${CACHE[$key]}" != "$val" ]; then
     CACHE[$key]="$val"
     serial_publish "$key" "$val"
@@ -247,6 +262,7 @@ publish () {
 
 publish_force () {
   mqtt_publish "$1" "$2"
+  MCACHE[$1]="$2"
   CACHE[$1]="$2"
   serial_publish "$1" "$2"
 }
@@ -368,7 +384,9 @@ dump_data () {
 
   rd "${folder}xo_correction"; publish "system/xo_correction" "$REPLY"
 
-  load_fwenv
+  # The slow sources (fw_printenv, ip, wg each start a process) are re-read
+  # only on a full refresh; in between, the last values are reused.
+  [ "$PUB_ALL" = 1 ] && load_fwenv
   [ -n "${FWENV[overclock_profile]}" ] && publish "system/overclock" "${FWENV[overclock_profile]}"
 
   rd /etc/serial; publish "main/serial" "$REPLY"
@@ -389,7 +407,7 @@ dump_data () {
   publish "operator/locator"  "${FWENV[locator]}"
 
   if [ "${FWENV[wireguard_enabled]}" = "1" ]; then publish "vpn/enabled" on; else publish "vpn/enabled" off; fi
-  publish_vpn_status
+  [ "$PUB_ALL" = 1 ] && publish_vpn_status
 
   if [ "${FWENV[classifier_enabled]}" = "1" ]; then publish "classifier/enabled" on; else publish "classifier/enabled" off; fi
 
@@ -435,7 +453,7 @@ dump_data () {
   elif [ "$REFCLK_HW" = adf4001 ] && refclk_read; then
     # ADF4001 boards: everything comes from the FPGA controller
     publish "system/clkref/hw"         "adf4001"
-    publish "system/clkref/mode"       "$(refclk_mode)"
+    refclk_mode_v; publish "system/clkref/mode" "$REPLY"
     publish "system/clkref/present"    "$REF_PRESENT"
     publish "system/clkref/lock"       "$REF_LOCK"
     publish "system/clkref/cp"         "$REF_CP"
@@ -481,14 +499,16 @@ dump_data () {
     done < /etc/resolv.conf
   fi
   publish "net/dns" "${_dns:-n/a}"
-  # one ip call for the IPv4 addresses of all interfaces
-  declare -A _addr4=()
-  while read -r _ _iface _f _cidr _; do
-    [ "$_f" = inet ] && [ -z "${_addr4[$_iface]}" ] && _addr4[$_iface]=$_cidr
-  done < <(ip -o -4 addr show 2>/dev/null)
+  # one ip call for the IPv4 addresses of all interfaces, on full refreshes
+  if [ "$PUB_ALL" = 1 ]; then
+    ADDR4=()
+    while read -r _ _iface _f _cidr _; do
+      [ "$_f" = inet ] && [ -z "${ADDR4[$_iface]}" ] && ADDR4[$_iface]=$_cidr
+    done < <(ip -o -4 addr show 2>/dev/null)
+  fi
   for _iface in usb0 eth0; do
     [ -d "/sys/class/net/$_iface" ] || continue
-    _cidr=${_addr4[$_iface]}
+    _cidr=${ADDR4[$_iface]}
     rd "/sys/class/net/$_iface/address"; _mac=$REPLY
     [ "$_mac" = "n/a" ] && _mac=""
     [ -n "$_cidr" ] && publish "net/$_iface/ip"   "${_cidr%%/*}"
@@ -1319,24 +1339,43 @@ USB_RX_PREV=0
 USB_TX_PREV=0
 USB_INIT=0
 GPS_TICK=0
+declare -A ADDR4=()
+CMD_SEQ_FILE=/tmp/api_cmd_seq
+CMD_SEQ_SEEN=""
+CYCLE=0
 
 # ============================================================
 #  MAIN LOOP
 # ============================================================
 
 # Subscribe to commands — reconnects automatically on broker disconnect
+# Command echoes always go out (PUB_ALL=1 in this subshell). After each
+# command a fresh timestamp goes into CMD_SEQ_FILE so the main loop does a
+# full refresh on its next cycle (the subshell cannot update its caches).
 (
+  PUB_ALL=1
   while true; do
     /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
       | while read -r incoming_topic incoming_payload; do
           parse_cmd "$incoming_topic" "$incoming_payload"
+          echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
         done
     sleep 2
   done
 ) &
 
-# Poll dynamic data every 2 seconds
+# Poll dynamic data every 2 seconds: changed values only, everything every
+# 15th cycle (30 s, which also restores retained state after a broker
+# restart) and on the cycle after a command.
 while true; do
+  rd_raw "$CMD_SEQ_FILE"
+  if [ $(( CYCLE % 15 )) -eq 0 ] || [ "$REPLY" != "$CMD_SEQ_SEEN" ]; then
+    PUB_ALL=1
+  else
+    PUB_ALL=0
+  fi
+  CMD_SEQ_SEEN=$REPLY
+  CYCLE=$(( CYCLE + 1 ))
   dump_data
   sleep 2
 done
