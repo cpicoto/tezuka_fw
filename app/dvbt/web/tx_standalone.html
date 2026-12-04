@@ -198,7 +198,7 @@
     <div class="row">
       <label><span>MPEG-TS Program Source</span></label>
       <select id="f-src">
-        <option value="udp" selected>Network Stream (RTMP :1935 / UDP :5000 / TCP :9002)</option>
+        <option value="udp" selected>Network Stream (RTMP :1935 / UDP :5000 / TCP :5000)</option>
         <option value="file:/boot/dvbt/test_pattern.ts">Test Card: Moving Color Bars</option>
         <option value="file:/boot/dvbt/test_smpte.ts">Test Card: SMPTE HD Bars</option>
         <option value="file:/boot/dvbt/test_motion.ts">Test Card: High-Motion Test Pattern</option>
@@ -217,7 +217,7 @@
 
     <div class="row" style="display:flex;align-items:center;gap:8px;">
       <input type="checkbox" id="f-autokey" checked>
-      <label for="f-autokey" style="margin:0;color:var(--text);cursor:pointer;">Auto-Key on Incoming Stream (standby until RTMP :1935 / UDP :5000 / TCP :9002 arrives)</label>
+      <label for="f-autokey" style="margin:0;color:var(--text);cursor:pointer;">Auto-Key on Incoming Stream (standby until RTMP :1935 / UDP :5000 / TCP :5000 arrives)</label>
     </div>
 
     <div class="row" id="safety-cfg-row" style="display:none;padding:10px;border-radius:var(--r-sm);background:var(--inset);border:1px solid var(--border-soft);">
@@ -310,7 +310,7 @@ document.getElementById('lnk-rx').href = (SINGLE_PORT || window.location.pathnam
   : `${IS_HTTPS ? 'https' : 'http'}://${h}:${IS_HTTPS ? 8488 : 8088}/`;
 document.getElementById('u-rtmp').textContent = `rtmp://${h}:1935/live`;
 document.getElementById('u-udp').textContent = `udp://${h}:5000?pkt_size=1316`;
-document.getElementById('u-tcp').textContent = `tcp://${h}:9002`;
+document.getElementById('u-tcp').textContent = `tcp://${h}:5000`;
 
 const attEl = document.getElementById('f-att');
 const attLbl = document.getElementById('lbl-att');

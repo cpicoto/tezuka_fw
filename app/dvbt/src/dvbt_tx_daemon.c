@@ -7,7 +7,7 @@
 //   - Input sources (ZERO PC SDR software / ZERO GNU Radio needed!):
 //       1. Standalone SD-card MPEG-TS file loop (/boot/dvbt/test_pattern.ts)
 //       2. Live UDP MPEG-TS ingest (udp://<sdr-ip>:5000) w/ Auto-Key VOX
-//       3. Live TCP MPEG-TS ingest (tcp://<sdr-ip>:9002) w/ Auto-Key VOX
+//       3. Live TCP MPEG-TS ingest (tcp://<sdr-ip>:5000) w/ Auto-Key VOX
 //   - Automatic null-packet (PID 0x1FFF) stuffing paced cleanly by FPGA DAC DMA
 //   - Never touches shared AD9363A sampling_frequency (keeps 6.857143 MSPS
 //     locked for simultaneous full-duplex 1255 MHz RX!)
@@ -51,7 +51,7 @@
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
 
-// Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :9002 / WS, via the
+// Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
 static Mux g_mux;
 #define MUX_CFG_FILE "/boot/dvbt/mux.json"
@@ -561,14 +561,14 @@ typedef struct {
     uint64_t total_null_pkts;
     uint64_t total_drops;
     // Latency telemetry / fast unkey (all protected by mtx)
-    int      src_from_tcp;     // 1 = most recent input came from TCP :9002 (eligible for fast EOF unkey)
+    int      src_from_tcp;     // 1 = most recent input came from TCP :5000 (eligible for fast EOF unkey)
     int      src_eof;          // 1 = live TCP source closed; unkey once the ring + FEC/DMA drain
     int      awaiting_first;   // 1 = idle; next push stamps first_rx_time (key-up timer start)
     double   first_rx_time;
     uint64_t catchup_drops;    // null packets shed at ingest to catch a live source up to real time
-    int      tcp_queued_bytes; // bytes waiting in the :9002 socket receive queue (FIONREAD)
+    int      tcp_queued_bytes; // bytes waiting in the :5000 socket receive queue (FIONREAD)
     int      peak_backlog_bytes; // high-water mark of (count*188 + tcp_queued_bytes) during current session
-    int      tcp_client;       // 1 = a TCP :9002 client is connected
+    int      tcp_client;       // 1 = a TCP :5000 client is connected
     int      tcp_live;         // 1 = that client is local (RTMP / browser remuxer): live catch-up on
     int      payload_pct;      // non-null share of the last second of ingest (0..100, -1 = n/a)
 } TsInRing;
@@ -804,7 +804,7 @@ typedef struct {
     char     op_locator[16]; // Maidenhead grid locator (e.g. CN87)
     int      op_configured;  // 0 until first-run setup completed or tx_callsign.txt exists
     int      udp_port;     // default 5000
-    int      tcp_port;     // default 9002
+    int      tcp_port;     // default 5000, same number as the UDP input (9002 is the MQTT broker wss listener)
     int      rtmp_port;    // default 1935
     int      rx_port;      // default 8088 (local reverse-proxy target for /rx/*)
     int      maia_port;    // default 80 (local reverse-proxy target for Maia SDR /waterfall/*)
@@ -968,7 +968,7 @@ static void sess_json(TxDaemon* d, char* out, size_t sz) {   // d->lock held
 
 static TxDaemon g_tx;
 
-// UDP (:5000) + TCP (:9002) MPEG-TS ingest thread (always listening when running)
+// UDP (:5000) + TCP (:5000) MPEG-TS ingest thread (always listening when running)
 static void* net_ingest_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
     int ufd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1552,7 +1552,7 @@ static void* tx_mod_thread(void* arg) {
                          (d->safety_tripped == 1) ? "Auto-muted: browser/control session lost (deadman timeout)" :
                          (d->safety_tripped == 2) ? "Auto-muted: max TX time-out timer reached" :
                          (freq < 70.0 || freq > 6000.0) ? "Standby — set TX frequency (70–6000 MHz) to transmit" :
-                         (want && vox ? "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002..." : "Idle (TX muted)"));
+                         (want && vox ? "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000..." : "Idle (TX muted)"));
                 pthread_mutex_unlock(&d->lock);
             } else if (safety_trip != 0) {
                 pthread_mutex_lock(&d->lock);
@@ -1570,7 +1570,7 @@ static void* tx_mod_thread(void* arg) {
             } else if (!should_key && want && vox) {
                 pthread_mutex_lock(&d->lock);
                 snprintf(d->status_msg, sizeof(d->status_msg),
-                         "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+                         "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
                 pthread_mutex_unlock(&d->lock);
             }
             if (!should_key) {
@@ -2674,7 +2674,7 @@ static void build_ntp_json(TxDaemon* d, char* out, size_t sz) {
              dns_s, has_gw ? "true" : "false", gw_s);
 }
 
-// Lightweight zero-transcode CBR RTMP (:1935) -> local TCP (:9002) MPEG-TS remux supervisor
+// Lightweight zero-transcode CBR RTMP (:1935) -> local TCP (:5000) MPEG-TS remux supervisor
 static void* rtmp_remux_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
     const char* bin = NULL;
@@ -3261,7 +3261,7 @@ static void sdr_arm_dvbt(TxDaemon* d) {
         d->auto_key = 1;
         d->restart_req = 1;
         snprintf(d->status_msg, sizeof(d->status_msg),
-                 "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+                 "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
     } else {
         snprintf(d->status_msg, sizeof(d->status_msg), "TX INHIBITED (muted)");
     }
@@ -4251,7 +4251,7 @@ int main(int argc, char** argv) {
     }
     ntp_config_load(&g_tx);
     g_tx.udp_port    = 5000;
-    g_tx.tcp_port    = 9002;
+    g_tx.tcp_port    = 5000;
     g_tx.unkey_idle_ms = (unkey_idle_ms >= 50 && unkey_idle_ms <= 10000) ? unkey_idle_ms : 2000;
     g_tx.catchup_ms = (catchup_ms >= 0 && catchup_ms <= 1000) ? catchup_ms : 50;
     g_tx.keyup_ms = -1.0;
@@ -4260,7 +4260,7 @@ int main(int argc, char** argv) {
     g_tx.rx_port     = rx_port;
     g_tx.maia_port   = maia_port;
     g_tx.rtmp_pid    = -1;
-    strcpy(g_tx.status_msg, "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+    strcpy(g_tx.status_msg, "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
 
     mux_init(&g_mux);
     mux_defaults(&g_mux);
@@ -5301,7 +5301,7 @@ int main(int argc, char** argv) {
                         g_tx.auto_key = 1;
                         g_tx.restart_req = 1;
                         snprintf(g_tx.status_msg, sizeof(g_tx.status_msg),
-                                 "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :9002...");
+                                 "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
                     }
                     int do_mute = (inh && !g_tx.sdr_disarmed) ? 1 : 0;
                     pthread_mutex_unlock(&g_tx.lock);
