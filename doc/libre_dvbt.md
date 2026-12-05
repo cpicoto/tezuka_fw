@@ -1,0 +1,33 @@
+# LibreSDR DVB-T image (libre_dvbt)
+
+The LibreSDR (Z7020) counterpart of `plutoskyr2_dvbt`: the stock `libre` image with the DVB-T 2K
+receiver and transmitter cores in the FPGA in place of DVB-S2, and the DVB-T daemons, pages and FM
+ATV in place of the DATV controller.
+
+```bash
+./build.sh libre_dvbt
+```
+
+Everything except the board files is shared with the PlutoSky R2 image, so
+[plutoskyr2_dvbt.md](plutoskyr2_dvbt.md) applies as written: what is on the image, `S99dvbt`
+muting both TX outputs at start, settings in `/boot/dvbt`, device pairing and its API, the
+SD-only image, and installing over an older tezuka.
+
+## What differs from plutoskyr2_dvbt
+
+| Piece | LibreSDR |
+|---|---|
+| Defconfig | `configs/libre_dvbt_defconfig`: `libre_maiasdr_defconfig` with the same four changes as `plutoskyr2_dvbt` (FPGA project `dvbt`, `package/dvbt` and FM ATV instead of DATV, no QSPI image, `postimage-dvbt.sh` for `mode=2r2t`) |
+| FPGA | `board/tezuka/libre/bitstream/dvbt.xsa`, built from `fpga/dvbt` with `BOARD=libre` (see `doc/plutoskyr2_dvbt_build.md`; only `BOARD`, the build folder and the destination change). Shipped as `system_top.bin` and `dvbt_top.bin`; the stock bitstream stays as `tezuka_top.bin` |
+| Board files | `board/tezuka/libre` (device tree, U-Boot, the TX-NCO and GPSDO overlay; the TX-NCO controller stays off unless enabled in `/etc/libresdr-tx-nco.conf`) |
+| Hostname | `libresdr` |
+
+## Boards that ran the older DVB-T install
+
+A LibreSDR that ran the stand-alone DVB-T install may have a `/mnt/jffs2/autorun.sh` that copies
+files from the SD card over the image's at every boot: a `LIBRESDR-DVBT` block copies daemons and
+pages from `/boot/dvbt`, a `LIBRESDR-SVCMON` block starts a service monitor and replaces
+`/root/index.html` (the Dashboard) with `/boot/dvbt/tezuka_index.html`. Rename the file (for example
+to `autorun.sh.dvbt-old`) once the image's own DVB-T and Dashboard are wanted; only with the owner's
+OK. The settings in `/boot/dvbt` (callsign, presets, RF) stay where they are and the image's daemons
+read them.

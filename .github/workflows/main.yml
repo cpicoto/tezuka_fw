@@ -58,7 +58,7 @@ jobs:
       - name: Resolve build matrix
         id: set-matrix
         env:
-          INPUT: ${{ github.ref == 'refs/heads/feat/plutoskyr2-dvbt' && github.event_name == 'push' && 'plutoskyr2_dvbt' || inputs.boards || 'all' }}
+          INPUT: ${{ github.ref == 'refs/heads/feat/plutoskyr2-dvbt' && github.event_name == 'push' && 'plutoskyr2_dvbt,libre_dvbt' || inputs.boards || 'all' }}
         run: |
           set -euo pipefail
           if [ "$INPUT" = "all" ]; then
@@ -564,7 +564,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: plutoskyr2-dvbt-latest
-          TITLE: PlutoSky R2 DVB-T — latest branch build
+          TITLE: DVB-T (PlutoSky R2, LibreSDR) — latest branch build
         run: |
           set -euo pipefail
 
