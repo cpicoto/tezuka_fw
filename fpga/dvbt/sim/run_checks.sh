@@ -66,5 +66,21 @@ else
   bad "tb_dvbt_rx_axi HW FEC / MER"; echo "  $fec_line"; echo "  $mer_line"
 fi
 
+# TPS (CAP_VER bit 4): the receiver reads the transmitter's parameters, also for a code rate
+# it cannot decode. tb_tx_core arg 3 = TPS code rate (0..4 = 1/2..7/8), arg 8 = GI (0..3).
+tps_check() {   # <label> <tx log> <expect regex>
+  local line; line=$(grep '\[axi\]\[TPS\]' "$2")
+  if echo "$line" | grep -q 'PASS' && echo "$line" | grep -qE "$3"; then ok "TPS $1: ${line#*frame_num=? }"
+  else bad "TPS $1"; echo "  $line"; fi
+}
+tps_check "QPSK 2/3 GI 1/32 at ${SNR} dB" "$T/rxaxi.log" 'QPSK rate 2/3 GI 1/32 2K'
+for cfg in "4 0 ${SNR} 7/8 1/32" "0 1 ${SNR} 1/2 1/16" "1 0 8 2/3 1/32"; do
+  set -- $cfg
+  "$T/txcore/tb" "$T/tps_$1_$2.cs16" 0 "$1" 1200 0 0 4096 "$2" >"$T/tps_tx_$1_$2.log" 2>&1 || bad "tb_tx_core rate $1 GI $2"
+  python3 "$D/sim/addnoise.py" "$T/tps_$1_$2.cs16" "$T/tps_$1_$2" "$3" >/dev/null 2>&1 || bad "addnoise.py rate $1 GI $2"
+  "$T/rxaxi/tb" "$T/tps_$1_$2_$3dB.cs16" 0 "$2" >"$T/tps_rx_$1_$2_$3.log" 2>&1
+  tps_check "QPSK $4 GI $5 at $3 dB" "$T/tps_rx_$1_$2_$3.log" "QPSK rate $4 GI $5 2K"
+done
+
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail

@@ -64,6 +64,10 @@ module dvbt_rx_core #(
     output wire [31:0] mer_sum_zh,
     output wire [31:0] mer_sum_hh,
     output wire [15:0] mer_count,
+    // TPS telemetry from pilot_eq (see the TPS block there)
+    output wire [67:0] tps_bits,
+    output wire [6:0]  tps_weak,
+    output wire [15:0] tps_count,
 
     // Hardware FEC status / telemetry
     output wire        ts_locked,
@@ -144,7 +148,10 @@ module dvbt_rx_core #(
         .mer_sum_zz    (mer_sum_zz),
         .mer_sum_zh    (mer_sum_zh),
         .mer_sum_hh    (mer_sum_hh),
-        .mer_count     (mer_count)
+        .mer_count     (mer_count),
+        .tps_bits      (tps_bits),
+        .tps_weak      (tps_weak),
+        .tps_count     (tps_count)
     );
 
     // Block 4: 2K Symbol De-interleaver + QPSK Bit De-interleaver + 32-bit DMA Packer

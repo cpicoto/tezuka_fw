@@ -73,7 +73,7 @@ silently when the launch is wrong.
 ### Check and install the result
 
 - `out/timing_impl.log` must say "All user specified timing constraints are met" (current dvbt.xsa:
-  WNS +0.100 ns, WHS +0.033 ns; LUT 74.3 %, DSP 85.0 %, BRAM 62 %; built in `D:\Xilinx\build\ww7ats-plutoskyr2-mer`).
+  WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %, BRAM 62 %; built in `D:\Xilinx\build\ww7ats-plutoskyr2-tps`).
 - `out/system_top.bin` can be copied to `/boot/system_top.bin` on a board for a quick test (keep the old one).
 - For the image, copy `maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa` over
   `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, commit it, and rebuild the image.
@@ -107,7 +107,7 @@ key each time (PuTTY: `plink -batch -hostkey <fingerprint>`, `pscp -scp`; dropbe
 3. Copy into `/boot/staging/`, check the md5 there, then `mv` each file into `/boot`, `sync`, remove
    `staging`, and `reboot` as a separate command (a reboot chained after other commands may not run).
 4. After boot: `VERSION` in `/etc/os-release`, the mute state again, `netstat -ltn` (TX TS input on
-   TCP 5000, MQTT on 9001/9002), and `devmem 0x43C30020` for the RX `CAP_VER` (`0x0006000F` with MER).
+   TCP 5000, MQTT on 9001/9002), and `devmem 0x43C30020` for the RX `CAP_VER` (`0x0006001F` with MER and TPS; `0x0006000F` with MER only).
 
 A board that ran an older DVB-T install may have `/mnt/jffs2/autorun.sh` (a `LIBRESDR-DVBT` block) that
 copies old daemons and pages from `/boot/dvbt` over the image's at every boot and kills mosquitto. Rename

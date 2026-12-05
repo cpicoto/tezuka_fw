@@ -45,6 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "dvbt_auth.h"
+#include "dvbt_tps.h"
 #include "iio_dma.h"
 
 #ifdef __ARM_NEON
@@ -75,9 +76,11 @@ typedef struct {
     int smooth_ok;    // bitstream supports CTRL[10:9] (read-back probe in fpga_open)
     int hw_fec_ok;    // CAP_VER[2]: bitstream includes Phase 2 HW RX FEC core
     int mer_ok;       // CAP_VER[3]: bitstream has the MER telemetry registers 0x30..0x3C
+    int tps_ok;       // CAP_VER[4]: bitstream decodes TPS (registers 0x40..0x48)
     int hw_fec_en;    // CTRL[6]: 1 = HW FEC 188B MPEG-TS DMA mode active
     int fec_rate_23;  // CTRL[7]: 0 = Rate 1/2, 1 = Rate 2/3
     int fec_auto;     // CTRL[8]: 1 = HW auto-search Rate 1/2 <-> 2/3
+    int fec_auto_default; // fec_auto as configured; TPS turns the search off while it knows the rate
 } FpgaCtrl;
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
@@ -137,9 +140,13 @@ static volatile int g_fec_rate_23 = 0;
 #define REG_MER_ZH      (0x34 / 4)
 #define REG_MER_HH      (0x38 / 4)
 #define REG_MER_COUNT   (0x3C / 4)
+#define REG_TPS_LO      (0x40 / 4)
+#define REG_TPS_MID     (0x44 / 4)
+#define REG_TPS_STAT    (0x48 / 4)
 #define DVBT_MAGIC      0x44564254U
 #define CAP_HW_FEC_BIT  (1U << 2)
 #define CAP_MER_BIT     (1U << 3)
+#define CAP_TPS_BIT     (1U << 4)
 
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
@@ -187,6 +194,177 @@ static void fpga_apply_gi(FpgaCtrl* f, int gi_sel) {
     fpga_apply_ctrl(f, gi_sel, f->decim3);
 }
 
+// ============================================================================
+// TPS: the transmitter's own parameters (CAP_VER[4], RX 0x40..0x48, dvbt_tps.h)
+// ============================================================================
+// pilot_eq decodes each 68-symbol TPS frame (constellation, code rate, guard interval).
+// Once two frames in a row agree, the receiver uses the code rate and guard interval
+// they announce instead of searching, and /api/status reports them, including for a
+// mode this receiver cannot decode (it decodes QPSK, rate 1/2 and 2/3, 2K, non-hierarchical).
+typedef struct {
+    pthread_mutex_t mtx;
+    DvbtTps  last;      // last valid frame (last.valid = 0 when none or expired)
+    int      stable;    // consecutive valid frames with the same parameters
+    uint32_t count;     // TPS_COUNT at the last read
+    int      weak;      // weak symbols in the last frame read
+    double   t_valid;   // now_sec() of the last valid frame
+    double   t_unlock;  // now_sec() since the equalizer is unlocked (0 = locked)
+    int      applied;   // 1 = the code rate in use was set from TPS
+} TpsState;
+static TpsState g_tps = {.mtx = PTHREAD_MUTEX_INITIALIZER};
+
+#define TPS_STABLE_FRAMES 2      // frames that must agree before acting on them
+#define TPS_EXPIRE_S      2.0    // a reading older than this is no longer reported
+
+static int tps_supported(const DvbtTps* t) {
+    return t->constellation == 0 && t->hierarchy == 0 && t->mode == 0 && t->rate_hp <= 1;
+}
+
+static void tps_reset(void) {
+    pthread_mutex_lock(&g_tps.mtx);
+    g_tps.last.valid = 0;
+    g_tps.stable = 0;
+    g_tps.applied = 0;
+    pthread_mutex_unlock(&g_tps.mtx);
+}
+
+// Read the latest TPS frame (called every 0.5 s from the receive loop). TPS_STAT is read
+// before and after the bits and the read is retried if a new frame arrived in between.
+static void tps_poll(FpgaCtrl* f, int eq_locked, double now) {
+    if (!f || !f->regs || !f->tps_ok) return;
+    pthread_mutex_lock(&g_tps.mtx);
+    if (!eq_locked) {
+        if (g_tps.t_unlock == 0.0) g_tps.t_unlock = now;
+        g_tps.stable = 0;
+        pthread_mutex_unlock(&g_tps.mtx);
+        return;
+    }
+    g_tps.t_unlock = 0.0;
+    pthread_mutex_unlock(&g_tps.mtx);
+    for (int tries = 0; tries < 3; ++tries) {
+        uint32_t s0  = f->regs[REG_TPS_STAT];
+        uint32_t lo  = f->regs[REG_TPS_LO];
+        uint32_t mid = f->regs[REG_TPS_MID];
+        uint32_t s1  = f->regs[REG_TPS_STAT];
+        if (s0 != s1) continue;
+        uint32_t cnt = s1 >> 16;
+        DvbtTps t;
+        int ok = dvbt_tps_decode(lo, mid, s1, &t);
+        pthread_mutex_lock(&g_tps.mtx);
+        if (cnt != g_tps.count) {
+            g_tps.count = cnt;
+            g_tps.weak = (int)((s1 >> 4) & 0x7FU);
+            if (ok) {
+                g_tps.stable = (g_tps.last.valid && dvbt_tps_same_params(&g_tps.last, &t)) ? g_tps.stable + 1 : 1;
+                g_tps.last = t;
+                g_tps.t_valid = now;
+            }
+        }
+        pthread_mutex_unlock(&g_tps.mtx);
+        return;
+    }
+}
+
+// Act on a stable TPS reading: take its guard interval, and for a mode this receiver
+// decodes, its code rate (the 1/2 <-> 2/3 search is switched off while TPS gives the
+// rate). When TPS has been gone for TPS_EXPIRE_S with the equalizer unlocked, the
+// configured search comes back. Returns 1 when it changed the FPGA settings.
+static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
+    if (!f || !f->regs || !f->tps_ok) return 0;
+    pthread_mutex_lock(&g_tps.mtx);
+    DvbtTps t = g_tps.last;
+    int stable = g_tps.stable, applied = g_tps.applied;
+    int fresh = t.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S;
+    int lost = (g_tps.t_unlock > 0.0) && (now - g_tps.t_unlock) >= TPS_EXPIRE_S;
+    pthread_mutex_unlock(&g_tps.mtx);
+
+    if (!fresh || stable < TPS_STABLE_FRAMES) {
+        if (applied && lost) {   // signal gone: go back to the configured search
+            f->fec_auto = f->fec_auto_default;
+            fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+            pthread_mutex_lock(&g_tps.mtx);
+            g_tps.applied = 0;
+            g_tps.last.valid = 0;
+            pthread_mutex_unlock(&g_tps.mtx);
+            fprintf(stderr, "[tps] signal lost: back to the configured code-rate search\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (t.gi != f->gi_sel) {
+        fprintf(stderr, "[tps] transmitter uses GI %s: switching from GI %s\n",
+                dvbt_tps_gi_str(t.gi), dvbt_tps_gi_str(f->gi_sel));
+        if (gi_out) *gi_out = t.gi;
+        fpga_apply_ctrl(f, t.gi, f->decim3);
+        return 1;
+    }
+    if (!tps_supported(&t) || ts_locked) return 0;
+    int want23 = (t.rate_hp == 1) ? 1 : 0;
+    if (f->fec_auto || g_fec_rate_23 != want23) {
+        fprintf(stderr, "[tps] transmitter uses %s %s: setting the decoder to rate %s\n",
+                dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp), dvbt_tps_rate_str(t.rate_hp));
+        f->fec_auto = 0;
+        g_fec_rate_23 = want23;
+        fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+        pthread_mutex_lock(&g_tps.mtx);
+        g_tps.applied = 1;
+        pthread_mutex_unlock(&g_tps.mtx);
+        return 1;
+    }
+    return 0;
+}
+
+// 1 = a fresh, stable TPS reading announces a mode this receiver cannot decode. The
+// re-lock watchdogs then leave the lock alone: the receiver is synchronized, there are
+// just no packets it can decode, and re-acquiring would only interrupt the TPS reading.
+static int tps_unsupported_now(double now) {
+    pthread_mutex_lock(&g_tps.mtx);
+    int r = g_tps.last.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S &&
+            g_tps.stable >= TPS_STABLE_FRAMES && !tps_supported(&g_tps.last);
+    pthread_mutex_unlock(&g_tps.mtx);
+    return r;
+}
+
+// 1 = the code rate in use came from TPS (the software decoder then keeps it)
+static int tps_rate_applied(void) {
+    pthread_mutex_lock(&g_tps.mtx);
+    int r = g_tps.applied;
+    pthread_mutex_unlock(&g_tps.mtx);
+    return r;
+}
+
+// /api/status "tps" block and "rx_note"
+static void tps_status_json(const FpgaCtrl* f, char* out, size_t out_sz, char* note, size_t note_sz) {
+    note[0] = '\0';
+    if (!f || !f->tps_ok) {
+        snprintf(out, out_sz, "{\"available\":false}");
+        return;
+    }
+    double now = now_sec();
+    pthread_mutex_lock(&g_tps.mtx);
+    DvbtTps t = g_tps.last;
+    int fresh = t.valid && (now - g_tps.t_valid) <= TPS_EXPIRE_S;
+    uint32_t cnt = g_tps.count;
+    int weak = g_tps.weak, stable = g_tps.stable, applied = g_tps.applied;
+    pthread_mutex_unlock(&g_tps.mtx);
+    if (!fresh) {
+        snprintf(out, out_sz, "{\"available\":true,\"valid\":false,\"frames\":%u}", cnt);
+        return;
+    }
+    int sup = tps_supported(&t);
+    snprintf(out, out_sz,
+             "{\"available\":true,\"valid\":true,\"constellation\":\"%s\",\"code_rate\":\"%s\","
+             "\"code_rate_lp\":\"%s\",\"guard_interval\":\"%s\",\"mode\":\"%s\",\"hierarchy\":%d,"
+             "\"cell_id\":%s,\"frames\":%u,\"weak\":%d,\"stable\":%d,\"supported\":%s,\"applied\":%s}",
+             dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp), dvbt_tps_rate_str(t.rate_lp),
+             dvbt_tps_gi_str(t.gi), t.mode ? "8K" : "2K", t.hierarchy, t.length == 31 ? "true" : "false",
+             cnt, weak, stable, sup ? "true" : "false", applied ? "true" : "false");
+    if (!sup)
+        snprintf(note, note_sz, "Transmitter uses %s %s%s%s: this receiver decodes QPSK 1/2 and 2/3 only",
+                 dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp),
+                 t.mode ? ", 8K" : "", t.hierarchy ? ", hierarchical" : "");
+}
+
 static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, int fec_auto) {
     memset(f, 0, sizeof(*f));
     f->fd = open("/dev/mem", O_RDWR | O_SYNC);
@@ -217,8 +395,10 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     uint32_t cap = f->regs[REG_CAP_VER];
     f->hw_fec_ok = (cap & CAP_HW_FEC_BIT) ? 1 : 0;
     f->mer_ok    = (cap & CAP_MER_BIT) ? 1 : 0;
+    f->tps_ok    = (cap & CAP_TPS_BIT) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     f->fec_auto  = (f->hw_fec_en && fec_auto) ? 1 : 0;
+    f->fec_auto_default = f->fec_auto;
     // Channel-select probe: CTRL[5] reads back only on bitstreams that have it.
     // enable=0 here, so the probe never changes what the core does.
     f->regs[REG_CTRL] = 1U << 5;
@@ -703,6 +883,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     int smooth_taps = smooth_ok ? pilot_sel_to_taps(w->fpga->sp_smooth) : 1;
 
     int fpga_present = 0, gi_l = 0, eq_l = 0, agc = 0, icfo = 0, decim3 = 0, hw_fec = 0, mer_ok = 0;
+    char tps_json[512], tps_note[160];
+    tps_status_json(w->fpga, tps_json, sizeof(tps_json), tps_note, sizeof(tps_note));
     double fcfo = 0.0, mer_db = -1.0;
     uint32_t dma_w = 0;
     if (w->fpga && w->fpga->regs) {
@@ -755,10 +937,10 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"gain_mode\":\"%s\",\"gain_db\":%.2f,\"rssi_db\":%.2f,\"gi_sel\":%d,"
              "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
-             "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,"
+             "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,\"tps\":%s,\"rx_note\":\"%s\","
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
              "\"fpga\":{\"present\":%s,\"hw_fec\":%s,\"gi_locked\":%s,\"eq_locked\":%s,\"decim3\":%s,"
-             "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u,\"mer\":%s}}",
+             "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u,\"mer\":%s,\"tps\":%s}}",
              ok_flag ? "true" : "false", err_msg ? err_msg : "", arch,
              g_rx_direct_dma ? "direct_mmap" : "pipe",
              net_lock_active ? "true" : "false",
@@ -771,14 +953,15 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              rf_port, port_sel_ok ? "true" : "false",
              smooth_taps, smooth_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
-             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db,
+             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db, tps_json, tps_note,
              cpu_tot, cpu_main, cpu_acs, cpu_ber, cpu_st2, g_pv_every,
              fpga_present ? "true" : "false",
              hw_fec ? "true" : "false",
              gi_l ? "true" : "false",
              eq_l ? "true" : "false",
              decim3 ? "true" : "false",
-             icfo, fcfo, agc, dma_w, mer_ok ? "true" : "false");
+             icfo, fcfo, agc, dma_w, mer_ok ? "true" : "false",
+             (w->fpga && w->fpga->tps_ok) ? "true" : "false");
 }
 
 static void build_metrics_json(WebServer* w, char* out, size_t out_sz) {
@@ -1088,7 +1271,7 @@ static void* http_worker_fn(void* arg) {
                                          "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}",
                                          keep_alive, 1);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-                char jbuf[2048];
+                char jbuf[4096];
                 build_status_json(w, jbuf, sizeof(jbuf), 1, "");
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/metrics") == 0) {
@@ -1174,8 +1357,10 @@ static void* http_worker_fn(void* arg) {
                         rx_park_for_reacquire(w->fpga, 0);
                         int rc = ad9361_configure(freq_mhz, bw_i, gmode, (int)gain_d);
                         if (w->fpga && w->fpga->regs) {
+                            w->fpga->fec_auto = w->fpga->fec_auto_default;   // new channel: TPS starts over
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
                         }
+                        tps_reset();
                         sysfs_cache_invalidate(w);
                         pthread_mutex_lock(&g_pv_mtx);
                         g_pv_gen++;
@@ -1186,7 +1371,7 @@ static void* http_worker_fn(void* arg) {
                             snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %d MHz, FEC %s)", freq_mhz, (int)bw_d, g_fec_rate_23 ? "2/3" : "1/2");
                             dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_TUNE", dt);
                         }
-                        char jbuf[2048];
+                        char jbuf[4096];
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
                         send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                     }
@@ -2760,6 +2945,15 @@ static void* stage2_thread_fn(void* arg) {
             FpgaCtrl* fp           = g_web.fpga;
             pthread_mutex_unlock(&g_web.stats_lock);
 
+            if (q->web_port > 0 && fp && fp->regs) {
+                tps_poll(fp, (int)((fp->regs[REG_STATUS] >> 1) & 1U), t1);
+                int tps_gi = -1;
+                if (tps_auto_apply(fp, ts->locked, &tps_gi, t1) && tps_gi >= 0) {
+                    pthread_mutex_lock(&g_web.stats_lock);
+                    g_web.gi_sel = tps_gi;
+                    pthread_mutex_unlock(&g_web.stats_lock);
+                }
+            }
             if (q->web_port > 0) {
 
                 // RX re-lock watchdog: if FPGA GI is locked for >= 3.0 s with zero
@@ -2767,7 +2961,7 @@ static void* stage2_thread_fn(void* arg) {
                 // RX LO park & restore so pilot_eq re-acquires automatically.
                 if (fp && fp->regs) {
                     int gi_l = (int)(fp->regs[REG_STATUS] & 1U);
-                    if (gi_l && ok_delta == 0) {
+                    if (gi_l && ok_delta == 0 && !tps_unsupported_now(t1)) {
                         if (t_gi_stall_start == 0.0) t_gi_stall_start = t1;
                         if ((t1 - t_gi_stall_start) >= 3.0 && (t1 - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 TS pkts — forcing clean FPGA re-acquisition\n");
@@ -3281,6 +3475,17 @@ int main(int argc, char** argv) {
                 int hw_r23  = (int)((st >> 17) & 1U);
                 if (hw_ts_l) g_fec_rate_23 = hw_r23;
 
+                // TPS: read the transmitter's parameters and use its code rate and guard interval
+                tps_poll(&fpga, (int)((st >> 1) & 1U), now);
+                if (web_port > 0) {
+                    int tps_gi = -1;
+                    if (tps_auto_apply(&fpga, hw_ts_l, &tps_gi, now) && tps_gi >= 0) {
+                        pthread_mutex_lock(&g_web.stats_lock);
+                        g_web.gi_sel = tps_gi;
+                        pthread_mutex_unlock(&g_web.stats_lock);
+                    }
+                }
+
                 uint32_t cur_ok  = fpga.regs[REG_TS_OK_PKTS];
                 uint32_t cur_bad = fpga.regs[REG_TS_BAD_PKTS];
                 uint32_t cur_fix = fpga.regs[REG_TS_RS_FIXES];
@@ -3336,7 +3541,7 @@ int main(int argc, char** argv) {
 
                 if (web_port > 0) {
                     int gi_l = (int)(st & 1U);
-                    if (gi_l && pkts_delta == 0) {
+                    if (gi_l && pkts_delta == 0 && !tps_unsupported_now(now)) {
                         if (t_gi_stall == 0.0) t_gi_stall = now;
                         if ((now - t_gi_stall) >= 3.0 && (now - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 HW-FEC TS pkts — forcing clean FPGA re-acquisition\n");
@@ -3449,8 +3654,8 @@ int main(int argc, char** argv) {
                 next_phase_check_seq = submitted + (cur_fec_23 ? 6 : 10);
             } else if (consumed >= next_phase_check_seq) {
                 if (cur_fec_23) {
-                    if (web_port > 0 && ++ph_tries >= 3) {
-                        // All 3 rate-2/3 puncture phases tried -> auto-try rate-1/2
+                    if (web_port > 0 && ++ph_tries >= 3 && !tps_rate_applied()) {
+                        // All 3 rate-2/3 puncture phases tried -> auto-try rate-1/2 (unless TPS gave the rate)
                         g_fec_rate_23 = 0;
                         cur_fec_23 = 0;
                         ph_tries = 0;
@@ -3458,11 +3663,12 @@ int main(int argc, char** argv) {
                         pre_len = 0;
                         next_phase_check_seq = submitted + 10;
                     } else {
+                        if (ph_tries >= 3) ph_tries = 0;   // TPS rate 2/3: keep cycling the puncture phase
                         shift_ph = 1;
                         next_phase_check_seq = submitted + 5;
                     }
-                } else if (web_port > 0) {
-                    // Rate-1/2 unlocked -> auto-try rate-2/3
+                } else if (web_port > 0 && !tps_rate_applied()) {
+                    // Rate-1/2 unlocked -> auto-try rate-2/3 (unless TPS gave the rate)
                     g_fec_rate_23 = 1;
                     cur_fec_23 = 1;
                     ph_tries = 0;

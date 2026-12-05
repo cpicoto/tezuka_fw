@@ -57,6 +57,9 @@ int main(int argc, char** argv) {
     const int stress     = (argc > 5) ? std::atoi(argv[5]) : 0;
     const int win_sel    = (argc > 6) ? std::atoi(argv[6]) : 0;
     const int tx_gain    = (argc > 7) ? std::atoi(argv[7]) : 4096;
+    const int gi_sel     = (argc > 8) ? std::atoi(argv[8]) : 0;   // 0..3 = GI 1/32, 1/16, 1/8, 1/4
+    // argv[3] is the TPS code rate: 0 = 1/2, 1 = 2/3, 2 = 3/4, 3 = 5/6, 4 = 7/8
+    static const char* const kRate[5] = {"1/2", "2/3", "3/4", "5/6", "7/8"};
 
     // 1. Generate deterministic 188-byte MPEG-TS packets & encode with app/dvbt/src/dvbt_tx_fec.h
     DvbtTxFec fec;
@@ -89,16 +92,16 @@ int main(int argc, char** argv) {
     }
     size_t total_syms = dma_words.size() / DVBT_TX_SYM_WORDS;
     std::printf("[tx_tb] Encoded %d TS pkts -> %zu OFDM symbols (%zu DMA words, interp3=%d, fec=%s)\n",
-                n_ts_pkts, total_syms, dma_words.size(), interp3, fec23 ? "2/3" : "1/2");
+                n_ts_pkts, total_syms, dma_words.size(), interp3, kRate[(fec23 >= 0 && fec23 <= 4) ? fec23 : 1]);
 
     // 2. Drive rtl/dvbt_tx_core.v + behavioral Xilinx 2K IFFT
     Vdvbt_tx_core dut;
     dut.clk               = 0;
     dut.rst_n             = 0;
     dut.enable            = 1;
-    dut.gi_sel            = 0; // GI 1/32
+    dut.gi_sel            = static_cast<uint8_t>(gi_sel & 3);
     dut.interp3_en        = interp3 ? 1 : 0;
-    dut.fec_code          = fec23 ? 1 : 0; // 001=2/3, 000=1/2
+    dut.fec_code          = static_cast<uint8_t>((fec23 >= 0 && fec23 <= 4) ? fec23 : 1);
     dut.mod_sel           = 0;             // QPSK
     dut.hw_fec_en         = 0;             // SW FEC symbol stream
     dut.win_sel           = static_cast<uint8_t>(win_sel & 3);
@@ -132,7 +135,8 @@ int main(int argc, char** argv) {
     double sum_sq = 0.0;
     int max_abs = 0;
 
-    size_t max_cycles = total_syms * (interp3 ? 6336 : 2112) * (stress ? 5 : 1) + 40000;
+    const size_t sym_len = 2048U + (64U << (gi_sel & 3));   // samples per symbol with the guard interval
+    size_t max_cycles = total_syms * (interp3 ? 3 * sym_len : sym_len) * (stress ? 5 : 1) + 40000;
     for (size_t cyc = 0; cyc < max_cycles; ++cyc) {
         // Model util_ad9361_dac_upack 1-cycle read latency
         if (prev_upack_req && rd_idx < dma_words.size()) {

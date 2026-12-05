@@ -49,8 +49,8 @@ cp /path/to/maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa \
 
 The script also writes `fpga/dvbt/build/bitstream-plutoskyr2/system_top.bin` (for loading by hand
 as `/boot/system_top.bin`) and `timing_impl.log`; check that timing is met before using it. The
-current dvbt.xsa (with MER, 4 Dec 2026) met it with WNS +0.100 ns, WHS +0.033 ns; LUT 74.3 %, DSP 85.0 %
-(187 of 220), BRAM 62 %. Before MER: WHS +0.022 ns, DSP 82.3 %.
+current dvbt.xsa (with MER and TPS, 5 Dec 2026) met it with WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %
+(187 of 220), BRAM 62 %. With MER only: WHS +0.033 ns, LUT 74.3 %; before MER: WHS +0.022 ns, DSP 82.3 %. The LibreSDR dvbt.xsa with MER and TPS: WNS +0.173 ns, WHS +0.039 ns; LUT 80.7 %, DSP 90.5 %.
 
 ## RX MER telemetry
 
@@ -68,3 +68,27 @@ the limit comes from the smoothed channel estimate and the equalizer's fixed-poi
 reading of about 35 dB or more therefore means "at least that", not an exact value. On a PlutoSky R2
 looped from its own TX2 to RX2 (906 MHz, -30 dB, 2 MHz QPSK 2/3; 4 Dec 2026) it read 36.1 to 38.5 dB,
 mean 37.4 dB, over 30 s, i.e. at the ceiling.
+
+## RX TPS: the transmitter's parameters
+
+Every DVB-T signal announces its own parameters on 17 TPS carriers (ETSI EN 300 744 4.6): a 68-bit
+frame per 68 symbols with constellation, code rates, guard interval, mode and a BCH(67,53) parity.
+`pilot_eq.v` decodes them: after equalization the sign of `Re(Z)` on each TPS carrier is its DBPSK
+value, the bit is the majority over the 17 carriers of that sign XOR its sign one symbol earlier
+(no multipliers), and a symbol whose vote is 5..12 of 17 counts as weak. It finds the sync word
+(`0x35EE` / `0xCA11`) itself and latches each complete frame s0..s67. `dvbt_rx_axi.v` exposes it
+at `0x40` / `0x44` / `0x48` (frame bits, weak count, frame counter) and sets `CAP_VER` bit 4 (RX
+`CAP_VER` `0x0006001F`; the address decode is 7 bits wide from this version on).
+
+`app/dvbt/src/dvbt_tps.h` checks a frame (sync word, length indicator, BCH parity) and unpacks it;
+the bench and `dvbt_rx_daemon` share it. Once two frames in a row agree, the daemon:
+- reports them in `/api/status` (`tps`), with an `rx_note` when the mode is one this receiver does
+  not decode (it decodes QPSK, code rate 1/2 and 2/3, 2K, non-hierarchical);
+- takes the announced guard interval, and for a decodable mode the announced code rate (the
+  1/2 <-> 2/3 search is off while TPS gives the rate, and comes back 2 s after the signal is lost);
+- keeps the re-lock watchdog from re-acquiring a signal that is locked but not decodable.
+
+In simulation (`run_checks.sh`) the TX core's own signal reads back as sent: QPSK 2/3 GI 1/32 and
+QPSK 7/8 GI 1/32 at 20 dB SNR, QPSK 1/2 GI 1/16, and QPSK 2/3 at 8 dB, all with 0 weak symbols at
+20 dB. A 7/8 signal is identified although its packets cannot be decoded. A guard interval is only
+read once the receiver has locked with the right one: there is no blind guard-interval search yet.

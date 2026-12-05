@@ -52,7 +52,14 @@ module pilot_eq (
     output reg  [31:0] mer_sum_zz,
     output reg  [31:0] mer_sum_zh,
     output reg  [31:0] mer_sum_hh,
-    output reg  [15:0] mer_count
+    output reg  [15:0] mer_count,
+
+    // TPS telemetry: the last 68 differentially decoded TPS bits (one TPS frame's
+    // worth, newest in bit 0), how many of those symbols had a weak carrier vote,
+    // and a counter that advances with each new set (see "TPS telemetry" below).
+    output reg  [67:0] tps_bits,
+    output reg  [6:0]  tps_weak,
+    output reg  [15:0] tps_count
 );
 
     localparam integer K_MAX = 1704;
@@ -99,6 +106,22 @@ module pilot_eq (
                     is_cp_or_tps = 1'b1;
                 default:
                     is_cp_or_tps = 1'b0;
+            endcase
+        end
+    endfunction
+
+    // Index 0..16 of a TPS carrier, 31 for any other carrier
+    function [4:0] tps_idx;
+        input [10:0] k;
+        begin
+            case (k)
+                11'd34:   tps_idx = 5'd0;   11'd50:   tps_idx = 5'd1;   11'd209:  tps_idx = 5'd2;
+                11'd346:  tps_idx = 5'd3;   11'd413:  tps_idx = 5'd4;   11'd569:  tps_idx = 5'd5;
+                11'd595:  tps_idx = 5'd6;   11'd688:  tps_idx = 5'd7;   11'd790:  tps_idx = 5'd8;
+                11'd901:  tps_idx = 5'd9;   11'd1073: tps_idx = 5'd10;  11'd1219: tps_idx = 5'd11;
+                11'd1262: tps_idx = 5'd12;  11'd1286: tps_idx = 5'd13;  11'd1469: tps_idx = 5'd14;
+                11'd1594: tps_idx = 5'd15;  11'd1687: tps_idx = 5'd16;
+                default:  tps_idx = 5'd31;
             endcase
         end
     endfunction
@@ -301,11 +324,15 @@ module pilot_eq (
     //   Stage 2: Linear interpolate H_est
     //   Stage 3: Complex multiply Z = Y * conj(H_est) + AGC shift + saturate
     reg        eq1_v, eq1_is_data, eq1_sym_last;
+    reg        eq1_is_tps;
+    reg [4:0]  eq1_tps_idx;
     reg [3:0]  eq1_d;
     reg        eq1_edge;
     reg [31:0] eq1_h0, eq1_h1;
 
     reg        eq2_v, eq2_is_data, eq2_sym_last;
+    reg        eq2_is_tps;
+    reg [4:0]  eq2_tps_idx;
     reg signed [15:0] eq2_yr, eq2_yi;
     reg signed [15:0] eq2_hr, eq2_hi;
 
@@ -513,6 +540,8 @@ module pilot_eq (
             eq_next_sp_k   <= 11'd0;
             eq1_v          <= 1'b0;
             eq1_is_data    <= 1'b0;
+            eq1_is_tps     <= 1'b0;
+            eq1_tps_idx    <= 5'd0;
             eq1_sym_last   <= 1'b0;
             eq1_d          <= 4'd0;
             eq1_edge       <= 1'b0;
@@ -520,6 +549,8 @@ module pilot_eq (
             eq1_h1         <= 32'd0;
             eq2_v          <= 1'b0;
             eq2_is_data    <= 1'b0;
+            eq2_is_tps     <= 1'b0;
+            eq2_tps_idx    <= 5'd0;
             eq2_sym_last   <= 1'b0;
             eq2_yr         <= 16'sd0;
             eq2_yi         <= 16'sd0;
@@ -759,6 +790,8 @@ module pilot_eq (
                         eq1_mod12    <= eq_mod12;
                         eq1_sym_last <= (eq_k == K_MAX[10:0]);
                         eq1_is_data  <= (!is_cp_or_tps(eq_k)) && (eq_k != eq_next_sp_k);
+                        eq1_is_tps   <= (tps_idx(eq_k) != 5'd31);
+                        eq1_tps_idx  <= tps_idx(eq_k);
 
                         if (eq_k < sp_first_k) begin
                             eq1_edge <= 1'b1;
@@ -809,6 +842,8 @@ module pilot_eq (
                 endcase
                 eq2_v        <= 1'b1;
                 eq2_is_data  <= eq1_is_data;
+                eq2_is_tps   <= eq1_is_tps;
+                eq2_tps_idx  <= eq1_tps_idx;
                 eq2_sym_last <= eq1_sym_last;
                 eq2_yr       <= fft_rd_re;
                 eq2_yi       <= fft_rd_im;
@@ -959,6 +994,83 @@ module pilot_eq (
                 mer_acc_zz <= mer_acc_zz + {23'd0, mer_m2_zz};
                 mer_acc_zh <= mer_acc_zh + {21'd0, mer_m2_zh};
                 mer_acc_hh <= mer_acc_hh + {20'd0, mer_m2_hh};
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------------
+    // TPS telemetry (ETSI EN 300 744 4.6)
+    // ------------------------------------------------------------------------
+    // The 17 TPS carriers all carry the same DBPSK bit in each symbol: the carrier keeps
+    // its sign for a 0 and inverts it for a 1. After equalization the sign of Re(Z) on a
+    // TPS carrier is that carrier's BPSK value (the w_k reference only fixes the start
+    // sign, and cancels in the difference), so the bit is the majority over the 17
+    // carriers of sign(Re Z) XOR its sign one symbol earlier. No multipliers.
+    // A symbol whose vote is 5..12 of 17 counts as weak.
+    //
+    // Frame alignment: the TPS frame is s0..s67 with the sync word in s1..s16 (0x35EE in
+    // frames 0 and 2, 0xCA11 in frames 1 and 3). When the last 16 bits match either word
+    // the current bit is s16 and the frame position is set from it; once aligned, each
+    // s67 latches the whole frame into tps_bits in the transmitter's order (s0 in bit 67,
+    // s67 in bit 0) and tps_count advances. Software checks the BCH parity, so a false
+    // sync match inside a frame costs at most that frame. Cleared while !eq_locked.
+    // s0 (the DBPSK re-initialization) is not counted in tps_weak.
+    reg [16:0] tps_prev_sign;
+    reg [4:0]  tps_votes;
+    reg        tps_have_prev;
+    reg        tps_aligned;
+    reg [66:0] tps_shift;   // the 67 bits before the current one
+    reg [6:0]  tps_pos;     // frame position of the current bit, valid when tps_aligned
+    reg [6:0]  tps_weak_acc;
+    wire        tps_bit_now  = (tps_votes >= 5'd9);
+    wire        tps_weak_now = (tps_votes >= 5'd5) && (tps_votes <= 5'd12);
+    wire [15:0] tps_last16   = {tps_shift[14:0], tps_bit_now};
+    wire        tps_sync_now = (tps_last16 == 16'h35EE) || (tps_last16 == 16'hCA11);
+    wire [6:0]  tps_pos_now  = tps_sync_now ? 7'd16 : tps_pos;   // position of this bit
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            tps_prev_sign <= 17'd0;
+            tps_votes     <= 5'd0;
+            tps_have_prev <= 1'b0;
+            tps_aligned   <= 1'b0;
+            tps_shift     <= 67'd0;
+            tps_pos       <= 7'd0;
+            tps_weak_acc  <= 7'd0;
+            tps_bits      <= 68'd0;
+            tps_weak      <= 7'd0;
+            tps_count     <= 16'd0;
+        end else if (!eq_locked) begin
+            tps_votes     <= 5'd0;
+            tps_have_prev <= 1'b0;
+            tps_aligned   <= 1'b0;
+            tps_pos       <= 7'd0;
+            tps_weak_acc  <= 7'd0;
+        end else if (eq2_v) begin
+            // k = 1704 (the symbol's last carrier) is a continual pilot, so a TPS
+            // carrier never arrives together with eq2_sym_last
+            if (eq2_is_tps) begin
+                if (z_re_full[32] ^ tps_prev_sign[eq2_tps_idx]) tps_votes <= tps_votes + 5'd1;
+                tps_prev_sign[eq2_tps_idx] <= z_re_full[32];
+            end
+            if (eq2_sym_last) begin
+                tps_votes     <= 5'd0;
+                tps_have_prev <= 1'b1;
+                if (tps_have_prev) begin
+                    tps_shift <= {tps_shift[65:0], tps_bit_now};
+                    if (tps_sync_now) tps_aligned <= 1'b1;
+                    if ((tps_aligned || tps_sync_now) && tps_pos_now == 7'd67) begin
+                        tps_bits     <= {tps_shift[66:0], tps_bit_now};
+                        tps_weak     <= tps_weak_acc + {6'd0, tps_weak_now};
+                        tps_count    <= tps_count + 16'd1;
+                        tps_pos      <= 7'd0;
+                        tps_weak_acc <= 7'd0;
+                    end else begin
+                        tps_pos      <= tps_pos_now + 7'd1;
+                        if (tps_pos_now != 7'd0)
+                            tps_weak_acc <= tps_weak_acc + {6'd0, tps_weak_now};
+                    end
+                end
             end
         end
     end

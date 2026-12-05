@@ -8,6 +8,7 @@
 
 #include "Vdvbt_rx_axi.h"
 #include "verilated.h"
+#include "dvbt_tps.h"   // app/dvbt/src, on the include path
 
 static constexpr double FS = 48e6 / 7.0;
 static constexpr int N_FFT = 2048;
@@ -48,6 +49,7 @@ int main(int argc, char** argv) {
     const char* in_path = (argc > 1) ? argv[1] : "captures/repeater_6m_qpsk.cs16";
     // start sample in the capture (default 2.0 s into the repeater capture)
     const unsigned long long start = (argc > 2) ? std::strtoull(argv[2], nullptr, 10) : 13714286ULL;
+    const unsigned rx_gi = (argc > 3) ? (unsigned)(std::atoi(argv[3]) & 3) : 0U;   // RX guard interval for the HW FEC run
 
     FILE* fin = std::fopen(in_path, "rb");
     if (!fin) { std::perror("fopen"); return 1; }
@@ -267,9 +269,10 @@ int main(int argc, char** argv) {
         axi_write(0x00, 0x00000008U); // soft_reset
         for (int i = 0; i < 16; ++i) tick_both();
         // enable=1, gi=0(1/32), hw_fec_en=1 (bit6), fec_rate_23=0 (bit7), fec_auto=1 (bit8) -> 0x141
-        axi_write(0x00, 0x00000141U);
+        const uint32_t ctrl_hw = 0x00000141U | (rx_gi << 1);
+        axi_write(0x00, ctrl_hw);
         uint32_t ctrl_rb = axi_read(0x00);
-        std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x00000141)\n", ctrl_rb);
+        std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x%08X)\n", ctrl_rb, ctrl_hw);
 
         // Read 600,000 IQ samples (~87.5 ms) from real capture for full GI+EQ+Viterbi+Forney+RS+PRBS lock!
         FILE* f2 = std::fopen(in_path, "rb");
@@ -348,7 +351,22 @@ int main(int argc, char** argv) {
             bool mer_ok = ((cap >> 3) & 1U) && (mer_c0 == mer_c1) && (mer_c1 > 0) && (mer > 0.0);
             std::printf("[axi][HW_FEC] MER readings=%u ZZ=%.0f ZH=%.0f HH=%.0f -> MER %.2f dB: %s\n",
                         mer_c1, mer_zz, mer_zh, mer_hh, mer, mer_ok ? "PASS" : "FAIL");
-            ok_hwfec = (ctrl_rb == 0x141U) && (ts_lck == 1) && (act_23 == 0) &&
+            // TPS through the AXI snapshot (CAP_VER bit 4): TPS_STAT before and after the bits
+            uint32_t tps_s0 = axi_read(0x48);
+            uint32_t tps_lo = axi_read(0x40), tps_mid = axi_read(0x44);
+            uint32_t tps_s1 = axi_read(0x48);
+            DvbtTps tps;
+            int tps_ok = ((cap >> 4) & 1U) && (tps_s0 == tps_s1) && ((tps_s1 >> 16) > 0) &&
+                         dvbt_tps_decode(tps_lo, tps_mid, tps_s1, &tps);
+            if (tps_ok)
+                std::printf("[axi][TPS] frames=%u weak=%u frame_num=%d %s rate %s GI %s %s hier=%d len=%d: PASS\n",
+                            tps_s1 >> 16, (tps_s1 >> 4) & 0x7FU, tps.frame_num, dvbt_tps_const_str(tps.constellation),
+                            dvbt_tps_rate_str(tps.rate_hp), dvbt_tps_gi_str(tps.gi), tps.mode ? "8K" : "2K",
+                            tps.hierarchy, tps.length);
+            else
+                std::printf("[axi][TPS] frames=%u cap=0x%08X stat=0x%08X/0x%08X bits=%08X%08X: FAIL\n",
+                            tps_s1 >> 16, cap, tps_s0, tps_s1, tps_mid, tps_lo);
+            ok_hwfec = (ctrl_rb == ctrl_hw) && (ts_lck == 1) && (act_23 == 0) &&
                        (ok_p > 100) && (bad_p == 0) && (dwords == ok_p * 47U) &&
                        (ts_bytes.size() == ok_p * 188U) && (s47 == np) && mer_ok;
         }
