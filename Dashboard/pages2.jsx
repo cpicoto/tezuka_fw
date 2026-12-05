@@ -3,6 +3,9 @@
 // pages2.jsx — DATV Controller, Versions, Network (the Analysis page is tsanalyzer.jsx)
 const { useState: useS2, useEffect: useE2, useRef: useR2 } = React;
 
+// GitHub repository whose releases the Versions page checks for updates.
+const UPDATE_REPO = 'cpicoto/tezuka_fw';
+
 // useState backed by localStorage: initial value comes from the last saved
 // browser value (falling back to `initial` if never saved), and every
 // subsequent change is persisted automatically — so re-opening the DATV
@@ -563,32 +566,58 @@ function Versions({ ver }) {
   ];
 
   const [checkState, setCheckState] = useS2('idle'); // idle | checking | ok | error
-  const [latestTag, setLatestTag] = useS2(null);
+  const [latest, setLatest] = useS2(null);   // { tag, name, url, date, status, ahead, behind }
   const [checkError, setCheckError] = useS2('');
   const [lastChecked, setLastChecked] = useS2(null);
 
-  // ver.tezuka is "tezuka-$(git describe --tags)" (see post-build.sh /
-  // S23udc) — strip the prefix so it lines up with GitHub's tag_name
-  // (e.g. "v0.3.141592653"). A build made after the last tag will carry a
-  // "-N-gHASH" suffix from git describe, so an exact-match check correctly
-  // reports "update available" for that case too (rather than falsely
-  // claiming up to date), it just can't tell "ahead of" from "behind".
-  const currentTag = (ver.tezuka || '').replace(/^tezuka-/, '');
-  const isUpToDate = latestTag != null && currentTag === latestTag;
+  // ver.tezuka is "tezuka-$(git describe --tags --abbrev=4)" (see post-build.sh /
+  // S23udc), e.g. "tezuka-v0.3.24-42-gcb634". GitHub's compare API resolves that
+  // describe string (tag + short hash) itself, so the check can tell "behind"
+  // from "ahead" instead of only matching tag names.
+  const currentTag = (ver.tezuka || '').replace(/^tezuka-/, '').replace(/-dirty$/, '');
+  const isUpToDate = latest != null && (latest.status === 'identical' || latest.status === 'behind');
 
   const checkForUpdates = async () => {
     setCheckState('checking');
     setCheckError('');
     try {
-      const res = await fetch('https://api.github.com/repos/F5OEO/tezuka_fw/releases/latest');
+      // Newest published release (stable or the rolling branch build), drafts excluded.
+      const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=20`);
       if (!res.ok) throw new Error(`GitHub API returned HTTP ${res.status}`);
-      const data = await res.json();
-      setLatestTag(data.tag_name || null);
+      const rels = (await res.json()).filter(r => !r.draft && r.published_at);
+      if (!rels.length) throw new Error(`No releases on ${UPDATE_REPO}`);
+      rels.sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
+      const r = rels[0];
+      const info = { tag: r.tag_name, name: r.name || r.tag_name, url: r.html_url,
+                     date: new Date(r.published_at), status: 'unknown', ahead: 0, behind: 0 };
+      if (currentTag) {
+        // status: ahead = the release has commits this board lacks (update available),
+        // behind = this board is newer, identical = same commit, diverged = other branch.
+        const cmp = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/compare/` +
+          `${encodeURIComponent(currentTag)}...${encodeURIComponent(r.tag_name)}`);
+        if (cmp.ok) {
+          const c = await cmp.json();
+          info.status = c.status; info.ahead = c.ahead_by; info.behind = c.behind_by;
+        }
+      }
+      setLatest(info);
       setLastChecked(new Date());
       setCheckState('ok');
     } catch (e) {
       setCheckError(e.message || 'Network error');
       setCheckState('error');
+    }
+  };
+
+  const latestText = () => {
+    if (!latest) return '';
+    const rel = `${latest.name} (${latest.date.toLocaleDateString()})`;
+    switch (latest.status) {
+      case 'identical': return `Running ${currentTag}, same as ${rel}`;
+      case 'behind':    return `Running ${currentTag}, newer than ${rel}`;
+      case 'ahead':     return `${rel} has ${latest.ahead} newer commit${latest.ahead === 1 ? '' : 's'} · running ${currentTag}`;
+      case 'diverged':  return `${rel} is on a different branch · running ${currentTag}`;
+      default:          return `Latest ${rel} · running ${currentTag || '—'} (not found on ${UPDATE_REPO})`;
     }
   };
 
@@ -621,7 +650,7 @@ function Versions({ ver }) {
           </table>
         </Card>
 
-        <Card title="Update" sub="Check github.com/F5OEO/tezuka_fw for a newer release" className="span-12">
+        <Card title="Update" sub={`Check github.com/${UPDATE_REPO} for a newer release`} className="span-12">
           <div className="update-row">
             <div className="up-status">
               {checkState === 'idle' && <Pill tone="neutral" dot>Not checked yet</Pill>}
@@ -630,8 +659,7 @@ function Versions({ ver }) {
               {checkState === 'ok' && <Pill tone={isUpToDate ? 'ok' : 'warn'} dot>{isUpToDate ? 'Up to date' : 'Update available'}</Pill>}
               <span className="dim">
                 {checkState === 'error' && checkError}
-                {checkState === 'ok' && !isUpToDate && `Latest ${latestTag} · running ${currentTag || '—'}`}
-                {checkState === 'ok' && isUpToDate && `Running ${currentTag}`}
+                {checkState === 'ok' && latestText()}
                 {checkState === 'ok' && lastChecked && ` · checked ${lastChecked.toLocaleTimeString()}`}
               </span>
             </div>
@@ -639,7 +667,7 @@ function Versions({ ver }) {
               <button className="btn ghost" onClick={checkForUpdates} disabled={checkState === 'checking'}>
                 <Icon name="refresh" size={15} />{checkState === 'checking' ? 'Checking…' : 'Check for updates'}
               </button>
-              <a className="btn ghost" href="https://github.com/F5OEO/tezuka_fw/releases/latest" target="_blank" rel="noopener noreferrer">
+              <a className="btn ghost" href={(latest && latest.url) || `https://github.com/${UPDATE_REPO}/releases`} target="_blank" rel="noopener noreferrer">
                 <Icon name="upload" size={15} />View releases
               </a>
             </div>
