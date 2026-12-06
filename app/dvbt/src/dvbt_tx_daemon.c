@@ -51,6 +51,7 @@
 #include "iio_dma.h"
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
+#include "dvbt_pts_probe.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -613,6 +614,7 @@ static void ts_ring_push_batch_capped_src(TsInRing* r, const uint8_t* pkts, int 
     int64_t t_arr = mux_now_ns();
     for (int i = 0; i < n_pkts; ++i) {
         const uint8_t* p = pkts + (size_t)i * 188;
+        pts_probe_pkt(p);
         while (r->count >= max_pkts) {
             r->rd = (r->rd + 1) % TS_RING_PKTS;
             r->count--;
@@ -830,7 +832,7 @@ typedef struct {
     int      unkey_idle_ms;    // unkey after this long with no input (default 2000; -U)
     double   prekey_until;     // now_sec() up to which an armed live source keys up before its first
                                // input (null packets + SDT), so a repeater can lock while the
-                               // sender's encoder starts; set by /api/tx/start (prekey_s, default 6 s)
+                               // sender's encoder starts; set by /api/tx/start (prekey_s, default 0 = off)
     uint64_t prekey_in0;       // ring.total_in_pkts at that start request (input counter never resets)
     int      catchup_ms;       // live catch-up: shed nulls only above this backlog (default 50; -C; 0 = off)
     double   keyup_ms;         // last key-up: first input packet -> RF unmuted
@@ -838,6 +840,8 @@ typedef struct {
     char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | deadman | tot
     double   keyup_t0;
     int      keyup_prekey;     // last key-up was a pre-key (no input yet in this session)
+    int      prekey_keep_pkts; // pre-roll kept when the input starts after a pre-key
+    double   prekey_trim_t;    // when to trim the input's start-up burst (0 = not yet, -1 = done)
 
     // RF Safety: Control-Link Deadman's Switch (browser/app disconnect) & Max TX Time-Out Timer (TOT)
     int      deadman_sec;      // drop TX if browser/control session heartbeat drops > N s (default 15; 5..180, 0=off on LAN only)
@@ -1523,6 +1527,22 @@ static void* tx_mod_thread(void* arg) {
             // Pre-key: right after /api/tx/start, before any input has arrived, key up anyway
             // (the TX loop sends null packets + SDT while the ring is empty)
             int prekey = (d->ring.total_in_pkts == prekey_in0) && (now_sec() < prekey_until);
+            // Pre-keyed: 100 ms after the input starts, drop its start-up burst down to the pre-roll,
+            // as a normal key-up does (otherwise the burst stays in the ring as added latency)
+            if (d->keyup_prekey && d->prekey_trim_t >= 0.0 && d->ring.total_in_pkts != prekey_in0) {
+                if (d->prekey_trim_t == 0.0) {
+                    d->prekey_trim_t = now_sec() + 0.1;
+                } else if (now_sec() >= d->prekey_trim_t) {
+                    int n0 = d->ring.count, keep = d->prekey_keep_pkts > 0 ? d->prekey_keep_pkts : 44;
+                    while (d->ring.count > keep) {
+                        d->ring.rd = (d->ring.rd + 1) % TS_RING_PKTS;
+                        d->ring.count--;
+                    }
+                    d->prekey_trim_t = -1.0;
+                    fprintf(stderr, "[tx] pre-key: input started, start-up burst %d pkts, kept %d\n",
+                            n0, d->ring.count);
+                }
+            }
             pthread_mutex_unlock(&d->ring.mtx);
             should_key = has_data || prekey;
             // last_rx_time 0 with input seen before: /api/tx/stop cleared the ring (a stop, not an idle)
@@ -1547,6 +1567,13 @@ static void* tx_mod_thread(void* arg) {
                 d->ring.awaiting_first = 1;   // next input starts the key-up timer
                 pthread_mutex_unlock(&d->ring.mtx);
                 sess_end(d);
+                pthread_mutex_lock(&d->lock);
+                fprintf(stderr, "[tx] session: %.1f s, input %llu pkts, nulls added %llu, ring drops %llu, "
+                        "max TX queue %.0f ms, payload %.0f %%\n",
+                        d->sess.t1 - d->sess.t0, (unsigned long long)d->sess.in, (unsigned long long)d->sess.nulls,
+                        (unsigned long long)d->sess.drops, d->sess.backlog_max_ms,
+                        d->sess.pl_n ? d->sess.pl_sum / d->sess.pl_n : -1.0);
+                pthread_mutex_unlock(&d->lock);
                 tx_fpga_disable(d->fpga);
                 stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                 out_open = 0;
@@ -1607,6 +1634,7 @@ static void* tx_mod_thread(void* arg) {
             }
             pthread_mutex_lock(&d->ring.mtx);
             d->keyup_prekey = !is_file && vox && (d->ring.total_in_pkts == prekey_in0) && (now_sec() < prekey_until);
+            d->prekey_trim_t = 0.0;
             d->keyup_t0 = (!is_file && vox && !d->keyup_prekey && d->ring.first_rx_time > 0.0)
                           ? d->ring.first_rx_time : now_sec();
             pthread_mutex_unlock(&d->ring.mtx);
@@ -1632,6 +1660,7 @@ static void* tx_mod_thread(void* arg) {
                 }
                 // Discard any stale standby backlog before keying
                 ts_ring_trim_newest(&d->ring, pre_pkts + 16);
+                d->prekey_keep_pkts = pre_pkts + 16;
             }
             cur_sym_words = dvbt_tx_fec_sym_words(mod_c);
             dvbt_tx_fec_init_ex(&fec, fec_c, mod_c);
@@ -4188,6 +4217,7 @@ static void perf_tx_status_cb(char* out, size_t sz) {
 }
 
 int main(int argc, char** argv) {
+    pts_probe_open();
     int port = 8089;
     int rx_port = 8088;
     int maia_port = 80;
@@ -5135,8 +5165,8 @@ int main(int argc, char** argv) {
                             g_tx.safety_tripped = 0;
                             g_tx.last_ctrl_hb_ts = now_sec();
                             {
-                                // Pre-key window for live sources (0 = off, max 15 s)
-                                double pk = 6.0;
+                                // Pre-key window for live sources (default 0 = off: RF waits for the first video; max 15 s)
+                                double pk = 0.0;
                                 (void)json_get_double(body, "prekey_s", &pk);
                                 if (pk < 0.0) pk = 0.0;
                                 if (pk > 15.0) pk = 15.0;
