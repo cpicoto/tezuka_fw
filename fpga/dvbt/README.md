@@ -121,7 +121,9 @@ The daemon also remembers the last good lock in `/boot/dvbt/rx_last.json` (frequ
 GI, code rate; written once the TS has been locked 2 s, and only when it changed). Tuning to that
 channel starts from its GI and code rate, and after a loss of signal the search stays on the saved
 GI for 10 s, then goes back to it every other step, with the FEC search starting at the saved rate.
-On a PlutoSky R2 watching a 1255 MHz repeater that keys on and off, the TS re-locks 0.1 to 3.5 s
+When the equalizer regains lock the daemon also resets the HW FEC (`CTRL[6]` low for 2 ms): after a
+long time on noise the FEC can hold a false byte sync until the 3 s re-lock watchdog fires. On a
+PlutoSky R2 watching a 1255 MHz repeater that keys on and off, the TS re-locks within 0.1 to 0.6 s
 after the repeater comes back.
 
 In simulation (`run_checks.sh`, FEC clock at 2x the sample clock) the TX core's own signal at

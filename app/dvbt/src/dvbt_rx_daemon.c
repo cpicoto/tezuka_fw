@@ -196,6 +196,19 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->regs[REG_CTRL] = ctrl;
 }
 
+// Fresh start of the HW FEC alone (CTRL[6] low for 2 ms holds depuncturer, Viterbi, sync
+// and RS in reset). Used when the equalizer regains lock: after a long time on noise the
+// FEC can sit on a false byte sync, which also stops its own rate search from timing out.
+static void fpga_restart_fec(FpgaCtrl* f) {
+    if (!f || !f->regs || !f->hw_fec_en) return;
+    uint32_t cur = f->regs[REG_CTRL];
+    if (!(cur & 1U) || !(cur & (1U << 6))) return;
+    f->regs[REG_CTRL] = cur & ~(1U << 6);
+    struct timespec ts_off = {0, 2000000L};
+    nanosleep(&ts_off, NULL);
+    f->regs[REG_CTRL] = cur;
+}
+
 // Clean restart of the RX core and its xfft (enable 0 for 2 ms, settings kept): the
 // re-lock watchdog uses it, since parking the LO alone does not undo a stalled or
 // misaligned GI sync / xfft pipeline.
@@ -3660,7 +3673,7 @@ int main(int argc, char** argv) {
         double t_last_perf = 0.0;
         double t_gi_stall = 0.0, t_last_reacq = 0.0, t_gi_search = 0.0;
         double t_unlock_start = 0.0, t_ts_lock_start = 0.0;
-        int gi_step = 0, last_recorded = 0;
+        int gi_step = 0, last_recorded = 0, prev_eq_l = 0;
         uint64_t last_rx_pkts = 0;
         uint32_t prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
         uint32_t prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
@@ -3769,6 +3782,11 @@ int main(int argc, char** argv) {
                 // the signal goes, then every other step (saved, other, saved, other, ...);
                 // elsewhere the GIs are tried in turn (1/32 -> 1/16 -> 1/8 -> 1/4). Each step
                 // restarts the core cleanly, also when the GI stays the same.
+                // Equalizer lock regained: start the FEC afresh rather than waiting for the
+                // 3 s re-lock watchdog (the FEC may have latched a false sync on noise)
+                if (hw_eq_l && !prev_eq_l && !hw_ts_l) fpga_restart_fec(&fpga);
+                prev_eq_l = hw_eq_l;
+
                 if (web_port > 0 && fpga.tps_ok) {
                     if (hw_eq_l) t_unlock_start = 0.0;
                     else if (t_unlock_start == 0.0) {
