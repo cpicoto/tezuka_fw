@@ -48,6 +48,7 @@
 #include "dvbt_tps.h"
 #include "dvbt_devname.h"
 #include "iio_dma.h"
+#include "dvbt_pts_probe.h"
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -296,7 +297,7 @@ static void tps_reset(void) {
     g_fec_code_act = -1;
 }
 
-// Read the latest TPS frame (called every 0.5 s from the receive loop). TPS_STAT is read
+// Read the latest TPS frame (called every 50 ms from the receive loop). TPS_STAT is read
 // before and after the bits and the read is retried if a new frame arrived in between.
 static void tps_poll(FpgaCtrl* f, int eq_locked, double now) {
     if (!f || !f->regs || !f->tps_ok) return;
@@ -384,6 +385,9 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
         g_fec_rate_23 = want23;
         g_fec_code_tps = want_hw;
         fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+        // The FEC is still searching (not TS-locked): changing its rate settings mid-search can
+        // leave it without sync until the 3 s re-lock watchdog fires, so start it afresh
+        fpga_restart_fec(f);
         pthread_mutex_lock(&g_tps.mtx);
         g_tps.applied = 1;
         pthread_mutex_unlock(&g_tps.mtx);
@@ -2608,6 +2612,7 @@ typedef struct {
 } TsPipeline;
 
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
+    pts_probe_pkt(pkt);
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -3446,6 +3451,7 @@ static void usage(const char* prog) {
 }
 
 int main(int argc, char** argv) {
+    pts_probe_open();
     const char* in_path  = "-";
     const char* out_path = NULL;
     const char* udp_arg  = NULL;
@@ -3673,7 +3679,8 @@ int main(int argc, char** argv) {
         double t_last_perf = 0.0;
         double t_gi_stall = 0.0, t_last_reacq = 0.0, t_gi_search = 0.0;
         double t_unlock_start = 0.0, t_ts_lock_start = 0.0;
-        int gi_step = 0, last_recorded = 0, prev_eq_l = 0;
+        int gi_step = 0, last_recorded = 0, prev_eq_l = 0, prev_ts_l = 0, sig_edge_fired = 0;
+        double t_last_acq = 0.0, gain_ref = -1000.0;
         uint64_t last_rx_pkts = 0;
         uint32_t prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
         uint32_t prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
@@ -3688,7 +3695,7 @@ int main(int argc, char** argv) {
             if (rx_in.use_dma) {
                 const void* ptr = NULL;
                 uint32_t bid = 0, blen = 0;
-                int rc = iio_dma_rx_acquire(&rx_in.dma, &bid, &ptr, &blen, 250);
+                int rc = iio_dma_rx_acquire(&rx_in.dma, &bid, &ptr, &blen, 40);
                 if (rc == 0 && ptr && blen > 0) {
                     const uint8_t* src = (const uint8_t*)ptr;
                     size_t off = 0;
@@ -3752,16 +3759,12 @@ int main(int argc, char** argv) {
             }
 
             double now = now_sec();
-            if (now - t_last_stat >= 0.5) {
-                double dt = now - t_last_stat;
-                t_last_stat = now;
-
+            // Acquisition (TPS, FEC restart on EQ lock, GI search) every 50 ms: the lock stages
+            // follow each other within tens of ms, a 0.5 s tick added up to 0.5 s to each one
+            if (now - t_last_acq >= 0.05) {
+                t_last_acq = now;
                 uint32_t st = fpga.regs[REG_STATUS];
                 int hw_ts_l = (int)((st >> 16) & 1U);
-                int hw_r23  = (int)((st >> 17) & 1U);
-                if (hw_ts_l) g_fec_rate_23 = hw_r23;
-                // CAP_VER[5]: STATUS[22:20] = code rate in use (0..4), reported while TS-locked
-                g_fec_code_act = (hw_ts_l && fpga.all_rates_ok) ? (int)((st >> 20) & 7U) : -1;
                 int hw_eq_l = (int)((st >> 1) & 1U);
 
                 // TPS: read the transmitter's parameters and use its code rate and guard interval
@@ -3775,6 +3778,40 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                // Signal arrival: the AGC gain falling 6 dB or more below its level on noise
+                // means a signal has just appeared. On the channel of the last good lock, go to
+                // the saved GI at once and give it a full search step, rather than finishing a
+                // step on another GI (up to GI_SEARCH_S lost). No effect with manual gain.
+                if (web_port > 0 && fpga.tps_ok) {
+                    char gb[32], ga[48];
+                    snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
+                    if (sysfs_read_str(ga, gb, sizeof(gb)) == 0) {
+                        double g = strtod(gb, NULL);
+                        if (gain_ref < -500.0 || g > gain_ref) gain_ref = g;
+                        else gain_ref += (g - gain_ref) * 0.01;   // follows a steady level in ~5 s
+                        if (g >= gain_ref - 2.0) sig_edge_fired = 0;
+                        if (!hw_eq_l && !sig_edge_fired && g <= gain_ref - 6.0) {
+                            sig_edge_fired = 1;
+                            long long cf;
+                            int cbw;
+                            rx_cur_tuning(&cf, &cbw);
+                            RxLastLock last;
+                            if (rx_last_for(cf, cbw, &last)) {
+                                fprintf(stderr, "[gi] signal at t=%.3f (gain %.0f -> %.0f dB): %s GI %s (last good)\n",
+                                        now, gain_ref, g, (fpga.gi_sel == last.gi) ? "staying on" : "switching to",
+                                        dvbt_tps_gi_str(last.gi));
+                                if (fpga.gi_sel != last.gi) {
+                                    fpga_apply_gi(&fpga, last.gi);
+                                    pthread_mutex_lock(&g_web.stats_lock);
+                                    g_web.gi_sel = last.gi;
+                                    pthread_mutex_unlock(&g_web.stats_lock);
+                                }
+                                t_gi_search = now;
+                            }
+                        }
+                    }
+                }
+
                 // Blind guard-interval search: TPS can only give the guard interval once the
                 // receiver has locked, and it only locks with the right one. With no equalizer
                 // lock for GI_SEARCH_S, try another guard interval. On the channel of the last
@@ -3784,7 +3821,13 @@ int main(int argc, char** argv) {
                 // restarts the core cleanly, also when the GI stays the same.
                 // Equalizer lock regained: start the FEC afresh rather than waiting for the
                 // 3 s re-lock watchdog (the FEC may have latched a false sync on noise)
-                if (hw_eq_l && !prev_eq_l && !hw_ts_l) fpga_restart_fec(&fpga);
+                if (hw_eq_l && !prev_eq_l) {
+                    fprintf(stderr, "[lock] EQ lock at t=%.3f (GI %s)%s\n", now, dvbt_tps_gi_str(fpga.gi_sel),
+                            hw_ts_l ? "" : ", restarting the FEC");
+                    if (!hw_ts_l) fpga_restart_fec(&fpga);
+                }
+                if (hw_ts_l && !prev_ts_l) fprintf(stderr, "[lock] TS lock at t=%.3f\n", now);
+                prev_ts_l = hw_ts_l;
                 prev_eq_l = hw_eq_l;
 
                 if (web_port > 0 && fpga.tps_ok) {
@@ -3830,6 +3873,17 @@ int main(int argc, char** argv) {
                         t_gi_search = now;
                     }
                 }
+            }
+            if (now - t_last_stat >= 0.5) {
+                double dt = now - t_last_stat;
+                t_last_stat = now;
+
+                uint32_t st = fpga.regs[REG_STATUS];
+                int hw_ts_l = (int)((st >> 16) & 1U);
+                int hw_r23  = (int)((st >> 17) & 1U);
+                if (hw_ts_l) g_fec_rate_23 = hw_r23;
+                // CAP_VER[5]: STATUS[22:20] = code rate in use (0..4), reported while TS-locked
+                g_fec_code_act = (hw_ts_l && fpga.all_rates_ok) ? (int)((st >> 20) & 7U) : -1;
 
                 uint32_t cur_ok  = fpga.regs[REG_TS_OK_PKTS];
                 uint32_t cur_bad = fpga.regs[REG_TS_BAD_PKTS];
