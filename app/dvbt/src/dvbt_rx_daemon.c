@@ -179,9 +179,34 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
                     ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U;
     // IMPORTANT: Never pulse soft_reset (bit 3) while running! Xilinx xfft_dvbt_2k
     // is wired to iq_rst_n (not soft_reset), so an async mid-symbol soft_reset would
-    // truncate a 2048-sample FFT frame and permanently misalign xfft. Writing CTRL
-    // directly lets gi_sync finish the active frame cleanly and unlock at s5_idx==4.
+    // truncate a 2048-sample FFT frame and permanently misalign xfft.
+    //
+    // Changing the guard interval (or the 3x decimator) on a running core is not safe
+    // either: on hardware the GI sync / xfft pipeline can stall and stay stalled (no
+    // OFDM symbols, no lock, even back on the right GI), or come back misaligned (EQ
+    // lock with MER near 0 dB). Seen on a PlutoSky R2 with the blind GI search. So for
+    // those changes the core is disabled for 2 ms first: enable = 0 holds the core and
+    // the xfft (fft_aresetn) in reset together, and both restart cleanly.
+    uint32_t cur = f->regs[REG_CTRL];
+    if ((cur & 1U) && ((cur ^ ctrl) & 0x16U)) {      // [2:1] gi_sel, [4] decim3
+        f->regs[REG_CTRL] = ctrl & ~1U;
+        struct timespec ts_off = {0, 2000000L};
+        nanosleep(&ts_off, NULL);
+    }
     f->regs[REG_CTRL] = ctrl;
+}
+
+// Clean restart of the RX core and its xfft (enable 0 for 2 ms, settings kept): the
+// re-lock watchdog uses it, since parking the LO alone does not undo a stalled or
+// misaligned GI sync / xfft pipeline.
+static void fpga_restart_core(FpgaCtrl* f) {
+    if (!f || !f->regs) return;
+    uint32_t cur = f->regs[REG_CTRL];
+    if (!(cur & 1U)) return;
+    f->regs[REG_CTRL] = cur & ~1U;
+    struct timespec ts_off = {0, 2000000L};
+    nanosleep(&ts_off, NULL);
+    f->regs[REG_CTRL] = cur;
 }
 
 // MER in dB from the equalizer's sums (pilot_eq MER block, CAP_VER[3]): a new set every
@@ -237,6 +262,7 @@ static TpsState g_tps = {.mtx = PTHREAD_MUTEX_INITIALIZER, .cell_hi = -1, .cell_
 #define TPS_STABLE_FRAMES 2      // frames that must agree before acting on them
 #define TPS_EXPIRE_S      2.0    // a reading older than this is no longer reported
 #define GI_SEARCH_S       1.5    // without equalizer lock this long, try the next guard interval
+                                 // (3x as long at 2 MHz, where each OFDM symbol is 3x longer)
 static volatile int g_gi_search_restart = 0;   // set on retune: give the configured GI a full try
 
 static int tps_supported(const DvbtTps* t) {
@@ -3086,6 +3112,7 @@ static void* stage2_thread_fn(void* arg) {
                         if ((t1 - t_gi_stall_start) >= 3.0 && (t1 - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 TS pkts — forcing clean FPGA re-acquisition\n");
                             rx_park_for_reacquire(fp, 1);
+                            fpga_restart_core(fp);
                             t_last_reacq = t1;
                             t_gi_stall_start = 0.0;
                         }
@@ -3616,7 +3643,7 @@ int main(int argc, char** argv) {
                     if (hw_eq_l || t_gi_search == 0.0 || g_gi_search_restart) {
                         t_gi_search = now;
                         g_gi_search_restart = 0;
-                    } else if (now - t_gi_search >= GI_SEARCH_S) {
+                    } else if (now - t_gi_search >= (fpga.decim3 ? 3.0 * GI_SEARCH_S : GI_SEARCH_S)) {
                         int ng = (fpga.gi_sel + 1) & 3;
                         fprintf(stderr, "[gi] no lock for %.1f s with GI %s: trying GI %s\n",
                                 now - t_gi_search, dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(ng));
@@ -3688,6 +3715,7 @@ int main(int argc, char** argv) {
                         if ((now - t_gi_stall) >= 3.0 && (now - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 HW-FEC TS pkts — forcing clean FPGA re-acquisition\n");
                             rx_park_for_reacquire(&fpga, 1);
+                            fpga_restart_core(&fpga);
                             t_last_reacq = now;
                             t_gi_stall = 0.0;
                         }
