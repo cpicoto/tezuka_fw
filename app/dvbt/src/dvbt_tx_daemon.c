@@ -46,6 +46,7 @@
 
 #include "dvbt_tx_fec.h"
 #include "dvbt_auth.h"
+#include "dvbt_devname.h"
 #include "dvbt_stream_key.h"
 #include "iio_dma.h"
 #include "dvbt_perf.h"
@@ -3091,8 +3092,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     }
     DvbtKeyAssessment rtmp_ka;
     dvbt_stream_key_assess(d->rtmp_key, d->callsign, &rtmp_ka);
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
     snprintf(out, sz,
-             "{\"ok\":true,\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
+             "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,"
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
@@ -3108,6 +3111,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
              "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
+             dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
              (d->want_run && d->auto_key && !d->on_air && !d->inhibit && !d->sdr_disarmed) ? "true" : "false",

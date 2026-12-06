@@ -96,12 +96,12 @@ function Sidebar({ route, setRoute, collapsed, labels, operator }) {
 
 const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", datv: "DATV Controller", obs: "OBS Encoder", dvbt_tx: "DVB-T Transmitter", dvbt_rx: "DVB-T Receiver", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
 
-function Topbar({ onMenu, route, mqtt, ver }) {
+function Topbar({ onMenu, route, mqtt, ver, deviceName }) {
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu}><Icon name="menu" size={20} /></button>
       <div className="crumb"><span className="dim">Tezuka</span><span className="sep">/</span><b>{TITLES[route]}</b></div>
-      <div className="topbar-title">Tezuka<span className="topbar-sub">{ver.model}</span></div>
+      <div className="topbar-title">Tezuka{deviceName && <span className="topbar-device">{deviceName}</span>}<span className="topbar-sub">{ver.model}</span></div>
       <div className="top-actions">
         <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
         <button className="icon-btn"><Icon name="bell" size={18} /></button>
@@ -119,7 +119,10 @@ function App() {
   const d = useLiveData(true);
   // Station identity lives on the device (u-boot env), not in the browser —
   // the Operator page reflects state/operator/* instead of localStorage.
-  const op = { name: d.opName || "", callsign: d.opCallsign || "", locator: d.opLocator || "" };
+  const op = { name: d.opName || "", callsign: d.opCallsign || "", locator: d.opLocator || "",
+               deviceName: d.opDeviceName || "", deviceNameDefault: d.opDeviceNameDefault || "" };
+  // The device name in the browser tab, so several boards' tabs can be told apart
+  useAE(() => { document.title = op.deviceName ? `${op.deviceName} · Tezuka` : "Tezuka"; }, [op.deviceName]);
   const needsOperator = d.mqtt && !op.callsign;
   // MIDI handling is scoped per-page for now (starting with SpectrumPage),
   // not run globally — see midi.jsx. The MIDI status page calls the hook
@@ -189,7 +192,7 @@ function App() {
     <div className="app" data-density={t.density}>
       <Sidebar route={route} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={op} />
       <div className="main">
-        <Topbar onMenu={() => setCollapsed((c) => !c)} route={route} mqtt={d.mqtt} ver={ver} />
+        <Topbar onMenu={() => setCollapsed((c) => !c)} route={route} mqtt={d.mqtt} ver={ver} deviceName={op.deviceName} />
         <div className="scroll" key={route}>{page()}</div>
       </div>
 

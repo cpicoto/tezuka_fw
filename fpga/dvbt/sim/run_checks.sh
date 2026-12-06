@@ -14,7 +14,8 @@ T="${TMPDIR:-/tmp}/dvbt_rtl_checks"; mkdir -p "$T"; cd "$D"
 SNR=20; MER_LO=18.5; MER_HI=19.7
 V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -CFLAGS -O2 -CFLAGS -I$TOP/app/dvbt/src"
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/sym_deinterleaver.v \
-    rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v"
+    rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
+    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
 TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
@@ -66,20 +67,42 @@ else
   bad "tb_dvbt_rx_axi HW FEC / MER"; echo "  $fec_line"; echo "  $mer_line"
 fi
 
-# TPS (CAP_VER bit 4): the receiver reads the transmitter's parameters, also for a code rate
-# it cannot decode. tb_tx_core arg 3 = TPS code rate (0..4 = 1/2..7/8), arg 8 = GI (0..3).
-tps_check() {   # <label> <tx log> <expect regex>
+# TPS (CAP_VER bit 4) and every code rate (CAP_VER bit 5): the receiver reads the transmitter's
+# parameters, and decodes the stream with the code rate set from them (as dvbt_rx_daemon does).
+# tb_tx_core args: out interp3 rate(0..4 = 1/2..7/8) packets stress win gain gi.
+# tb_dvbt_rx_axi args: in start gi fec(0..4, -1 = auto search from 1/2) decim3 fec_clk/iq_clk samples.
+# The FEC clock runs at 2x the sample clock here (7.3x in hardware): 4224 steps per 6 MHz symbol,
+# enough for 7/8 (2646); on the sample clock alone (2112) only 1/2 and 2/3 fit.
+tps_check() {   # <label> <rx log> <expect regex>
   local line; line=$(grep '\[axi\]\[TPS\]' "$2")
   if echo "$line" | grep -q 'PASS' && echo "$line" | grep -qE "$3"; then ok "TPS $1: ${line#*frame_num=? }"
   else bad "TPS $1"; echo "  $line"; fi
 }
+fec_check() {   # <label> <rx log> <expect rate> <max bad packets>
+  local l1 l2 okp badp; l1=$(grep '\[axi\]\[HW_FEC\] ts_locked=' "$2"); l2=$(grep '\[axi\]\[HW_FEC\] rate ' "$2")
+  okp=$(echo "$l1" | sed -n 's/.* ok_pkts=\([0-9]*\) .*/\1/p'); badp=$(echo "$l1" | sed -n 's/.* bad_pkts=\([0-9]*\) .*/\1/p')
+  if echo "$l1" | grep -q 'ts_locked=1 ' && echo "$l2" | grep -q "rate $3 .*fifo_overflow=0" && \
+     [ "${okp:-0}" -gt 50 ] && [ "${badp:-999}" -le "$4" ]; then
+    ok "decode $1: ${okp} packets, ${badp} bad (${l2#*\] })"
+  else bad "decode $1"; echo "  $l1"; echo "  $l2"; fi
+}
 tps_check "QPSK 2/3 GI 1/32 at ${SNR} dB" "$T/rxaxi.log" 'QPSK rate 2/3 GI 1/32 2K'
-for cfg in "4 0 ${SNR} 7/8 1/32" "0 1 ${SNR} 1/2 1/16" "1 0 8 2/3 1/32"; do
+# rate gi snr rate-text gi-text interp3(2 MHz) packets rx-fec rx-samples
+for cfg in "4 0 ${SNR} 7/8 1/32 0 1200 4 600000" "2 0 ${SNR} 3/4 1/32 0 1200 2 600000" \
+           "3 0 ${SNR} 5/6 1/32 0 1200 3 600000" "0 1 ${SNR} 1/2 1/16 0 1200 0 600000" \
+           "1 0 8 2/3 1/32 0 1200 1 600000"     "4 0 ${SNR} 7/8 1/32 1 700 4 1400000" \
+           "4 2 ${SNR} 7/8 1/8 0 1600 -1 1500000"; do
   set -- $cfg
-  "$T/txcore/tb" "$T/tps_$1_$2.cs16" 0 "$1" 1200 0 0 4096 "$2" >"$T/tps_tx_$1_$2.log" 2>&1 || bad "tb_tx_core rate $1 GI $2"
-  python3 "$D/sim/addnoise.py" "$T/tps_$1_$2.cs16" "$T/tps_$1_$2" "$3" >/dev/null 2>&1 || bad "addnoise.py rate $1 GI $2"
-  "$T/rxaxi/tb" "$T/tps_$1_$2_$3dB.cs16" 0 "$2" >"$T/tps_rx_$1_$2_$3.log" 2>&1
-  tps_check "QPSK $4 GI $5 at $3 dB" "$T/tps_rx_$1_$2_$3.log" "QPSK rate $4 GI $5 2K"
+  bw=6; [ "$6" = 1 ] && bw=2
+  tag="r$1_g$2_$3dB_${bw}m_f$8"
+  "$T/txcore/tb" "$T/tx_$tag.cs16" "$6" "$1" "$7" 0 0 4096 "$2" >"$T/tx_$tag.log" 2>&1 || bad "tb_tx_core $tag"
+  python3 "$D/sim/addnoise.py" "$T/tx_$tag.cs16" "$T/tx_$tag" "$3" >/dev/null 2>&1 || bad "addnoise.py $tag"
+  "$T/rxaxi/tb" "$T/tx_${tag}_$3dB.cs16" 0 "$2" "$8" "$6" 2 "$9" >"$T/rx_$tag.log" 2>&1
+  how="rate from TPS"; [ "$8" = -1 ] && how="auto search"
+  tps_check "QPSK $4 GI $5 ${bw} MHz at $3 dB" "$T/rx_$tag.log" "QPSK rate $4 GI $5 2K"
+  maxbad=0; [ "$3" -lt 15 ] && maxbad=1000000
+  fec_check "QPSK $4 GI $5 ${bw} MHz at $3 dB, $how" "$T/rx_$tag.log" "$4" "$maxbad"
+  rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$3dB.cs16"
 done
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"

@@ -28,6 +28,28 @@ STATIC_LINUX=$(uname -r)
 STATIC_UBOOT=$(grep '^uboot '     /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 STATIC_BR=$(grep '^buildroot '    /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 STATIC_FPGA=$(grep '^fpga '       /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
+
+# Device name: a friendly name for this board (u-boot env device_name, set from the
+# Dashboard's Operator page). Default: the board model's first word and the last 4 hex
+# digits of the Ethernet MAC, e.g. LibreSDR-3A7F. The name in use is mirrored to
+# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd).
+DEVICE_NAME_FILE=/tmp/device_name
+_dn_mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
+_dn_mac=${_dn_mac//:/}
+[ -n "$_dn_mac" ] || _dn_mac=$(cat /etc/serial 2>/dev/null)
+_dn_model=${STATIC_HW_MODEL%% *}
+STATIC_DEVICE_NAME_DEFAULT="${_dn_model:-Tezuka}-$(printf '%s' "${_dn_mac: -4}" | tr 'a-f' 'A-F')"
+STATIC_DEVICE_NAME_DEFAULT=${STATIC_DEVICE_NAME_DEFAULT%-}
+unset _dn_mac _dn_model
+
+# Name in use (env value or the default) into REPLY, and into DEVICE_NAME_FILE when it changed
+device_name_v () {
+  REPLY=${FWENV[device_name]:-$STATIC_DEVICE_NAME_DEFAULT}
+  if [ "$REPLY" != "$DEVICE_NAME_LAST" ]; then
+    printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.tmp" && mv -f "$DEVICE_NAME_FILE.tmp" "$DEVICE_NAME_FILE"
+    DEVICE_NAME_LAST=$REPLY
+  fi
+}
 HAVE_GPSPIPE=0; command -v gpspipe >/dev/null 2>&1 && HAVE_GPSPIPE=1
 
 # debugfs folders of the ADC and DDS cores (their direct_reg_access holds the
@@ -405,6 +427,9 @@ dump_data () {
   publish "operator/name"     "${FWENV[operator_name]}"
   publish "operator/callsign" "${FWENV[call]}"
   publish "operator/locator"  "${FWENV[locator]}"
+  device_name_v
+  publish "operator/device_name"         "$REPLY"
+  publish "operator/device_name_default" "$STATIC_DEVICE_NAME_DEFAULT"
 
   if [ "${FWENV[wireguard_enabled]}" = "1" ]; then publish "vpn/enabled" on; else publish "vpn/enabled" off; fi
   [ "$PUB_ALL" = 1 ] && publish_vpn_status
@@ -1201,6 +1226,22 @@ parse_cmd () {
       [[ "$val" =~ ^[a-zA-Z0-9]*$ ]] || return
       fw_setenv locator "$val" 2>/dev/null &
       publish_force "operator/locator" "$val"
+    ;;
+    operator/device_name)
+      # 1..32 characters: letters, digits, space and . _ - ( ) # +; empty = back to the
+      # default. Saved in the foreground so the next full refresh reads the new value.
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      [ ${#val} -le 32 ] || return
+      [[ "$val" =~ ^[a-zA-Z0-9\ ._()#+-]*$ ]] || return
+      if [ -z "$val" ]; then
+        fw_setenv device_name 2>/dev/null
+        unset 'FWENV[device_name]'
+      else
+        fw_setenv device_name "$val" 2>/dev/null
+        FWENV[device_name]=$val
+      fi
+      device_name_v
+      publish_force "operator/device_name" "$REPLY"
     ;;
     gpio/*)
       local led="${cmd#gpio/}"

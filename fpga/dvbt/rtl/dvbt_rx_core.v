@@ -20,6 +20,8 @@ module dvbt_rx_core #(
 ) (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        fec_clk,      // HW FEC decoder clock (see dvbt_rx_fec.v)
+    input  wire        fec_clk_ok,   // fec_clk running (MMCM locked)
 
     // Control inputs (from AXI-Lite control register)
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T RX
@@ -27,8 +29,8 @@ module dvbt_rx_core #(
     input  wire        decim3_en,    // 0 = 1x (6 MHz @ 6.857M), 1 = 3x FIR (2 MHz @ 2.286M)
     input  wire [1:0]  sp_smooth,    // pilot channel-estimate smoothing: 0=off, 1/2/3 = 3/5/7 taps
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
-    input  wire        fec_rate_23,  // 0 = Rate 1/2, 1 = Rate 2/3
-    input  wire        fec_auto,     // 1 = auto-search Rate 1/2 <-> 2/3 while unlocked
+    input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
+    input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -71,8 +73,9 @@ module dvbt_rx_core #(
 
     // Hardware FEC status / telemetry
     output wire        ts_locked,
-    output wire        active_fec_23,
-    output wire [1:0]  active_punc_phase,
+    output wire [2:0]  active_fec_code,
+    output wire [2:0]  active_punc_phase,
+    output wire        fec_fifo_overflow,
     output wire [31:0] ts_ok_pkts,
     output wire [31:0] ts_bad_pkts,
     output wire [31:0] ts_rs_fixes
@@ -191,7 +194,9 @@ module dvbt_rx_core #(
             dvbt_rx_fec u_dvbt_rx_fec (
                 .clk               (clk),
                 .rst_n             (core_rst_n & hw_fec_en),
-                .fec_rate_23_cfg   (fec_rate_23),
+                .fec_clk           (fec_clk),
+                .fec_clk_ok        (fec_clk_ok),
+                .fec_code_cfg      (fec_code),
                 .fec_auto          (fec_auto),
                 .in_valid          (pair_valid),
                 .in_x              (pair_x),
@@ -200,23 +205,26 @@ module dvbt_rx_core #(
                 .out_i             (fec_out_i),
                 .out_q             (fec_out_q),
                 .ts_locked         (ts_locked),
-                .active_fec_23     (active_fec_23),
+                .active_fec_code   (active_fec_code),
                 .active_punc_phase (active_punc_phase),
+                .fifo_overflow     (fec_fifo_overflow),
                 .ts_ok_pkts        (ts_ok_pkts),
                 .ts_bad_pkts       (ts_bad_pkts),
                 .ts_rs_fixes       (ts_rs_fixes)
             );
         end else begin : gen_no_hw_fec
             /* verilator lint_off UNUSEDSIGNAL */
-            wire unused_fec_cfg = hw_fec_en ^ fec_rate_23 ^ fec_auto ^ pair_valid ^ (^pair_x) ^ (^pair_y);
+            wire unused_fec_cfg = hw_fec_en ^ (^fec_code) ^ fec_auto ^ pair_valid ^ (^pair_x) ^ (^pair_y) ^
+                                  fec_clk ^ fec_clk_ok;
             /* verilator lint_on UNUSEDSIGNAL */
             assign use_hw_fec        = 1'b0;
             assign fec_out_valid     = 1'b0;
             assign fec_out_i         = 16'd0;
             assign fec_out_q         = 16'd0;
             assign ts_locked         = 1'b0;
-            assign active_fec_23     = 1'b0;
-            assign active_punc_phase = 2'd0;
+            assign active_fec_code   = 3'd0;
+            assign active_punc_phase = 3'd0;
+            assign fec_fifo_overflow = 1'b0;
             assign ts_ok_pkts        = 32'd0;
             assign ts_bad_pkts       = 32'd0;
             assign ts_rs_fixes       = 32'd0;

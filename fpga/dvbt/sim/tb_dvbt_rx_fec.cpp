@@ -36,7 +36,8 @@ int main(int argc, char** argv) {
 
     auto* dut = new Vdvbt_rx_fec;
     dut->clk = 0; dut->rst_n = 0;
-    dut->fec_rate_23_cfg = rate23 ? 1 : 0;
+    dut->fec_clk = 0; dut->fec_clk_ok = 1;   // FEC clock = sample clock here
+    dut->fec_code_cfg = rate23 ? 1 : 0;
     dut->fec_auto        = fec_auto ? 1 : 0;
     dut->in_valid = 0; dut->in_x = 0; dut->in_y = 0;
 
@@ -46,7 +47,7 @@ int main(int argc, char** argv) {
     uint64_t cycle = 0;
 
     auto tick = [&]() {
-        dut->clk = 1; dut->eval();
+        dut->clk = 1; dut->fec_clk = 1; dut->eval();
         if (dut->out_valid) {
             ts_out.push_back(dut->out_i & 0xFF);
             ts_out.push_back((dut->out_i >> 8) & 0xFF);
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
             ts_out.push_back((dut->out_q >> 8) & 0xFF);
         }
         if (lock_cycle == 0 && dut->ts_locked) lock_cycle = cycle;
-        dut->clk = 0; dut->eval();
+        dut->clk = 0; dut->fec_clk = 0; dut->eval();
         cycle++;
     };
 
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
     std::printf("[hw_fec] pairs=%zu shift=%d cfg_r23=%d auto=%d -> locked=%d (at cyc %llu) active_r23=%d punc_ph=%d | ok=%u bad=%u rs_fix=%u | pkts=%zu (0x47=%zu/%zu, rem=%zu)\n",
                 n_pairs, byte_shift, rate23, fec_auto,
                 dut->ts_locked, (unsigned long long)lock_cycle,
-                dut->active_fec_23, dut->active_punc_phase,
+                dut->active_fec_code == 1, dut->active_punc_phase,
                 dut->ts_ok_pkts, dut->ts_bad_pkts, dut->ts_rs_fixes,
                 n_pkts, sync_ok, n_pkts, ts_out.size() % 188);
 

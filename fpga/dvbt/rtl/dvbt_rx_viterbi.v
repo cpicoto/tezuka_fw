@@ -9,7 +9,7 @@
 //
 // Features:
 //   - 1 mother rate-1/2 pair per clock sustained (0%..100% duty cycle)
-//   - Unbiased erasure support (in_ex == 1 -> X contributes 0 to both 0 and 1)
+//   - Unbiased erasure support (in_ex / in_ey == 1 -> X / Y contributes 0 to both 0 and 1)
 //   - Overflow/underflow-free 8-bit path metric normalization: subtracts 64
 //     from all 64 states whenever all pm[s] >= 64 (max spread <= 6*14 = 84,
 //     so pm[s] stays strictly in [0..161], zero global min-tree needed!)
@@ -27,6 +27,7 @@ module dvbt_rx_viterbi (
     input  wire [2:0] in_ux,
     input  wire [2:0] in_uy,
     input  wire       in_ex,
+    input  wire       in_ey,
 
     output reg        out_valid,
     output reg        out_bit
@@ -37,8 +38,8 @@ module dvbt_rx_viterbi (
     // ------------------------------------------------------------------------
     wire [3:0] mx0 = in_ex ? 4'd0 : {1'b0, in_ux};
     wire [3:0] mx1 = in_ex ? 4'd0 : {1'b0, (in_ux ^ 3'd7)};
-    wire [3:0] my0 = {1'b0, in_uy};
-    wire [3:0] my1 = {1'b0, (in_uy ^ 3'd7)};
+    wire [3:0] my0 = in_ey ? 4'd0 : {1'b0, in_uy};
+    wire [3:0] my1 = in_ey ? 4'd0 : {1'b0, (in_uy ^ 3'd7)};
 
     wire [3:0] bm0 = mx0 + my0; // ox=0, oy=0
     wire [3:0] bm1 = mx1 + my0; // ox=1, oy=0

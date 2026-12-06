@@ -2177,9 +2177,14 @@ function Operator({ d, operator }) {
   const [name, setName] = useS2(operator.name);
   const [callsign, setCallsign] = useS2(operator.callsign);
   const [locator, setLocator] = useS2(operator.locator);
+  // Device name: friendly name of this board (u-boot env device_name), used to tell boards
+  // and their services apart (DVB-T status / discovery, page title). Empty = the default.
+  const [devName, setDevName] = useS2(operator.deviceName);
   const [saved, setSaved] = useS2(false);
   const [rebootNeeded, setRebootNeeded] = useS2(false);
-  const dirty = name !== operator.name || callsign !== operator.callsign || locator !== operator.locator;
+  const devNameClean = (v) => v.replace(/[^A-Za-z0-9 ._()#+-]/g, '').slice(0, 32);
+  const dirty = name !== operator.name || callsign !== operator.callsign || locator !== operator.locator ||
+                devName.trim() !== operator.deviceName;
   // Re-sync local edit fields whenever the device reports new values (first
   // connect — these arrive after mount, once MQTT retained state lands — or
   // a change made from elsewhere). Comparing against the *previous* synced
@@ -2191,8 +2196,14 @@ function Operator({ d, operator }) {
   useE2(() => {
     const untouched = name === lastSyncedRef.current.name && callsign === lastSyncedRef.current.callsign && locator === lastSyncedRef.current.locator;
     if (untouched) { setName(operator.name); setCallsign(operator.callsign); setLocator(operator.locator); }
-    lastSyncedRef.current = { name: operator.name, callsign: operator.callsign, locator: operator.locator };
+    lastSyncedRef.current = { ...lastSyncedRef.current, name: operator.name, callsign: operator.callsign, locator: operator.locator };
   }, [operator.name, operator.callsign, operator.locator]);
+  // Same re-sync for the device name, on its own (it arrives on its own topic)
+  const lastDevRef = useR2(operator.deviceName);
+  useE2(() => {
+    if (devName === lastDevRef.current) setDevName(operator.deviceName);
+    lastDevRef.current = operator.deviceName;
+  }, [operator.deviceName]);
   const save = () => {
     const call = callsign.toUpperCase();
     if (name !== operator.name) d.publish('operator/name', name);
@@ -2201,10 +2212,16 @@ function Operator({ d, operator }) {
       setRebootNeeded(true);
     }
     if (locator !== operator.locator) d.publish('operator/locator', locator);
+    const dn = devName.trim();
+    if (dn !== operator.deviceName) {
+      // the default name (or an empty field) is sent as empty: the board then keeps following its default
+      d.publish('operator/device_name', (dn === '' || dn === operator.deviceNameDefault) ? '' : dn);
+      setDevName(dn || operator.deviceNameDefault);
+    }
     setCallsign(call);
     setSaved(true); setTimeout(() => setSaved(false), 1800);
   };
-  const reset = () => { setName(operator.name); setCallsign(operator.callsign); setLocator(operator.locator); };
+  const reset = () => { setName(operator.name); setCallsign(operator.callsign); setLocator(operator.locator); setDevName(operator.deviceName); };
 
   return (
     <div className="page">
@@ -2223,6 +2240,13 @@ function Operator({ d, operator }) {
             <div style={{ gridColumn: "1 / -1" }}>
               <Field label="Grid locator" hint="Maidenhead locator · e.g. JN18cv">
                 <TextInput value={locator} onChange={setLocator} />
+              </Field>
+            </div>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <Field label="Device name"
+                     hint={`Friendly name for this board, shown in the app, discovery and service names · up to 32 characters (letters, digits, space . _ - ( ) # +) · empty = default${operator.deviceNameDefault ? ` (${operator.deviceNameDefault})` : ''}`}>
+                <TextInput value={devName} onChange={(v) => setDevName(devNameClean(v))} mono={false}
+                           maxLength={32} placeholder={operator.deviceNameDefault || 'e.g. Site A RX'} />
               </Field>
             </div>
           </div>
@@ -2244,6 +2268,7 @@ function Operator({ d, operator }) {
               <b>{operator.name}</b>
               <span className="mono">{operator.callsign || "SWL-Anonymous"}</span>
               <span className="mono dim">Locator {operator.locator}</span>
+              {operator.deviceName && <span className="mono dim">Device {operator.deviceName}</span>}
             </div>
           </div>
         </Card>

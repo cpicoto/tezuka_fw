@@ -107,7 +107,8 @@ key each time (PuTTY: `plink -batch -hostkey <fingerprint>`, `pscp -scp`; dropbe
 3. Copy into `/boot/staging/`, check the md5 there, then `mv` each file into `/boot`, `sync`, remove
    `staging`, and `reboot` as a separate command (a reboot chained after other commands may not run).
 4. After boot: `VERSION` in `/etc/os-release`, the mute state again, `netstat -ltn` (TX TS input on
-   TCP 5000, MQTT on 9001/9002), and `devmem 0x43C30020` for the RX `CAP_VER` (`0x0006001F` with MER and TPS; `0x0006000F` with MER only).
+   TCP 5000, MQTT on 9001/9002), and `devmem 0x43C30020` for the RX `CAP_VER` (`0x0006003F` with all code rates; `0x0006001F` with MER and TPS;
+   `0x0006000F` with MER only).
 
 A board that ran an older DVB-T install may have `/mnt/jffs2/autorun.sh` (a `LIBRESDR-DVBT` block) that
 copies old daemons and pages from `/boot/dvbt` over the image's at every boot and kills mosquitto. Rename

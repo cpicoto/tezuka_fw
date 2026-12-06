@@ -34,6 +34,8 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_rx_sync_forney.v" \
         "${dvbt_rtl_dir}/dvbt_rx_rs204.v" \
         "${dvbt_rtl_dir}/dvbt_rx_fec.v" \
+        "${dvbt_rtl_dir}/dvbt_async_fifo.v" \
+        "${dvbt_rtl_dir}/dvbt_cdc_bus.v" \
         "${dvbt_rtl_dir}/gi_sync.v" \
         "${dvbt_rtl_dir}/pilot_eq.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \

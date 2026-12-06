@@ -49,6 +49,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dvbt_devname.h"
+
 #define SSDP_ADDR "239.255.255.250"
 #define SSDP_PORT 1900
 #define DEV_TYPE  "urn:schemas-tezuka-dvbt:device:DvbtTransceiver:1"
@@ -260,6 +262,9 @@ static int auth_enabled(void) {
 static void friendly_name(char* out, size_t sz, char* callsign, size_t csz) {
     station_callsign(callsign, csz);
     if (O.name_override[0]) { sanitize(O.name_override, out, sz); return; }
+    // The device name set on the Dashboard's Operator page (or its default), once known
+    char dn[DVBT_DEVNAME_MAX + 1];
+    if (dvbt_device_name(dn, sizeof(dn))) { snprintf(out, sz, "%s", dn); return; }
     char host[64] = "libresdr";
     gethostname(host, sizeof(host) - 1);
     char h2[64];
@@ -482,8 +487,10 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
     gethostname(h, sizeof(h) - 1);
     sanitize(h, host, sizeof(host));
     int rx = port_open(O.rx_port), tx = port_open(O.tx_port);
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
     snprintf(out, sz,
-             "{\"schema\":1,\"uuid\":\"%s\",\"friendly_name\":\"%s\",\"callsign\":\"%s\","
+             "{\"schema\":1,\"uuid\":\"%s\",\"friendly_name\":\"%s\",\"device_name\":\"%s\",\"callsign\":\"%s\","
              "\"model\":\"%s\",\"hostname\":\"%s\",\"ip\":\"%s\",\"boot_id\":%u,"
              "\"software\":{\"dvbt\":\"%s\",\"tezuka_fw\":\"%s\"},"
              "\"services\":{"
@@ -496,7 +503,7 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              "\"auth\":{\"type\":\"pairing\",\"enabled\":%s,\"pair\":\"http://%s:%d/api/pair\","
              "\"status\":\"http://%s:%d/api/pair/status\",\"code_page\":\"http://%s:%d/pair\","
              "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
-             g_uuid, name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
+             g_uuid, name, dev_name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
              ip,
              rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
              tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,

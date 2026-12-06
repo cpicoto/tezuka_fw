@@ -83,12 +83,56 @@ at `0x40` / `0x44` / `0x48` (frame bits, weak count, frame counter) and sets `CA
 `app/dvbt/src/dvbt_tps.h` checks a frame (sync word, length indicator, BCH parity) and unpacks it;
 the bench and `dvbt_rx_daemon` share it. Once two frames in a row agree, the daemon:
 - reports them in `/api/status` (`tps`), with an `rx_note` when the mode is one this receiver does
-  not decode (it decodes QPSK, code rate 1/2 and 2/3, 2K, non-hierarchical);
+  not decode (it decodes QPSK, 2K, non-hierarchical, all code rates; before `CAP_VER` bit 5 only
+  1/2 and 2/3);
 - takes the announced guard interval, and for a decodable mode the announced code rate (the
-  1/2 <-> 2/3 search is off while TPS gives the rate, and comes back 2 s after the signal is lost);
+  code-rate search is off while TPS gives the rate, and comes back 2 s after the signal is lost);
 - keeps the re-lock watchdog from re-acquiring a signal that is locked but not decodable.
 
 In simulation (`run_checks.sh`) the TX core's own signal reads back as sent: QPSK 2/3 GI 1/32 and
 QPSK 7/8 GI 1/32 at 20 dB SNR, QPSK 1/2 GI 1/16, and QPSK 2/3 at 8 dB, all with 0 weak symbols at
-20 dB. A 7/8 signal is identified although its packets cannot be decoded. A guard interval is only
-read once the receiver has locked with the right one: there is no blind guard-interval search yet.
+20 dB. A guard interval is only read once the receiver has locked with the right one, so the
+daemon also searches it blind (below).
+
+## RX code rates 1/2 .. 7/8
+
+Up to `CAP_VER` bit 4 the HW FEC ran on the sample clock: 2112 clocks per 2K symbol at 6, 7 or
+8 MHz, one Viterbi step per clock, enough for rate 2/3 (2016 steps per symbol) but not 3/4 (2268),
+5/6 (2520) or 7/8 (2646). (At 2 MHz the 3x decimator leaves 6336 clocks per symbol.)
+
+From `CAP_VER` bit 5 (RX `CAP_VER` `0x0006003F`) the decoder (depuncturer, Viterbi, Forney,
+RS) runs on its own 50 MHz clock, made by an MMCM in `dvbt_rx_axi.v` from the 100 MHz AXI clock
+(no Zynq PS or boot-loader change). Soft pairs go in and the transport stream comes out through
+dual-clock FIFOs (`dvbt_async_fifo.v`), status and control cross through `dvbt_cdc_bus.v`, and
+`vivado/dvbt_cdc.xdc` bounds those crossings. `dvbt_rx_depunc.v` depunctures all five rates
+(ETSI EN 300 744 Table 3, a punctured bit becomes a Viterbi erasure on X or Y), and the search
+in `dvbt_rx_fec.v` tries each puncture phase that can occur and, in auto mode, every code rate.
+
+Registers: `CTRL[13:11]` = code rate 1..4 (2/3 .. 7/8; 0 = use `CTRL[7]` as before),
+`STATUS[22:20]` = code rate in use, `[25:23]` = puncture phase, `[26]` = a FEC FIFO overran
+(decoder slower than the signal; never expected with the 50 MHz clock).
+
+`dvbt_rx_daemon` sets the rate from TPS (`CTRL[13:11]`), reports the rate in use as `fec_rate`,
+and searches the guard interval: in HW FEC mode, without equalizer lock for 1.5 s it tries the
+next one (1/32, 1/16, 1/8, 1/4), starting again from the configured one after a retune.
+
+In simulation (`run_checks.sh`, FEC clock at 2x the sample clock) the TX core's own signal at
+20 dB SNR decodes with 0 bad packets at 6 MHz in QPSK 3/4, 5/6 and 7/8 (rate from TPS), at
+2 MHz in 7/8, and at 6 MHz GI 1/8 in 7/8 found by the auto search from 1/2; QPSK 2/3 at 8 dB
+also decodes with 0 bad packets. 16-QAM, 64-QAM and 8K are not decoded yet.
+
+## RX `GET /api/status`: receiver summary for the app
+
+Besides the existing fields, `dvbt_rx_daemon` reports:
+
+| Field | Contents |
+|---|---|
+| `tps` | Parameters received from the transmitter: `modulation`, `code_rate_hp` (also `code_rate`), `code_rate_lp`, `guard_interval`, `mode` (2K / 8K), `hierarchy` (0..3) and `hierarchy_text` (`none`, `alpha=1/2/4`), `cell_id_present`, `cell_id` (16-bit number once both halves were received, else `null`), `frame` (1..4), `frames`, `weak`, `stable`, `age_s` (seconds since the last valid frame), `supported`, `applied`. `valid:false` when there is no recent reading. |
+| `decoder` | What the receiver decodes now: `modulation`, `code_rate`, `guard_interval`, `mode`, `hierarchy`, `bandwidth_hz`, `freq_hz`, `follow_tps` (it takes the code rate and guard interval from TPS), `code_rate_source` (`tps`, `search` or `fixed`), `code_rate_search`, `gi_search`, `hw_fec`. |
+| `capabilities` | What this board and bitstream decode: `modulations`, `code_rates`, `guard_intervals`, `fft_modes`, `hierarchical`, `bandwidths_mhz`, `hw_fec`, `tps`, `mer`. |
+| `locks` | Each acquisition stage: `agc` (AD9361 gain unchanged for 1 s, or manual gain), `gi` (guard-interval timing), `eq` (pilots / equalizer), `tps` (two matching TPS frames), `fec` (HW: Viterbi + sync + RS frame lock), `ts` (packets reaching the daemon), and `stage`, the last stage reached in that order. |
+| `cfo_hz` | Carrier frequency offset: whole 2K carriers found by the equalizer plus the fractional NCO correction; 0 without equalizer lock. |
+| `ts_bitrate_bps` | Measured transport-stream rate; 0 when not locked. |
+
+A display can compare `tps` with `decoder` (they differ: settings mismatch) and check `tps.supported`
+/ `capabilities` (not decodable), and use `locks.stage` to show how far acquisition gets.

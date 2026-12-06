@@ -78,8 +78,10 @@ int main(int argc, char** argv) {
     dut->decim3_en         = decim3 ? 1 : 0;
     dut->sp_smooth         = static_cast<uint8_t>(sp_smooth & 3);
     dut->hw_fec_en         = 0; // Legacy packed soft-bit output
-    dut->fec_rate_23       = 0;
+    dut->fec_code          = 0;
     dut->fec_auto          = 0;
+    dut->fec_clk           = 0;   // HW FEC unused here (soft-bit output); runs on the sample clock
+    dut->fec_clk_ok        = 1;
     dut->in_valid          = 0;
     dut->in_i              = 0;
     dut->in_q              = 0;
@@ -88,9 +90,9 @@ int main(int argc, char** argv) {
     dut->s_axis_fft_tlast  = 0;
 
     auto tick = [&]() {
-        dut->clk = 1;
+        dut->clk = 1; dut->fec_clk = 1;
         dut->eval();
-        dut->clk = 0;
+        dut->clk = 0; dut->fec_clk = 0;
         dut->eval();
     };
 
