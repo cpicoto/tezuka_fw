@@ -828,11 +828,16 @@ typedef struct {
 
     // Latency telemetry
     int      unkey_idle_ms;    // unkey after this long with no input (default 2000; -U)
+    double   prekey_until;     // now_sec() up to which an armed live source keys up before its first
+                               // input (null packets + SDT), so a repeater can lock while the
+                               // sender's encoder starts; set by /api/tx/start (prekey_s, default 6 s)
+    uint64_t prekey_in0;       // ring.total_in_pkts at that start request (input counter never resets)
     int      catchup_ms;       // live catch-up: shed nulls only above this backlog (default 50; -C; 0 = off)
     double   keyup_ms;         // last key-up: first input packet -> RF unmuted
     double   last_unkey_ms;    // last unkey: last input packet -> RF muted
     char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | deadman | tot
     double   keyup_t0;
+    int      keyup_prekey;     // last key-up was a pre-key (no input yet in this session)
 
     // RF Safety: Control-Link Deadman's Switch (browser/app disconnect) & Max TX Time-Out Timer (TOT)
     int      deadman_sec;      // drop TX if browser/control session heartbeat drops > N s (default 15; 5..180, 0=off on LAN only)
@@ -1438,6 +1443,8 @@ static void* tx_mod_thread(void* arg) {
             d->safety_tripped = safety_trip;
             want = 0;
         }
+        double prekey_until = want ? d->prekey_until : 0.0;
+        uint64_t prekey_in0 = d->prekey_in0;
         int restart = d->restart_req;
         if (restart) d->restart_req = 0;
         int do_retune = d->retune_req;
@@ -1513,8 +1520,11 @@ static void* tx_mod_thread(void* arg) {
                 eof_drain_batches = 0;
             }
             int has_data = (d->ring.total_in_pkts > 0) && (age < idle_s) && !eof_drained;
+            // Pre-key: right after /api/tx/start, before any input has arrived, key up anyway
+            // (the TX loop sends null packets + SDT while the ring is empty)
+            int prekey = (d->ring.total_in_pkts == prekey_in0) && (now_sec() < prekey_until);
             pthread_mutex_unlock(&d->ring.mtx);
-            should_key = has_data;
+            should_key = has_data || prekey;
             // last_rx_time 0 with input seen before: /api/tx/stop cleared the ring (a stop, not an idle)
             unkey_why = eof_drained ? "eof" : (last_rx <= 0.0 ? "stop" : "idle");
         }
@@ -1596,7 +1606,9 @@ static void* tx_mod_thread(void* arg) {
                 continue;
             }
             pthread_mutex_lock(&d->ring.mtx);
-            d->keyup_t0 = (!is_file && vox && d->ring.first_rx_time > 0.0) ? d->ring.first_rx_time : now_sec();
+            d->keyup_prekey = !is_file && vox && (d->ring.total_in_pkts == prekey_in0) && (now_sec() < prekey_until);
+            d->keyup_t0 = (!is_file && vox && !d->keyup_prekey && d->ring.first_rx_time > 0.0)
+                          ? d->ring.first_rx_time : now_sec();
             pthread_mutex_unlock(&d->ring.mtx);
             if (is_file) {
                 f_ts = fopen(fpath, "rb");
@@ -1917,7 +1929,9 @@ static void* tx_mod_thread(void* arg) {
                             pthread_mutex_lock(&d->lock);
                             d->keyup_ms = (now_sec() - d->keyup_t0) * 1000.0;
                             pthread_mutex_unlock(&d->lock);
-                            fprintf(stderr, "[tx] key-up: RF unmuted %.0f ms after first input\n", d->keyup_ms);
+                            fprintf(stderr, "[tx] key-up at t=%.3f: RF unmuted %.0f ms after %s (input so far: %llu pkts)\n",
+                                    now_sec(), d->keyup_ms, d->keyup_prekey ? "pre-key start" : "first input",
+                                    (unsigned long long)(d->ring.total_in_pkts - prekey_in0));
                             retune_mute_batches = 0;
                             und_win_base = (d->fpga && d->fpga->regs) ? d->fpga->regs[TX_REG_UNDERRUNS] : 0;
                             und_win_t0 = now_sec();
@@ -5120,6 +5134,21 @@ int main(int argc, char** argv) {
                             g_tx.want_run = 1;
                             g_tx.safety_tripped = 0;
                             g_tx.last_ctrl_hb_ts = now_sec();
+                            {
+                                // Pre-key window for live sources (0 = off, max 15 s)
+                                double pk = 6.0;
+                                (void)json_get_double(body, "prekey_s", &pk);
+                                if (pk < 0.0) pk = 0.0;
+                                if (pk > 15.0) pk = 15.0;
+                                g_tx.prekey_until = (strcmp(g_tx.source, "file") != 0 && g_tx.auto_key && pk > 0.0)
+                                                    ? now_sec() + pk : 0.0;
+                                pthread_mutex_lock(&g_tx.ring.mtx);
+                                g_tx.prekey_in0 = g_tx.ring.total_in_pkts;
+                                pthread_mutex_unlock(&g_tx.ring.mtx);
+                                fprintf(stderr, "[tx] start request at t=%.3f: source %s, auto_key %d, pre-key %.1f s\n",
+                                        now_sec(), g_tx.source, g_tx.auto_key,
+                                        g_tx.prekey_until > 0.0 ? pk : 0.0);
+                            }
                             {
                                 int req_hb = 1;
                                 (void)json_get_bool(body, "require_heartbeat", &req_hb);
