@@ -264,6 +264,7 @@ static TpsState g_tps = {.mtx = PTHREAD_MUTEX_INITIALIZER, .cell_hi = -1, .cell_
 #define GI_SEARCH_S       1.5    // without equalizer lock this long, try the next guard interval
                                  // (3x as long at 2 MHz, where each OFDM symbol is 3x longer)
 static volatile int g_gi_search_restart = 0;   // set on retune: give the configured GI a full try
+static void rx_last_hint_current(FpgaCtrl* f);   // last good lock (defined with the AD9363 helpers)
 
 static int tps_supported(const DvbtTps* t) {
     return t->constellation == 0 && t->hierarchy == 0 && t->mode == 0 &&
@@ -343,6 +344,7 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
             f->fec_auto = f->fec_auto_default;
             g_fec_code_tps = -1;
             fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+            rx_last_hint_current(f);   // on the saved channel: search from the saved code rate
             pthread_mutex_lock(&g_tps.mtx);
             g_tps.applied = 0;
             g_tps.last.valid = 0;
@@ -549,6 +551,117 @@ static char g_cached_gmode[32] = "slow_attack";
 static double g_cached_gain_db = 50.0;
 static volatile int g_cfg_seq = 0;
 static int g_rx_direct_dma = 0;
+
+// ============================================================================
+// Last good lock: try the settings that worked last time first
+// ============================================================================
+// A receiver watching one repeater sees the same format every time. Once the TS has
+// been locked for RX_LAST_SETTLE_S, the tuning (frequency, bandwidth) and the format
+// (guard interval, code rate) are saved to RX_LAST_FILE (written only when they
+// change). Tuning to the same channel then starts from them, and after a loss of
+// signal the GI search keeps returning to the saved GI (see the HW receive loop) and
+// the FEC search starts at the saved code rate.
+#define RX_LAST_FILE      "/boot/dvbt/rx_last.json"
+#define RX_LAST_SETTLE_S  2.0
+#define RX_LAST_FREQ_TOL  100000LL   // Hz: same channel if within this
+#define RX_LAST_HOLD_S    10.0       // after a loss of signal, stay on the saved GI this long
+
+typedef struct {
+    int       valid;
+    long long freq_hz;
+    int       bw_mhz;
+    int       gi;      // 0..3 = 1/32 .. 1/4
+    int       code;    // 0..4 = 1/2 .. 7/8
+} RxLastLock;
+static RxLastLock      g_rx_last;
+static pthread_mutex_t g_rx_last_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static int rx_last_num(const char* s, const char* key, long long* out) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char* p = strstr(s, pat);
+    if (!p) return -1;
+    char* end = NULL;
+    long long v = strtoll(p + strlen(pat), &end, 10);
+    if (end == p + strlen(pat)) return -1;
+    *out = v;
+    return 0;
+}
+
+static void rx_last_load(void) {
+    char buf[256] = "";
+    FILE* f = fopen(RX_LAST_FILE, "r");
+    if (!f) return;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    long long fq, bw, gi, code;
+    if (rx_last_num(buf, "freq_hz", &fq) || rx_last_num(buf, "bw_mhz", &bw) ||
+        rx_last_num(buf, "gi", &gi) || rx_last_num(buf, "code", &code)) return;
+    if (fq < 70000000LL || fq > 6000000000LL || bw < 1 || bw > 10 || gi < 0 || gi > 3 || code < 0 || code > 4) return;
+    pthread_mutex_lock(&g_rx_last_mtx);
+    g_rx_last = (RxLastLock){1, fq, (int)bw, (int)gi, (int)code};
+    pthread_mutex_unlock(&g_rx_last_mtx);
+    fprintf(stderr, "[last] saved lock: %.3f MHz, %d MHz, GI %d, code %d\n", (double)fq / 1e6, (int)bw, (int)gi, (int)code);
+}
+
+// Record a good lock; writes the file only when something changed
+static void rx_last_record(long long freq_hz, int bw_mhz, int gi, int code) {
+    RxLastLock nl = {1, freq_hz, bw_mhz, gi & 3, code};
+    pthread_mutex_lock(&g_rx_last_mtx);
+    int same = g_rx_last.valid && llabs(g_rx_last.freq_hz - freq_hz) <= RX_LAST_FREQ_TOL &&
+               g_rx_last.bw_mhz == bw_mhz && g_rx_last.gi == nl.gi && g_rx_last.code == code;
+    if (!same) g_rx_last = nl;
+    pthread_mutex_unlock(&g_rx_last_mtx);
+    if (same) return;
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "{\"freq_hz\":%lld,\"bw_mhz\":%d,\"gi\":%d,\"code\":%d}\n",
+                     freq_hz, bw_mhz, nl.gi, code);
+    if (n > 0 && dvbt_atomic_write_file(RX_LAST_FILE, 0644, buf, (size_t)n) == 0)
+        fprintf(stderr, "[last] saved: %.3f MHz, %d MHz, GI %d, code %d\n", (double)freq_hz / 1e6, bw_mhz, nl.gi, code);
+}
+
+// The saved lock if it is for this channel (1), else 0
+static int rx_last_for(long long freq_hz, int bw_mhz, RxLastLock* out) {
+    pthread_mutex_lock(&g_rx_last_mtx);
+    int ok = g_rx_last.valid && llabs(g_rx_last.freq_hz - freq_hz) <= RX_LAST_FREQ_TOL && g_rx_last.bw_mhz == bw_mhz;
+    if (ok && out) *out = g_rx_last;
+    pthread_mutex_unlock(&g_rx_last_mtx);
+    return ok;
+}
+
+// Current tuning from the AD9363 (RX LO, and the DVB-T bandwidth from the analog filter)
+static void rx_cur_tuning(long long* freq_hz, int* bw_mhz) {
+    char s[64];
+    *freq_hz = 0;
+    *bw_mhz = 0;
+    if (sysfs_read_str("out_altvoltage0_RX_LO_frequency", s, sizeof(s)) == 0) *freq_hz = strtoll(s, NULL, 10);
+    if (sysfs_read_str("in_voltage_rf_bandwidth", s, sizeof(s)) == 0) {
+        long hz = strtol(s, NULL, 10);   // ad9361_configure: DVB-T bandwidth + 0.5 MHz
+        *bw_mhz = (int)((hz + 500000L) / 1000000L) - 1;
+        if (hz < 3000000L) *bw_mhz = 2;
+    }
+}
+
+// Start the FEC rate search at the saved code rate (the search itself stays on)
+static void rx_last_rate_hint(const RxLastLock* l) {
+    g_fec_rate_23  = (l->code == 1) ? 1 : 0;
+    g_fec_code_tps = (l->code >= 2) ? l->code : -1;
+}
+
+// On loss of signal: if the receiver is on the saved channel, point the FEC rate
+// search at the saved code rate (the search stays on, so another rate still locks)
+static void rx_last_hint_current(FpgaCtrl* f) {
+    long long cf;
+    int cbw;
+    rx_cur_tuning(&cf, &cbw);
+    RxLastLock last;
+    if (!rx_last_for(cf, cbw, &last)) return;
+    int code_now = (g_fec_code_tps >= 2) ? g_fec_code_tps : g_fec_rate_23;
+    if (code_now == last.code) return;
+    rx_last_rate_hint(&last);
+    if (f && f->regs) fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+}
 
 static int ad9361_configure(double freq_mhz, int bw_mhz, const char* gain_mode, int gain_db) {
     long fs_hz = 6857143L;
@@ -1495,17 +1608,27 @@ static void* http_worker_fn(void* arg) {
                         }
                         int gi_sel = ((int)gi_d) & 3;
                         int decim3 = (bw_i == 2) ? 1 : 0;
+                        // Same channel as the last good lock: start from its GI and code rate
+                        RxLastLock last;
+                        long long tune_hz = has_freq ? llround(freq_mhz * 1e6) : g_cached_freq_hz;
+                        int use_last = rx_last_for(tune_hz, bw_i, &last);
+                        if (use_last) gi_sel = last.gi;
                         pthread_mutex_lock(&w->stats_lock);
                         w->gi_sel = gi_sel;
                         pthread_mutex_unlock(&w->stats_lock);
 
                         rx_park_for_reacquire(w->fpga, 0);
                         int rc = ad9361_configure(freq_mhz, bw_i, gmode, (int)gain_d);
+                        tps_reset();
+                        if (use_last) {
+                            rx_last_rate_hint(&last);
+                            fprintf(stderr, "[last] tuned to the saved channel: starting with GI %d, code %d\n",
+                                    last.gi, last.code);
+                        }
                         if (w->fpga && w->fpga->regs) {
                             w->fpga->fec_auto = w->fpga->fec_auto_default;   // new channel: TPS starts over
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
                         }
-                        tps_reset();
                         g_gi_search_restart = 1;
                         sysfs_cache_invalidate(w);
                         pthread_mutex_lock(&g_pv_mtx);
@@ -3401,6 +3524,7 @@ int main(int argc, char** argv) {
     } while (0)
     // 1 Hz receiver housekeeping (idle unlock, /api/perf freshness, ADC DMA overflows, ring fill)
     if (pthread_create(&hk_tid, NULL, rx_housekeeping_fn, NULL) == 0) hk_started = 1;
+    rx_last_load();
     if (fpga_base != 0) {
         int want_hw_fec = (!force_sw_fec && !ts_relay_mode) ? 1 : 0;
         int fec_auto    = (web_port > 0) ? 1 : 0;
@@ -3535,6 +3659,8 @@ int main(int argc, char** argv) {
         double t_last_stat = now_sec();
         double t_last_perf = 0.0;
         double t_gi_stall = 0.0, t_last_reacq = 0.0, t_gi_search = 0.0;
+        double t_unlock_start = 0.0, t_ts_lock_start = 0.0;
+        int gi_step = 0, last_recorded = 0;
         uint64_t last_rx_pkts = 0;
         uint32_t prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
         uint32_t prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
@@ -3638,19 +3764,51 @@ int main(int argc, char** argv) {
 
                 // Blind guard-interval search: TPS can only give the guard interval once the
                 // receiver has locked, and it only locks with the right one. With no equalizer
-                // lock for GI_SEARCH_S, try the next guard interval (1/32 -> 1/16 -> 1/8 -> 1/4).
+                // lock for GI_SEARCH_S, try another guard interval. On the channel of the last
+                // good lock (rx_last_for) the saved GI comes first: kept for RX_LAST_HOLD_S after
+                // the signal goes, then every other step (saved, other, saved, other, ...);
+                // elsewhere the GIs are tried in turn (1/32 -> 1/16 -> 1/8 -> 1/4). Each step
+                // restarts the core cleanly, also when the GI stays the same.
                 if (web_port > 0 && fpga.tps_ok) {
+                    if (hw_eq_l) t_unlock_start = 0.0;
+                    else if (t_unlock_start == 0.0) {
+                        t_unlock_start = now;
+                        rx_last_hint_current(&fpga);   // FEC search starts at the saved code rate
+                    }
                     if (hw_eq_l || t_gi_search == 0.0 || g_gi_search_restart) {
                         t_gi_search = now;
                         g_gi_search_restart = 0;
+                        gi_step = 0;
                     } else if (now - t_gi_search >= (fpga.decim3 ? 3.0 * GI_SEARCH_S : GI_SEARCH_S)) {
+                        long long cf;
+                        int cbw;
+                        rx_cur_tuning(&cf, &cbw);
+                        RxLastLock last;
+                        int have = rx_last_for(cf, cbw, &last);
                         int ng = (fpga.gi_sel + 1) & 3;
-                        fprintf(stderr, "[gi] no lock for %.1f s with GI %s: trying GI %s\n",
-                                now - t_gi_search, dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(ng));
-                        fpga_apply_gi(&fpga, ng);
-                        pthread_mutex_lock(&g_web.stats_lock);
-                        g_web.gi_sel = ng;
-                        pthread_mutex_unlock(&g_web.stats_lock);
+                        if (have && (now - t_unlock_start) < RX_LAST_HOLD_S) {
+                            ng = last.gi;
+                        } else if (have) {
+                            ++gi_step;
+                            if (gi_step & 1) {          // the other three in turn
+                                int k = (gi_step >> 1) % 3, o = 0;
+                                for (int g = 0; g < 4; ++g)
+                                    if (g != last.gi) { if (o == k) ng = g; ++o; }
+                            } else {
+                                ng = last.gi;
+                            }
+                        }
+                        if (ng == fpga.gi_sel) {
+                            fpga_restart_core(&fpga);
+                        } else {
+                            fprintf(stderr, "[gi] no lock for %.1f s with GI %s: trying GI %s%s\n",
+                                    now - t_gi_search, dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(ng),
+                                    (have && ng == last.gi) ? " (last good)" : "");
+                            fpga_apply_gi(&fpga, ng);
+                            pthread_mutex_lock(&g_web.stats_lock);
+                            g_web.gi_sel = ng;
+                            pthread_mutex_unlock(&g_web.stats_lock);
+                        }
                         t_gi_search = now;
                     }
                 }
@@ -3674,6 +3832,22 @@ int main(int argc, char** argv) {
                     g_rx_last_stats = now;
                 }
                 int eff_locked = hw_ts_l && (g_rx_last_stats > 0.0) && ((now - g_rx_last_stats) <= 1.5);
+
+                // Last good lock: save tuning + format once the TS has stayed locked a while
+                if (eff_locked) {
+                    if (t_ts_lock_start == 0.0) t_ts_lock_start = now;
+                    if (!last_recorded && (now - t_ts_lock_start) >= RX_LAST_SETTLE_S) {
+                        long long cf;
+                        int cbw;
+                        rx_cur_tuning(&cf, &cbw);
+                        int code = (fpga.all_rates_ok) ? (int)((st >> 20) & 7U) : (hw_r23 ? 1 : 0);
+                        if (cf > 0 && cbw > 0 && code <= 4) rx_last_record(cf, cbw, fpga.gi_sel, code);
+                        last_recorded = 1;
+                    }
+                } else {
+                    t_ts_lock_start = 0.0;
+                    last_recorded = 0;
+                }
                 if (!eff_locked) ts_mbps = 0.0;
 
                 struct rusage ru_now;

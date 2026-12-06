@@ -113,8 +113,16 @@ Registers: `CTRL[13:11]` = code rate 1..4 (2/3 .. 7/8; 0 = use `CTRL[7]` as befo
 (decoder slower than the signal; never expected with the 50 MHz clock).
 
 `dvbt_rx_daemon` sets the rate from TPS (`CTRL[13:11]`), reports the rate in use as `fec_rate`,
-and searches the guard interval: in HW FEC mode, without equalizer lock for 1.5 s it tries the
-next one (1/32, 1/16, 1/8, 1/4), starting again from the configured one after a retune.
+and searches the guard interval: in HW FEC mode, without equalizer lock for 1.5 s (4.5 s at 2 MHz)
+it tries another one. Every GI change restarts the core (enable low for 2 ms, which also resets
+the xfft): changing the GI on a running core can stall or misalign the GI sync / xfft pipeline.
+
+The daemon also remembers the last good lock in `/boot/dvbt/rx_last.json` (frequency, bandwidth,
+GI, code rate; written once the TS has been locked 2 s, and only when it changed). Tuning to that
+channel starts from its GI and code rate, and after a loss of signal the search stays on the saved
+GI for 10 s, then goes back to it every other step, with the FEC search starting at the saved rate.
+On a PlutoSky R2 watching a 1255 MHz repeater that keys on and off, the TS re-locks 0.1 to 3.5 s
+after the repeater comes back.
 
 In simulation (`run_checks.sh`, FEC clock at 2x the sample clock) the TX core's own signal at
 20 dB SNR decodes with 0 bad packets at 6 MHz in QPSK 3/4, 5/6 and 7/8 (rate from TPS), at
