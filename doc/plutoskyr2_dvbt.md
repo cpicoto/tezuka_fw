@@ -24,6 +24,7 @@ branch `dvbt-fork`, with contributions from cpicoto. Full credits:
 | Web pages | `/root/DVB-T`, served by maia-httpd; the Dashboard shows DVB-T Transmitter, Receiver and Webcam in place of the DATV Controller |
 | FM ATV | `package/fmatv` and its MPEG-TS bridge |
 | RF mode | `mode=2r2t` in the image's `uEnv.txt` (both AD9361 channels) |
+| Firmware updates | `dvbt_fwupdate` (`S99zfwupdate`): signed updates from `ad7np.us` with rollback; see [dvbt_fwupdate.md](dvbt_fwupdate.md) |
 
 `S99dvbt` mutes both TX outputs before anything else: the PlutoSky R2 has an
 always-on PA, and the AD9361 boots with its TX LO on at -10 dB. Settings that

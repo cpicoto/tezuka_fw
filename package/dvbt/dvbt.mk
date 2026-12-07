@@ -46,6 +46,27 @@ define DVBT_INSTALL_TARGET_CMDS
 	ln -sf webcam_browser.html $(TARGET_DIR)/root/dvbt-web/webcam.html
 	ln -sfn dvbt-web $(TARGET_DIR)/root/DVB-T
 	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S99dvbt $(TARGET_DIR)/etc/init.d/S99dvbt
+	$(DVBT_INSTALL_FWUPDATE)
+endef
+
+# Automatic firmware updates (doc/dvbt_fwupdate.md). The board id is the
+# defconfig name (plutoskyr2_dvbt, libre_dvbt, ...); it picks this board's
+# entry in the signed manifest. Without both public keys (ed25519 and
+# ML-DSA-87) the updater stays idle.
+DVBT_BOARD_ID = $(patsubst %_defconfig,%,$(notdir $(call qstrip,$(BR2_DEFCONFIG))))
+define DVBT_INSTALL_FWUPDATE
+	$(INSTALL) -D -m 0755 $(@D)/fwupdate/dvbt_fwupdate $(TARGET_DIR)/usr/sbin/dvbt_fwupdate
+	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S99zfwupdate $(TARGET_DIR)/etc/init.d/S99zfwupdate
+	$(INSTALL) -D -m 0644 $(@D)/fwupdate/fwupdate.conf.example $(TARGET_DIR)/etc/dvbt_fwupdate/fwupdate.conf.example
+	$(INSTALL) -d -m 0755 $(TARGET_DIR)/etc/dvbt_fwupdate
+	echo "$(DVBT_BOARD_ID)" > $(TARGET_DIR)/etc/dvbt_fwupdate/board
+	for k in pubkey.pem pubkey_mldsa87.pem; do \
+		if [ -s $(@D)/fwupdate/$$k ]; then \
+			$(INSTALL) -m 0644 $(@D)/fwupdate/$$k $(TARGET_DIR)/etc/dvbt_fwupdate/$$k; \
+		else \
+			rm -f $(TARGET_DIR)/etc/dvbt_fwupdate/$$k; \
+		fi; \
+	done
 endef
 
 $(eval $(generic-package))

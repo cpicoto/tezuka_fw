@@ -24,6 +24,11 @@ on:
         type: boolean
         required: false
         default: false
+      fwupdate:
+        description: "Build the unsigned DVB-T firmware update release (fwupdate-release artifact)"
+        type: boolean
+        required: false
+        default: false
 
 # Cancel superseded branch/dispatch builds, but never a SemVer tag release
 # (a half-published release is worse than a queued one).
@@ -398,6 +403,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # DVB-T boards: the files dvbt_fwupdate installs, for the fwupdate job.
+      # No key is involved here or anywhere in CI (doc/dvbt_fwupdate.md).
+      - name: Stage firmware update
+        if: endsWith(matrix.board, '_dvbt')
+        run: tools/fwupdate/fw_stage.sh "${{ matrix.board }}" "${OUTPUT_DIR}" fwstage
+
+      - name: Upload firmware update files
+        if: endsWith(matrix.board, '_dvbt')
+        uses: actions/upload-artifact@v7
+        with:
+          name: fwstage-${{ matrix.board }}
+          path: fwstage/
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     needs: tezuka
     if: |
@@ -615,3 +635,83 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-path: ${{ github.workspace }}/tezuka-*.zip
+
+  # Builds the DVB-T firmware update release tree, UNSIGNED, as the artifact
+  # fwupdate-release (doc/dvbt_fwupdate.md). The signing key is not on
+  # GitHub: the release PC downloads the artifact, checks it and signs it
+  # with tools/fwupdate/fw_sign.sh, and uploads it. Boards ignore a manifest
+  # without a valid signature, so nothing here can push an update to them.
+  fwupdate:
+    needs: tezuka
+    if: |
+      github.event_name == 'push'
+      && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/feat/plutoskyr2-dvbt')
+      || github.event_name == 'workflow_dispatch' && inputs.fwupdate
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    env:
+      FW_BOARDS: plutoskyr2_dvbt libre_dvbt plutoplus_dvbt
+      FW_URL: ${{ vars.FWUPDATE_URL || 'https://ad7np.us/tezuka/dvbt/manifest.json' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fwstage-*
+          path: fwstage/
+          merge-multiple: true
+
+      - name: Check that no private key is tracked
+        run: |
+          if git grep -lI -e '-----BEGIN .*PRIVATE KEY-----'; then
+            echo "::error::a private key is tracked in the repository"
+            exit 1
+          fi
+
+      # The manifest replaces the previous one, so it must list every board.
+      # The build number must be larger than the published one; the
+      # published manifest is read only to pick the number (fw_sign.sh
+      # checks it again before signing).
+      - name: Build the unsigned release
+        id: build
+        run: |
+          set -euo pipefail
+          dirs=""
+          for b in $FW_BOARDS; do
+            [ -s "fwstage/$b/os_version" ] || { echo "::error::$b was not built in this run"; exit 1; }
+            dirs="$dirs fwstage/$b"
+          done
+          now=$(date -u +%Y%m%d%H)
+          prev=$(curl -fsSL --max-time 20 "$FW_URL" 2>/dev/null | jq -r '.build // 0' 2>/dev/null || true)
+          case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+          build=$now
+          [ "$prev" -ge "$build" ] && build=$((prev + 1))
+          echo "published build: $prev, this build: $build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2086 # one argument per board
+          tools/fwupdate/fw_publish.sh -n -o fwpub -b "$build" -c "$GITHUB_SHA" $dirs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fwupdate-release
+          path: fwpub/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Firmware update summary
+        env:
+          BUILD: ${{ steps.build.outputs.build }}
+        run: |
+          {
+            echo "## DVB-T firmware update build ${BUILD} (unsigned)"
+            echo
+            jq -r '.boards | to_entries[] | "- `\(.key)`: \(.value.os_version), \(.value.files | length) files"' fwpub/manifest.json
+            echo
+            echo "To release it, on the release PC:"
+            echo
+            echo '```'
+            echo "gh run download ${GITHUB_RUN_ID} -R ${GITHUB_REPOSITORY} -n fwupdate-release -D fwpub-${BUILD}"
+            echo "OPENSSL=<openssl 3.5+> tools/fwupdate/fw_sign.sh -k <key directory> fwpub-${BUILD}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

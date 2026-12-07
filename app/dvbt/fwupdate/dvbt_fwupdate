@@ -1,0 +1,632 @@
+#!/bin/sh
+#
+# dvbt_fwupdate - signed automatic firmware updates for the *_dvbt images.
+#
+# Checks a signed JSON manifest (default https://ad7np.us/tezuka/dvbt/manifest.json),
+# downloads a newer image's changed files into /boot/dvbt_update/staging, and
+# installs them in the maintenance window when the transmitter has been idle.
+# A new image runs as a trial until its health check passes; U-Boot (uenvcmd
+# in uEnv.txt, see board/tezuka/common/postimage-dvbt.sh) boots the backup if a
+# trial boot never confirmed. Full description: doc/dvbt_fwupdate.md.
+#
+# Usage: dvbt_fwupdate {status|check|stage|install [--now]|confirm|rollback|service}
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+BOOT=/boot
+CONF_FILE=$BOOT/dvbt/fwupdate.conf
+UPD=$BOOT/dvbt_update            # on the FAT partition; U-Boot reads pending/tried
+STAGE=$UPD/staging
+BACKUP=$UPD/backup
+PENDING=$UPD/pending             # JSON, present while a new image is on trial
+TRIED=$UPD/tried                 # written by U-Boot (fatwrite) or by us on the trial boot
+INSTALLED=$UPD/installed.json    # last confirmed update
+ATTEMPTS=$UPD/attempts           # "<build> <count>" lines
+ACCESS_LOG=$BOOT/dvbt/access.log
+PUBKEY=/etc/dvbt_fwupdate/pubkey.pem
+PUBKEY_PQ=/etc/dvbt_fwupdate/pubkey_mldsa87.pem
+BOARD_FILE=/etc/dvbt_fwupdate/board
+RUN=/tmp/dvbt_fwupdate
+STATUS=/tmp/dvbt_fwupdate.json
+LOG=/tmp/dvbt_fwupdate.log
+LOCK=/tmp/dvbt_fwupdate.lock
+TX_BASE=0x43C40000
+TX_MAGIC=0x44565458
+RX_BASE=0x43C30000
+RX_MAGIC=0x44564254
+LO_PD=/sys/bus/iio/devices/iio:device0/out_altvoltage1_TX_LO_powerdown
+# Files an update may replace. BOOT.bin (FSBL + U-Boot) is never touched: a bad
+# one cannot be rolled back without a site visit.
+ALLOWED="uImage uramdisk.image.xz devicetree.dtb uEnv.txt system_top.bin dvbt_top.bin tezuka_top.bin"
+
+mkdir -p "$RUN"
+
+# ---- config -----------------------------------------------------------------
+
+conf() {
+	v=""
+	[ -f "$CONF_FILE" ] && v=$(tr -d '\r' < "$CONF_FILE" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" | sed 's/[[:space:]]*$//' | tail -n 1)
+	[ -n "$v" ] && echo "$v" || echo "$2"
+}
+
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+
+load_conf() {
+	MODE=$(conf mode check)
+	case "$MODE" in off|check|auto) ;; *) MODE=check ;; esac
+	URL=$(conf url https://ad7np.us/tezuka/dvbt/manifest.json)
+	INTERVAL_H=$(num "$(conf interval_h 6)" 6)
+	[ "$INTERVAL_H" -ge 1 ] || INTERVAL_H=1
+	WINDOW=$(conf window 03:00-05:00)
+	TZSPEC=$(conf tz PST8PDT,M3.2.0,M11.1.0)
+	IDLE_MIN=$(num "$(conf idle_min 30)" 30)
+	CONFIRM_S=$(num "$(conf confirm_timeout_s 600)" 600)
+	MAX_ATTEMPTS=$(num "$(conf max_attempts 2)" 2)
+	BOARD=$(conf board "$(cat "$BOARD_FILE" 2> /dev/null)")
+}
+
+# ---- logging and status -------------------------------------------------------
+
+log() {
+	echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+	if [ "$(wc -c < "$LOG")" -gt 262144 ]; then
+		tail -n 1000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+boot_mounted() { grep -q " $BOOT vfat " /proc/mounts; }
+
+# event NAME detail: one JSON line in the dashboard's access log, same format
+# as dvbt_access_log() in app/dvbt/src/dvbt_auth.h.
+event() {
+	ev=$1; shift
+	evd=$(printf '%s' "$*" | tr -cd ' -~' | tr -d '"\\' | cut -c1-120)
+	log "$ev $evd"
+	echo "$ev $evd" > /dev/kmsg 2> /dev/null
+	boot_mounted || return 0
+	mkdir -p "$BOOT/dvbt"
+	printf '{"ts":%s,"ip":"127.0.0.1","user":"fwupdate","role":"system","event":"%s","detail":"%s"}\n' \
+		"$(date +%s)" "$ev" "$evd" >> "$ACCESS_LOG"
+}
+
+# set_status STATE [detail]
+set_status() {
+	STATE=$1
+	[ -n "$2" ] && DETAIL=$2
+	jq -n --arg state "$STATE" --arg detail "${DETAIL:-}" --arg mode "${MODE:-}" \
+		--arg board "${BOARD:-}" --arg running "$(os_version)" \
+		--arg installed "$(installed_build)" --arg avail_build "${M_BUILD:-}" \
+		--arg avail_version "${M_VERSION:-}" --arg last_check "${LAST_CHECK:-}" \
+		--arg next_check "${NEXT_CHECK_AT:-}" --arg url "${URL:-}" \
+		'{state:$state, detail:$detail, mode:$mode, board:$board, running_version:$running,
+		  installed_build:$installed, available_build:$avail_build,
+		  available_version:$avail_version, last_check:$last_check,
+		  next_check:$next_check, url:$url}' > "$STATUS.tmp" 2> /dev/null &&
+		mv "$STATUS.tmp" "$STATUS"
+}
+
+die() { event FW_ERROR "$*"; set_status error "$*"; return 1; }
+
+# soft_err: an expected failure (no network): status and local log only, so a
+# board without Internet does not fill the dashboard's access log.
+soft_err() { log "error: $*"; set_status error "$*"; return 1; }
+
+# ---- time -------------------------------------------------------------------
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+clock_ok() { [ "$(date -u +%Y)" -ge 2025 ]; }
+
+# Best estimate of the epoch. Without NTP the board's clock starts at 1970; the
+# Date header of the last manifest download (saved as an offset from uptime) is
+# then used. That header is not authenticated, but it only moves the window.
+now_epoch() {
+	if clock_ok; then
+		date +%s
+	elif [ -s "$RUN/srv_offset" ]; then
+		echo $(( $(cat "$RUN/srv_offset") + $(uptime_s) ))
+	else
+		echo 0
+	fi
+}
+
+save_server_date() {
+	hdate=$(sed -n 's/^[[:space:]]*[Dd]ate:[[:space:]]*//p' "$1" | tr -d '\r' | head -n 1)
+	[ -n "$hdate" ] || return 0
+	hsec=$(date -u -D '%a, %d %b %Y %H:%M:%S GMT' -d "$hdate" +%s 2> /dev/null) || return 0
+	case "$hsec" in ''|*[!0-9]*) return 0 ;; esac
+	echo $(( hsec - $(uptime_s) )) > "$RUN/srv_offset"
+}
+
+# in_window: the local time is inside WINDOW ("HH:MM-HH:MM", may wrap past
+# midnight, or "any").
+in_window() {
+	[ "$WINDOW" = "any" ] && return 0
+	t=$(now_epoch)
+	[ "$t" -gt 0 ] || return 1
+	hm=$(TZ="$TZSPEC" date -d "@$t" +%H%M 2> /dev/null) || return 1
+	s=$(echo "${WINDOW%-*}" | tr -d ':')
+	e=$(echo "${WINDOW#*-}" | tr -d ':')
+	case "$s$e" in ''|*[!0-9]*) return 1 ;; esac
+	hm=$((1$hm - 10000)); s=$((1$s - 10000)); e=$((1$e - 10000))
+	if [ "$s" -le "$e" ]; then
+		[ "$hm" -ge "$s" ] && [ "$hm" -lt "$e" ]
+	else
+		[ "$hm" -ge "$s" ] || [ "$hm" -lt "$e" ]
+	fi
+}
+
+# ---- board state --------------------------------------------------------------
+
+os_version() { sed -n 's/^VERSION=//p' /etc/os-release 2> /dev/null | tr -d '"'; }
+
+installed_build() {
+	b=$(jq -r '.build // 0' "$INSTALLED" 2> /dev/null)
+	num "$b" 0
+}
+
+core_present() {
+	[ "$(devmem "$(printf '0x%X' $(($1 + 4)))" 2> /dev/null)" = "$2" ]
+}
+
+# tx_busy: true while the DVB-T TX core is enabled (CTRL bit 0) or the AD9361
+# TX LO is powered up (something may be on the air).
+tx_busy() {
+	if core_present $TX_BASE $TX_MAGIC; then
+		c=$(devmem $TX_BASE 2> /dev/null)
+		[ -n "$c" ] && [ $((c & 1)) -ne 0 ] && return 0
+	fi
+	[ -r "$LO_PD" ] && [ "$(cat "$LO_PD" 2> /dev/null)" = "0" ] && return 0
+	return 1
+}
+
+attempts_for() {
+	n=$(awk -v b="$1" '$1 == b { print $2 }' "$ATTEMPTS" 2> /dev/null | tail -n 1)
+	num "$n" 0
+}
+
+add_attempt() {
+	n=$(( $(attempts_for "$1") + 1 ))
+	{ grep -v "^$1 " "$ATTEMPTS" 2> /dev/null; echo "$1 $n"; } > "$ATTEMPTS.tmp"
+	mv "$ATTEMPTS.tmp" "$ATTEMPTS"
+}
+
+allowed() {
+	for a in $ALLOWED; do [ "$a" = "$1" ] && return 0; done
+	return 1
+}
+
+sha_of() { sha256sum "$1" 2> /dev/null | cut -d' ' -f1; }
+
+free_kb() { df -Pk "$BOOT" | awk 'NR == 2 { print $4 }'; }
+
+# ---- manifest -------------------------------------------------------------------
+
+# fetch_manifest: download and verify the manifest; on success the verified
+# copy is $RUN/manifest.json and M_* / $RUN/files describe this board's image.
+fetch_manifest() {
+	[ -n "$BOARD" ] || { soft_err "board id unknown ($BOARD_FILE missing)"; return 1; }
+	[ -s "$PUBKEY" ] || { soft_err "no update public key in this image ($PUBKEY)"; return 1; }
+	[ -s "$PUBKEY_PQ" ] || { soft_err "no ML-DSA update public key in this image ($PUBKEY_PQ)"; return 1; }
+	dl=$RUN/dl
+	rm -rf "$dl"; mkdir -p "$dl"
+	if ! wget -S -q -T 30 -O "$dl/manifest.json" "$URL" 2> "$dl/headers"; then
+		soft_err "manifest download failed: $URL"; return 1
+	fi
+	save_server_date "$dl/headers"
+	if ! wget -q -T 30 -O "$dl/manifest.sig" "$URL.sig" 2> /dev/null; then
+		soft_err "signature download failed: $URL.sig"; return 1
+	fi
+	if ! wget -q -T 30 -O "$dl/manifest.pqsig" "$URL.mldsa87.sig" 2> /dev/null; then
+		soft_err "signature download failed: $URL.mldsa87.sig"; return 1
+	fi
+	sz=$(wc -c < "$dl/manifest.json")
+	[ "$sz" -gt 0 ] && [ "$sz" -le 65536 ] || { die "manifest size $sz out of range"; return 1; }
+	[ "$(wc -c < "$dl/manifest.sig")" -eq 64 ] || { die "ed25519 signature is not 64 bytes"; return 1; }
+	[ "$(wc -c < "$dl/manifest.pqsig")" -eq 4627 ] || { die "ML-DSA-87 signature is not 4627 bytes"; return 1; }
+	# Hybrid: both signatures must verify, so the manifest stays safe while
+	# either algorithm holds (ML-DSA-87 against a quantum computer).
+	if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin \
+		-in "$dl/manifest.json" -sigfile "$dl/manifest.sig" > /dev/null 2>&1; then
+		event FW_BAD_SIGNATURE "manifest ed25519 signature check failed: $URL"
+		set_status error "bad manifest signature"
+		return 1
+	fi
+	if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY_PQ" -rawin \
+		-in "$dl/manifest.json" -sigfile "$dl/manifest.pqsig" > /dev/null 2>&1; then
+		event FW_BAD_SIGNATURE "manifest ML-DSA-87 signature check failed: $URL"
+		set_status error "bad manifest signature"
+		return 1
+	fi
+	mv "$dl/manifest.json" "$RUN/manifest.json"
+	mv "$dl/manifest.sig" "$RUN/manifest.sig"
+	mv "$dl/manifest.pqsig" "$RUN/manifest.pqsig"
+	LAST_CHECK=$(now_epoch)
+	parse_manifest
+}
+
+parse_manifest() {
+	M=$RUN/manifest.json
+	[ "$(jq -r '.format' "$M" 2> /dev/null)" = "1" ] || { die "unsupported manifest format"; return 1; }
+	M_BUILD=$(num "$(jq -r '.build' "$M")" "")
+	M_VERSION=$(jq -r '.version // ""' "$M" | tr -cd ' -~')
+	M_OS=$(jq -r --arg b "$BOARD" '.boards[$b].os_version // ""' "$M" | tr -cd ' -~')
+	[ -n "$M_BUILD" ] || { die "manifest has no numeric build"; return 1; }
+	if [ -z "$M_OS" ]; then
+		M_FOR_BOARD=0
+		return 0
+	fi
+	M_FOR_BOARD=1
+	base=${URL%/*}
+	: > "$RUN/files"
+	jq -r --arg b "$BOARD" '.boards[$b].files[] | "\(.name) \(.size) \(.sha256) \(.url)"' "$M" > "$RUN/files.raw" ||
+		{ die "manifest files list unreadable"; return 1; }
+	while read -r name size sha url rest; do
+		[ -z "$name" ] && continue
+		allowed "$name" || { die "manifest names a file not allowed: $name"; return 1; }
+		case "$size" in ''|*[!0-9]*) die "bad size for $name"; return 1 ;; esac
+		echo "$sha" | grep -qE '^[0-9a-f]{64}$' || { die "bad sha256 for $name"; return 1; }
+		[ -z "$rest" ] || { die "bad url for $name"; return 1; }
+		case "$url" in
+			http://*|https://*) ;;
+			*://*) die "bad url scheme for $name"; return 1 ;;
+			*) url="$base/$url" ;;
+		esac
+		echo "$name $size $sha $url" >> "$RUN/files"
+	done < "$RUN/files.raw"
+	[ -s "$RUN/files" ] || { die "manifest lists no files for $BOARD"; return 1; }
+}
+
+# compute_changed: $RUN/changed = manifest files whose sha256 differs from /boot.
+compute_changed() {
+	: > "$RUN/changed"
+	while read -r name size sha url; do
+		[ "$(sha_of "$BOOT/$name")" = "$sha" ] || echo "$name $size $sha $url" >> "$RUN/changed"
+	done < "$RUN/files"
+}
+
+record_installed() { # build version os_version
+	jq -n --argjson build "$1" --arg version "$2" --arg os "$3" --arg ts "$(now_epoch)" \
+		'{build:$build, version:$version, os_version:$os, confirmed:($ts|tonumber)}' > "$INSTALLED.tmp" &&
+		mv "$INSTALLED.tmp" "$INSTALLED"
+	sync
+}
+
+# check: AVAILABLE=1 when the manifest offers this board a newer image to install.
+check() {
+	AVAILABLE=0
+	fetch_manifest || return 1
+	if [ "$M_FOR_BOARD" != 1 ]; then
+		set_status up_to_date "manifest has no image for $BOARD"
+		return 0
+	fi
+	cur=$(installed_build)
+	if [ "$M_BUILD" -le "$cur" ]; then
+		set_status up_to_date "build $cur installed"
+		return 0
+	fi
+	if [ "$(attempts_for "$M_BUILD")" -ge "$MAX_ATTEMPTS" ]; then
+		set_status skipped "build $M_BUILD rolled back $MAX_ATTEMPTS times, waiting for a newer build"
+		return 0
+	fi
+	compute_changed
+	if [ ! -s "$RUN/changed" ] || [ "$M_OS" = "$(os_version)" ]; then
+		# Already running these files (loaded by hand): adopt the build number.
+		[ -s "$RUN/changed" ] && event FW_SKIP "build $M_BUILD has version $M_OS, which is running; not installed"
+		record_installed "$M_BUILD" "$M_VERSION" "$M_OS"
+		set_status up_to_date "build $M_BUILD"
+		return 0
+	fi
+	AVAILABLE=1
+	if [ "$(cat "$RUN/announced" 2> /dev/null)" != "$M_BUILD" ]; then
+		event FW_AVAILABLE "build $M_BUILD $M_VERSION ($(wc -l < "$RUN/changed") files) for $BOARD"
+		echo "$M_BUILD" > "$RUN/announced"
+	fi
+	staged_ok && set_status staged "build $M_BUILD $M_VERSION" ||
+		set_status available "build $M_BUILD $M_VERSION"
+	return 0
+}
+
+# ---- staging and install ------------------------------------------------------
+
+staged_ok() {
+	[ -s "$RUN/changed" ] || return 1
+	while read -r name size sha url; do
+		[ "$(sha_of "$STAGE/$name")" = "$sha" ] || return 1
+	done < "$RUN/changed"
+	return 0
+}
+
+# download URL FILE: in the background at low priority, abandoned when TX starts.
+download() {
+	rm -f "$2"
+	nice -n 19 wget -q -T 60 -O "$2" "$1" 2> /dev/null &
+	pid=$!
+	while kill -0 "$pid" 2> /dev/null; do
+		sleep 2
+		if tx_busy; then
+			kill "$pid" 2> /dev/null; wait "$pid" 2> /dev/null
+			rm -f "$2"
+			return 2
+		fi
+	done
+	wait "$pid"
+}
+
+# stage: download the changed files to $STAGE and verify them.
+# Returns 0 when staged, 2 when deferred because the transmitter is in use.
+stage() {
+	[ "$AVAILABLE" = 1 ] || return 1
+	boot_mounted || { die "/boot is not mounted"; return 1; }
+	tx_busy && return 2
+	mkdir -p "$STAGE"
+	# Drop staged files from an older build.
+	for f in "$STAGE"/*; do
+		[ -e "$f" ] || continue
+		grep -q "^$(basename "$f") " "$RUN/changed" || rm -f "$f"
+	done
+	need=0
+	while read -r name size sha url; do
+		[ "$(sha_of "$STAGE/$name")" = "$sha" ] || need=$((need + size / 1024 + 64))
+	done < "$RUN/changed"
+	if [ "$need" -gt "$(free_kb)" ] && [ ! -f "$PENDING" ] && [ -d "$BACKUP" ]; then
+		log "freeing the previous backup for $need KB of staging"
+		rm -rf "$BACKUP"
+	fi
+	[ "$need" -le "$(free_kb)" ] || { die "/boot needs $need KB free for staging, has $(free_kb) KB"; return 1; }
+	set_status downloading "build $M_BUILD"
+	while read -r name size sha url; do
+		[ "$(sha_of "$STAGE/$name")" = "$sha" ] && continue
+		log "downloading $url"
+		download "$url" "$STAGE/$name.part"
+		rc=$?
+		if [ $rc = 2 ]; then
+			log "download paused: transmitter in use"
+			set_status available "build $M_BUILD, download paused while transmitting"
+			return 2
+		fi
+		[ $rc = 0 ] || { rm -f "$STAGE/$name.part"; die "download failed: $url"; return 1; }
+		got=$(wc -c < "$STAGE/$name.part")
+		[ "$got" = "$size" ] || { rm -f "$STAGE/$name.part"; die "$name size $got, expected $size"; return 1; }
+		[ "$(sha_of "$STAGE/$name.part")" = "$sha" ] || { rm -f "$STAGE/$name.part"; die "$name sha256 mismatch"; return 1; }
+		mv "$STAGE/$name.part" "$STAGE/$name"
+	done < "$RUN/changed"
+	sync
+	event FW_STAGED "build $M_BUILD $M_VERSION verified in $STAGE"
+	set_status staged "build $M_BUILD $M_VERSION"
+	return 0
+}
+
+wait_tx_idle_then_reboot() {
+	while tx_busy; do
+		set_status waiting_reboot "waiting for the transmitter to stop"
+		sleep 5
+	done
+	sync
+	reboot
+	exit 0
+}
+
+# install: move the staged files into /boot (old ones to $BACKUP), mark the
+# trial, reboot. The caller has checked the window and the idle time.
+install_staged() {
+	[ -f "$PENDING" ] && { die "an update is already on trial ($PENDING)"; return 1; }
+	staged_ok || { die "staged files missing or corrupt"; return 1; }
+	tx_busy && { log "install deferred: transmitter in use"; return 2; }
+	boot_mounted || { die "/boot is not mounted"; return 1; }
+	files=""; added=""
+	while read -r name size sha url; do
+		files="$files $name"
+		[ -f "$BOOT/$name" ] || added="$added $name"
+	done < "$RUN/changed"
+	rm -rf "$BACKUP"
+	mkdir -p "$BACKUP"
+	jq -n --argjson build "$M_BUILD" --arg version "$M_VERSION" --arg os "$M_OS" \
+		--arg from "$(os_version)" --arg files "$files" --arg added "$added" \
+		'{build:$build, version:$version, os_version:$os, from_version:$from,
+		  files:($files|split(" ")|map(select(length>0))),
+		  added:($added|split(" ")|map(select(length>0)))}' > "$PENDING.tmp" || { die "cannot write $PENDING"; return 1; }
+	rm -f "$TRIED"
+	mv "$PENDING.tmp" "$PENDING"
+	sync
+	for name in $files; do
+		[ -f "$BOOT/$name" ] && mv "$BOOT/$name" "$BACKUP/$name"
+		mv "$STAGE/$name" "$BOOT/$name"
+	done
+	sync
+	add_attempt "$M_BUILD"
+	sync
+	event FW_INSTALL "build $M_BUILD $M_VERSION installed (from $(os_version)):$files; rebooting"
+	set_status rebooting "build $M_BUILD $M_VERSION"
+	wait_tx_idle_then_reboot
+}
+
+# restore_backup: put the files saved by install_staged back.
+restore_backup() {
+	for name in $(jq -r '.files[]' "$PENDING" 2> /dev/null); do
+		allowed "$name" || continue
+		if [ -f "$BACKUP/$name" ]; then
+			rm -f "$BOOT/$name"
+			mv "$BACKUP/$name" "$BOOT/$name"
+		elif jq -e --arg n "$name" '.added | index($n)' "$PENDING" > /dev/null 2>&1; then
+			rm -f "$BOOT/$name"
+		else
+			log "no backup of $name, left in place"
+		fi
+	done
+	rm -f "$TRIED"
+	rm -f "$PENDING"
+	sync
+}
+
+# ---- trial boot -----------------------------------------------------------------
+
+health() {
+	core_present $TX_BASE $TX_MAGIC || { HEALTH="TX core missing (bitstream)"; return 1; }
+	# By name pattern: a test build runs as e.g. /tmp/dvbt_tx_daemon.p7.
+	ps | grep -q '[d]vbt_tx_daemon' || { HEALTH="dvbt_tx_daemon not running"; return 1; }
+	if core_present $RX_BASE $RX_MAGIC; then
+		ps | grep -q '[d]vbt_rx_daemon' || { HEALTH="dvbt_rx_daemon not running"; return 1; }
+	fi
+	netstat -ltn 2> /dev/null | grep -q ':8089 ' || { HEALTH="TX web/API port 8089 not listening"; return 1; }
+	wget -q -T 15 -O /dev/null "$URL" 2> /dev/null || { HEALTH="update server unreachable: $URL"; return 1; }
+	HEALTH=ok
+	return 0
+}
+
+# boot_check: run once at boot, before the service loop.
+boot_check() {
+	[ -f "$PENDING" ] || return 0
+	p_build=$(jq -r '.build' "$PENDING" 2> /dev/null)
+	p_os=$(jq -r '.os_version' "$PENDING" 2> /dev/null)
+	p_ver=$(jq -r '.version' "$PENDING" 2> /dev/null)
+	running=$(os_version)
+	if [ "$running" != "$p_os" ]; then
+		# U-Boot booted the backup: the trial boot of the new image never confirmed.
+		restore_backup
+		event FW_ROLLBACK "build $p_build $p_ver did not confirm; U-Boot booted the backup, $running restored"
+		set_status rolled_back "build $p_build did not confirm"
+		return 0
+	fi
+	[ -f "$TRIED" ] || { echo 1 > "$TRIED"; sync; }
+	event FW_TRIAL "trial boot of build $p_build $p_ver; health check for up to ${CONFIRM_S}s"
+	set_status trial "build $p_build $p_ver"
+	start=$(uptime_s)
+	good_since=0
+	while [ $(( $(uptime_s) - start )) -lt "$CONFIRM_S" ]; do
+		if health; then
+			[ "$good_since" -gt 0 ] || good_since=$(uptime_s)
+			if [ $(( $(uptime_s) - good_since )) -ge 60 ]; then
+				record_installed "$p_build" "$p_ver" "$p_os"
+				rm -f "$PENDING" "$TRIED"
+				sync
+				event FW_CONFIRMED "build $p_build $p_ver is healthy and confirmed"
+				set_status up_to_date "build $p_build confirmed"
+				return 0
+			fi
+		else
+			good_since=0
+		fi
+		sleep 10
+	done
+	event FW_ROLLBACK "build $p_build $p_ver failed its health check ($HEALTH); restoring $(jq -r '.from_version' "$PENDING")"
+	restore_backup
+	set_status rolled_back "build $p_build: $HEALTH"
+	wait_tx_idle_then_reboot
+}
+
+# ---- service loop ----------------------------------------------------------------
+
+jitter() { echo $(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % ${1:-600} )); }
+
+service() {
+	load_conf
+	boot_check
+	last_busy=$(uptime_s)
+	next_check=$(( $(uptime_s) + 120 + $(jitter 300) ))
+	stage_retry=0
+	AVAILABLE=0
+	while :; do
+		load_conf
+		up=$(uptime_s)
+		if tx_busy; then last_busy=$up; fi
+		if [ "$MODE" = off ]; then
+			set_status off "mode=off in $CONF_FILE"
+			sleep 60; continue
+		fi
+		if [ "$up" -ge "$next_check" ]; then
+			next_check=$(( up + INTERVAL_H * 3600 + $(jitter 600) ))
+			NEXT_CHECK_AT=$(( $(now_epoch) + next_check - up ))
+			exec 9> "$LOCK"
+			if flock -n 9; then
+				# A failed download keeps what the last good check found.
+				prev=$AVAILABLE
+				check || AVAILABLE=$prev
+			fi
+			exec 9>&-
+			stage_retry=0
+		fi
+		if [ "$MODE" = auto ] && [ "$AVAILABLE" = 1 ]; then
+			if ! staged_ok; then
+				if [ "$up" -ge "$stage_retry" ] && ! tx_busy; then
+					exec 9> "$LOCK"
+					if flock -n 9; then
+						stage; rc=$?
+						[ $rc = 1 ] && stage_retry=$(( up + 1800 ))
+					fi
+					exec 9>&-
+				fi
+			elif [ $(( up - last_busy )) -ge $(( IDLE_MIN * 60 )) ] && in_window && ! tx_busy; then
+				exec 9> "$LOCK"
+				if flock -n 9; then
+					install_staged
+				fi
+				exec 9>&-
+			else
+				set_status staged "build $M_BUILD $M_VERSION, waiting for window $WINDOW and ${IDLE_MIN} min TX idle"
+			fi
+		fi
+		sleep 60
+	done
+}
+
+# ---- command line ------------------------------------------------------------------
+
+locked() {
+	exec 9> "$LOCK"
+	flock -n 9 || { echo "dvbt_fwupdate: another update operation is running" >&2; exit 1; }
+}
+
+load_conf
+case "$1" in
+	status)
+		if [ -s "$STATUS" ]; then cat "$STATUS"; else echo '{"state":"unknown"}'; fi
+		[ -f "$PENDING" ] && { echo "pending:"; cat "$PENDING"; }
+		;;
+	check)
+		locked
+		check || exit 1
+		[ "$AVAILABLE" = 1 ] && cat "$RUN/changed"
+		jq . "$STATUS"
+		;;
+	stage)
+		locked
+		check || exit 1
+		[ "$AVAILABLE" = 1 ] || { jq . "$STATUS"; exit 0; }
+		stage; rc=$?
+		[ $rc = 2 ] && echo "deferred: the transmitter is in use"
+		exit $rc
+		;;
+	install)
+		locked
+		check || exit 1
+		[ "$AVAILABLE" = 1 ] || { jq . "$STATUS"; exit 0; }
+		if [ "$2" != "--now" ] && ! in_window; then
+			echo "outside the maintenance window $WINDOW ($TZSPEC); use --now to install anyway"
+			exit 1
+		fi
+		staged_ok || { stage || exit $?; }
+		install_staged
+		exit $?
+		;;
+	confirm)
+		[ -f "$PENDING" ] || { echo "nothing pending"; exit 0; }
+		record_installed "$(jq -r '.build' "$PENDING")" "$(jq -r '.version' "$PENDING")" "$(jq -r '.os_version' "$PENDING")"
+		rm -f "$PENDING" "$TRIED"; sync
+		event FW_CONFIRMED "confirmed by hand"
+		;;
+	rollback)
+		[ -f "$PENDING" ] || { echo "nothing pending; the last backup is in $BACKUP"; exit 1; }
+		tx_busy && { echo "transmitter in use; not rolling back now"; exit 1; }
+		event FW_ROLLBACK "rolled back by hand"
+		restore_backup
+		echo "restored; reboot to run the previous image"
+		;;
+	service)
+		service
+		;;
+	*)
+		echo "Usage: $0 {status|check|stage|install [--now]|confirm|rollback|service}" >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,30 @@
+# /boot/dvbt/fwupdate.conf - automatic firmware updates (doc/dvbt_fwupdate.md)
+# key=value, one per line; the defaults apply to keys left out or to no file.
+
+# off   : do nothing (a pending trial boot is still confirmed or rolled back)
+# check : check the manifest every interval_h hours and report (default)
+# auto  : also download, verify and install in the window when TX is idle
+mode=check
+
+# Signed manifest; the signature is at <url>.sig
+url=https://ad7np.us/tezuka/dvbt/manifest.json
+
+# Hours between checks (a random 0-10 min is added)
+interval_h=6
+
+# Local install window HH:MM-HH:MM (may wrap past midnight) or "any"
+window=03:00-05:00
+# POSIX TZ string for the window (US Pacific with DST)
+tz=PST8PDT,M3.2.0,M11.1.0
+
+# Minutes the transmitter must have been idle before an install
+idle_min=30
+
+# Seconds a new image has to pass its health check before it is rolled back
+confirm_timeout_s=600
+
+# Installs of the same build allowed before it is skipped for good
+max_attempts=2
+
+# Board id override (normally baked into the image: /etc/dvbt_fwupdate/board)
+#board=plutoskyr2_dvbt

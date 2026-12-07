@@ -13,3 +13,18 @@ UENV="$BIN_DIR/sdimg/uEnv.txt"
 sed -i '/^mode=/d' "$UENV"
 echo "mode=2r2t" >> "$UENV"
 echo "postimage-dvbt: uEnv.txt mode=2r2t"
+
+# Firmware update rollback (dvbt_fwupdate, doc/dvbt_fwupdate.md). uenvboot runs
+# uenvcmd after importing this file and before loading the kernel, ramdisk,
+# devicetree and bitstream. While /dvbt_update/pending exists a new image is on
+# trial: the first boot marks it tried; a second boot without the confirmation
+# (which deletes pending) loads each file from /dvbt_update/backup instead.
+# uenvboot expands $uenvcmd unquoted (test -n $uenvcmd), which U-Boot's old
+# hush parser does not survive for a value full of ';' and nested ifs, so
+# uenvcmd is one word and the script lives in fwupdate_boot.
+sed -i '/^uenvcmd=/d; /^fwupdate_boot=/d' "$UENV"
+cat >> "$UENV" << 'EOF'
+uenvcmd=run fwupdate_boot
+fwupdate_boot=if test -e mmc 0 /dvbt_update/pending; then if test -e mmc 0 /dvbt_update/tried; then echo fwupdate: unconfirmed update, booting the backup; if test -e mmc 0 /dvbt_update/backup/${kernel_image}; then setenv kernel_image dvbt_update/backup/${kernel_image}; fi; if test -e mmc 0 /dvbt_update/backup/${ramdisk_image}; then setenv ramdisk_image dvbt_update/backup/${ramdisk_image}; fi; if test -e mmc 0 /dvbt_update/backup/${devicetree_image}; then setenv devicetree_image dvbt_update/backup/${devicetree_image}; fi; if test -e mmc 0 /dvbt_update/backup/${bitstream_image}; then setenv bitstream_image dvbt_update/backup/${bitstream_image}; fi; else echo fwupdate: trial boot of an update; fatwrite mmc 0 ${loadbootenv_addr} /dvbt_update/tried 1; fi; fi
+EOF
+echo "postimage-dvbt: uEnv.txt uenvcmd (fwupdate rollback)"

@@ -15,3 +15,9 @@ Dashboard/vendor/
 /fpga/dvbt/build/
 /fpga/dvbt/maia-sdr/
 /fpga/maia-sdr/
+
+# DVB-T firmware update signing keys never go in the repository
+# (doc/dvbt_fwupdate.md); only the public key is tracked.
+*.pem
+!app/dvbt/fwupdate/pubkey.pem
+!app/dvbt/fwupdate/pubkey_mldsa87.pem
