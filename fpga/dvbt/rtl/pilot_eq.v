@@ -982,6 +982,10 @@ module pilot_eq (
     // somewhat high on a frequency-selective one. Decisions are the QPSK quadrant, so the
     // figure is trustworthy above about 5 dB. Everything is cleared while !eq_locked.
     // Outputs are bits [47:16] of the 48-bit sums.
+    // 16/64-QAM: each axis is sliced to a level d = 1, 3, 5, 7 (in units of the
+    // constellation step, thresholds from the demapper's T = 2u taken on hs), and
+    //   ZH = sum((|zs_re| d_re + |zs_im| d_im) * hs),  HH = sum(hs^2 (d_re^2 + d_im^2) / 2)
+    // (QPSK: d = 1, the sums above), so the same MER formula holds in every mode.
     localparam integer MER_SYMS_LOG2 = 6;   // 64 symbols per reading
 
     /* verilator lint_off UNUSEDSIGNAL */
@@ -1002,12 +1006,63 @@ module pilot_eq (
     reg        mer_m1_v, mer_m1_last, mer_m2_v, mer_m2_last;
     reg [11:0] mer_m1_azr, mer_m1_azi;
     reg [13:0] mer_m1_hs;
+    reg [2:0]  mer_m1_dr, mer_m1_di;    // slicer levels 1, 3, 5, 7
     reg [24:0] mer_m2_zz;
-    reg [26:0] mer_m2_zh;
-    reg [27:0] mer_m2_hh;
+    reg [29:0] mer_m2_zh;
+    reg [33:0] mer_m2_hh;
+
+    // QAM slicer on the clamped MER-scale values: level of |z| against T = 2u (hs)
+    wire [15:0] mer_hs_x = {2'b00, mer_hs_c};
+    wire [15:0] mer_t16  = (mer_hs_x >> 1) - (mer_hs_x >> 5) + (mer_hs_x >> 8);
+    wire [15:0] mer_t64  = (mer_hs_x >> 2) - (mer_hs_x >> 6) - (mer_hs_x >> 8);
+    function [2:0] mer_slice;
+        input [1:0]  mode;
+        input [11:0] az;
+        input [15:0] t16;
+        input [15:0] t64;
+        reg   [15:0] a;
+        begin
+            a = {4'd0, az};
+            if (mode == 2'd1)      mer_slice = (a > t16) ? 3'd3 : 3'd1;
+            else if (mode == 2'd2) mer_slice = (a < t64) ? 3'd1 : (a < (t64 << 1)) ? 3'd3 :
+                                               (a < (t64 + (t64 << 1))) ? 3'd5 : 3'd7;
+            else                   mer_slice = 3'd1;
+        end
+    endfunction
+    // |z| d (d = 1, 3, 5, 7) by shifts and adds
+    function [14:0] mul_d;
+        input [11:0] az;
+        input [2:0]  d;
+        begin
+            case (d)
+                3'd3:    mul_d = {3'd0, az} + {2'd0, az, 1'b0};
+                3'd5:    mul_d = {3'd0, az} + {1'd0, az, 2'b0};
+                3'd7:    mul_d = {az, 3'b0} - {3'd0, az};
+                default: mul_d = {3'd0, az};
+            endcase
+        end
+    endfunction
+    // hs^2 (d_re^2 + d_im^2) / 2 by shifts and adds (the weight is 1 .. 49)
+    function [33:0] mul_w;
+        input [27:0] h2;
+        input [2:0]  dr;
+        input [2:0]  di;
+        reg   [6:0]  w;
+        integer      b;
+        begin
+            w = ({4'd0, dr} * {4'd0, dr} + {4'd0, di} * {4'd0, di}) >> 1;
+            mul_w = 34'd0;
+            for (b = 0; b < 6; b = b + 1)
+                if (w[b]) mul_w = mul_w + ({6'd0, h2} << b);
+        end
+    endfunction
+    wire [15:0] mer_m1_dsum = {1'b0, mul_d(mer_m1_azr, mer_m1_dr)} + {1'b0, mul_d(mer_m1_azi, mer_m1_di)};
+    wire [27:0] mer_m1_h2   = mer_m1_hs * mer_m1_hs;
+    wire [33:0] mer_m1_h2w  = mul_w(mer_m1_h2, mer_m1_dr, mer_m1_di);
+    wire [2:0]  mer_dr_new  = mer_slice(constel, mer_azr_c, mer_t16, mer_t64);
+    wire [2:0]  mer_di_new  = mer_slice(constel, mer_azi_c, mer_t16, mer_t64);
     reg [47:0] mer_acc_zz, mer_acc_zh, mer_acc_hh;
     reg [MER_SYMS_LOG2-1:0] mer_sym_cnt;
-    wire [12:0] mer_m1_asum = {1'b0, mer_m1_azr} + {1'b0, mer_m1_azi};
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -1018,9 +1073,11 @@ module pilot_eq (
             mer_m1_azr  <= 12'd0;
             mer_m1_azi  <= 12'd0;
             mer_m1_hs   <= 14'd0;
+            mer_m1_dr   <= 3'd1;
+            mer_m1_di   <= 3'd1;
             mer_m2_zz   <= 25'd0;
-            mer_m2_zh   <= 27'd0;
-            mer_m2_hh   <= 28'd0;
+            mer_m2_zh   <= 30'd0;
+            mer_m2_hh   <= 34'd0;
             mer_acc_zz  <= 48'd0;
             mer_acc_zh  <= 48'd0;
             mer_acc_hh  <= 48'd0;
@@ -1037,14 +1094,16 @@ module pilot_eq (
                 mer_m1_azr <= mer_azr_c;
                 mer_m1_azi <= mer_azi_c;
                 mer_m1_hs  <= mer_hs_c;
+                mer_m1_dr  <= mer_dr_new;
+                mer_m1_di  <= mer_di_new;
             end
             // m2: products
             mer_m2_v    <= mer_m1_v;
             mer_m2_last <= mer_m1_last;
             if (mer_m1_v) begin
                 mer_m2_zz <= ({13'd0, mer_m1_azr} * {13'd0, mer_m1_azr}) + ({13'd0, mer_m1_azi} * {13'd0, mer_m1_azi});
-                mer_m2_zh <= {14'd0, mer_m1_asum} * {13'd0, mer_m1_hs};
-                mer_m2_hh <= mer_m1_hs * mer_m1_hs;
+                mer_m2_zh <= {14'd0, mer_m1_dsum} * {16'd0, mer_m1_hs};
+                mer_m2_hh <= mer_m1_h2w;
             end
             // accumulate; the symbol's last carrier (k = 1704) is a continual pilot,
             // so mer_m2_last never arrives together with a data carrier
@@ -1066,8 +1125,8 @@ module pilot_eq (
                 end
             end else if (mer_m2_v) begin
                 mer_acc_zz <= mer_acc_zz + {23'd0, mer_m2_zz};
-                mer_acc_zh <= mer_acc_zh + {21'd0, mer_m2_zh};
-                mer_acc_hh <= mer_acc_hh + {20'd0, mer_m2_hh};
+                mer_acc_zh <= mer_acc_zh + {18'd0, mer_m2_zh};
+                mer_acc_hh <= mer_acc_hh + {14'd0, mer_m2_hh};
             end
         end
     end

@@ -51,8 +51,8 @@
 //                           bit3=MER telemetry at 0x30..0x3C, bit4=TPS at 0x40..0x48,
 //                           bit5=HW FEC on its own 50 MHz clock with code rates
 //                           1/2 .. 7/8, CTRL[13:11], STATUS[26:20],
-//                           bit6=16-QAM and 64-QAM reception, CTRL[15:14]; the MER
-//                           telemetry assumes QPSK decisions and reads low on QAM)
+//                           bit6=16-QAM and 64-QAM reception, CTRL[15:14], MER sums
+//                           with 16/64-QAM decisions, same MER formula)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected

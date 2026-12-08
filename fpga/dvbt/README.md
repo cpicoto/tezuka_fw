@@ -154,8 +154,11 @@ The plan, the GNU Radio gr-dtv reference chain used to check it and the results 
 Register: `CTRL[15:14]` = constellation (0 QPSK, 1 16-QAM, 2 64-QAM), taking effect at the next
 OFDM symbol (the HW FEC restarts its search). `dvbt_rx_daemon` sets it from TPS together with the
 code rate, saves it in `rx_last.json` (`constellation`, `modulation`), and reports it as
-`decoder.modulation`; `capabilities.modulations` lists the three. The MER block still decides on
-QPSK quadrants, so `mer_db` reads -1 (unavailable) on 16/64-QAM until it gets a QAM slicer.
+`decoder.modulation`; `capabilities.modulations` lists the three. The MER block slices each axis
+to the constellation's levels (d = 1, 3, 5, 7, thresholds from the demapper's T) and weights its
+sums with them (`ZH = sum((|zr| dr + |zi| di) hs)`, `HH = sum(hs^2 (dr^2 + di^2) / 2)`), so
+`MER = ZH^2 / (2 ZZ HH - ZH^2)` holds in every mode: 19.1 dB for 16-QAM at 20 dB SNR, 24.0 dB for
+64-QAM at 25 dB (QPSK unchanged, 19.1 dB at 20 dB).
 
 Throughput: a 64-QAM 7/8 symbol needs 7938 Viterbi steps; the 50 MHz FEC clock gives 15400 per
 6 MHz symbol and 11550 per 8 MHz symbol. Resources: four more block RAMs than the QPSK receiver,

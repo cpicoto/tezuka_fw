@@ -16,6 +16,9 @@ TOP="$(cd "$D/../.." && pwd)"                     # repository root
 T="${TMPDIR:-/tmp}/dvbt_rtl_checks"; mkdir -p "$T"; cd "$D"
 SNR=20; MER_LO=18.5; MER_HI=19.7
 V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -CFLAGS -O2 -CFLAGS -I$TOP/app/dvbt/src"
+# Verilator 5.020 now and then aborts with "Internal Error: attempted to destroy locked Thread
+# Pool" on a build that passes when run again: retry a failed build once.
+vb() { $V "$@" || $V "$@"; }
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
@@ -32,21 +35,21 @@ for g in 1 0; do
 done
 
 # 2. FEC benches
-$V --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \
+vb --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \
   || bad "build tb_dvbt_tx_fec"
 "$T/txfec/tb" >"$T/txfec.log" 2>&1 && ok "tb_dvbt_tx_fec (TX FEC bit-exact)" || { bad "tb_dvbt_tx_fec"; tail -3 "$T/txfec.log"; }
-$V --Mdir "$T/rs204" --top-module dvbt_rx_rs204 rtl/dvbt_rx_rs204.v "$D/sim/tb_dvbt_rx_rs204.cpp" -o tb >"$T/rs204_build.log" 2>&1 \
+vb --Mdir "$T/rs204" --top-module dvbt_rx_rs204 rtl/dvbt_rx_rs204.v "$D/sim/tb_dvbt_rx_rs204.cpp" -o tb >"$T/rs204_build.log" 2>&1 \
   || bad "build tb_dvbt_rx_rs204"
 "$T/rs204/tb" >"$T/rs204.log" 2>&1 && ok "tb_dvbt_rx_rs204 (RS 0..9 error torture)" || { bad "tb_dvbt_rx_rs204"; tail -3 "$T/rs204.log"; }
 
 # 3. MER end to end
-$V --Mdir "$T/txcore" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+vb --Mdir "$T/txcore" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
   "$D/sim/tb_tx_core.cpp" -o tb >"$T/txcore_build.log" 2>&1 || bad "build tb_tx_core"
 "$T/txcore/tb" "$T/tx6.cs16" 0 1 3000 >"$T/txcore.log" 2>&1 || bad "tb_tx_core (6 MHz, 3000 packets)"
 python3 "$D/sim/addnoise.py" "$T/tx6.cs16" "$T/tx6" "$SNR" >"$T/noise.log" 2>&1 || bad "addnoise.py"
 NOISY="$T/tx6_${SNR}dB.cs16"
 
-$V --Mdir "$T/fullpl" --top-module dvbt_rx_core $RXCORE "$D/sim/tb_full_pl.cpp" -o tb >"$T/fullpl_build.log" 2>&1 \
+vb --Mdir "$T/fullpl" --top-module dvbt_rx_core $RXCORE "$D/sim/tb_full_pl.cpp" -o tb >"$T/fullpl_build.log" 2>&1 \
   || bad "build tb_full_pl"
 "$T/fullpl/tb" "$NOISY" "$T/fullpl.s8" 0 3000000 0 0 0 0 >"$T/fullpl.log" 2>&1
 m=$(sed -n 's/^MER (FPGA) *: \([0-9.]*\) dB.*/\1/p' "$T/fullpl.log")
@@ -57,7 +60,7 @@ else
   bad "tb_full_pl MER '${m}' at ${SNR} dB SNR (window ${MER_LO}..${MER_HI})"; tail -8 "$T/fullpl.log"
 fi
 
-$V --Mdir "$T/rxaxi" --top-module dvbt_rx_axi $RX "$D/sim/tb_dvbt_rx_axi.cpp" -o tb >"$T/rxaxi_build.log" 2>&1 \
+vb --Mdir "$T/rxaxi" --top-module dvbt_rx_axi $RX "$D/sim/tb_dvbt_rx_axi.cpp" -o tb >"$T/rxaxi_build.log" 2>&1 \
   || bad "build tb_dvbt_rx_axi"
 "$T/rxaxi/tb" "$NOISY" 0 >"$T/rxaxi.log" 2>&1   # its RX1/RX2 verdicts expect the repeater capture; use the lines below
 fec_line=$(grep '\[axi\]\[HW_FEC\] ts_locked=' "$T/rxaxi.log")
@@ -125,13 +128,22 @@ for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 
   how="rate from TPS"; [ "$9" = -1 ] && how="auto search"
   tps_check "$5 $6 GI $gtxt ${bw} MHz at $4 dB" "$T/rx_$tag.log" "$5 rate $6 GI $gtxt 2K"
   fec_check "$5 $6 GI $gtxt ${bw} MHz at $4 dB, $how" "$T/rx_$tag.log" "$6" 0
+  # MER with the QAM slicer: like QPSK, about 1 dB under the SNR
+  mq=$(sed -n 's/.*\[HW_FEC\] MER .*-> MER \([0-9.]*\) dB.*/\1/p' "$T/rx_$tag.log")
+  # (6 MHz GI 1/32 only: at 2 MHz the 3x decimator filters out 2/3 of the noise, about 4.8 dB more;
+  # at GI 1/8 the estimate reads about 1.5 dB lower in QPSK too)
+  if [ "$bw" != 6 ] || [ "$3" != 0 ]; then
+    [ -n "$mq" ] && ok "MER $5 $6 GI $gtxt ${bw} MHz at $4 dB: $mq dB (reported)" || bad "MER $5 $6 at $4 dB: none"
+  elif [ -n "$mq" ] && awk -v m="$mq" -v s="$4" 'BEGIN { exit !(m >= s - 1.6 && m <= s - 0.3) }'; then
+    ok "MER $5 $6 at $4 dB: $mq dB"
+  else bad "MER $5 $6 at $4 dB: '$mq' (window $4 - 1.6 .. $4 - 0.3)"; fi
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
 done
 
 # 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
-$V --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
+vb --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"
-$V --Mdir "$T/vdeint" --top-module sym_deinterleaver -CFLAGS -DTB_DEINT rtl/sym_deinterleaver.v \
+vb --Mdir "$T/vdeint" --top-module sym_deinterleaver -CFLAGS -DTB_DEINT rtl/sym_deinterleaver.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdeint_build.log" 2>&1 || bad "build tb_qam_vectors (deint)"
 for cfg in "1 16qam 20" "2 64qam 25"; do
   set -- $cfg

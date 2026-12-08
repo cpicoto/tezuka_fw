@@ -1138,8 +1138,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
         fcfo = (double)cfo / 4294967296.0 * eff_fs;
         carrier_hz = eff_fs / 2048.0;            // 2K carrier spacing (one integer-CFO bin)
         mer_ok = w->fpga->mer_ok ? 1 : 0;
-        // pilot_eq's MER block decides on QPSK quadrants: no reading on 16/64-QAM yet
-        if (eq_l && g_constel == 0) mer_db = fpga_read_mer(w->fpga);
+        // pilot_eq's MER block slices 16/64-QAM itself (CAP_VER[6]): same formula in every mode
+        if (eq_l) mer_db = fpga_read_mer(w->fpga);
     }
 
     pthread_mutex_lock(&w->stats_lock);
