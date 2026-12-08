@@ -28,6 +28,10 @@ module pilot_eq (
     //   0 = off (original estimator), 1 = [1 2 1]/4, 2 = [1 2 2 2 1]/8, 3 = [1 2 3 4 3 2 1]/16
     input  wire [1:0]  sp_smooth,
 
+    // Data-carrier constellation for the soft demapper (dvbt_qam_demap.v):
+    //   0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
+    input  wire [1:0]  constel,
+
     // Natural-order 2K FFT stream (tdata = {Im[15:0], Re[15:0]})
     input  wire        s_axis_tvalid,
     input  wire [31:0] s_axis_tdata,
@@ -37,6 +41,9 @@ module pilot_eq (
     output reg         out_valid,
     output reg  signed [7:0] out_re,
     output reg  signed [7:0] out_im,
+    // Per-carrier LLRs {y5, y4, y3, y2, y1, y0}, 8-bit signed each, positive = bit 0
+    // (QPSK: y0 = out_re, y1 = out_im, y2..y5 = 0). See "QAM soft demapper" below.
+    output reg  [47:0] out_llr,
     output reg  [10:0] out_q,
     output reg         out_sym_odd,
     output reg         out_last,
@@ -392,6 +399,71 @@ module pilot_eq (
         end
     endfunction
 
+    // ------------------------------------------------------------------------
+    // QAM soft demapper (dvbt_qam_demap.v) on the same carrier as out_re / out_im
+    // ------------------------------------------------------------------------
+    // The AGC below holds the mean |Z| per axis at 43..87 whatever the constellation.
+    // That mean is a (QPSK point), 2u (16-QAM) or 4u (64-QAM), u being the unit step
+    // of the constellation, so Z and |H|^2 get an extra gain of 2^qam_k (k = 0, 1, 2):
+    // u then sits at 43..87 in every mode, the scale the 3-bit FEC quantizer
+    // ({~s[7], s[6:5]}, steps of 32) was set for with QPSK. Outer 16/64-QAM points
+    // saturate y0/y1 at +/-127 (they are the surest bits anyway).
+    // Z and |H|^2 are taken with 2 fraction bits after the AGC shift (as the MER
+    // block does), then shifted down by 2 - k and clamped to 14 bits.
+    wire [1:0] qam_k = (constel == 2'd1) ? 2'd1 : ((constel == 2'd2) ? 2'd2 : 2'd0);
+    wire [1:0] qam_dn = 2'd2 - qam_k;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] qam_h_pwr = (eq2_hr * eq2_hr) + (eq2_hi * eq2_hi);
+    wire signed [34:0] qam_zr_x4 = $signed({z_re_full, 2'b00}) >>> agc_shift;
+    wire signed [34:0] qam_zi_x4 = $signed({z_im_full, 2'b00}) >>> agc_shift;
+    wire        [34:0] qam_h_x4  = {qam_h_pwr[32:0], 2'b00} >> agc_shift;
+    wire signed [34:0] qam_zr_s  = qam_zr_x4 >>> qam_dn;
+    wire signed [34:0] qam_zi_s  = qam_zi_x4 >>> qam_dn;
+    wire        [34:0] qam_h_s   = qam_h_x4 >> qam_dn;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    function signed [13:0] clamp14s;
+        input signed [34:0] val;
+        begin
+            if (val > 35'sd8191)       clamp14s = 14'sd8191;
+            else if (val < -35'sd8191) clamp14s = -14'sd8191;
+            else                       clamp14s = val[13:0];
+        end
+    endfunction
+
+    wire signed [13:0] qam_zr = clamp14s(qam_zr_s);
+    wire signed [13:0] qam_zi = clamp14s(qam_zi_s);
+    wire        [13:0] qam_hh = (qam_h_s > 35'd16383) ? 14'd16383 : qam_h_s[13:0];
+    wire signed [15:0] qam_y0, qam_y1, qam_y2, qam_y3, qam_y4, qam_y5;
+
+    dvbt_qam_demap #(.W(14)) u_qam_demap (
+        .constel (constel),
+        .zr      (qam_zr),
+        .zi      (qam_zi),
+        .hh      (qam_hh),
+        .y0      (qam_y0),
+        .y1      (qam_y1),
+        .y2      (qam_y2),
+        .y3      (qam_y3),
+        .y4      (qam_y4),
+        .y5      (qam_y5)
+    );
+
+    function signed [7:0] sat8w;
+        input signed [15:0] val;
+        begin
+            if (val > 16'sd127)       sat8w = 8'sd127;
+            else if (val < -16'sd127) sat8w = -8'sd127;
+            else                      sat8w = val[7:0];
+        end
+    endfunction
+
+    // QPSK keeps exactly the legacy soft bits; 16/64-QAM take the demapper's
+    wire        qam_on      = (qam_k != 2'd0);
+    wire [47:0] qam_llr_out = qam_on ? {sat8w(qam_y5), sat8w(qam_y4), sat8w(qam_y3), sat8w(qam_y2),
+                                        sat8w(qam_y1), sat8w(qam_y0)}
+                                     : {32'd0, sat8(z_im_sh), sat8(z_re_sh)};
+
     // Priority encoder for 44-bit AGC sum -> optimal power-of-2 shift
     // Target sum = 48 * 3024 ~= 2^17.15 => shift = max(0, msb - 17)
     reg [5:0] agc_msb;
@@ -562,6 +634,7 @@ module pilot_eq (
             out_valid      <= 1'b0;
             out_re         <= 8'sd0;
             out_im         <= 8'sd0;
+            out_llr        <= 48'd0;
             out_q          <= 11'd0;
             out_sym_odd    <= 1'b0;
             out_last       <= 1'b0;
@@ -861,6 +934,7 @@ module pilot_eq (
                     out_valid   <= 1'b1;
                     out_re      <= sat8(z_re_sh);
                     out_im      <= sat8(z_im_sh);
+                    out_llr     <= qam_llr_out;
                     out_q       <= eq_q_cnt;
                     out_sym_odd <= cur_l_mod4[0];
                     out_last    <= (eq_q_cnt == 11'd1511);
@@ -911,12 +985,12 @@ module pilot_eq (
     localparam integer MER_SYMS_LOG2 = 6;   // 64 symbols per reading
 
     /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [32:0] mer_h_pwr_s = (eq2_hr * eq2_hr) + (eq2_hi * eq2_hi);
+    wire signed [32:0] mer_h_pwr_s = qam_h_pwr;   // shared with the QAM demapper
     /* verilator lint_on UNUSEDSIGNAL */
-    wire        [34:0] mer_h_x4    = {mer_h_pwr_s[32:0], 2'b00} >> agc_shift;
+    wire        [34:0] mer_h_x4    = qam_h_x4;
     // ($signed: a concatenation is unsigned, and >>> must shift in the sign bit)
-    wire signed [34:0] mer_zr_x4   = $signed({z_re_full, 2'b00}) >>> agc_shift;
-    wire signed [34:0] mer_zi_x4   = $signed({z_im_full, 2'b00}) >>> agc_shift;
+    wire signed [34:0] mer_zr_x4   = qam_zr_x4;
+    wire signed [34:0] mer_zi_x4   = qam_zi_x4;
 
     // |zs| clamped to 4095, |H|^2 clamped to 16383
     wire [34:0] mer_azr_full = mer_zr_x4[34] ? (~mer_zr_x4 + 35'd1) : mer_zr_x4;

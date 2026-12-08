@@ -24,7 +24,8 @@ receiver is to do it (fpga/dvbt/docs/qam_rx_port_plan.md):
 
 Integer model (the one the RTL demapper is to match, and the one in the golden vectors):
 Z and hh are scaled per symbol to integers (mean hh over the symbol = 2^HH_LOG2) and
-  T = (hh * C) >> 16, C = round(2^16 * 2 * 0.75 / sqrt(10 or 42))       (T = 2u)
+  T = 2u by shifts and adds (rtl/dvbt_qam_demap.v, no multiplier):
+      16-QAM T = hh/2 - hh/32 + hh/256,   64-QAM T = hh/4 - hh/64 - hh/256   (floor shifts)
   16-QAM: y2 = |Zr| - T                    64-QAM: y2 = |Zr| - 2T, y4 = ||Zr| - 2T| - T
   (likewise y3, y5 from Zi)
 
@@ -87,15 +88,18 @@ def demap_float(zr, zi, hh, v):
                      np.abs(ar - 4 * u) - 2 * u, np.abs(ai - 4 * u) - 2 * u], axis=-1)
 
 
-def demap_const(v):
-    return int(round(65536 * 2 * 0.75 / np.sqrt(10.0 if v == 4 else 42.0))) if v > 2 else 0
+def demap_t(hh, v):
+    """T = 2u from hh by shifts and adds, as rtl/dvbt_qam_demap.v (hh >= 0)."""
+    if v == 4:
+        return (hh >> 1) - (hh >> 5) + (hh >> 8)    # 0.47266 hh (exact 2 * 0.75 / sqrt(10) = 0.47434)
+    return (hh >> 2) - (hh >> 6) - (hh >> 8)        # 0.23047 hh (exact 2 * 0.75 / sqrt(42) = 0.23146)
 
 
 def demap_int(zr, zi, hh, v):
-    """Integer demapper (int64 arrays in, int64 LLRs out): the RTL's arithmetic."""
+    """Integer demapper (int64 arrays in, int64 LLRs out): rtl/dvbt_qam_demap.v's arithmetic."""
     if v == 2:
         return np.stack([zr, zi], axis=-1)
-    t = (hh * demap_const(v)) >> 16
+    t = demap_t(hh, v)
     ar, ai = np.abs(zr), np.abs(zi)
     if v == 4:
         return np.stack([zr, zi, ar - t, ai - t], axis=-1)

@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
     const int rx_decim3  = (argc > 5) ? std::atoi(argv[5]) : 0;      // 1 = 2 MHz signal (CTRL[4])
     const int fec_ratio  = (argc > 6) ? std::max(1, std::atoi(argv[6])) : 2;   // fec_clk cycles per iq_clk
     const size_t n_fec   = (argc > 7) ? std::strtoull(argv[7], nullptr, 10) : 600000ULL;  // HW FEC run samples
+    const unsigned rx_const = (argc > 8) ? (unsigned)(std::atoi(argv[8]) & 3) : 0U;   // CTRL[15:14]: 0 QPSK, 1 16-QAM, 2 64-QAM
 
     FILE* fin = std::fopen(in_path, "rb");
     if (!fin) { std::perror("fopen"); return 1; }
@@ -282,7 +283,8 @@ int main(int argc, char** argv) {
         // enable=1, gi, hw_fec_en=1 (bit6), decim3 (bit4); fec_sel < 0: fec_auto=1 (bit8) from rate 1/2,
         // else the code rate in CTRL[13:11] (CAP_VER bit 5) with auto off
         const uint32_t ctrl_hw = 0x00000041U | (rx_gi << 1) | (rx_decim3 ? 0x10U : 0U) |
-                                 (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11));
+                                 (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11)) |
+                                 (rx_const << 14);
         axi_write(0x00, ctrl_hw);
         uint32_t ctrl_rb = axi_read(0x00);
         std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x%08X), fec_clk = %d x iq_clk\n",

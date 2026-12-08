@@ -31,6 +31,7 @@ module dvbt_rx_core #(
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
+    input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK); HW FEC only for QAM
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -126,6 +127,7 @@ module dvbt_rx_core #(
     wire        eq_valid;
     wire signed [7:0] eq_re;
     wire signed [7:0] eq_im;
+    wire [47:0] eq_llr;
     wire [10:0] eq_q;
     wire        eq_sym_odd;
     wire        eq_last;
@@ -135,12 +137,14 @@ module dvbt_rx_core #(
         .rst_n         (core_rst_n),
         .gi_locked     (gi_locked),
         .sp_smooth     (sp_smooth),
+        .constel       (constel),
         .s_axis_tvalid (s_axis_fft_tvalid),
         .s_axis_tdata  (s_axis_fft_tdata),
         .s_axis_tlast  (s_axis_fft_tlast),
         .out_valid     (eq_valid),
         .out_re        (eq_re),
         .out_im        (eq_im),
+        .out_llr       (eq_llr),
         .out_q         (eq_q),
         .out_sym_odd   (eq_sym_odd),
         .out_last      (eq_last),
@@ -157,29 +161,32 @@ module dvbt_rx_core #(
         .tps_count     (tps_count)
     );
 
-    // Block 4: 2K Symbol De-interleaver + QPSK Bit De-interleaver + 32-bit DMA Packer
+    // Block 4: 2K Symbol + Bit De-interleaver + Demux (QPSK/16-QAM/64-QAM) + 32-bit DMA Packer
     wire        soft_out_valid;
     wire [15:0] soft_out_i;
     wire [15:0] soft_out_q;
-    wire        pair_valid;
-    wire signed [7:0] pair_x;
-    wire signed [7:0] pair_y;
+    wire        grp_valid;
+    wire [47:0] grp_llr;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [1:0]  grp_constel;
+    wire [15:0] unused_eq_soft = {eq_re, eq_im};   // the QPSK soft bits are also in eq_llr
+    /* verilator lint_on UNUSEDSIGNAL */
 
     sym_deinterleaver u_sym_deinterleaver (
-        .clk        (clk),
-        .rst_n      (core_rst_n),
-        .in_valid   (eq_valid),
-        .in_re      (eq_re),
-        .in_im      (eq_im),
-        .in_q       (eq_q),
-        .in_sym_odd (eq_sym_odd),
-        .in_last    (eq_last),
-        .out_valid  (soft_out_valid),
-        .out_i      (soft_out_i),
-        .out_q      (soft_out_q),
-        .pair_valid (pair_valid),
-        .pair_x     (pair_x),
-        .pair_y     (pair_y)
+        .clk         (clk),
+        .rst_n       (core_rst_n),
+        .constel     (constel),
+        .in_valid    (eq_valid),
+        .in_llr      (eq_llr),
+        .in_q        (eq_q),
+        .in_sym_odd  (eq_sym_odd),
+        .in_last     (eq_last),
+        .out_valid   (soft_out_valid),
+        .out_i       (soft_out_i),
+        .out_q       (soft_out_q),
+        .grp_valid   (grp_valid),
+        .grp_llr     (grp_llr),
+        .grp_constel (grp_constel)
     );
 
     // Block 5: Optional Phase 2 Full Hardware RX FEC (Depunc -> Viterbi -> Sync/Forney -> RS204 -> PRBS)
@@ -198,9 +205,9 @@ module dvbt_rx_core #(
                 .fec_clk_ok        (fec_clk_ok),
                 .fec_code_cfg      (fec_code),
                 .fec_auto          (fec_auto),
-                .in_valid          (pair_valid),
-                .in_x              (pair_x),
-                .in_y              (pair_y),
+                .constel           (constel),
+                .in_valid          (grp_valid),
+                .in_grp            (grp_llr),
                 .out_valid         (fec_out_valid),
                 .out_i             (fec_out_i),
                 .out_q             (fec_out_q),
@@ -214,7 +221,7 @@ module dvbt_rx_core #(
             );
         end else begin : gen_no_hw_fec
             /* verilator lint_off UNUSEDSIGNAL */
-            wire unused_fec_cfg = hw_fec_en ^ (^fec_code) ^ fec_auto ^ pair_valid ^ (^pair_x) ^ (^pair_y) ^
+            wire unused_fec_cfg = hw_fec_en ^ (^fec_code) ^ fec_auto ^ grp_valid ^ (^grp_llr) ^
                                   fec_clk ^ fec_clk_ok;
             /* verilator lint_on UNUSEDSIGNAL */
             assign use_hw_fec        = 1'b0;

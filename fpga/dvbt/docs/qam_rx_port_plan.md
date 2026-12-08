@@ -1,7 +1,7 @@
 # 16-QAM / 64-QAM reception: port plan (GNU Radio gr-dtv as reference)
 
-Status: phase 0 done (reference chain, soft reference, golden vectors; results in section 7),
-no RTL yet. Scope: DVB-T 2K, non-hierarchical (alpha = 1), all code rates,
+Status: phases 0 and 1 done in simulation (results in sections 7 and 8), 64-QAM included;
+not yet built in Vivado or run on a board. Scope: DVB-T 2K, non-hierarchical (alpha = 1), all code rates,
 PlutoSky R2 and LibreSDR (Z7020). Pluto+ (xc7z010) has no receiver and is out of scope. 8K is out of
 scope.
 
@@ -164,7 +164,8 @@ Findings:
 - `u = (3/4) |H|^2 / sqrt(10 or 42)` with H the raw pilot (4/3 boost left in, as pilot_eq.v) is the
   right threshold unit: the integer model gives identical signs. Integer model, for the RTL:
   T = (hh * C) >> 16, C = 31086 (16-QAM) or 15169 (64-QAM); 16-QAM y2 = |Zr| - T; 64-QAM
-  y2 = |Zr| - 2T, y4 = ||Zr| - 2T| - T.
+  y2 = |Zr| - 2T, y4 = ||Zr| - 2T| - T. (Phase 1 replaced the multiply by shifts and adds,
+  T = hh/2 - hh/32 + hh/256 and hh/4 - hh/64 - hh/256, within 0.5 %; see section 8.)
 - The integer vectors scale Z and hh per symbol so that mean hh = 2^12; pilot_eq.v's AGC (target
   mean |Zr| + |Zi| of about 86, 8-bit saturation) is sized for QPSK and will need a separate QAM
   target in phase 1 (outer 64-QAM points sit at 7/sqrt(42) against 1/sqrt(2)).
@@ -179,3 +180,43 @@ order: the demapper input), `sym_odd.u8`, `llr.i32` (demapper output), `serial.i
 bit deinterleaver + demux: the Viterbi input order), `perm_even.i32` / `perm_odd.i32` (the
 deinterleaver as an index map) and `meta.json` (mode, constants, sha256 of each file). The format
 is described in make_qam_vectors.py.
+
+## 8. Phase 1 results (8 Dec 2026): 16-QAM and 64-QAM in the RTL and the daemon
+
+64-QAM came along with 16-QAM: the demapper and the deinterleaver are the same code for v = 4
+and 6, so both are in. Design as in the README section "RX 16-QAM and 64-QAM":
+- `rtl/dvbt_qam_demap.v` in `pilot_eq.v`: per-axis LLRs from Z and |H|^2 (the MER block's |H|^2
+  product is shared: no new DSP), T by shifts and adds, a gain of 2 / 4 after the per-symbol AGC
+  so the constellation step sits where the 3-bit FEC quantizer was set for QPSK. QPSK output is
+  unchanged bit for bit.
+- `rtl/sym_deinterleaver.v`: rewritten with six banks and both permutations on the write side
+  (`dvbt_2k_slot_init.vh` gives {w / 126, w % 126}); the read walks one address per clock.
+- `rtl/dvbt_rx_fec.v`: 18-bit group FIFO (still one RAMB18) and a serializer with a 2-word queue,
+  one soft pair per FEC clock in every mode. A first version with a 1-word prefetch delivered one
+  word every 3 clocks and overflowed even on QPSK at the bench's 2x FEC clock.
+- `rtl/dvbt_rx_axi.v`: CTRL[15:14] constellation, CAP_VER 0x0006007F. A change takes effect at
+  the next symbol and flushes the FEC search; no soft reset needed.
+- `dvbt_rx_daemon.c`: CAP_VER[6] -> 16/64-QAM accepted from TPS (HW FEC mode), CTRL[15:14] set
+  with the code rate, `decoder.modulation`, `capabilities.modulations`, `rx_note`, and
+  `rx_last.json` `constellation` / `modulation` (older files without it still load). `mer_db` is
+  -1 on 16/64-QAM: the MER block decides on QPSK quadrants (phase 2: QAM slicer). Builds without
+  warnings with gcc and the Buildroot arm-linux-gcc.
+
+Simulation, all PASS:
+- `run_checks.sh` (41 checks): every QPSK check with the same numbers as before (MER 19.07 /
+  19.10 dB, same packet counts); 16-QAM 1/2 and 3/4 at 20 dB, 2/3 GI 1/8 found by the auto rate
+  search at 20 dB, 7/8 at 2 MHz and 23 dB, 64-QAM 2/3 at 25 dB, 7/8 at 28 dB: TPS read, ts_locked,
+  0 bad packets, no FIFO overflow (FEC clock 5x the sample clock); golden vectors: demapper and
+  deinterleaver RTL bit-exact against the Python model (16-QAM at 20 dB, 64-QAM at 25 dB, one TPS
+  frame each, `sim/tb_qam_vectors.cpp`).
+- `grdtv/run_phase0.sh` (95 checks): phase 0's matrix, plus gr-dtv's transmitter into our
+  receiver at every constellation and code rate (QPSK 20 dB, 16-QAM 23 dB, 64-QAM 28 dB): 0 bad
+  packets, TPS read as sent. Our receiver decodes an independent standard transmitter in every
+  2K non-hierarchical mode.
+
+Not done yet:
+- Vivado build, timing and utilization (phase 3). Expected cost: 4 more RAMB36 (six LLR banks
+  instead of two), some LUTs for the demapper and the write-side address adders, no DSP.
+- Phase 2: a QAM MER slicer, SNR sweeps against the theoretical thresholds, LLR scale tuning.
+- Bench: PlutoSky R2 (.158 only, by the user's assignment) TX to RX loopback and a B210 capture
+  decoded by gr-dtv, with the user's OK before keying.

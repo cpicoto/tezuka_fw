@@ -8,7 +8,8 @@
 #
 # What it does:
 #   1. Adds rtl/{dvbt_rx_axi.v, dvbt_rx_core.v, gi_sync.v, pilot_eq.v,
-#      sym_deinterleaver.v, dvbt_2k_prbs_init.vh, dvbt_2k_perm_init.vh}
+#      sym_deinterleaver.v, dvbt_qam_demap.v, dvbt_2k_prbs_init.vh,
+#      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh}
 #      to the Vivado project sources.
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
 #      Natural Order, Scaled fixed-point 16-bit).
@@ -26,6 +27,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     add_files -norecurse [list \
         "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
+        "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
@@ -38,9 +40,10 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_cdc_bus.v" \
         "${dvbt_rtl_dir}/gi_sync.v" \
         "${dvbt_rtl_dir}/pilot_eq.v" \
+        "${dvbt_rtl_dir}/dvbt_qam_demap.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
-    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh"]]
+    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
     update_compile_order -fileset sources_1
 

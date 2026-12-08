@@ -83,9 +83,9 @@ at `0x40` / `0x44` / `0x48` (frame bits, weak count, frame counter) and sets `CA
 `app/dvbt/src/dvbt_tps.h` checks a frame (sync word, length indicator, BCH parity) and unpacks it;
 the bench and `dvbt_rx_daemon` share it. Once two frames in a row agree, the daemon:
 - reports them in `/api/status` (`tps`), with an `rx_note` when the mode is one this receiver does
-  not decode (it decodes QPSK, 2K, non-hierarchical, all code rates; before `CAP_VER` bit 5 only
-  1/2 and 2/3);
-- takes the announced guard interval, and for a decodable mode the announced code rate (the
+  not decode (it decodes QPSK, 16-QAM and 64-QAM, 2K, non-hierarchical, all code rates; before
+  `CAP_VER` bit 6 QPSK only, before bit 5 only 1/2 and 2/3);
+- takes the announced guard interval, and for a decodable mode the announced constellation and code rate (the
   code-rate search is off while TPS gives the rate, and comes back 2 s after the signal is lost);
 - keeps the re-lock watchdog from re-acquiring a signal that is locked but not decodable.
 
@@ -129,7 +129,43 @@ after the repeater comes back.
 In simulation (`run_checks.sh`, FEC clock at 2x the sample clock) the TX core's own signal at
 20 dB SNR decodes with 0 bad packets at 6 MHz in QPSK 3/4, 5/6 and 7/8 (rate from TPS), at
 2 MHz in 7/8, and at 6 MHz GI 1/8 in 7/8 found by the auto search from 1/2; QPSK 2/3 at 8 dB
-also decodes with 0 bad packets. 16-QAM, 64-QAM and 8K are not decoded yet.
+also decodes with 0 bad packets. 8K is not decoded.
+
+## RX 16-QAM and 64-QAM
+
+From `CAP_VER` bit 6 (RX `CAP_VER` `0x0006007F`) the receiver also decodes 16-QAM and 64-QAM,
+2K, non-hierarchical, every code rate, with the HW FEC (the soft-bit DMA mode stays QPSK only).
+The plan, the GNU Radio gr-dtv reference chain used to check it and the results are in
+`docs/qam_rx_port_plan.md`.
+
+- `dvbt_qam_demap.v` (inside `pilot_eq.v`): per-axis max-log LLRs from the matched-filter output
+  `Z = Y conj(H)` and `|H|^2` (the MER block's product, no extra DSP); the threshold
+  `T = 2u = 2 (3/4) |H|^2 / sqrt(10 or 42)` is formed by shifts and adds. Every carrier keeps its
+  `|H|^2` (CSI) weight. The per-symbol AGC is followed by a gain of 2 (16-QAM) or 4 (64-QAM) so
+  that the constellation step lands where the 3-bit FEC quantizer was set for QPSK.
+- `sym_deinterleaver.v`: six 4K x 8 ping-pong banks, one per bit `y0..y5`. Symbol and bit
+  deinterleaving are both applied on the write side (a ROM gives each carrier's slot as
+  `{w / 126, w % 126}`, `dvbt_2k_slot_init.vh`), so the read side walks one address per clock and
+  gets the coded bits in transmitted order (demux `b0 b2 b4 b1 b3 b5` / `b0 b2 b1 b3` / `b0 b1`).
+  QPSK goes through the same path, bit for bit as before.
+- `dvbt_rx_fec.v`: one 18-bit word (up to three 3-bit soft pairs) per carrier position through the
+  dual-clock FIFO, and a serializer that hands the depuncturer one pair per clock.
+
+Register: `CTRL[15:14]` = constellation (0 QPSK, 1 16-QAM, 2 64-QAM), taking effect at the next
+OFDM symbol (the HW FEC restarts its search). `dvbt_rx_daemon` sets it from TPS together with the
+code rate, saves it in `rx_last.json` (`constellation`, `modulation`), and reports it as
+`decoder.modulation`; `capabilities.modulations` lists the three. The MER block still decides on
+QPSK quadrants, so `mer_db` reads -1 (unavailable) on 16/64-QAM until it gets a QAM slicer.
+
+Throughput: a 64-QAM 7/8 symbol needs 7938 Viterbi steps; the 50 MHz FEC clock gives 15400 per
+6 MHz symbol and 11550 per 8 MHz symbol. Resources: four more block RAMs than the QPSK receiver,
+no more DSP.
+
+`run_checks.sh` checks, with the TX core's own signal and white noise (FEC clock at 5x the sample
+clock): 16-QAM 1/2 and 3/4 at 20 dB, 2/3 at GI 1/8 found by the auto search, 7/8 at 2 MHz and
+23 dB, 64-QAM 2/3 at 25 dB and 7/8 at 28 dB, each TPS-reported and with 0 bad packets; and the
+demapper and deinterleaver bit-exact against the Python reference on golden vectors
+(`sim/tb_qam_vectors.cpp`). `sim/grdtv/run_phase0.sh` checks the reference against gr-dtv.
 
 ## RX `GET /api/status`: receiver summary for the app
 

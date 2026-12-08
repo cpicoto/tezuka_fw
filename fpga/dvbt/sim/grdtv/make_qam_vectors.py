@@ -66,7 +66,7 @@ def main():
             assert np.all(np.abs(x.astype(np.int64)) < 2 ** 31)
     meta = dict(mod=a.mod, v=v, rate=a.rate, gi=a.gi, source=a.source, snr_db=a.snr, input=os.path.basename(a.inp),
                 first_symbol=s0, nsym=a.nsym, l_mod4_first=int((s0 + r["l0"]) % 4), hh_mean_log2=ref.HH_LOG2,
-                demap_const_q16=ref.demap_const(v), mer_db=round(float(r["mer"]), 2), sha256={})
+                demap="rtl/dvbt_qam_demap.v shift-add T", mer_db=round(float(r["mer"]), 2), sha256={})
     for k, x in files.items():
         p = os.path.join(a.outdir, k)
         x.tofile(p)

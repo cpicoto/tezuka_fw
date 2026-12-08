@@ -8,8 +8,8 @@
 #      coded bits and the gr-dtv RX's bit deinterleaver output
 #   3. our TX core (tb_tx_core, modulation argument) -> gr-dtv RX, same matrix; and the soft
 #      reference on our TX's IQ against gr-dtv RX's deinterleaver output
-#   4. gr-dtv TX QPSK -> our RX (tb_dvbt_rx_axi, HW FEC, rate from TPS): the reference chain
-#      checked against the receiver as it is today
+#   4. gr-dtv TX -> our RX (tb_dvbt_rx_axi, HW FEC): every constellation and code rate with noise;
+#      TPS read, ts_locked, 0 bad packets
 #   5. golden vectors for the RTL benches (make_qam_vectors.py) in $T/vectors
 #
 #   fpga/dvbt/sim/grdtv/run_phase0.sh [quick]     (work files in ${TMPDIR:-/tmp}/dvbt_qam_phase0)
@@ -23,7 +23,7 @@ JOBS="${JOBS:-8}"
 export PYTHONWARNINGS=ignore
 
 V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -CFLAGS -O2 -CFLAGS -I$TOP/app/dvbt/src"
-RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/sym_deinterleaver.v \
+RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
 cd "$D"
@@ -74,19 +74,31 @@ for c in "${cases[@]}"; do
 done
 wait
 
-# 4. gr-dtv QPSK into our receiver (rate from TPS; FEC clock 2x the sample clock, as run_checks.sh)
-for r in "${rates[@]}"; do
-  ri=$(idx "$r" "${RATES[@]}"); P="$T/grx_r${r/\//}"
-  python3 "$G/grdtv_tx.py" "$P.cs16" --mod qpsk --rate "$r" --packets 1500 >/dev/null 2>&1
-  "$T/rxaxi/tb" "$P.cs16" 0 0 "$ri" 0 2 600000 >"$P.log" 2>&1
+# 4. gr-dtv TX into our receiver (tb_dvbt_rx_axi, HW FEC, rate and constellation as from TPS),
+#    with white noise: QPSK at 20 dB, 16-QAM at 23 dB, 64-QAM at 28 dB (FEC clock 5x the sample
+#    clock: 64-QAM 7/8 needs 7938 Viterbi steps per symbol, 7.3x in hardware)
+ourrx() {   # mod rate
+  local m=$1 r=$2 mi ri snr txt P
+  mi=$(idx "$m" "${MODS[@]}"); ri=$(idx "$r" "${RATES[@]}")
+  snr=$(echo "20 23 28" | cut -d' ' -f$((mi + 1))); txt=$(echo "QPSK 16-QAM 64-QAM" | cut -d' ' -f$((mi + 1)))
+  P="$T/grx_${m}_r${r/\//}"
+  python3 "$G/grdtv_tx.py" "$P.cs16" --mod "$m" --rate "$r" --packets "$(pkts "$m")" >/dev/null 2>&1
+  python3 "$D/sim/addnoise.py" "$P.cs16" "$P" "$snr" >/dev/null 2>&1
+  "$T/rxaxi/tb" "${P}_${snr}dB.cs16" 0 0 "$ri" 0 5 600000 "$mi" >"$P.log" 2>&1
+  local l1 l2 okp
   l1=$(grep '\[axi\]\[HW_FEC\] ts_locked=' "$P.log"); l2=$(grep '\[axi\]\[TPS\]' "$P.log")
   okp=$(echo "$l1" | sed -n 's/.* ok_pkts=\([0-9]*\) .*/\1/p')
   if echo "$l1" | grep -q 'ts_locked=1 .* bad_pkts=0 ' && [ "${okp:-0}" -gt 50 ] && echo "$l2" | grep -q "PASS" \
-     && echo "$l2" | grep -q "QPSK rate $r GI 1/32"; then
-    rec PASS "gr-dtv TX -> our RX      qpsk $r GI 1/32: $okp packets, 0 bad, TPS QPSK rate $r" "zz_ourrx"
-  else rec FAIL "gr-dtv TX -> our RX      qpsk $r GI 1/32: $l1 | $l2" "zz_ourrx"; fi
-  rm -f "$P.cs16"
-done
+     && echo "$l2" | grep -q "$txt rate $r GI 1/32"; then
+    rec PASS "gr-dtv TX -> our RX      $m $r GI 1/32 at $snr dB: $okp packets, 0 bad, TPS $txt rate $r" "zz_ourrx_$m"
+  else rec FAIL "gr-dtv TX -> our RX      $m $r GI 1/32 at $snr dB: $l1 | $l2" "zz_ourrx_$m"; fi
+  rm -f "$P.cs16" "${P}_${snr}dB.cs16"
+}
+for m in "${MODS[@]}"; do for r in "${rates[@]}"; do
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  ourrx "$m" "$r" &
+done; done
+wait
 
 # 5. golden vectors: one TPS frame (68 symbols) each, from symbol 1
 vec() {   # name iq mod source snr

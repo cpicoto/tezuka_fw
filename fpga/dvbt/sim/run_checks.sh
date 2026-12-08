@@ -5,6 +5,9 @@
 #   3. MER end to end: the TX core's own 6 MHz output plus white noise at 20 dB SNR, through the RX
 #      core (tb_full_pl) and through the AXI wrapper with HW FEC (tb_dvbt_rx_axi); both must lock and
 #      read the MER inside MER_LO..MER_HI (about 0.9 dB under the SNR with the unsmoothed estimator)
+#   4. TPS and every code rate (QPSK), then 16-QAM and 64-QAM (CTRL[15:14]) end to end
+#   5. QAM golden vectors (grdtv/make_qam_vectors.py on the TX core's 16/64-QAM output with noise):
+#      dvbt_qam_demap.v and sym_deinterleaver.v bit-exact against dvbt_qam_softbits_ref.py
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -13,7 +16,7 @@ TOP="$(cd "$D/../.." && pwd)"                     # repository root
 T="${TMPDIR:-/tmp}/dvbt_rtl_checks"; mkdir -p "$T"; cd "$D"
 SNR=20; MER_LO=18.5; MER_HI=19.7
 V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -CFLAGS -O2 -CFLAGS -I$TOP/app/dvbt/src"
-RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/sym_deinterleaver.v \
+RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
@@ -69,8 +72,8 @@ fi
 
 # TPS (CAP_VER bit 4) and every code rate (CAP_VER bit 5): the receiver reads the transmitter's
 # parameters, and decodes the stream with the code rate set from them (as dvbt_rx_daemon does).
-# tb_tx_core args: out interp3 rate(0..4 = 1/2..7/8) packets stress win gain gi.
-# tb_dvbt_rx_axi args: in start gi fec(0..4, -1 = auto search from 1/2) decim3 fec_clk/iq_clk samples.
+# tb_tx_core args: out interp3 rate(0..4 = 1/2..7/8) packets stress win gain gi [mod 0..2].
+# tb_dvbt_rx_axi args: in start gi fec(0..4, -1 = auto search from 1/2) decim3 fec_clk/iq_clk samples [constellation 0..2].
 # The FEC clock runs at 2x the sample clock here (7.3x in hardware): 4224 steps per 6 MHz symbol,
 # enough for 7/8 (2646); on the sample clock alone (2112) only 1/2 and 2/3 fit.
 tps_check() {   # <label> <rx log> <expect regex>
@@ -103,6 +106,44 @@ for cfg in "4 0 ${SNR} 7/8 1/32 0 1200 4 600000" "2 0 ${SNR} 3/4 1/32 0 1200 2 6
   maxbad=0; [ "$3" -lt 15 ] && maxbad=1000000
   fec_check "QPSK $4 GI $5 ${bw} MHz at $3 dB, $how" "$T/rx_$tag.log" "$4" "$maxbad"
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$3dB.cs16"
+done
+
+# 16-QAM and 64-QAM (CAP_VER bit 6, CTRL[15:14]; tb_tx_core 9th arg, tb_dvbt_rx_axi 8th arg).
+# A QAM symbol carries 2x (16-QAM) or 3x (64-QAM) the Viterbi steps of QPSK, up to 7938 for 64-QAM
+# 7/8: the FEC clock runs at 5x the sample clock here (10560 steps per 6 MHz symbol; 7.3x in hardware).
+# mod rate gi snr mod-text rate-text interp3(2 MHz) packets rx-fec rx-samples
+for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 2400 2 600000" \
+           "1 1 2 ${SNR} 16-QAM 2/3 0 2400 -1 1500000" "1 4 0 23 16-QAM 7/8 1 1400 4 1400000" \
+           "2 1 0 25 64-QAM 2/3 0 3000 1 600000"         "2 4 0 28 64-QAM 7/8 0 3000 4 600000"; do
+  set -- $cfg
+  bw=6; [ "$7" = 1 ] && bw=2
+  tag="m$1_r$2_g$3_$4dB_${bw}m_f$9"
+  gtxt=$(echo "1/32 1/16 1/8 1/4" | cut -d' ' -f$(( $3 + 1 )))
+  "$T/txcore/tb" "$T/tx_$tag.cs16" "$7" "$2" "$8" 0 0 4096 "$3" "$1" >"$T/tx_$tag.log" 2>&1 || bad "tb_tx_core $tag"
+  python3 "$D/sim/addnoise.py" "$T/tx_$tag.cs16" "$T/tx_$tag" "$4" >/dev/null 2>&1 || bad "addnoise.py $tag"
+  "$T/rxaxi/tb" "$T/tx_${tag}_$4dB.cs16" 0 "$3" "$9" "$7" 5 "${10}" "$1" >"$T/rx_$tag.log" 2>&1
+  how="rate from TPS"; [ "$9" = -1 ] && how="auto search"
+  tps_check "$5 $6 GI $gtxt ${bw} MHz at $4 dB" "$T/rx_$tag.log" "$5 rate $6 GI $gtxt 2K"
+  fec_check "$5 $6 GI $gtxt ${bw} MHz at $4 dB, $how" "$T/rx_$tag.log" "$6" 0
+  rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
+done
+
+# 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
+$V --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
+  "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"
+$V --Mdir "$T/vdeint" --top-module sym_deinterleaver -CFLAGS -DTB_DEINT rtl/sym_deinterleaver.v \
+  "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdeint_build.log" 2>&1 || bad "build tb_qam_vectors (deint)"
+for cfg in "1 16qam 20" "2 64qam 25"; do
+  set -- $cfg
+  "$T/txcore/tb" "$T/vec_$2.cs16" 0 1 1500 0 0 4096 0 "$1" >/dev/null 2>&1 || bad "tb_tx_core vectors $2"
+  python3 "$D/sim/addnoise.py" "$T/vec_$2.cs16" "$T/vec_$2" "$3" >/dev/null 2>&1
+  python3 "$D/sim/grdtv/make_qam_vectors.py" "$T/vec_$2_$3dB.cs16" "$T/vec_$2" --mod "$2" --rate 2/3 \
+    --source tb_tx_core --snr "$3" >"$T/vec_$2.log" 2>&1 || bad "make_qam_vectors $2"
+  for b in vdemap vdeint; do
+    r=$("$T/$b/tb" "$T/vec_$2" 2>&1 | tail -1)
+    echo "$r" | grep -q PASS && ok "golden vectors $2 at $3 dB: ${r#*: }" || { bad "golden vectors $2 ($b)"; echo "  $r"; }
+  done
+  rm -f "$T/vec_$2.cs16" "$T/vec_$2_$3dB.cs16"
 done
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
