@@ -298,7 +298,7 @@
       <input type="number" id="f-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
       <div class="presets" id="preset-bar"></div>
       <div class="preset-add">
-        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves current freq/BW/FEC/GI)">
+        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves current freq/BW)">
         <button type="button" id="btn-add-preset">+ Add Preset</button>
       </div>
     </div>
@@ -315,21 +315,14 @@
     </div>
 
     <div class="form-row">
-      <label for="f-fec"><span>Inner FEC Rate</span></label>
-      <select id="f-fec">
-        <option value="1/2" selected>1/2</option>
-        <option value="2/3">2/3</option>
-      </select>
-    </div>
-
-    <div class="form-row">
-      <label for="f-gi"><span>Guard Interval (GI)</span></label>
-      <select id="f-gi">
-        <option value="0" selected>1/32 (Ng=64)</option>
-        <option value="1">1/16 (Ng=128)</option>
-        <option value="2">1/8 (Ng=256)</option>
-        <option value="3">1/4 (Ng=512)</option>
-      </select>
+      <label><span>Detected from the signal (TPS)</span><span id="tps-src">--</span></label>
+      <div class="stats-grid" style="grid-template-columns:repeat(2,1fr);">
+        <div class="stat"><div class="k">Modulation</div><div class="v" id="d-mod">--</div></div>
+        <div class="stat"><div class="k">Code rate</div><div class="v" id="d-rate">--</div></div>
+        <div class="stat"><div class="k">Guard interval</div><div class="v" id="d-gi">--</div></div>
+        <div class="stat"><div class="k">Mode / hierarchy</div><div class="v" id="d-mode">--</div></div>
+      </div>
+      <div class="mono" id="d-note" style="margin-top:6px;">Only the frequency and bandwidth are needed: the receiver finds the rest by itself.</div>
     </div>
 
     <div class="form-row">
@@ -481,8 +474,6 @@ function saveRxPrefs() {
   const p = {
     freq_mhz: parseFloat(document.getElementById('f-freq').value),
     bw_mhz: document.getElementById('f-bw').value,
-    fec_rate: document.getElementById('f-fec').value,
-    gi_sel: document.getElementById('f-gi').value,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -493,12 +484,10 @@ const savedRxPrefs = loadRxPrefs();
 if (savedRxPrefs) {
   if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
   if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = String(savedRxPrefs.bw_mhz);
-  if (savedRxPrefs.fec_rate) document.getElementById('f-fec').value = savedRxPrefs.fec_rate;
-  if (savedRxPrefs.gi_sel != null) document.getElementById('f-gi').value = String(savedRxPrefs.gi_sel);
   if (savedRxPrefs.gain_mode) document.getElementById('f-gmode').value = savedRxPrefs.gain_mode;
   if (isFinite(savedRxPrefs.gain_db)) document.getElementById('f-gain').value = String(savedRxPrefs.gain_db);
 }
-['f-freq', 'f-bw', 'f-fec', 'f-gi', 'f-gmode', 'f-gain'].forEach((id) => {
+['f-freq', 'f-bw', 'f-gmode', 'f-gain'].forEach((id) => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('change', saveRxPrefs);
 });
@@ -528,10 +517,8 @@ function sanitizeRxPresets(arr) {
     const freq = Number(p.freq_mhz);
     if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
     const bw = Number(p.bw_mhz) || 6;
-    const fec = (p.fec_rate === '2/3') ? '2/3' : '1/2';
-    const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
     const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
-    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi });
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw });
     if (out.length >= 24) break;
   }
   return out;
@@ -595,8 +582,6 @@ async function syncRxPresetsFromSdr() {
 function applyPreset(p, autoApply) {
   document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
   document.getElementById('f-bw').value = String(p.bw_mhz);
-  document.getElementById('f-fec').value = p.fec_rate;
-  document.getElementById('f-gi').value = String(p.gi_sel || 0);
   if (autoApply) applyConfig();
 }
 
@@ -617,7 +602,7 @@ function renderPresets() {
     chip.className = 'preset-chip';
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz BW · FEC ${p.fec_rate}`;
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz BW`;
     btn.textContent = p.label;
     btn.addEventListener('click', () => applyPreset(p, true));
     chip.appendChild(btn);
@@ -645,17 +630,15 @@ document.getElementById('btn-add-preset').addEventListener('click', () => {
     return;
   }
   const bw = parseInt(document.getElementById('f-bw').value, 10);
-  const fec = document.getElementById('f-fec').value;
-  const gi = parseInt(document.getElementById('f-gi').value, 10);
   const nameInput = document.getElementById('f-preset-name');
   const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
   const cur = loadCustomPresets();
-  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi });
+  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw });
   saveCustomPresets(cur);
   nameInput.value = '';
   renderPresets();
   pushRxPresetsToSdr(cur);
-  document.getElementById('cfg-msg').textContent = `Saved preset "${label}" (${freq.toFixed(3)} MHz, ${bw} MHz, FEC ${fec})`;
+  document.getElementById('cfg-msg').textContent = `Saved preset "${label}" (${freq.toFixed(3)} MHz, ${bw} MHz)`;
 });
 
 document.getElementById('f-freq').addEventListener('keydown', (e) => {
@@ -700,8 +683,11 @@ function startPlayerInternal() {
   }
   const tok = getAuthToken();
   const streamUrl = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
+  // The pairing token is in the URL, so the request needs no cookies. With credentials on, a page
+  // on :443 fetching the stream from :8488 is refused: the daemon answers Access-Control-Allow-Origin: *,
+  // which a credentialed cross-origin request does not accept.
   const p = window.mpegts.createPlayer(
-    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: true },
+    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: false },
     {
       enableWorker: true,
       enableStashBuffer: false,
@@ -792,8 +778,6 @@ async function applyConfig() {
   const payload = {
     freq_mhz: freqVal,
     bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
-    fec_rate: document.getElementById('f-fec').value,
-    gi_sel: parseInt(document.getElementById('f-gi').value, 10),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
@@ -808,12 +792,38 @@ async function applyConfig() {
     if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
     const j = await r.json();
     const d3 = (j.fpga && j.fpga.decim3) ? ' · 3× HW FIR' : '';
-    msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}, FEC ${j.fec_rate})` : (`Error: ${j.error || 'failed'}`);
+    msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}; searching for the signal parameters)` :(`Error: ${j.error || 'failed'}`);
   } catch (e) {
     msg.textContent = 'Request failed: ' + e.message;
   }
 }
 document.getElementById('btn-apply').addEventListener('click', applyConfig);
+
+// The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
+// This only shows what it found; the page never sends them.
+function updateDetected(s) {
+  const t = s.tps || {}, d = s.decoder || {};
+  const set = (id, v) => { document.getElementById(id).textContent = v; };
+  const note = document.getElementById('d-note');
+  if (t.valid) {
+    set('d-mod', t.constellation || '--');
+    set('d-rate', t.code_rate || '--');
+    set('d-gi', t.guard_interval || '--');
+    set('d-mode', `${t.mode || '--'} / ${t.hierarchy_text || '--'}`);
+    set('tps-src', 'from TPS');
+    note.textContent = s.rx_note || (s.ts_locked ? 'Locked: the receiver is decoding what the transmitter announces.' : 'TPS read; waiting for the decoder to lock.');
+  } else {
+    // No TPS frame yet: show what the decoder is trying, marked as a guess
+    set('d-mod', d.modulation || '--');
+    set('d-rate', d.code_rate ? d.code_rate + (d.code_rate_search ? ' (searching)' : '') : '--');
+    set('d-gi', d.guard_interval ? d.guard_interval + (d.gi_search ? ' (searching)' : '') : '--');
+    set('d-mode', d.mode ? `${d.mode} / ${d.hierarchy || 'none'}` : '--');
+    set('tps-src', s.ts_locked ? 'locked, no TPS' : 'searching');
+    note.textContent = (t.available === false)
+      ? 'This bitstream does not decode TPS: the receiver searches the code rate and guard interval instead.'
+      : 'Searching: the receiver tries the code rates and guard intervals until it locks.';
+  }
+}
 
 function setBadge(id, text, cls) {
   const el = document.getElementById(id);
@@ -857,6 +867,7 @@ async function pollStatus() {
       applyBtn.title = nlLockedForUser ? 'RX frequency changes are restricted to admins during net times.' : '';
     }
     setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
+    updateDetected(s);
     document.getElementById('b-arch').textContent = s.arch || 'FEC';
 
     if (s.fpga && s.fpga.present) {
@@ -895,7 +906,7 @@ async function pollStatus() {
       const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
       document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
       document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fec_rate}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
@@ -904,11 +915,9 @@ async function pollStatus() {
         else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
         else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';
         else document.getElementById('f-bw').value = '8';
-        if (s.fec_rate) document.getElementById('f-fec').value = s.fec_rate;
         if (!initializedForm) {
           document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
           document.getElementById('f-gain').value = Math.round(s.gain_db || 50);
-          document.getElementById('f-gi').value = String(s.gi_sel || 0);
           updateGainUI();
         }
         initializedForm = true;

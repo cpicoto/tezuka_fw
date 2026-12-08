@@ -2489,7 +2489,7 @@ function startRxMonitor() {
   const v = $('rx-vid');
   const rxTok = getAuthToken();
   const p = mpegts.createPlayer(
-    { type: 'mpegts', isLive: true, url: RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : ''), hasAudio: true, hasVideo: true, withCredentials: true },
+    { type: 'mpegts', isLive: true, url: RX_HTTP + '/stream.ts' + (rxTok ? ('?token=' + encodeURIComponent(rxTok)) : ''), hasAudio: true, hasVideo: true, withCredentials: false },
     {
       enableWorker: true,
       enableStashBuffer: false,

@@ -1576,7 +1576,9 @@ static void* http_worker_fn(void* arg) {
                                              keep_alive, 1);
                 } else {
                     const char* body = hdr_end + 4;
-                    double freq_mhz = 0.0, bw_d = 6.0, gi_d = 0.0, gain_d = 50.0;
+                    // gi_sel and fec_rate are optional: the receiver finds both itself (GI search, code-rate
+                    // search, TPS). Without gi_sel it starts from the guard interval it has now.
+                    double freq_mhz = 0.0, bw_d = 6.0, gi_d = -1.0, gain_d = 50.0;
                     char gmode[32] = "slow_attack";
                     char fec_str[16] = "";
                     int has_freq = (parse_json_double(body, "freq_mhz", &freq_mhz) == 0);
@@ -1623,7 +1625,7 @@ static void* http_worker_fn(void* arg) {
                             g_soft_mean_ema = 0.0;   // re-measure from the next chunk
                             pthread_mutex_unlock(&g_soft_mtx);
                         }
-                        int gi_sel = ((int)gi_d) & 3;
+                        int gi_sel = (gi_d < 0.0) ? (w->gi_sel & 3) : (((int)gi_d) & 3);
                         int decim3 = (bw_i == 2) ? 1 : 0;
                         // Same channel as the last good lock: start from its GI and code rate
                         RxLastLock last;
