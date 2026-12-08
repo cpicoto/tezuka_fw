@@ -213,6 +213,60 @@ const DOCS = {
       },
 
       {
+        id: 'dvbt',
+        icon: 'datv',
+        title: 'DVB-T (Receiver, Transmitter, Webcam)',
+        desc: 'DVB-T 2K receiver and transmitter for boards built with the DVB-T firmware (feature flag dvbt). The pages are embedded from /DVB-T/ and listed under DATV.',
+        groups: [
+          {
+            title: 'Pages',
+            rows: [
+              ['DVB-T Receiver', 'Live receive: tune, lock status, MER and SNR, and in-browser playback of the decoded transport stream.'],
+              ['DVB-T Transmitter', 'Frequency, bandwidth and TX port (TX1 / TX2), arm auto-key, stop and mute, attenuation and IQ gain.'],
+              ['DVB-T Webcam', 'Streams the browser webcam as DVB-T with WebCodecs H.264 and AAC over the /ws/tx WebSocket. Needs camera and microphone permission.'],
+            ],
+          },
+          {
+            title: 'Addresses and ports',
+            rows: [
+              [':8089', 'Dashboard, login gate and proxy for the DVB-T services. Keep private on the LAN; use a reverse proxy for remote access.'],
+              [':8088', 'Receiver API (/api/status, /api/config) and the decoded stream at /stream.ts.'],
+              [':5000', 'MPEG-TS ingest, UDP and TCP. Direct UDP: udp://<ip>:5000?pkt_size=1316. TCP: tcp://<ip>:5000.'],
+              [':1935', 'RTMP ingest for OBS: server rtmp://<ip>:1935/live, stream key from the TX settings.'],
+              [':9001', 'MQTT over WebSocket used by the Dashboard for live values.'],
+            ],
+          },
+          {
+            title: 'Transmitter safety',
+            rows: [
+              ['Boot state', 'RF is always muted on boot and when the TX daemon restarts.'],
+              ['Pre-key', 'Off by default. RF keys only after a stream arrives, or on the start request in VOX mode.'],
+              ['Stop & Mute / INHIBIT', 'Mute at once. INHIBIT also blocks all keying until it is cleared.'],
+              ['Auto-unkey', 'RF drops when the input stops (idle timeout) or when a TCP source closes and the queue drains.'],
+              ['Underruns and clips', 'Watch the underrun and clip counters on the TX page. Keep the IQ gain at 9.4 dB unless clipping is zero at a higher setting.'],
+            ],
+          },
+          {
+            title: 'Receiver',
+            rows: [
+              ['Code rates', 'Decodes FEC 1/2 to 7/8. Follows the transmitter’s TPS parameters (modulation, FEC, guard interval).'],
+              ['Lock and MER', 'ts_locked means the transport stream is decoding. mer_db is the MER from the FPGA equaliser; SNR is estimated from the BER.'],
+              ['Matching settings', 'Bandwidth, FEC and guard interval must match the transmitter, or the receiver never locks.'],
+              ['Last good lock', 'The receiver tries the last good lock first after a restart.'],
+            ],
+          },
+          {
+            title: 'Firmware and updates',
+            rows: [
+              ['SD boot', 'Format the card FAT32, copy the contents of sdimg/ to the root. Do not flash the .frm file on SD-boot boards.'],
+              ['Automatic updates', 'The *_dvbt boards check the cpicoto/tezuka_fw releases and install signed updates.'],
+              ['Boot switches (PlutoSky R2)', 'Both switches up = SD boot. Switch 1 up and switch 2 down = QSPI firmware.'],
+            ],
+          },
+        ],
+      },
+
+      {
         id: 'analysis',
         icon: 'analysis',
         title: 'Analysis',
@@ -939,6 +993,60 @@ const DOCS = {
               ['FEC courant', 'FEC actif en mode variable (auto).'],
               ['Erreur CC PID', 'PID avec erreur de continuité (rouge).'],
               ['Firmware', 'Version du firmware PlutoSDR.'],
+            ],
+          },
+        ],
+      },
+
+      {
+        id: 'dvbt',
+        icon: 'datv',
+        title: 'DVB-T (Récepteur, Émetteur, Webcam)',
+        desc: 'Récepteur et émetteur DVB-T 2K pour les cartes compilées avec le firmware DVB-T (option dvbt). Les pages sont intégrées depuis /DVB-T/ et listées sous DATV.',
+        groups: [
+          {
+            title: 'Pages',
+            rows: [
+              ['Récepteur DVB-T', 'Réception en direct : accord, état de verrouillage, MER et SNR, et lecture dans le navigateur du flux de transport décodé.'],
+              ['Émetteur DVB-T', 'Fréquence, largeur de bande et port TX (TX1 / TX2), armement auto-key, arrêt et mise en sourdine, atténuation et gain IQ.'],
+              ['Webcam DVB-T', 'Diffuse la webcam du navigateur en DVB-T (H.264 WebCodecs et AAC) via le WebSocket /ws/tx. Nécessite l’autorisation caméra et micro.'],
+            ],
+          },
+          {
+            title: 'Adresses et ports',
+            rows: [
+              [':8089', 'Tableau de bord, page de connexion et relais des services DVB-T. À garder privé sur le réseau local ; utilisez un reverse proxy pour l’accès distant.'],
+              [':8088', 'API du récepteur (/api/status, /api/config) et flux décodé à /stream.ts.'],
+              [':5000', 'Entrée MPEG-TS, UDP et TCP. UDP direct : udp://<ip>:5000?pkt_size=1316. TCP : tcp://<ip>:5000.'],
+              [':1935', 'Entrée RTMP pour OBS : serveur rtmp://<ip>:1935/live, clé de flux définie dans les réglages TX.'],
+              [':9001', 'MQTT sur WebSocket utilisé par le tableau de bord pour les valeurs en direct.'],
+            ],
+          },
+          {
+            title: 'Sécurité de l’émetteur',
+            rows: [
+              ['État au démarrage', 'La RF est toujours en sourdine au démarrage et au redémarrage du démon TX.'],
+              ['Pré-armement', 'Désactivé par défaut. La RF ne s’ouvre qu’après l’arrivée d’un flux, ou sur la requête de démarrage en mode VOX.'],
+              ['Arrêt et sourdine / INHIBIT', 'Mise en sourdine immédiate. INHIBIT bloque en plus toute ouverture jusqu’à sa désactivation.'],
+              ['Fermeture automatique', 'La RF se coupe quand l’entrée s’arrête (délai d’inactivité) ou quand une source TCP se ferme et que la file se vide.'],
+              ['Underruns et écrêtages', 'Surveillez les compteurs d’underruns et d’écrêtage sur la page TX. Gardez le gain IQ à 9,4 dB tant que l’écrêtage n’est pas nul à un réglage plus élevé.'],
+            ],
+          },
+          {
+            title: 'Récepteur',
+            rows: [
+              ['Taux de codage', 'Décode les FEC 1/2 à 7/8. Suit les paramètres TPS de l’émetteur (modulation, FEC, intervalle de garde).'],
+              ['Verrouillage et MER', 'ts_locked indique que le flux de transport est décodé. mer_db est le MER de l’égaliseur FPGA ; le SNR est estimé à partir du BER.'],
+              ['Réglages à faire correspondre', 'La largeur de bande, le FEC et l’intervalle de garde doivent correspondre à l’émetteur, sinon le récepteur ne se verrouille jamais.'],
+              ['Dernier verrouillage valide', 'Après un redémarrage, le récepteur essaie d’abord le dernier verrouillage valide.'],
+            ],
+          },
+          {
+            title: 'Firmware et mises à jour',
+            rows: [
+              ['Démarrage SD', 'Formatez la carte en FAT32 et copiez le contenu de sdimg/ à la racine. Ne flashez pas le fichier .frm sur les cartes qui démarrent depuis la SD.'],
+              ['Mises à jour automatiques', 'Les cartes *_dvbt vérifient les versions de cpicoto/tezuka_fw et installent les mises à jour signées.'],
+              ['Interrupteurs de démarrage (PlutoSky R2)', 'Les deux interrupteurs en haut = démarrage SD. Interrupteur 1 en haut et interrupteur 2 en bas = firmware QSPI.'],
             ],
           },
         ],
