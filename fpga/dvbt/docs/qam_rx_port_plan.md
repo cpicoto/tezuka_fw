@@ -1,0 +1,121 @@
+# 16-QAM / 64-QAM reception: port plan (GNU Radio gr-dtv as reference)
+
+Status: plan, nothing implemented. Scope: DVB-T 2K, non-hierarchical (alpha = 1), all code rates,
+PlutoSky R2 and LibreSDR (Z7020). Pluto+ (xc7z010) has no receiver and is out of scope. 8K is out of
+scope.
+
+Sources read: GNU Radio `main`, `gr-dtv/lib/dvbt/` (dvbt_demap_impl.cc, dvbt_bit_inner_deinterleaver_impl.cc,
+dvbt_symbol_inner_interleaver_impl.cc, dvbt_viterbi_decoder_impl.cc, dvbt_reference_signals_impl.cc),
+GPL-3.0-or-later, the same licence as `package/dvbt`. This tree: `fpga/dvbt/rtl/`, `app/dvbt/src/`.
+
+## 1. What gr-dtv does, next to what we do
+
+| Stage | gr-dtv | This receiver | Take from gr-dtv? |
+|---|---|---|---|
+| Channel estimate | One symbol's scattered pilots, gain = pilot / received, linear interpolation in frequency (ref.cc:309, 400-440) | Same estimate (pilot_eq.v header, item 4), optional 3/5/7-tap smoothing | No: same method |
+| Equalization | Zero-forcing: data x (1 / H), amplitude-normalized | Matched filter Z = Y conj(H): no divider, CSI-weighted (|H|^2 scaling) | No: ours is cheaper and better for soft decisions |
+| Demapping | Hard: squared distance to all 2^v points, keep the nearest (demap_impl.cc:104-121) | None yet: Re/Im are the QPSK soft bits | Bit mapping only (see 2) |
+| Bit deinterleaver | Scatter b[e][H_e(w)] = bit e of carrier w, forward offsets {0,63,105,42,21,84} (bit_inner_deinterleaver_impl.cc) | v = 2 only, fused into the symbol deinterleaver read (sym_deinterleaver.v:75) | Index math, as the golden model |
+| Demux | Serial order from d_perm: b0 b2 b4 b1 b3 b5 (64-QAM), b0 b2 b1 b3 (16-QAM) | QPSK pair only | Yes, as the golden model |
+| Symbol deinterleaver | H(q) table, direction swaps on odd/even symbols (symbol_inner_interleaver_impl.cc:154-171) | Same, with even/odd H ROMs | Already equivalent |
+| Viterbi | Hard bits 0/1, punctured positions = 2 (erasure) (viterbi_decoder_impl.cc:630-650), SSE2 or generic C | 3-bit soft, depuncturer + Viterbi in the FPGA at 50 MHz | No |
+
+Two independent results from reading gr-dtv:
+- The receive offsets are the inverse of the transmit ones. gr-dtv scatters with the forward table;
+  written as a gather that is offsets {0, 63, 21, 84, 105, 42}, which is what the scope (section 2 of
+  the QAM scope) derived from our TX. For QPSK both forms are {0, 63}, which is why a wrong direction
+  cannot show today.
+- The demux order b0 b2 b4 b1 b3 b5 matches the inverse of our TX demux (dvbt_tx_fec.v:323-340).
+
+## 2. Port, do not copy
+
+gr-dtv is a correct, standard-checked hard-decision receiver. Its value here is as a reference, not
+as code to translate:
+
+- **Not its demapper.** A nearest-point search over 64 points per carrier costs 64 complex distances
+  per clock in RTL and throws the soft information away. Hard decisions into the Viterbi cost about
+  2 dB against soft decisions on a Gaussian channel, and our QPSK path is already soft. We implement
+  per-axis max-log LLRs instead (16-QAM: L0 = z, L1 = |z| - 2u; 64-QAM: L0 = z, L1 = |z| - 4u,
+  L2 = ||z| - 4u| - 2u, u = (3/4)|H|^2 / sqrt(10 or 42)), which need one constant multiply of |H|^2
+  and adders.
+- **Not its equalizer.** Zero-forcing needs a complex divider per carrier and amplifies noise on faded
+  carriers; ours keeps the |H|^2 weighting that the soft decoder wants.
+- **Not its receiver on the ARM.** The Zynq's Cortex-A9 has no SSE2, so gr-dtv's Viterbi falls back to
+  generic C, far below the 31.7 Mbit/s of 8 MHz 64-QAM 7/8. QAM stays hardware-FEC only.
+- **Yes: its constellation bit mapping, bit deinterleaver, demux and symbol deinterleaver index math**,
+  as an independent golden model for the Python reference and the test vectors.
+- **Yes: its transmitter and receiver as independent test equipment** (section 3). This is the main
+  thing gr-dtv adds: today our QAM transmitter is the only QAM source, so a TX bug mirrored by an RX bug
+  would pass every loopback test while no other receiver could decode us.
+
+## 3. Reference chain (GNU Radio on the workstation, B210 for captures)
+
+gr-dtv is available in two places, both checked on 7 Dec 2026:
+- Windows, conda env `gnuradio` (GNU Radio 3.10.1.1): gr-dtv imports when run through
+  `conda run -n gnuradio` (or an activated env; bare `python.exe` misses its DLLs). Its `gr-uhd` does
+  not load there (`uhd_python`: procedure not found, against the env's UHD 4.1.0.5), so this env does
+  not drive the B210 directly.
+- WSL `copilot-tezuka-build-bed3d110` (GNU Radio 3.10.9.2): gr-dtv imports.
+
+The B210 (LibreSDR B210 clone, 200T FPGA image) is driven from the conda env `uhd` (UHD 4.11) with the
+bench helper that keeps the device open between captures (`b210_dev.py`, 1255 MHz antenna on RX2 B,
+70 cm on RX2 A). Captures are written as cs16 files and decoded offline by gr-dtv in the `gnuradio`
+env, so the two environments never have to share a process. gr-dtv's 6 MHz sample rate is exactly
+48/7 = 6.857143 MS/s, the rate this receiver and the B210 captures already use, so no resampling is
+needed.
+
+1. **gr-dtv TX to our RX.** A flowgraph script (no GUI) produces 2K IQ files for QPSK, 16-QAM and
+   64-QAM at the code rates and guard intervals in the test matrix, from a known TS (one of
+   /boot/dvbt/test_*.ts). The files go through `sim/addnoise.py` into `tb_dvbt_rx_axi`.
+   Pass: TPS shows the constellation, ts_locked, the TS out equals the TS in.
+2. **Our TX to gr-dtv RX.** Our TX core's output (Verilator `tb_tx_core` with the new modulation
+   argument) and a B210 capture of a board transmitting QAM go into the gr-dtv receive chain. Pass: the
+   TS decodes. This checks our transmitter against the standard, independent of our receiver.
+3. **Python soft reference.** `sim/dvbt_qam_softbits_ref.py` (new, next to `dvbt_softbits_ref.py`):
+   max-log demap, inverse bit interleaver, demux. Check: on noise-free gr-dtv IQ, the signs of its
+   LLRs equal gr-dtv's hard decisions bit for bit, after its deinterleaver.
+
+The scripts live in `fpga/dvbt/sim/grdtv/`; they need GNU Radio only on the workstation (Windows env
+or WSL), not in the image or CI. Fixing `gr-uhd` in the Windows `gnuradio` env (a UHD build that
+matches it) would allow live B210 flowgraphs, but nothing in this plan depends on it.
+
+## 4. Phases
+
+| Phase | Work | Effort |
+|---|---|---|
+| 0 | Reference chain (section 3, items 1-3), golden vectors, `tb_tx_core` modulation argument | 3-4 days |
+| 1 | 16-QAM: demapper with LLR scaling, write-side-permuted 4-bank deinterleaver, 18-bit pair FIFO + serializer, CTRL[15:14] constellation and CAP_VER bit 6, daemon (tps_supported, decoder/capabilities JSON, rx_note, rx_last.json modulation) | 1.5-2 weeks |
+| 2 | 64-QAM: 6 banks, LLR shift tuning, QAM MER slicer (report MER as unavailable until then), SNR sweeps | 1-1.5 weeks |
+| 3 | 8 MHz 64-QAM 7/8 throughput, SEARCH_PAIRS_MAX scaled by v/2, timing closure on both Z7020 bitstreams, LibreSDR branch update, over-the-air tests | about 1 week |
+
+Total about 4.5 to 5.5 weeks of focused work.
+
+## 5. Test matrix
+
+Simulation (each against both TX sources, ours and gr-dtv):
+
+| Mode | SNR | Pass |
+|---|---|---|
+| QPSK, all rates (regression) | as today | bit-identical to the current checks |
+| 16-QAM 1/2, 3/4 | 20 dB | 0 bad packets |
+| 64-QAM 2/3 | 25 dB | 0 bad packets |
+| 64-QAM 7/8 | 28 dB, fec_ratio 5 | 0 bad packets, no FIFO overflow |
+| 16-QAM 1/2 sweep | 8-16 dB | threshold within 1.5 dB of theory (~9.5 dB) |
+| 64-QAM 2/3 sweep | 14-24 dB | threshold within 1.5 dB of theory (~17 dB) |
+
+Bench: PlutoSky TX2 to RX2 loopback, then LibreSDR to PlutoSky over RF, 16/64-QAM at 6 and 8 MHz:
+0 bad packets for 10 minutes, `/api/status` tps.supported true and decoder.modulation matching; and a
+B210 capture of each mode decoded by gr-dtv (section 3, item 2).
+
+## 6. Risks and open questions
+
+- Timing: PlutoSky WNS is +0.100 ns today; LibreSDR DSP use is 90.5 %.
+- 3-bit soft input to the Viterbi: about 0.3-0.5 dB loss expected on 64-QAM. Going to 4 bits means
+  reworking the Viterbi metric widths.
+- Channel estimation is single-symbol with frequency interpolation only, in gr-dtv and here. It is
+  enough for the bench; on real multipath, 64-QAM may need time interpolation across 4 symbols (more
+  BRAM). Not in this plan; measure first.
+- The LibreSDR copy of the cores is on another branch and must be updated by hand.
+- Per-block FPGA utilization is not in the tree; the resource numbers in the QAM scope are estimates.
+- gr-dtv is GPL-3.0-or-later like `package/dvbt`; we take algorithms and tables, write the RTL new,
+  and keep the GNU Radio scripts in the sim tree only.
