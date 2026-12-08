@@ -664,7 +664,7 @@ jobs:
 
       - name: Check that no private key is tracked
         run: |
-          if git grep -lI -e '-----BEGIN .*PRIVATE KEY-----'; then
+          if git grep -lI -e '-----BEGIN .*PRIVATE KEY-----' -- . ':!.github/workflows/main.yml'; then
             echo "::error::a private key is tracked in the repository"
             exit 1
           fi
