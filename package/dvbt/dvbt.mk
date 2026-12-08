@@ -37,7 +37,7 @@ define DVBT_INSTALL_TARGET_CMDS
 	ln -sf ffmpeg $(TARGET_DIR)/usr/bin/ffmpeg_remux
 	$(INSTALL) -d -m 0755 $(TARGET_DIR)/root/dvbt-web
 	$(INSTALL) -m 0644 $(@D)/web/index.html $(@D)/web/tx_standalone.html \
-		$(@D)/web/webcam_browser.html $(@D)/web/h264_1slice.js \
+		$(@D)/web/webcam_browser.html $(@D)/web/repeater.html $(@D)/web/h264_1slice.js \
 		$(@D)/web/h264_1slice_worker.js $(@D)/web/h264_1slice.wasm \
 		$(TARGET_DIR)/root/dvbt-web/
 	test -s $(DVBT_MPEGTS_JS) || { echo "dvbt: $(DVBT_MPEGTS_JS) is missing (vendored by package/DATV)"; exit 1; }

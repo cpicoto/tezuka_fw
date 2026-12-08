@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tezuka · DVB-T Repeater</title>
+<!--
+  DVB-T repeater: dvbt_rx_daemon (:8088) receives, and while it has TS lock it feeds the decoded TS to
+  dvbt_tx_daemon's UDP input on this board (POST /api/repeat, 127.0.0.1:5000). dvbt_tx_daemon runs in
+  auto-key mode, so it keys up on the received stream and unkeys when the signal is lost, and in mux
+  mode, so the transmitted TS is the received program plus the DVB tables this board builds
+  (PAT/PMT/SDT/NIT/EIT p/f, TDT/TOT once the clock is synced).
+-->
+<style>
+  :root {
+    --bg: oklch(0.165 0.004 80);
+    --bg-2: oklch(0.185 0.004 80);
+    --panel: oklch(0.205 0.005 80);
+    --panel-2: oklch(0.235 0.006 80);
+    --inset: oklch(0.155 0.004 80);
+    --border: oklch(0.30 0.006 80);
+    --border-soft: oklch(0.26 0.005 80);
+    --text: oklch(0.94 0.004 85);
+    --muted: oklch(0.66 0.006 85);
+    --accent: #F5B301;
+    --accent-2: #5BB1F5;
+    --green: oklch(0.78 0.15 155);
+    --yellow: #F5B301;
+    --red: oklch(0.66 0.19 25);
+    --r: 12px;
+    --r-sm: 8px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.02) inset, 0 2px 16px rgba(0,0,0,0.3);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif; font-size: 14px; background: var(--bg); color: var(--text); line-height: 1.4; -webkit-font-smoothing: antialiased; }
+  body.embedded { background: transparent; }
+  body.embedded header { background: transparent; border-bottom: none; padding: 0 0 12px 0; }
+  body.embedded header h1 { display: none; }
+  body.embedded .wrap { margin: 0; padding: 0; max-width: none; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; background: var(--bg-2); border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; gap: 10px; }
+  header h1 { margin: 0; font-size: 1.08rem; font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+  header h1::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--accent); box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 60%, transparent); }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .badge { padding: 4px 11px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; letter-spacing: 0.03em; background: var(--panel); border: 1px solid var(--border-soft); color: var(--muted); }
+  .badge.ok { background: color-mix(in oklab, var(--green) 16%, transparent); border-color: color-mix(in oklab, var(--green) 45%, transparent); color: var(--green); }
+  .badge.warn { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 45%, transparent); color: var(--yellow); }
+  .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
+  .wrap { max-width: 1440px; margin: 16px auto; padding: 0 16px; display: grid; gap: 16px; }
+  .top { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .bottom { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 16px; }
+  @media (max-width: 1100px) { .bottom { grid-template-columns: 1fr 1fr; } .bottom .card.rep { grid-column: 1 / -1; } }
+  @media (max-width: 820px) { .top, .bottom { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r); padding: 16px; box-shadow: var(--shadow); min-width: 0; }
+  .card h2 { margin: 0 0 12px 0; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+  .row { margin-bottom: 12px; }
+  .row label { display: flex; justify-content: space-between; gap: 8px; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  input[type="number"], input[type="text"], select { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; font-family: "IBM Plex Mono", ui-monospace, monospace; }
+  input:disabled, select:disabled { opacity: 0.6; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 14px; font-size: 0.84rem; font-weight: 600; cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: color-mix(in oklab, var(--panel-2) 80%, white 8%); border-color: var(--muted); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1500; }
+  button.onair { background: #c93b2b; border-color: var(--red); color: #fff; }
+  button.onair:hover, button.primary:hover { filter: brightness(1.08); }
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .stat { background: var(--inset); border: 1px solid var(--border-soft); border-radius: var(--r-sm); padding: 10px 12px; min-width: 0; }
+  .stat.wide { grid-column: 1 / -1; }
+  .stat .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 1.02rem; font-weight: 600; font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-settings: "tnum"; margin-top: 2px; overflow-wrap: anywhere; }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--muted); }
+  .msg { min-height: 1.2em; margin-top: 10px; font-size: 0.82rem; color: var(--muted); }
+  .msg.err { color: var(--red); }
+
+  /* Quarter-size monitor: half the width of the page, 16:9 */
+  .video-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border-soft); }
+  .video-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  .video-wrap .nosig { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 0.9rem; pointer-events: none; }
+  .onair-tag { position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 6px; font-weight: 800; font-size: 0.8rem; letter-spacing: 0.1em; background: #c93b2b; color: #fff; display: none; box-shadow: 0 0 14px rgba(201,59,43,0.7); animation: pulse 1.2s ease-in-out infinite; }
+  .video-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+
+  /* Big ON AIR indicator */
+  .lamp { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: var(--r); border: 1px solid var(--border-soft); background: var(--inset); margin-bottom: 12px; }
+  .lamp .dot { width: 22px; height: 22px; border-radius: 50%; background: var(--border); flex: none; }
+  .lamp .t { font-size: 1.35rem; font-weight: 800; letter-spacing: 0.06em; }
+  .lamp .s { font-size: 0.8rem; color: var(--muted); }
+  .lamp.idle .t { color: var(--muted); }
+  .lamp.armed { border-color: color-mix(in oklab, var(--yellow) 55%, transparent); background: color-mix(in oklab, var(--yellow) 10%, transparent); }
+  .lamp.armed .dot { background: var(--yellow); box-shadow: 0 0 10px var(--yellow); }
+  .lamp.armed .t { color: var(--yellow); }
+  .lamp.live { border-color: var(--red); background: color-mix(in oklab, var(--red) 20%, transparent); }
+  .lamp.live .dot { background: #ff4a36; box-shadow: 0 0 16px #ff4a36; animation: pulse 1.2s ease-in-out infinite; }
+  .lamp.live .t { color: #ff6a58; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+  .tables { width: 100%; border-collapse: collapse; font-size: 0.78rem; font-family: "IBM Plex Mono", ui-monospace, monospace; }
+  .tables th, .tables td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border-soft); }
+  .tables th { color: var(--muted); font-weight: 600; }
+
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; flex-direction: column; gap: 12px; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
+  .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); }
+  .auth-box input[type="text"] { margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div id="auth-mask" class="auth-mask">
+  <form id="pair-form" class="auth-box">
+    <h2>Pair this browser</h2>
+    <div id="pair-hint" style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;"></div>
+    <input type="text" id="pair-name" placeholder="Name of this device" maxlength="39" required>
+    <input type="text" id="pair-code" placeholder="6-digit pairing code" inputmode="numeric" maxlength="6" autocomplete="off" style="display:none;">
+    <button type="submit" class="primary" style="width:100%;">Pair</button>
+    <div id="pair-err" style="color:var(--red);margin-top:8px;font-size:0.8rem;"></div>
+  </form>
+</div>
+
+<header>
+  <h1>Tezuka &middot; DVB-T Repeater</h1>
+  <div class="badges">
+    <span id="b-rx" class="badge">RX: --</span>
+    <span id="b-tx" class="badge">TX: --</span>
+    <span id="b-mux" class="badge">MUX: --</span>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="top">
+    <div class="card">
+      <h2><span>Received Signal</span><span id="lbl-rx-now">--</span></h2>
+      <div class="video-wrap">
+        <video id="video" autoplay muted playsinline></video>
+        <div class="nosig" id="nosig">No signal</div>
+        <div class="onair-tag" id="video-onair">ON AIR</div>
+      </div>
+      <div class="video-bar">
+        <button id="btn-mute" type="button">Unmute</button>
+        <div class="mono" id="player-info">Player: idle</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>Repeater Status</span><span id="lbl-session" class="mono"></span></h2>
+      <div id="lamp" class="lamp idle">
+        <div class="dot"></div>
+        <div>
+          <div class="t" id="lamp-t">OFF</div>
+          <div class="s" id="lamp-s">The repeater is stopped.</div>
+        </div>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="k">Detected video</div><div class="v" id="s-video">--</div></div>
+        <div class="stat"><div class="k">Received mode</div><div class="v" id="s-mode">--</div></div>
+        <div class="stat" title="Modulation error ratio of the received signal"><div class="k">RX MER</div><div class="v" id="s-mer">--</div></div>
+        <div class="stat"><div class="k">RX TS rate / TX capacity</div><div class="v" id="s-rate">--</div></div>
+        <div class="stat"><div class="k">Packets repeated</div><div class="v" id="s-rep">--</div></div>
+        <div class="stat"><div class="k">TX FIFO / clips</div><div class="v" id="s-fifo">--</div></div>
+        <div class="stat wide"><div class="k">Safety timers</div><div class="v" id="s-safety">--</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottom">
+    <div class="card">
+      <h2><span>Receive</span><span class="mono">dvbt_rx_daemon</span></h2>
+      <div class="row">
+        <label><span>RX RF Port</span></label>
+        <select id="f-rx-port">
+          <option value="1">RX1</option>
+          <option value="2" disabled>RX2 (FPGA)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label><span>RX Frequency (MHz)</span></label>
+        <input type="number" id="f-rx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+      </div>
+      <div class="row">
+        <label><span>RX Bandwidth</span></label>
+        <select id="f-rx-bw">
+          <option value="2">2 MHz</option>
+          <option value="6">6 MHz</option>
+        </select>
+      </div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting.</div>
+    </div>
+
+    <div class="card">
+      <h2><span>Transmit</span><span class="mono" id="lbl-mux-info">--</span></h2>
+      <div class="pair row">
+        <div>
+          <label><span>TX RF Port</span></label>
+          <select id="f-tx-port">
+            <option value="1">TX1</option>
+            <option value="2" disabled>TX2 (FPGA)</option>
+          </select>
+        </div>
+        <div>
+          <label><span>TX Frequency (MHz)</span></label>
+          <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
+          <label><span>TX Bandwidth</span></label>
+          <select id="f-tx-bw">
+            <option value="2">2 MHz</option>
+            <option value="6">6 MHz</option>
+          </select>
+        </div>
+        <div>
+          <label><span>Modulation</span></label>
+          <select id="f-mod">
+            <option value="QPSK">QPSK</option>
+            <option value="16QAM" disabled>16-QAM (FPGA v5)</option>
+            <option value="64QAM" disabled>64-QAM (FPGA v5)</option>
+          </select>
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
+          <label><span>FEC</span></label>
+          <select id="f-fec">
+            <option value="1/2">1/2</option>
+            <option value="2/3">2/3</option>
+            <option value="3/4">3/4</option>
+            <option value="5/6">5/6</option>
+            <option value="7/8">7/8</option>
+          </select>
+        </div>
+        <div>
+          <label><span>Guard Interval</span></label>
+          <select id="f-gi">
+            <option value="0">1/32</option>
+            <option value="1">1/16</option>
+            <option value="2">1/8</option>
+            <option value="3">1/4</option>
+          </select>
+        </div>
+      </div>
+      <div class="mono" id="lbl-rate-hint" style="line-height:1.5;"></div>
+    </div>
+
+    <div class="card rep">
+      <h2><span>Repeater Settings</span></h2>
+      <div class="row">
+        <label><span>TX Attenuation</span><span id="lbl-att">--</span></label>
+        <input type="range" id="f-att" min="-89" max="0" step="1" value="-10">
+      </div>
+      <div class="row">
+        <label><span>Digital IQ Gain</span><span id="lbl-iqg">--</span></label>
+        <input type="range" id="f-iqg" min="-12" max="20" step="0.5" value="8">
+      </div>
+      <div class="btns" style="margin-top:14px;">
+        <button class="onair" id="btn-start" type="button" style="flex:1;">Start Repeater</button>
+        <button class="primary" id="btn-stop" type="button" style="flex:1;">Stop Repeater</button>
+      </div>
+      <div class="msg" id="msg"></div>
+      <div class="mono" style="margin-top:8px;line-height:1.5;">TX keys up only while the receiver has TS lock, and drops after 2 s without it. The repeater runs while this page is open: it keeps the TX deadman alive.</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span>Transmitted Multiplex (tables built on this board)</span><span class="mono" id="lbl-si">--</span></h2>
+    <table class="tables">
+      <thead><tr><th>Service</th><th>SID</th><th>PMT</th><th>Streams (in → out PID)</th><th>In pkts</th><th>Drops</th><th>PCR clock</th></tr></thead>
+      <tbody id="mux-rows"><tr><td colspan="7" class="mono">--</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<script src="./mpegts.js"></script>
+<script>
+'use strict';
+const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
+if (IS_EMBED) document.body.classList.add('embedded');
+
+// ---- Endpoints (same rules as the RX and TX pages) -------------------------------------------
+const IS_HTTPS = window.location.protocol === 'https:';
+const IS_PRIVATE_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(window.location.hostname);
+const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489' || !IS_PRIVATE_HOST;
+const HOST = window.location.hostname;
+const RX_BASE = SINGLE_PORT
+  ? (window.location.origin + '/rx')
+  : `${IS_HTTPS ? 'https' : 'http'}://${HOST}:${IS_HTTPS ? 8488 : 8088}`;
+const TX_BASE = SINGLE_PORT ? '' : `${IS_HTTPS ? 'https' : 'http'}://${HOST}:${IS_HTTPS ? 8489 : 8089}`;
+
+const $ = (id) => document.getElementById(id);
+
+// ---- Pairing (shared token with the RX / TX pages) -------------------------------------------
+function getAuthToken() {
+  try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
+  const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
+  return m ? m[1] : '';
+}
+function setAuthToken(tok, maxAgeSec) {
+  try { if (tok) localStorage.setItem('dvbt_auth_token', tok); else localStorage.removeItem('dvbt_auth_token'); } catch (e) {}
+  document.cookie = tok ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}` : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+}
+function authHeaders(extra = {}) {
+  const t = getAuthToken();
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+}
+let pairGateShown = false;
+async function refreshPairGate() {
+  try {
+    const r = await fetch(TX_BASE + '/api/pair/status', { cache: 'no-store', headers: authHeaders() });
+    const s = await r.json();
+    $('pair-code').style.display = s.code_required ? '' : 'none';
+    $('pair-hint').textContent = s.code_required
+      ? `Enter the 6-digit code shown at http://${HOST}:8089/pair`
+      : 'No device is paired yet: this one becomes the first, no code needed.';
+  } catch (e) {
+    $('pair-hint').textContent = 'The board did not answer; try again in a moment.';
+  }
+  const nm = $('pair-name');
+  if (!nm.value) {
+    const u = navigator.userAgent, has = (x) => u.indexOf(x) >= 0;
+    const os = has('Windows') ? 'Windows' : has('Android') ? 'Android' : (has('iPhone') || has('iPad')) ? 'iOS' : has('Mac') ? 'Mac' : has('Linux') ? 'Linux' : 'device';
+    const br = has('Edg/') ? 'Edge' : has('Chrome/') ? 'Chrome' : has('Firefox/') ? 'Firefox' : has('Safari/') ? 'Safari' : 'Browser';
+    nm.value = br + ' on ' + os;
+  }
+}
+function showAuthGate(show) {
+  $('auth-mask').style.display = show ? 'flex' : 'none';
+  if (show && !pairGateShown) refreshPairGate();
+  pairGateShown = !!show;
+}
+$('pair-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = $('pair-err');
+  errEl.textContent = 'Pairing...';
+  try {
+    const r = await fetch(TX_BASE + '/api/pair', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: $('pair-name').value.trim(), code: $('pair-code').value.trim() })
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) {
+      errEl.textContent = j.error || 'Pairing failed';
+      if (j.code_required) $('pair-code').style.display = '';
+      return;
+    }
+    setAuthToken(j.token, 315360000);
+    location.reload();
+  } catch (err) {
+    errEl.textContent = 'Pairing failed: ' + err.message;
+  }
+});
+
+async function api(base, path, body) {
+  const opt = body === undefined
+    ? { cache: 'no-store', headers: authHeaders() }
+    : { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) };
+  const r = await fetch(base + path, opt);
+  if (r.status === 401) { showAuthGate(true); throw new Error('Pair this browser first'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || `${path}: HTTP ${r.status}`);
+  return j;
+}
+
+// ---- Form state (remembered in this browser) --------------------------------------------------
+const PREFS_KEY = 'dvbt_repeater_prefs_v1';
+const MUX_SNAPSHOT_KEY = 'dvbt_repeater_mux_snapshot_v1';
+const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg'];
+function savePrefs() {
+  const p = {};
+  FIELDS.forEach((id) => { p[id] = $(id).value; });
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch (e) {}
+}
+let havePrefs = false;
+(function loadPrefs() {
+  let p = null;
+  try { p = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null'); } catch (e) {}
+  if (!p) return;
+  havePrefs = true;
+  FIELDS.forEach((id) => {
+    const el = $(id), v = p[id];
+    if (v == null) return;
+    if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === String(v))) return;
+    el.value = String(v);
+  });
+})();
+FIELDS.forEach((id) => $(id).addEventListener('change', () => { savePrefs(); updateRateLabels(); }));
+
+const fmtDb = (v, sign) => (sign && v >= 0 ? '+' : '') + Number(v).toFixed(1) + ' dB';
+function updateSliderLabels(clips) {
+  $('lbl-att').textContent = fmtDb($('f-att').value, false);
+  $('lbl-iqg').textContent = fmtDb($('f-iqg').value, true) + (clips > 0 ? ` · ${clips.toLocaleString()} clips` : '');
+  $('lbl-iqg').style.color = clips > 0 ? 'var(--accent)' : '';
+}
+updateSliderLabels(0);
+
+// ---- DVB-T capacity of the TX settings ------------------------------------------------------
+function txMuxBps() {
+  const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
+  const mBits = { QPSK: 2, '16QAM': 4, '64QAM': 6 }[$('f-mod').value] || 2;
+  const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
+  const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
+  return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[$('f-fec').value] || 2/3) * (188 / 204));
+}
+let rxTsMbps = 0;
+let muxDropping = false;          // the repeated program lost packets in the mux over the last poll
+let lastMuxDrops = -1;
+function updateRateLabels() {
+  const cap = txMuxBps() / 1e6;
+  $('lbl-mux-info').textContent = `${cap.toFixed(3)} Mbps`;
+  const hint = $('lbl-rate-hint');
+  if (muxDropping) {
+    hint.textContent = `The received program does not fit in ${cap.toFixed(2)} Mbps (the mux is dropping packets): pick a higher FEC, a shorter guard interval, a higher-order modulation or 6 MHz.`;
+    hint.style.color = 'var(--red)';
+  } else if (rxTsMbps > 0) {
+    // The mux drops the received null packets and tables and adds its own tables (~1-2 %), so a
+    // received TS at or above the TX capacity can still fit: only the program's payload has to.
+    const over = rxTsMbps > cap * 0.97;
+    hint.textContent = over
+      ? `The received TS (${rxTsMbps.toFixed(2)} Mbps, null packets included) is at or above ${cap.toFixed(2)} Mbps: it fits only if its null packets leave room. Watch the Drops column.`
+      : `The received TS (${rxTsMbps.toFixed(2)} Mbps) fits in ${cap.toFixed(2)} Mbps.`;
+    hint.style.color = over ? 'var(--accent)' : '';
+  } else {
+    hint.textContent = 'Capacity of the transmitted channel, shared by the received program and the tables.';
+    hint.style.color = '';
+  }
+}
+updateRateLabels();
+
+// ---- Live attenuation / IQ gain -------------------------------------------------------------
+let attDirtyUntil = 0, iqgDirtyUntil = 0, attTimer = null, iqgTimer = null;
+$('f-att').addEventListener('input', () => {
+  attDirtyUntil = Date.now() + 1500;
+  updateSliderLabels(0);
+  clearTimeout(attTimer);
+  attTimer = setTimeout(() => api(TX_BASE, '/api/tx/atten', { atten_db: parseFloat($('f-att').value) }).catch(() => {}), 120);
+});
+$('f-iqg').addEventListener('input', () => {
+  iqgDirtyUntil = Date.now() + 1500;
+  updateSliderLabels(0);
+  clearTimeout(iqgTimer);
+  iqgTimer = setTimeout(() => api(TX_BASE, '/api/tx/iq_gain', { iq_gain_db: parseFloat($('f-iqg').value) }).catch(() => {}), 120);
+});
+
+// ---- Start / stop -----------------------------------------------------------------------------
+function setMsg(text, isErr) { const m = $('msg'); m.textContent = text || ''; m.className = 'msg' + (isErr ? ' err' : ''); }
+
+function validate() {
+  const rxF = parseFloat($('f-rx-freq').value), txF = parseFloat($('f-tx-freq').value);
+  if (!isFinite(rxF) || rxF < 70 || rxF > 6000) return 'Enter a valid RX frequency (70–6000 MHz).';
+  if (!isFinite(txF) || txF < 70 || txF > 6000) return 'Enter a valid TX frequency (70–6000 MHz).';
+  const rxBw = Number($('f-rx-bw').value), txBw = Number($('f-tx-bw').value);
+  // The channels must not overlap: the board would hear its own transmitter
+  if (Math.abs(txF - rxF) < (rxBw + txBw) / 2) {
+    return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${((rxBw + txBw) / 2).toFixed(1)} MHz apart.`;
+  }
+  return '';
+}
+
+let busy = false;
+$('btn-start').addEventListener('click', async () => {
+  if (busy) return;
+  const err = validate();
+  if (err) { setMsg(err, true); return; }
+  savePrefs();
+  busy = true;
+  try {
+    const rxF = parseFloat($('f-rx-freq').value), rxBw = Number($('f-rx-bw').value), rxPort = Number($('f-rx-port').value);
+    // 1. Receiver: retune only if something changed (a retune restarts acquisition)
+    const st = await api(RX_BASE, '/api/status');
+    const curPort = st.rf_port === 2 ? 2 : 1;
+    const curBw = (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
+    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort) {
+      setMsg('Tuning the receiver...');
+      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort });
+    }
+    // 2. Multiplexer: on, with the received program as its only service. Keep the previous
+    //    settings so Stop can put them back.
+    setMsg('Setting up the multiplexer...');
+    const mc = await api(TX_BASE, '/api/mux/config');
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem(MUX_SNAPSHOT_KEY) || 'null'); } catch (e) {}
+    if (!snap) {
+      snap = { enabled: !!mc.enabled, s1_enabled: !!mc.s1_enabled, s2_enabled: !!mc.s2_enabled, s3_enabled: !!mc.s3_enabled };
+      try { localStorage.setItem(MUX_SNAPSHOT_KEY, JSON.stringify(snap)); } catch (e) {}
+    }
+    await api(TX_BASE, '/api/mux/config', { enabled: true, s1_enabled: false, s2_enabled: false, s3_enabled: false });
+    // 3. Transmitter: armed on the network input, keyed by the stream (auto-key)
+    setMsg('Arming the transmitter...');
+    await api(TX_BASE, '/api/tx/start', {
+      freq_mhz: parseFloat($('f-tx-freq').value),
+      bw_mhz: Number($('f-tx-bw').value),
+      modulation: $('f-mod').value,
+      fec_rate: $('f-fec').value,
+      gi_sel: parseInt($('f-gi').value, 10) & 3,
+      rf_port: Number($('f-tx-port').value),
+      atten_db: parseFloat($('f-att').value),
+      iq_gain_db: parseFloat($('f-iqg').value),
+      source: 'udp',
+      auto_key: true
+    });
+    // 4. Feed the received TS to the transmitter
+    await api(RX_BASE, '/api/repeat', { enabled: true });
+    setMsg('Repeater started: TX keys up when the receiver locks.');
+  } catch (e) {
+    setMsg('Start failed: ' + e.message, true);
+    try { await api(RX_BASE, '/api/repeat', { enabled: false }); } catch (e2) {}
+  } finally {
+    busy = false;
+    pollAll();
+  }
+});
+
+$('btn-stop').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  const errs = [];
+  try { await api(RX_BASE, '/api/repeat', { enabled: false }); } catch (e) { errs.push(e.message); }
+  try { await api(TX_BASE, '/api/tx/stop', {}); } catch (e) { errs.push(e.message); }
+  let snap = null;
+  try { snap = JSON.parse(localStorage.getItem(MUX_SNAPSHOT_KEY) || 'null'); } catch (e) {}
+  if (snap) {
+    try {
+      await api(TX_BASE, '/api/mux/config', snap);
+      try { localStorage.removeItem(MUX_SNAPSHOT_KEY); } catch (e) {}
+    } catch (e) { errs.push(e.message); }
+  }
+  setMsg(errs.length ? 'Stop: ' + errs.join('; ') : 'Repeater stopped.', errs.length > 0);
+  busy = false;
+  pollAll();
+});
+
+// ---- Video ------------------------------------------------------------------------------------
+const video = $('video');
+let player = null, reconnectTimer = null, lastVideoTime = -1, stallTicks = 0;
+let mediaInfo = '';
+function destroyPlayer() {
+  if (!player) return;
+  try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
+  player = null;
+}
+function scheduleReconnect(reason) {
+  if (reconnectTimer) return;
+  $('player-info').textContent = `${reason}, reconnecting...`;
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; startPlayer(); }, 500);
+}
+function startPlayer() {
+  destroyPlayer();
+  if (!window.mpegts || !window.mpegts.isSupported()) { $('player-info').textContent = 'This browser cannot play MPEG-TS (no MSE)'; return; }
+  const tok = getAuthToken();
+  const url = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
+  const p = window.mpegts.createPlayer(
+    { type: 'mpegts', isLive: true, url, hasAudio: true, hasVideo: true, withCredentials: false },
+    { enableWorker: true, enableStashBuffer: false, stashInitialSize: 64 * 1024, liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: 0.9, liveBufferLatencyMinRemain: 0.25, liveSync: true,
+      autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 8, autoCleanupMinBackwardDuration: 3 });
+  player = p;
+  p.attachMediaElement(video);
+  p.on(window.mpegts.Events.MEDIA_INFO, (info) => {
+    if (player !== p) return;
+    const res = info.width ? `${info.width}×${info.height}` : '';
+    const fps = info.fps ? ` ${Math.round(info.fps)} fps` : '';
+    const codec = (info.videoCodec || 'H.264').split('.')[0].replace('avc1', 'H.264').replace('hvc1', 'HEVC').replace('hev1', 'HEVC');
+    mediaInfo = `${codec} ${res}${fps}`.trim();
+  });
+  p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
+    if (player !== p) return;
+    const kbps = info.speed ? (info.speed * 8).toFixed(0) : '--';
+    $('player-info').textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight} · ${kbps} kbps` : 'Waiting for a key frame...';
+  });
+  p.on(window.mpegts.Events.ERROR, (t, d) => { if (player === p) scheduleReconnect(`Stream reset (${t})`); });
+  p.load();
+  lastVideoTime = -1; stallTicks = 0;
+  const pr = p.play();
+  if (pr && pr.catch) pr.catch(() => {
+    if (player !== p) return;   // already replaced by a reconnect
+    video.muted = true;
+    try { const p2 = p.play(); if (p2 && p2.catch) p2.catch(() => {}); } catch (e) {}
+  });
+  $('player-info').textContent = 'Connecting...';
+}
+video.addEventListener('error', () => scheduleReconnect('Media reset'));
+$('btn-mute').addEventListener('click', () => {
+  video.muted = !video.muted;
+  $('btn-mute').textContent = video.muted ? 'Unmute' : 'Mute';
+});
+
+// ---- Status ---------------------------------------------------------------------------------
+let rxS = null, txS = null, muxS = null, formInit = false, tsLocked = false;
+const qualHist = [];
+
+function setBadge(id, text, cls) { const el = $(id); el.textContent = text; el.className = 'badge ' + (cls || ''); }
+
+function fmtT(sec) {
+  const n = Math.max(0, Math.round(Number(sec) || 0)), m = Math.floor(n / 60), r = n % 60;
+  return m > 0 ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
+}
+
+async function pollRx() {
+  try {
+    const r = await fetch(RX_BASE + '/api/status', { cache: 'no-store', headers: authHeaders() });
+    if (r.status === 401) { showAuthGate(true); return; }
+    showAuthGate(false);
+    rxS = await r.json();
+  } catch (e) { rxS = null; }
+}
+async function pollTx() {
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/status', { cache: 'no-store', headers: authHeaders() });
+    if (r.status === 401) { showAuthGate(true); return; }
+    txS = await r.json();
+  } catch (e) { txS = null; }
+}
+async function pollMux() {
+  try { muxS = (await api(TX_BASE, '/api/mux/status')).mux; } catch (e) { muxS = null; }
+  const s0 = muxS && muxS.enabled && (muxS.sources || [])[0];
+  const drops = s0 ? Number(s0.drop_pkts) || 0 : -1;
+  muxDropping = drops >= 0 && lastMuxDrops >= 0 && drops > lastMuxDrops;
+  lastMuxDrops = drops;
+}
+
+function render() {
+  const s = rxS, t = txS;
+  // Receiver
+  if (s) {
+    tsLocked = !!s.ts_locked;
+    setBadge('b-rx', tsLocked ? 'RX: TS LOCKED' : 'RX: NO LOCK', tsLocked ? 'ok' : 'warn');
+    const bw = (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
+    $('lbl-rx-now').textContent = s.freq_hz > 0 ? `RX${s.rf_port === 2 ? 2 : 1} · ${(s.freq_hz / 1e6).toFixed(3)} MHz · ${bw} MHz` : '--';
+    if (!formInit && s.freq_hz > 0 && !havePrefs) {
+      $('f-rx-freq').value = (s.freq_hz / 1e6).toFixed(3);
+      $('f-rx-bw').value = String(bw);
+      $('f-rx-port').value = String(s.rf_port === 2 ? 2 : 1);
+    }
+    const o2 = $('f-rx-port').querySelector('option[value="2"]');
+    o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
+    if (!s.rf_port_select) $('f-rx-port').value = '1';
+
+    const tps = s.tps || {}, d = s.decoder || {};
+    $('s-mode').textContent = tps.valid
+      ? `${tps.constellation || '?'} ${tps.code_rate || '?'} GI ${tps.guard_interval || '?'}`
+      : (tsLocked ? `${d.modulation || '?'} ${d.code_rate || '?'} GI ${d.guard_interval || '?'}` : 'searching...');
+    const mer = Number(s.mer_db);
+    $('s-mer').textContent = tsLocked && isFinite(mer) && mer > 0 ? `${mer.toFixed(1)} dB` : '--';
+    rxTsMbps = tsLocked ? Number(s.ts_mbps) || 0 : 0;
+    $('s-video').textContent = tsLocked ? (mediaInfo || 'waiting for video...') : 'no signal';
+    $('nosig').style.display = tsLocked && video.videoWidth ? 'none' : '';
+    $('nosig').textContent = tsLocked ? 'Locked, waiting for video...' : 'No signal';
+    $('s-rep').textContent = s.repeat_out ? Number(s.repeat_pkts || 0).toLocaleString() : 'feed off';
+  } else {
+    setBadge('b-rx', 'RX: OFFLINE', 'err');
+    tsLocked = false; rxTsMbps = 0;
+  }
+  // Transmitter
+  if (t) {
+    const fp = t.fpga || {};
+    setBadge('b-tx', t.inhibit ? 'TX: INHIBITED' : t.on_air ? 'TX: ON AIR' : t.armed ? 'TX: ARMED' : 'TX: IDLE',
+      t.inhibit ? 'warn' : t.on_air ? 'err' : t.armed ? 'warn' : 'ok');
+    if (!formInit && !havePrefs) {
+      if (t.freq_mhz >= 70) $('f-tx-freq').value = Number(t.freq_mhz).toFixed(3);
+      if (t.bw_mhz === 2 || t.bw_mhz === 6) $('f-tx-bw').value = String(t.bw_mhz);
+      if (t.fec_rate) $('f-fec').value = t.fec_rate;
+      if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
+      if (t.modulation) $('f-mod').value = t.modulation;
+      if (t.rf_port === 1 || t.rf_port === 2) $('f-tx-port').value = String(t.rf_port);
+    }
+    ['16QAM', '64QAM'].forEach((m) => {
+      const o = $('f-mod').querySelector(`option[value="${m}"]`);
+      o.disabled = !fp.v5;
+      o.textContent = (m === '16QAM' ? '16-QAM' : '64-QAM') + (fp.v5 ? '' : ' (FPGA v5)');
+    });
+    if (!fp.v5 && $('f-mod').value !== 'QPSK') $('f-mod').value = 'QPSK';
+    const o2 = $('f-tx-port').querySelector('option[value="2"]');
+    o2.disabled = !t.rf_port_select; o2.textContent = t.rf_port_select ? 'TX2' : 'TX2 (FPGA)';
+    if (!t.rf_port_select) $('f-tx-port').value = '1';
+    if (isFinite(t.atten_db) && Date.now() > attDirtyUntil) $('f-att').value = String(t.atten_db);
+    if (isFinite(t.iq_gain_db) && Date.now() > iqgDirtyUntil) $('f-iqg').value = String(t.iq_gain_db);
+    const ss = t.session || {};
+    updateSliderLabels(t.on_air ? Math.round(ss.clips_per_s || 0) : 0);
+    $('s-fifo').textContent = fp.v4
+      ? `${fp.fifo_level || 0}/${fp.v5 ? 512 : 256} · ${fp.underruns || 0} und · ${Number(fp.clip_count || 0).toLocaleString()} clips`
+      : `${fp.fifo_level || 0} / ${fp.underruns || 0}`;
+    $('s-fifo').style.color = fp.underruns > 0 ? 'var(--red)' : (fp.clip_count > 0 ? 'var(--accent)' : '');
+    const sf = t.safety || {};
+    const dm = sf.deadman_sec > 0 ? `Deadman ${sf.deadman_sec}s` : 'Deadman off';
+    const tot = sf.max_tx_sec > 0 ? (t.on_air && sf.tot_rem_s >= 0 ? `TOT ${fmtT(sf.tot_rem_s)} left` : `TOT ${fmtT(sf.max_tx_sec)}`) : 'TOT off';
+    $('s-safety').textContent = (sf.tripped === 1 ? 'TRIPPED (session lost) · ' : sf.tripped === 2 ? 'TRIPPED (max TX time) · ' : '') + `${dm} · ${tot}`;
+    $('s-safety').style.color = sf.tripped ? 'var(--red)' : '';
+    $('lbl-session').textContent = t.on_air && ss.active ? `on air ${fmtT(ss.duration_s)}` : '';
+  } else {
+    setBadge('b-tx', 'TX: OFFLINE', 'err');
+  }
+  if (s && t) formInit = true;
+  const cap = txMuxBps() / 1e6;
+  $('s-rate').textContent = rxTsMbps > 0 ? `${rxTsMbps.toFixed(2)} / ${cap.toFixed(2)} Mbps` : `-- / ${cap.toFixed(2)} Mbps`;
+  $('s-rate').style.color = muxDropping ? 'var(--red)' : '';
+  updateRateLabels();
+
+  // Repeater state: the RX feed is on and the TX is armed / on air
+  const feedOn = !!(s && s.repeat_out);
+  const txUp = !!(t && (t.armed || t.on_air));
+  const onAir = !!(t && t.on_air);
+  const lamp = $('lamp');
+  let cls = 'idle', head = 'OFF', sub = 'The repeater is stopped.';
+  if (t && t.inhibit) { cls = 'armed'; head = 'INHIBITED'; sub = 'TX inhibit is set: clear it on the Transmitter page.'; }
+  else if (feedOn && onAir) { cls = 'live'; head = 'ON AIR'; sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t.modulation || ''} ${t.fec_rate || ''} GI ${t.gi_str || ''}`; }
+  else if (feedOn && txUp) { cls = 'armed'; head = 'ARMED'; sub = tsLocked ? 'Locked: keying up...' : 'Waiting for the receiver to lock.'; }
+  else if (feedOn) { cls = 'armed'; head = 'TX STOPPED'; sub = 'The feed is on but the transmitter is not armed (deadman or TOT?). Start again.'; }
+  else if (onAir) { cls = 'live'; head = 'TX ON AIR'; sub = 'The transmitter is on air from another source, not repeating.'; }
+  lamp.className = 'lamp ' + cls;
+  $('lamp-t').textContent = head;
+  $('lamp-s').textContent = sub;
+  $('video-onair').style.display = feedOn && onAir ? 'block' : 'none';
+  $('btn-start').textContent = feedOn && txUp ? 'Apply & Restart' : 'Start Repeater';
+
+  // Multiplexer
+  const m = muxS;
+  if (m) {
+    setBadge('b-mux', m.enabled ? 'MUX: ON' : 'MUX: OFF', m.enabled ? 'ok' : '');
+    $('lbl-si').textContent = m.enabled
+      ? `TSID ${m.tsid} · ${Number(m.si_pkts || 0).toLocaleString()} table pkts · ${Number(m.null_pkts || 0).toLocaleString()} null`
+      : 'mux off: the TS is sent as received';
+    const rows = (m.sources || []).filter((x) => x.enabled).map((x) => {
+      const es = (x.es || []).map((e) => `${e.kind} 0x${e.in_pid.toString(16)}→0x${e.out_pid.toString(16)}`).join(', ') || '(no streams yet)';
+      const clk = x.clock_locked ? `locked ${x.clock_ppm >= 0 ? '+' : ''}${x.clock_ppm.toFixed(1)} ppm` : (x.running ? 'acquiring' : 'idle');
+      const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      return `<tr><td>${esc(x.name || '--')}</td><td>${x.service_id}</td><td>0x${x.pmt_pid.toString(16)}</td><td>${esc(es)}</td>` +
+             `<td>${Number(x.in_pkts).toLocaleString()}</td><td${x.drop_pkts > 0 ? ' style="color:var(--red)"' : ''}>${Number(x.drop_pkts).toLocaleString()}</td><td>${clk}</td></tr>`;
+    });
+    $('mux-rows').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="7" class="mono">no services</td></tr>';
+  } else {
+    setBadge('b-mux', 'MUX: --', '');
+  }
+}
+
+let polling = false;
+async function pollAll() {
+  if (polling) return;
+  polling = true;
+  try { await Promise.all([pollRx(), pollTx()]); render(); } finally { polling = false; }
+}
+pollAll();
+setInterval(pollAll, 700);
+pollMux();
+setInterval(async () => { await pollMux(); render(); }, 2000);
+
+// Video: start when the receiver locks, stop when it loses lock; watchdog for a stalled stream
+setInterval(() => {
+  if (!tsLocked) {
+    stallTicks = 0;
+    if (player) { destroyPlayer(); mediaInfo = ''; $('player-info').textContent = 'Player: waiting for lock'; }
+    return;
+  }
+  if (!player && !reconnectTimer) { startPlayer(); return; }
+  if (!player || reconnectTimer || video.paused) { stallTicks = 0; return; }
+  const ct = video.currentTime;
+  if (Math.abs(ct - lastVideoTime) < 0.01) {
+    if (++stallTicks >= (ct > 0 ? 5 : 12)) { stallTicks = 0; scheduleReconnect('Stalled'); }
+  } else { lastVideoTime = ct; stallTicks = 0; }
+}, 500);
+window.addEventListener('beforeunload', destroyPlayer);
+
+// TX deadman heartbeat while the transmitter is armed or on air
+setInterval(() => {
+  if (!txS || !(txS.armed || txS.on_air)) return;
+  fetch(TX_BASE + '/api/tx/heartbeat', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' }).catch(() => {});
+}, 3000);
+</script>
+</body>
+</html>

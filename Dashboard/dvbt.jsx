@@ -29,4 +29,10 @@ function DvbtWebcamPage() {
   return <DvbtFrame src="/DVB-T/webcam.html?embed=1" title="DVB-T Webcam" allow="camera; microphone; autoplay" />;
 }
 
-Object.assign(window, { DvbtRxPage, DvbtTxPage, DvbtWebcamPage });
+// Repeater: receives on one channel and retransmits the received program, with the DVB tables this
+// board builds, on another (app/dvbt/web/repeater.html).
+function DvbtRepeaterPage() {
+  return <DvbtFrame src="/DVB-T/repeater.html?embed=1" title="DVB-T Repeater" allow="autoplay" />;
+}
+
+Object.assign(window, { DvbtRxPage, DvbtTxPage, DvbtWebcamPage, DvbtRepeaterPage });

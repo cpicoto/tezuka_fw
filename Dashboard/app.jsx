@@ -20,7 +20,7 @@ const FEATURES = window.TEZUKA_FEATURES || [];
 const HAS_DVBT = FEATURES.includes("dvbt");
 
 const DATV_ITEMS = HAS_DVBT
-  ? [["dvbt_tx", "DVB-T Transmitter", "datv"], ["dvbt_rx", "DVB-T Receiver", "play"], ["dvbt_webcam", "DVB-T Webcam", "webcam"]]
+  ? [["dvbt_tx", "DVB-T Transmitter", "datv"], ["dvbt_rx", "DVB-T Receiver", "play"], ["dvbt_repeater", "DVB-T Repeater", "repeat"], ["dvbt_webcam", "DVB-T Webcam", "webcam"]]
   : [["datv", "DATV Controller", "datv", [["obs", "OBS Encoder", "monitor"]]], ["webtioune", "Webtioune", "play", [["analysis", "Analysis", "analysis"]]]];
 
 const NAV = [
@@ -94,7 +94,7 @@ function Sidebar({ route, setRoute, collapsed, labels, operator }) {
   );
 }
 
-const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", datv: "DATV Controller", obs: "OBS Encoder", dvbt_tx: "DVB-T Transmitter", dvbt_rx: "DVB-T Receiver", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
+const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", datv: "DATV Controller", obs: "OBS Encoder", dvbt_tx: "DVB-T Transmitter", dvbt_rx: "DVB-T Receiver", dvbt_repeater: "DVB-T Repeater", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
 
 function Topbar({ onMenu, route, mqtt, ver, deviceName }) {
   return (
@@ -159,6 +159,7 @@ function App() {
       case "datv": return <DATV d={d} callsign={op.callsign} />;
       case "dvbt_tx": return <DvbtTxPage />;
       case "dvbt_rx": return <DvbtRxPage />;
+      case "dvbt_repeater": return <DvbtRepeaterPage />;
       case "dvbt_webcam": return <DvbtWebcamPage />;
       case "transverter": return <Transverter d={d} />;
       case "iqtape": return <IQTape d={d} />;

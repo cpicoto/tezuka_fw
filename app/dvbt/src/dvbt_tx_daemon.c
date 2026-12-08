@@ -4452,6 +4452,18 @@ int main(int argc, char** argv) {
                 const char* wf = first_existing("/root/DVB-T/webcam.html", "/root/dvbt-web/webcam_browser.html", "/boot/dvbt/web/webcam_browser.html");
                 serve_static_file(cfd, wf, "text/html; charset=utf-8", inj_flags);
             }
+        } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/repeater.html") == 0 || strcmp(path, "/repeater.html") == 0 || strcmp(path, "/repeater") == 0)) {
+            int p_role = DVBT_ROLE_NONE;
+            char p_user[32] = {0};
+            if (!dvbt_auth_check_request_role(req, raw_path, p_user, sizeof(p_user), &p_role)) {
+                send_html(cfd, PAIR_GATE_HTML);
+            } else if (!dvbt_role_can_tx(p_role)) {
+                dvbt_access_log(client_ip, p_user, dvbt_role_to_str(p_role), "FORBIDDEN", "Blocked access to /DVB-T/repeater.html");
+                send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to access DVB-T Repeater\"}");
+            } else {
+                const char* pf = first_existing("/root/DVB-T/repeater.html", "/root/dvbt-web/repeater.html", "/boot/dvbt/web/repeater.html");
+                serve_static_file(cfd, pf, "text/html; charset=utf-8", inj_flags);
+            }
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/DVB-T/mpegts.js") == 0 || strcmp(path, "/mpegts.js") == 0)) {
             const char* mf = first_existing("/root/DVB-T/mpegts.js", "/root/dvbt-web/mpegts.js", "/boot/dvbt/web/mpegts.js");
             if (access(mf, R_OK) != 0) mf = "/root/vendor/mpegts/mpegts.js";

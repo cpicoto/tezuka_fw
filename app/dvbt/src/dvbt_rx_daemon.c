@@ -125,6 +125,24 @@ static int pilot_sel_to_taps(int sel) {
 
 // RF input port for the DVB-T demodulator: 1 = RX1, 2 = RX2 (needs chan_sel_ok)
 static volatile int g_rf_port = 1;
+// Repeater feed to the TX daemon on this board (POST /api/repeat; see ts_emit_packet)
+#define REPEAT_UDP_PORT 5000
+static volatile int g_repeat_out = 0;
+static int g_repeat_sock = -1;
+static struct sockaddr_in g_repeat_dst;
+static volatile uint64_t g_repeat_pkts = 0;
+
+static int repeat_open(void) {
+    if (g_repeat_sock >= 0) return 0;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    memset(&g_repeat_dst, 0, sizeof(g_repeat_dst));
+    g_repeat_dst.sin_family = AF_INET;
+    g_repeat_dst.sin_port = htons(REPEAT_UDP_PORT);
+    g_repeat_dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    g_repeat_sock = s;
+    return 0;
+}
 static volatile int g_fec_rate_23 = 0;
 // Code rate 3/4, 5/6 or 7/8 (2..4) set from TPS on a CAP_VER[5] bitstream; -1 = none (g_fec_rate_23 applies)
 static volatile int g_fec_code_tps = -1;
@@ -1203,6 +1221,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
 
     snprintf(out, out_sz,
              "{\"ok\":%s,\"error\":\"%s\",\"device_name\":\"%s\",\"arch\":\"%s\",\"dma_mode\":\"%s\",\"net_lock\":%s,"
+             "\"repeat_out\":%s,\"repeat_pkts\":%llu,"
              "\"ts_locked\":%s,\"ok_pkts\":%llu,\"bad_pkts\":%llu,\"rs_fixes\":%llu,"
              "\"ts_mbps\":%.3f,\"fec_mbps\":%.2f,\"http_clients\":%d,"
              "\"stream_drops\":%llu,\"proc_cpu_pct\":%.1f,\"pipe_used\":%d,\"pipe_max\":%d,\"pipe_stalls\":%llu,"
@@ -1218,6 +1237,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              ok_flag ? "true" : "false", err_msg ? err_msg : "", dev_name, arch,
              g_rx_direct_dma ? "direct_mmap" : "pipe",
              net_lock_active ? "true" : "false",
+             g_repeat_out ? "true" : "false", (unsigned long long)g_repeat_pkts,
              ts_l ? "true" : "false",
              (unsigned long long)okp, (unsigned long long)badp, (unsigned long long)rsf,
              ts_r, fec_r, ncli,
@@ -1661,6 +1681,41 @@ static void* http_worker_fn(void* arg) {
                         }
                         char jbuf[8192];
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
+                        send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
+                    }
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/repeat") == 0) {
+                // Repeater feed on/off: {"enabled":true|false}. Same role as transmitting.
+                if (!dvbt_role_can_tx(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_REPEAT_BLOCKED", "Insufficient role for the repeater feed");
+                    send_rc = send_json_resp(cfd, 403, "Forbidden",
+                                             "{\"ok\":false,\"error\":\"Operator or Admin role required to repeat\"}",
+                                             keep_alive, 1);
+                } else {
+                    const char* body = hdr_end + 4;
+                    double en_d = -1.0;
+                    int want = -1;
+                    if (strstr(body, "\"enabled\":true") || strstr(body, "\"enabled\": true")) want = 1;
+                    else if (strstr(body, "\"enabled\":false") || strstr(body, "\"enabled\": false")) want = 0;
+                    else if (parse_json_double(body, "enabled", &en_d) == 0) want = (en_d != 0.0);
+                    if (want < 0) {
+                        send_rc = send_json_resp(cfd, 400, "Bad Request",
+                                                 "{\"ok\":false,\"error\":\"Send {\\\"enabled\\\":true} or {\\\"enabled\\\":false}.\"}",
+                                                 keep_alive, 1);
+                    } else if (want && repeat_open() != 0) {
+                        send_rc = send_json_resp(cfd, 500, "Internal Server Error",
+                                                 "{\"ok\":false,\"error\":\"Cannot open the repeater UDP socket\"}",
+                                                 keep_alive, 1);
+                    } else {
+                        if (want != g_repeat_out) {
+                            g_repeat_out = want;
+                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), want ? "RX_REPEAT_ON" : "RX_REPEAT_OFF",
+                                            want ? "Repeater feed to TX udp :5000 on" : "Repeater feed off");
+                            fprintf(stderr, "[repeat] feed to 127.0.0.1:%d %s\n", REPEAT_UDP_PORT, want ? "on" : "off");
+                        }
+                        char jbuf[128];
+                        snprintf(jbuf, sizeof(jbuf), "{\"ok\":true,\"repeat_out\":%s,\"repeat_pkts\":%llu}",
+                                 g_repeat_out ? "true" : "false", (unsigned long long)g_repeat_pkts);
                         send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                     }
                 }
@@ -2607,14 +2662,38 @@ typedef struct {
     int      tx_fill;
     uint8_t  http_buf[28 * 188]; // 5,264 B (~10 ms @ 4.5 Mbps) -> 4x fewer HTTP mutex/send syscalls
     int      http_fill;
+    uint8_t  rep_buf[7 * 188];   // repeater feed to the TX daemon (see g_repeat_out)
+    int      rep_fill;
 
     uint64_t ok_pkts;
     uint64_t bad_pkts;
     uint64_t rs_bytes;
 } TsPipeline;
 
+// Repeater feed: while on (POST /api/repeat), the decoded TS also goes to the TX daemon's UDP input on
+// this board (127.0.0.1:5000), but only while the receiver has TS lock, so the TX daemon's auto-key
+// (VOX) keys up on a locked signal and unkeys when the signal is lost. The TX daemon's multiplexer then
+// rebuilds the DVB tables (PAT/PMT/SDT/NIT/EIT/TDT) around the received program.
+// (The state, g_repeat_*, is declared near the top: the status JSON reports it.)
+static void repeat_send(TsPipeline* ts) {
+    if (ts->rep_fill <= 0) return;
+    if (g_repeat_sock >= 0) {
+        (void)sendto(g_repeat_sock, ts->rep_buf, (size_t)ts->rep_fill, 0,
+                     (struct sockaddr*)&g_repeat_dst, sizeof(g_repeat_dst));
+    }
+    ts->rep_fill = 0;
+}
+
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     pts_probe_pkt(pkt);
+    if (g_repeat_out && g_web.ts_locked) {
+        memcpy(&ts->rep_buf[ts->rep_fill], pkt, 188);
+        ts->rep_fill += 188;
+        g_repeat_pkts++;
+        if (ts->rep_fill == 7 * 188) repeat_send(ts);
+    } else if (ts->rep_fill > 0) {
+        ts->rep_fill = 0;   // lock lost or repeater off: drop the partial datagram
+    }
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -2638,6 +2717,7 @@ static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
 }
 
 static void ts_flush_tx(TsPipeline* ts) {
+    if (g_repeat_out) repeat_send(ts);
     if (ts->tx_fill > 0 && ts->udp_sock >= 0) {
         (void)sendto(ts->udp_sock, ts->tx_buf, (size_t)ts->tx_fill, 0,
                      (struct sockaddr*)&ts->udp_dst, sizeof(ts->udp_dst));
