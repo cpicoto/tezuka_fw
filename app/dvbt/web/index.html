@@ -160,6 +160,10 @@
     border-radius: var(--r-sm);
     padding: 10px 12px;
   }
+  .more-stats { margin-top: 12px; }
+  .more-stats summary { cursor: pointer; font-size: 0.78rem; color: var(--muted); user-select: none; }
+  .more-stats summary:hover { color: var(--text); }
+  .more-stats .stats-grid { margin-top: 8px; }
   .stat .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
   .stat .v { font-size: 1.02rem; font-weight: 600; font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-settings: "tnum"; margin-top: 2px; }
 
@@ -269,8 +273,6 @@
     </div>
     <div class="video-bar">
       <div class="btn-group">
-        <button class="primary" id="btn-play">Start Live Video</button>
-        <button class="danger" id="btn-stop">Stop</button>
         <button id="btn-mute">Unmute</button>
         <label title="Keep about 0.3 s of video buffered instead of up to 0.9 s. Lower delay, but more stutter on a weak signal." style="display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--muted);cursor:pointer;"><input type="checkbox" id="chk-lowlat"> Low latency</label>
       </div>
@@ -279,14 +281,18 @@
 
     <div class="stats-grid">
       <div class="stat"><div class="k">TS Bitrate</div><div class="v" id="s-tsrate">-- Mbps</div></div>
-      <div class="stat"><div class="k">FEC Speed</div><div class="v" id="s-fecrate">-- Mbps</div></div>
-      <div class="stat"><div class="k">RS OK Pkts</div><div class="v" id="s-ok">0</div></div>
-      <div class="stat"><div class="k">RS Fixes / Bad</div><div class="v" id="s-err">0 / 0</div></div>
-      <div class="stat"><div class="k">Total CFO</div><div class="v" id="s-cfo">-- Hz</div></div>
-      <div class="stat"><div class="k">RX RSSI / Gain</div><div class="v" id="s-rf">--</div></div>
-      <div class="stat"><div class="k">FPGA AGC / Int</div><div class="v" id="s-fpga">--</div></div>
-      <div class="stat"><div class="k">HTTP Viewers</div><div class="v" id="s-clients">0</div></div>
+      <div class="stat" title="Modulation error ratio: how clean the received constellation is. Higher is better."><div class="k">MER</div><div class="v" id="s-mer">--</div></div>
+      <div class="stat"><div class="k">Signal / Gain</div><div class="v" id="s-rf">--</div></div>
+      <div class="stat" title="Transport packets the decoder could not correct, as a share of all packets in the last few seconds"><div class="k">Packet errors</div><div class="v" id="s-errp">--</div></div>
     </div>
+    <details class="more-stats">
+      <summary>Details</summary>
+      <div class="stats-grid">
+        <div class="stat"><div class="k">Total CFO</div><div class="v" id="s-cfo">-- Hz</div></div>
+        <div class="stat"><div class="k">FPGA AGC / Int</div><div class="v" id="s-fpga">--</div></div>
+        <div class="stat"><div class="k">HTTP Viewers</div><div class="v" id="s-clients">0</div></div>
+      </div>
+    </details>
   </div>
 
   <!-- Right Column: RF & DVB-T Parameters -->
@@ -760,8 +766,6 @@ function lowLatency() {
     if (wantPlay) startPlayerInternal();   // re-open with the new buffer targets
   });
 })();
-document.getElementById('btn-play').addEventListener('click', startPlayer);
-document.getElementById('btn-stop').addEventListener('click', stopPlayer);
 document.getElementById('btn-mute').addEventListener('click', () => {
   video.muted = !video.muted;
   document.getElementById('btn-mute').textContent = video.muted ? 'Unmute' : 'Mute';
@@ -825,6 +829,30 @@ function updateDetected(s) {
   }
 }
 
+// MER, and the share of bad packets over the last ~5 s. The packet counters themselves are not shown:
+// they only ever count up (and start from an arbitrary value), so only their change over a window means anything.
+const qualHist = [];
+function updateQuality(s) {
+  const mer = Number(s.mer_db), snr = Number(s.snr_est_db);
+  const merEl = document.getElementById('s-mer');
+  if (isFinite(mer) && mer > 0) merEl.textContent = `${mer.toFixed(1)} dB`;
+  else if (isFinite(snr) && snr > 0) merEl.textContent = `~${snr.toFixed(1)} dB`;
+  else merEl.textContent = '--';
+
+  const now = Date.now(), ok = Number(s.ok_pkts), bad = Number(s.bad_pkts);
+  const el = document.getElementById('s-errp');
+  if (!isFinite(ok) || !isFinite(bad)) { el.textContent = '--'; return; }
+  qualHist.push({ t: now, ok, bad });
+  while (qualHist.length > 2 && now - qualHist[0].t > 5000) qualHist.shift();
+  const a = qualHist[0], dt = (now - a.t) / 1000;
+  const dOk = ok - a.ok, dBad = bad - a.bad, tot = dOk + dBad;
+  // A 40 Mbit/s stream is about 27000 packets/s: anything outside that is a counter reset or a retune
+  if (dt < 1 || dOk < 0 || dBad < 0 || tot > 60000 * dt) { el.textContent = '--'; return; }
+  if (tot === 0) { el.textContent = s.ts_locked ? '0 %' : '--'; return; }
+  const pct = 100 * dBad / tot;
+  el.textContent = pct === 0 ? '0 %' : (pct < 0.01 ? '<0.01 %' : `${pct.toFixed(pct < 1 ? 2 : 1)} %`);
+}
+
 function setBadge(id, text, cls) {
   const el = document.getElementById(id);
   el.textContent = text;
@@ -885,9 +913,7 @@ async function pollStatus() {
     }
 
     document.getElementById('s-tsrate').textContent = `${s.ts_mbps.toFixed(2)} Mbps`;
-    document.getElementById('s-fecrate').textContent = `${s.fec_mbps.toFixed(1)} Mbps`;
-    document.getElementById('s-ok').textContent = s.ok_pkts.toLocaleString();
-    document.getElementById('s-err').textContent = `${s.rs_fixes} / ${s.bad_pkts}`;
+    updateQuality(s);
     document.getElementById('s-clients').textContent = s.http_clients;
 
     const rxPortSel = document.getElementById('f-rx-port');
