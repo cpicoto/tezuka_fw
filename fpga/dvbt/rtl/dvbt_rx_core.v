@@ -138,6 +138,7 @@ module dvbt_rx_core #(
         .gi_locked     (gi_locked),
         .sp_smooth     (sp_smooth),
         .constel       (constel),
+        .llr_hi_rate   (fec_code >= 3'd2),
         .s_axis_tvalid (s_axis_fft_tvalid),
         .s_axis_tdata  (s_axis_fft_tdata),
         .s_axis_tlast  (s_axis_fft_tlast),

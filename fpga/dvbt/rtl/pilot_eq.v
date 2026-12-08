@@ -31,6 +31,8 @@ module pilot_eq (
     // Data-carrier constellation for the soft demapper (dvbt_qam_demap.v):
     //   0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
     input  wire [1:0]  constel,
+    // 1 = code rate 3/4 or higher: 16/64-QAM LLRs get a further gain of 2 (see below)
+    input  wire        llr_hi_rate,
 
     // Natural-order 2K FFT stream (tdata = {Im[15:0], Re[15:0]})
     input  wire        s_axis_tvalid,
@@ -409,31 +411,35 @@ module pilot_eq (
     // ({~s[7], s[6:5]}, steps of 32) was set for with QPSK. Outer 16/64-QAM points
     // saturate y0/y1 at +/-127 (they are the surest bits anyway).
     // Z and |H|^2 are taken with 2 fraction bits after the AGC shift (as the MER
-    // block does), then shifted down by 2 - k and clamped to 14 bits.
+    // block does), then shifted down by 2 - k (1 - k with llr_hi_rate) and clamped to 14 bits.
+    // At code rates 3/4 .. 7/8 a further gain of 2 lowers the decoding threshold (fewer
+    // RS corrections at the same SNR, sim/snr_sweep.sh: about 0.5 dB at 64-QAM 7/8); at 1/2
+    // and 2/3 it raises it, so it follows the configured code rate (llr_hi_rate).
     wire [1:0] qam_k = (constel == 2'd1) ? 2'd1 : ((constel == 2'd2) ? 2'd2 : 2'd0);
-    wire [1:0] qam_dn = 2'd2 - qam_k;
+    wire [2:0] qam_dn = 3'd3 - {1'b0, qam_k} - {2'b00, (qam_k != 2'd0) && llr_hi_rate};
     /* verilator lint_off UNUSEDSIGNAL */
     wire signed [32:0] qam_h_pwr = (eq2_hr * eq2_hr) + (eq2_hi * eq2_hi);
     wire signed [34:0] qam_zr_x4 = $signed({z_re_full, 2'b00}) >>> agc_shift;
     wire signed [34:0] qam_zi_x4 = $signed({z_im_full, 2'b00}) >>> agc_shift;
     wire        [34:0] qam_h_x4  = {qam_h_pwr[32:0], 2'b00} >> agc_shift;
-    wire signed [34:0] qam_zr_s  = qam_zr_x4 >>> qam_dn;
-    wire signed [34:0] qam_zi_s  = qam_zi_x4 >>> qam_dn;
-    wire        [34:0] qam_h_s   = qam_h_x4 >> qam_dn;
+    // x8 scale (one more fraction bit) so qam_dn can also apply a gain of 2 over x4
+    wire signed [35:0] qam_zr_s  = $signed({qam_zr_x4, 1'b0}) >>> qam_dn;
+    wire signed [35:0] qam_zi_s  = $signed({qam_zi_x4, 1'b0}) >>> qam_dn;
+    wire        [35:0] qam_h_s   = {qam_h_x4, 1'b0} >> qam_dn;
     /* verilator lint_on UNUSEDSIGNAL */
 
     function signed [13:0] clamp14s;
-        input signed [34:0] val;
+        input signed [35:0] val;
         begin
-            if (val > 35'sd8191)       clamp14s = 14'sd8191;
-            else if (val < -35'sd8191) clamp14s = -14'sd8191;
+            if (val > 36'sd8191)       clamp14s = 14'sd8191;
+            else if (val < -36'sd8191) clamp14s = -14'sd8191;
             else                       clamp14s = val[13:0];
         end
     endfunction
 
     wire signed [13:0] qam_zr = clamp14s(qam_zr_s);
     wire signed [13:0] qam_zi = clamp14s(qam_zi_s);
-    wire        [13:0] qam_hh = (qam_h_s > 35'd16383) ? 14'd16383 : qam_h_s[13:0];
+    wire        [13:0] qam_hh = (qam_h_s > 36'd16383) ? 14'd16383 : qam_h_s[13:0];
     wire signed [15:0] qam_y0, qam_y1, qam_y2, qam_y3, qam_y4, qam_y5;
 
     dvbt_qam_demap #(.W(14)) u_qam_demap (
