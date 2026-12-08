@@ -121,6 +121,8 @@ B210 capture of each mode decoded by gr-dtv (section 3, item 2).
 - gr-dtv is GPL-3.0-or-later like `package/dvbt`; we take algorithms and tables, write the RTL new,
   and keep the GNU Radio scripts in the sim tree only.
 
+Development notes (traps, wrong first tries, tooling, loading a test image): `qam_rx_dev_notes.md`.
+
 ## 7. Phase 0 results (8 Dec 2026)
 
 All in `fpga/dvbt/sim/` and run with one command in WSL `copilot-tezuka-build-bed3d110` (GNU Radio
@@ -257,5 +259,19 @@ without the MER slicer and the rate-dependent gain: WNS +0.100, WHS +0.037, LUT 
 
 **Image**: `plutoskyr2_dvbt` built from 658970f in WSL `/root/tezuka-qam` (a separate clone, not
 `/root/tezuka`): VERSION `v0.3.24-dvbt.3-12-g658970f`, staged with its md5 list in
-`D:\Xilinx\build\ww7ats-plutoskyr2-qam\image-658970f`. Not yet loaded on a board: that waits for the
-user's OK (PlutoSky R2 at .158 only).
+`D:\Xilinx\build\ww7ats-plutoskyr2-qam\image-658970f`.
+
+## 10. On the PlutoSky R2 at 192.168.1.158 (8 Dec 2026)
+
+Loaded through dvbt_fwupdate's trial boot (procedure in `qam_rx_dev_notes.md` section 5): the
+changed files only (uImage, uramdisk.image.xz, uEnv.txt, system_top.bin, dvbt_top.bin; BOOT.bin and
+devicetree.dtb kept), each md5-checked in `/boot/dvbt_update/staging`; the previous files are in
+`/boot/dvbt_update/backup` and on the PC in `D:\Xilinx\build\ww7ats-plutoskyr2-qam\backup-158-20261208`.
+After the reboot: VERSION `v0.3.24-dvbt.3-12-g658970f`, RX CAP_VER 0x0006007F, dvbt_rx_daemon,
+dvbt_tx_daemon and dvbt_ssdpd running, ports 8088/8089 listening, TX idle (0x43C40000 = 0, TX LO
+powered down); the updater confirmed the trial (`FW_CONFIRMED`) and recorded it in `installed.json`
+under the same build number 2026120805, so the next official build is still offered.
+
+Not yet checked on the air: no DVB-T signal was present at the receiver's last frequency
+(1255 MHz; SYM_COUNT stayed 0), so QPSK and QAM lock on the hardware wait for a transmitter
+(a loopback from this board's TX, or another board), with the user's OK before keying.
