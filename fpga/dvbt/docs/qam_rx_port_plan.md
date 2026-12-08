@@ -220,3 +220,42 @@ Not done yet:
 - Phase 2: a QAM MER slicer, SNR sweeps against the theoretical thresholds, LLR scale tuning.
 - Bench: PlutoSky R2 (.158 only, by the user's assignment) TX to RX loopback and a B210 capture
   decoded by gr-dtv, with the user's OK before keying.
+
+## 9. Phase 2 and the PlutoSky R2 bitstream (8 Dec 2026)
+
+**MER on QAM** (64c33af): the MER block slices each axis to the constellation's levels
+(d = 1, 3, 5, 7; thresholds from the demapper's T) and weights its sums with them, so the
+existing `MER = ZH^2 / (2 ZZ HH - ZH^2)` holds in every mode and the daemon reports `mer_db` again.
+In simulation: 16-QAM 19.07 dB at 20 dB SNR, 64-QAM 24.03 dB at 25 dB (QPSK 19.06 dB at 20 dB,
+unchanged), 41.9 / 42.3 dB noise-free. No new DSP.
+
+**LLR scale** (261edf6): sweeps of both scales showed a further gain of 2 helps at code rates
+3/4..7/8 (64-QAM 7/8 at 21 dB: 1 bad packet instead of 113; RS corrections halved or better) and
+hurts at 1/2 and 2/3, so pilot_eq applies it from the configured code rate.
+
+**Thresholds** (`sim/snr_sweep.sh`, TX core's own signal + white noise, 1 dB steps, threshold =
+lowest SNR from which every point decodes with 0 bad packets over about 280 symbols; C/N in band =
+SNR + 0.8 dB) against ETSI EN 300 744 Table A.1 (Gaussian channel):
+
+| Mode | 1/2 | 2/3 | 3/4 | 5/6 | 7/8 |
+|---|---|---|---|---|---|
+| 16-QAM, C/N here | 9.8 | 11.8 | 13.8 | 14.8 | 15.8 |
+| 16-QAM, ETSI | 8.8 | 11.1 | 12.5 | 13.5 | 13.9 |
+| 64-QAM, C/N here | 14.8 | 17.8 | 18.8 | 20.8 | 22.8 |
+| 64-QAM, ETSI | 14.4 | 16.5 | 18.0 | 19.3 | 20.1 |
+| QPSK 2/3 | | 5.8 (ETSI 4.9) | | | |
+
+Within the plan's 1.5 dB except 16-QAM 7/8 (1.9 dB) and 64-QAM 7/8 (2.7 dB on the 1 dB grid; at
+21 dB SNR it already loses only 1 packet in 1196, so nearer 2 dB). The high punctured rates are
+where the 3-bit Viterbi input costs most; 4-bit soft input (section 6) is the next step if needed.
+
+**Bitstream** (658970f, `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, built from 261edf6 on
+maia-sdr ba62a78, Vivado 2023.2, `D:\Xilinx\build\ww7ats-plutoskyr2-qam`): all timing constraints
+met, WNS +0.100 ns, WHS +0.025 ns; LUT 41161 (77.4 %), BRAM 90.5 tiles (64.6 %), DSP 187
+(85.0 %). Previous dvbt.xsa: WHS +0.036 ns, LUT 74.6 %, BRAM 62 %, DSP 85.0 %. (The 3e6b18d build,
+without the MER slicer and the rate-dependent gain: WNS +0.100, WHS +0.037, LUT 76.1 %.)
+
+**Image**: `plutoskyr2_dvbt` built from 658970f in WSL `/root/tezuka-qam` (a separate clone, not
+`/root/tezuka`): VERSION `v0.3.24-dvbt.3-12-g658970f`, staged with its md5 list in
+`D:\Xilinx\build\ww7ats-plutoskyr2-qam\image-658970f`. Not yet loaded on a board: that waits for the
+user's OK (PlutoSky R2 at .158 only).
