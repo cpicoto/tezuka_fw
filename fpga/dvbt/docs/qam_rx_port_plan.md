@@ -292,6 +292,27 @@ first 16-QAM 3/4 run read MER 19 dB; the rerun read 34 dB (probably a passing in
 64-QAM 7/8 decodes cleanly but with RS corrections at 34 dB MER, consistent with the 3-bit Viterbi
 input costing most at that rate (section 9).
 
+## 11. LibreSDR bitstream and the LibreSDR at 192.168.1.156 (8 Dec 2026)
+
+**Bitstream** (b740d10, `board/tezuka/libre/bitstream/dvbt.xsa`, same RTL as 261edf6, maia-sdr
+ba62a78, Vivado 2023.2, `D:\Xilinx\build\ww7ats-libre-qam`): all timing constraints met, WNS
++0.278 ns, WHS +0.032 ns; LUT 44385 (83.4 %), BRAM 90.5 tiles (64.6 %), DSP 199 (90.5 %).
+Previous libre build: WNS +0.322, WHS +0.041, LUT 81.0 %, BRAM 62.1 %, DSP 90.5 %.
+
+**Image**: `libre_dvbt` from a local build branch in WSL `/root/tezuka-qam` (`build/qam-repeater`,
+not pushed): this branch plus the DVB-T repeater commit 95ae5ed (merged without conflicts; both
+daemons compile clean), VERSION `v0.3.24-dvbt.3-19-g361b7d2`. Staged with its md5 list in
+`D:\Xilinx\build\ww7ats-libre-qam\image-361b7d2`.
+
+**Installed on .156** through the same trial boot as .158 (uImage, uramdisk.image.xz, uEnv.txt,
+system_top.bin, dvbt_top.bin; BOOT.bin, devicetree.dtb and tezuka_top.bin unchanged). The whole
+previous `/boot` (the repeater image 95ae5ed) is on the PC, md5-checked, in
+`D:\Xilinx\build\ww7ats-libre-qam\backup-156-20261208\boot156.tar`; the replaced files are also in
+`/boot/dvbt_update/backup`. After the reboot: `FW_CONFIRMED`, RX CAP_VER 0x0006007F, the three
+daemons from the image running (the old copies in `/boot/dvbt` are not used), ports 8088/8089
+listening, `/repeater.html` served, the repeater API present (401 without pairing), TX idle.
+Not yet checked on the air on .156 (QAM reception or repeating), which needs a transmitter.
+
 Findings on the board software, not the QAM RTL:
 - The TX unkeys after 15 s without `POST /api/tx/heartbeat` (deadman); a scripted test must send it.
 - `dvbt_rx_daemon` adds 2^32 to `ok_pkts` / `bad_pkts` / `rs_fixes` in `/api/status` each time the
