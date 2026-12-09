@@ -311,7 +311,22 @@ previous `/boot` (the repeater image 95ae5ed) is on the PC, md5-checked, in
 `/boot/dvbt_update/backup`. After the reboot: `FW_CONFIRMED`, RX CAP_VER 0x0006007F, the three
 daemons from the image running (the old copies in `/boot/dvbt` are not used), ports 8088/8089
 listening, `/repeater.html` served, the repeater API present (401 without pairing), TX idle.
-Not yet checked on the air on .156 (QAM reception or repeating), which needs a transmitter.
+
+**QAM reception on .156, over the air** (8 Dec 2026, with the user's OK): the PlutoSky R2 at .158
+transmitting on TX2 (435.25 MHz, 2 MHz, GI 1/32, -40 dB, test card) into the LibreSDR's RX1, the
+LibreSDR's repeater feed held off during the test so its own TX could not key. The receiver took
+the constellation and code rate from TPS in every mode and locked within 1 s:
+
+| Mode | MER | Bad packets while locked |
+|---|---|---|
+| QPSK 2/3 | 25.2 dB | 0 |
+| 16-QAM 1/2, 2/3, 3/4, 7/8 | 25.4 to 25.6 dB | 0 |
+| 64-QAM 1/2, 2/3, 3/4, 7/8 | 25.8 to 25.9 dB | 0 |
+
+(The first 16-QAM 7/8 and 64-QAM 1/2 runs read the previous mode's last status in their first
+sample; both reruns, 15 s each, were clean.) Repeating itself was not tested on the air: the user
+sets up the repeater parameters. Both boards were put back as found afterwards, including .156's
+repeater input (435.25 MHz RX1) with the feed on and its TX armed at 1255 MHz on TX1.
 
 Findings on the board software, not the QAM RTL:
 - The TX unkeys after 15 s without `POST /api/tx/heartbeat` (deadman); a scripted test must send it.
