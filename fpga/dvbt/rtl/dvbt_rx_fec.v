@@ -4,8 +4,9 @@
 // DVB-T RX Complete Hardware FEC Wrapper (Phase 2 FPGA PL Core)
 // ============================================================================
 // Chains:
-//   sym_deinterleaver (8-bit QPSK soft pairs, iq_clk)
-//     -> 3-bit quantizer + 1024x6 dual-clock FIFO        (iq_clk -> fec_clk)
+//   sym_deinterleaver (groups of v = 2/4/6 8-bit coded-bit LLRs, iq_clk)
+//     -> 3-bit quantizer + 1024x18 dual-clock FIFO        (iq_clk -> fec_clk)
+//     -> serializer: v/2 soft pairs per group, one per read (fec_clk)
 //     -> dvbt_rx_depunc      (depuncturing 1/2 .. 7/8)
 //     -> dvbt_rx_viterbi     (K=7 64-state 3-bit soft Viterbi, TB=64, 2xRAMB36)
 //     -> dvbt_rx_sync_forney (0x47/0xB8 sync + Forney I=12,M=17 + 0xB8 SF sync)
@@ -38,12 +39,13 @@ module dvbt_rx_fec (
     // Control inputs (iq_clk domain)
     input  wire [2:0]        fec_code_cfg,    // 0..4 = 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire              fec_auto,        // 1 = auto-search all code rates while unlocked
+    input  wire [1:0]        constel,         // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
 
-    // Signed 8-bit QPSK soft pairs from sym_deinterleaver.v (iq_clk)
+    // Coded-bit groups from sym_deinterleaver.v (iq_clk): {x5, .., x0}, 8-bit signed
+    // each, v = 2 / 4 / 6 of them used (QPSK / 16-QAM / 64-QAM)
     input  wire              in_valid,
     /* verilator lint_off UNUSEDSIGNAL */
-    input  wire signed [7:0] in_x,
-    input  wire signed [7:0] in_y,
+    input  wire [47:0]       in_grp,
     /* verilator lint_on UNUSEDSIGNAL */
 
     // Finished 188-byte MPEG-TS packed as 47 x 32-bit words -> util_ad9361_adc_pack (iq_clk)
@@ -86,48 +88,122 @@ module dvbt_rx_fec (
     // ------------------------------------------------------------------------
     // iq_clk -> fec_clk: control and soft pairs
     // ------------------------------------------------------------------------
-    wire [3:0] ctl_fec;
-    dvbt_cdc_bus #(.W(4)) u_cdc_ctl (
+    wire [5:0] ctl_fec;
+    dvbt_cdc_bus #(.W(6)) u_cdc_ctl (
         .src_clk   (clk),
         .src_rst_n (rst_n),
-        .src_data  ({fec_auto, fec_code_cfg}),
+        .src_data  ({constel, fec_auto, fec_code_cfg}),
         .dst_clk   (fec_clk),
         .dst_rst_n (fec_rst_n),
         .dst_data  (ctl_fec)
     );
     wire       auto_fec = ctl_fec[3];
     wire [2:0] cfg_code = (ctl_fec[2:0] > 3'd4) ? 3'd0 : ctl_fec[2:0];
+    // soft pairs per group: 1 (QPSK), 2 (16-QAM), 3 (64-QAM)
+    wire [1:0] cfg_npairs = (ctl_fec[5:4] == 2'd1) ? 2'd2 : ((ctl_fec[5:4] == 2'd2) ? 2'd3 : 2'd1);
 
     // 3-bit unsigned soft quantization: (uint8_t)(s ^ 0x80) >> 5 == {~s[7], s[6:5]}
-    wire [2:0] in_ux = {~in_x[7], in_x[6:5]};
-    wire [2:0] in_uy = {~in_y[7], in_y[6:5]};
+    /* verilator lint_off UNUSEDSIGNAL */
+    function [2:0] q3;
+        input [7:0] s;
+        q3 = {~s[7], s[6:5]};
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [17:0] in_q18 = {q3(in_grp[47:40]), q3(in_grp[39:32]), q3(in_grp[31:24]),
+                          q3(in_grp[23:16]), q3(in_grp[15:8]),  q3(in_grp[7:0])};
 
-    wire       sp_full, sp_empty, sp_rd_en;
-    wire [5:0] sp_rd_data;
-    reg        sp_overflow;      // iq_clk
+    wire        gf_full, gf_empty, gf_rd_en;
+    wire [17:0] gf_rd_data;
+    reg         sp_overflow;      // iq_clk
     always @(posedge clk) begin
         if (!iq_rst_n)                 sp_overflow <= 1'b0;
-        else if (in_valid && sp_full)  sp_overflow <= 1'b1;
+        else if (in_valid && gf_full)  sp_overflow <= 1'b1;
     end
 
-    dvbt_async_fifo #(.W(6), .AW(10), .BLOCK_RAM(1)) u_pair_fifo (
+    // One word per group: 1512 per symbol whatever the constellation
+    dvbt_async_fifo #(.W(18), .AW(10), .BLOCK_RAM(1)) u_grp_fifo (
         .wclk    (clk),
         .wrst_n  (iq_rst_n),
         .w_en    (in_valid),
-        .w_data  ({in_uy, in_ux}),
-        .w_full  (sp_full),
+        .w_data  (in_q18),
+        .w_full  (gf_full),
         .rclk    (fec_clk),
         .rrst_n  (fec_rst_n),
-        .r_en    (sp_rd_en),
-        .r_data  (sp_rd_data),
-        .r_empty (sp_empty)
+        .r_en    (gf_rd_en),
+        .r_data  (gf_rd_data),
+        .r_empty (gf_empty)
     );
+
+    // ------------------------------------------------------------------------
+    // Serializer (fec_clk): groups -> soft pairs {uy, ux}, presented to the
+    // depuncturer as a FIFO read port (registered data the cycle after rd_en).
+    // ser_cur holds the group being read out (ser_cur_n pairs left, lowest
+    // first); a 2-word queue behind it is kept filled from the group FIFO (whose
+    // read data comes one clock after the read), so a new group follows the last
+    // pair of the previous one without a gap: one pair per clock in every mode.
+    // Invariant: words queued + read in flight <= 2.
+    // ------------------------------------------------------------------------
+    wire        sp_empty, sp_rd_en;
+    reg  [5:0]  sp_rd_data;
+    reg  [17:0] ser_cur, ser_q0, ser_q1;
+    reg  [1:0]  ser_cur_n;
+    reg  [1:0]  ser_qcnt;
+    reg         ser_pend;
+
+    assign sp_empty = (ser_cur_n == 2'd0);
+    wire       ser_take = sp_rd_en && !sp_empty;
+    wire [1:0] ser_left = ser_cur_n - (ser_take ? 2'd1 : 2'd0);
+    wire       ser_pop  = (ser_left == 2'd0) && (ser_qcnt != 2'd0);
+    wire [2:0] ser_room = {1'b0, ser_qcnt} + {2'b00, ser_pend} - {2'b00, ser_pop};
+    assign gf_rd_en = !gf_empty && (ser_room < 3'd2);
+
+    always @(posedge fec_clk) begin
+        if (!fec_rst_n) begin
+            sp_rd_data <= 6'd0;
+            ser_cur    <= 18'd0;
+            ser_q0     <= 18'd0;
+            ser_q1     <= 18'd0;
+            ser_cur_n  <= 2'd0;
+            ser_qcnt   <= 2'd0;
+            ser_pend   <= 1'b0;
+        end else begin
+            ser_pend <= gf_rd_en;
+            if (ser_take) sp_rd_data <= ser_cur[5:0];
+            if (ser_pop) begin
+                ser_cur   <= ser_q0;
+                ser_cur_n <= cfg_npairs;
+            end else begin
+                ser_cur_n <= ser_left;
+                if (ser_take) ser_cur <= {6'd0, ser_cur[17:6]};
+            end
+            case ({ser_pend, ser_pop})
+                2'b10: begin
+                    if (ser_qcnt == 2'd0) ser_q0 <= gf_rd_data;
+                    else                  ser_q1 <= gf_rd_data;
+                    ser_qcnt <= ser_qcnt + 2'd1;
+                end
+                2'b01: begin
+                    ser_q0   <= ser_q1;
+                    ser_qcnt <= ser_qcnt - 2'd1;
+                end
+                2'b11: begin
+                    if (ser_qcnt == 2'd1) ser_q0 <= gf_rd_data;
+                    else begin
+                        ser_q0 <= ser_q1;
+                        ser_q1 <= gf_rd_data;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
 
     // ------------------------------------------------------------------------
     // fec_clk domain: rate / puncture-phase search and the decoder chain
     // ------------------------------------------------------------------------
     reg        fec_flush;
     reg [2:0]  prev_code_cfg;
+    reg [1:0]  prev_npairs;
     reg [15:0] search_pair_cnt;
     reg [2:0]  act_code;
     reg [2:0]  act_phase;
@@ -167,14 +243,16 @@ module dvbt_rx_fec (
             act_code        <= cfg_code;
             act_phase       <= 3'd0;
             prev_code_cfg   <= cfg_code;
+            prev_npairs     <= cfg_npairs;
             fec_flush       <= 1'b1;
             search_pair_cnt <= 16'd0;
         end else begin
             fec_flush     <= 1'b0;
             prev_code_cfg <= cfg_code;
+            prev_npairs   <= cfg_npairs;
 
-            // Immediate switch when host changes configured rate (even in auto mode!)
-            if (cfg_code != prev_code_cfg) begin
+            // Immediate switch when host changes configured rate or constellation (even in auto mode!)
+            if (cfg_code != prev_code_cfg || cfg_npairs != prev_npairs) begin
                 act_code        <= cfg_code;
                 act_phase       <= 3'd0;
                 fec_flush       <= 1'b1;

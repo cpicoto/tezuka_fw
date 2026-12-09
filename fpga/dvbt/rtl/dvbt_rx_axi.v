@@ -29,6 +29,11 @@
 //                             Software detects support by reading the bits back.
 //                           [13:11] fec_code (CAP_VER bit 5): 0 = use [7], 1..4 = Rate
 //                             2/3, 3/4, 5/6, 7/8 (Rate 1/2: 0 with [7] = 0)
+//                           [15:14] constellation (CAP_VER bit 6): 0 = QPSK, 1 = 16-QAM,
+//                             2 = 64-QAM (3 = QPSK). 16/64-QAM decode with the HW FEC only
+//                             ([6] = 1); the soft-bit DMA mode is QPSK only. A change takes
+//                             effect at the next OFDM symbol and restarts the HW FEC search
+//                             (no soft reset needed). Reads 0 without the HW FEC.
 //   0x04 MAGIC       (RO) : 32'h44564254 ("DVBT")
 //   0x08 STATUS      (RO) : [0] gi_locked, [1] eq_locked, [3:2] l_mod4,
 //                           [8:4] agc_shift, [15:9] icfo_shift (signed 7-bit),
@@ -42,10 +47,12 @@
 //   0x14 SYM_COUNT   (RO) : 32-bit OFDM symbols emitted by gi_sync
 //   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
 //   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
-//   0x20 CAP_VER     (RO) : 32'h0006003F (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
+//   0x20 CAP_VER     (RO) : 32'h0006007F (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
 //                           bit3=MER telemetry at 0x30..0x3C, bit4=TPS at 0x40..0x48,
 //                           bit5=HW FEC on its own 50 MHz clock with code rates
-//                           1/2 .. 7/8, CTRL[13:11], STATUS[26:20])
+//                           1/2 .. 7/8, CTRL[13:11], STATUS[26:20],
+//                           bit6=16-QAM and 64-QAM reception, CTRL[15:14], MER sums
+//                           with 16/64-QAM decisions, same MER formula)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
@@ -132,8 +139,8 @@ module dvbt_rx_axi #(
 
     localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
     // bit 3: MER telemetry registers 0x30..0x3C, bit 4: TPS registers 0x40..0x48,
-    // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8
-    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_003F : 32'h0004_001B;
+    // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8, bit 6: 16/64-QAM (CTRL[15:14])
+    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_007F : 32'h0004_001B;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)
@@ -177,10 +184,11 @@ module dvbt_rx_axi #(
     reg        reg_fec_rate_23;
     reg        reg_fec_auto;
     reg [2:0]  reg_fec_code;
+    reg [1:0]  reg_constel;
     reg [15:0] reg_fft_cfg;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [13:0] cdc_ctrl_shadow;
+    reg [15:0] cdc_ctrl_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
@@ -267,9 +275,10 @@ module dvbt_rx_axi #(
             reg_fec_rate_23      <= 1'b0;       // Default Rate 1/2
             reg_fec_auto         <= 1'b0;       // Default manual rate
             reg_fec_code         <= 3'd0;       // Default: rate from [7]
+            reg_constel          <= 2'd0;       // Default QPSK
             reg_fft_cfg          <= 16'h0AAB;   // FWD=1, SCALE_SCH=12'h555 (/64)
 
-            cdc_ctrl_shadow      <= 14'd0;
+            cdc_ctrl_shadow      <= 16'd0;
             cdc_fft_shadow       <= 16'h0AAB;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
@@ -305,7 +314,7 @@ module dvbt_rx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                cdc_ctrl_shadow      <= {reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
@@ -370,6 +379,7 @@ module dvbt_rx_axi #(
                             reg_fec_auto    <= (ENABLE_HW_FEC != 0) ? wr_data_eff[8] : 1'b0;
                             reg_sp_smooth   <= wr_data_eff[10:9];
                             reg_fec_code    <= (ENABLE_HW_FEC != 0) ? wr_data_eff[13:11] : 3'd0;
+                            reg_constel     <= (ENABLE_HW_FEC != 0) ? wr_data_eff[15:14] : 2'd0;
                             cdc_ctrl_dirty  <= 1'b1;
                         end
                     end
@@ -397,7 +407,7 @@ module dvbt_rx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {18'd0, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
+                    5'h00: s_axi_rdata <= {16'd0, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
                                           reg_hw_fec_en, reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                     5'h01: s_axi_rdata <= CORE_MAGIC;
                     5'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
@@ -434,7 +444,7 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [13:0] iq_ctrl;
+    reg [15:0] iq_ctrl;
     reg [15:0] iq_fft_cfg;
 
     wire       iq_enable      = iq_ctrl[0];
@@ -446,6 +456,7 @@ module dvbt_rx_axi #(
     wire       iq_fec_rate_23 = iq_ctrl[7];
     wire       iq_fec_auto    = iq_ctrl[8];
     wire [1:0] iq_sp_smooth   = iq_ctrl[10:9];
+    wire [1:0] iq_constel     = iq_ctrl[15:14];
     // Code rate: CTRL[13:11] when set, else CTRL[7] (older software)
     wire [2:0] iq_fec_code    = (iq_ctrl[13:11] != 3'd0) ? iq_ctrl[13:11] : {2'b00, iq_fec_rate_23};
 
@@ -502,6 +513,7 @@ module dvbt_rx_axi #(
         .hw_fec_en         (iq_hw_fec_en),
         .fec_code          (iq_fec_code),
         .fec_auto          (iq_fec_auto),
+        .constel           (iq_constel),
         .in_valid          (strobe_in),
         .in_i              (core_re_in),
         .in_q              (core_im_in),
@@ -556,7 +568,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 14'd0;
+            iq_ctrl               <= 16'd0;
             iq_fft_cfg            <= 16'h0AAB;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
             m_axis_fft_cfg_tdata  <= 16'h0AAB;

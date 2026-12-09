@@ -80,6 +80,7 @@ typedef struct {
     int mer_ok;       // CAP_VER[3]: bitstream has the MER telemetry registers 0x30..0x3C
     int tps_ok;       // CAP_VER[4]: bitstream decodes TPS (registers 0x40..0x48)
     int all_rates_ok; // CAP_VER[5]: HW FEC decodes code rates 1/2 .. 7/8 (CTRL[13:11], STATUS[22:20])
+    int qam_ok;       // CAP_VER[6]: HW FEC decodes 16-QAM and 64-QAM (CTRL[15:14])
     int hw_fec_en;    // CTRL[6]: 1 = HW FEC 188B MPEG-TS DMA mode active
     int fec_rate_23;  // CTRL[7]: 0 = Rate 1/2, 1 = Rate 2/3
     int fec_auto;     // CTRL[8]: 1 = HW auto-search of the code rate (1/2 <-> 2/3; all five with CAP_VER[5])
@@ -150,6 +151,11 @@ static volatile int g_fec_code_tps = -1;
 static volatile int g_fec_code_act = -1;
 // 1 = the HW FEC in use decodes every code rate (CAP_VER[5] and HW FEC mode)
 static volatile int g_fec_all_rates = 0;
+// 1 = the HW FEC in use decodes 16-QAM and 64-QAM (CAP_VER[6] and HW FEC mode)
+static volatile int g_fec_qam = 0;
+// Constellation the receiver demaps (CTRL[15:14]): 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM; set from
+// TPS (or the saved lock), back to QPSK on a new channel
+static volatile int g_constel = 0;
 
 // Code rate for /api/status and the logs
 static const char* fec_rate_text(void) {
@@ -182,6 +188,7 @@ static const char* fec_rate_text(void) {
 #define CAP_MER_BIT     (1U << 3)
 #define CAP_TPS_BIT     (1U << 4)
 #define CAP_ALL_RATES_BIT (1U << 5)
+#define CAP_QAM_BIT       (1U << 6)
 
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
@@ -189,7 +196,10 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->fec_rate_23 = g_fec_rate_23 ? 1 : 0;
     if (!f->regs) return;
     int code = (f->all_rates_ok && f->hw_fec_en && g_fec_code_tps >= 2) ? g_fec_code_tps : 0;
-    uint32_t ctrl = ((uint32_t)code << 11) |
+    // CTRL[15:14] constellation: takes effect at the next OFDM symbol; the HW FEC restarts its
+    // search by itself when it changes
+    uint32_t constel = (f->qam_ok && f->hw_fec_en && g_constel >= 1 && g_constel <= 2) ? (uint32_t)g_constel : 0U;
+    uint32_t ctrl = (constel << 14) | ((uint32_t)code << 11) |
                     ((uint32_t)(f->smooth_ok ? (f->sp_smooth & 3) : 0) << 9) |
                     ((uint32_t)(f->fec_auto && f->hw_fec_en) << 8) |
                     ((uint32_t)(f->fec_rate_23 && f->hw_fec_en && code == 0) << 7) |
@@ -276,7 +286,8 @@ static void fpga_apply_gi(FpgaCtrl* f, int gi_sel) {
 // Once two frames in a row agree, the receiver uses the code rate and guard interval
 // they announce instead of searching, and /api/status reports them, including for a
 // mode this receiver cannot decode (it decodes QPSK, 2K, non-hierarchical, code rate 1/2 and
-// 2/3, and with a CAP_VER[5] bitstream in HW FEC mode also 3/4, 5/6 and 7/8).
+// 2/3, and with a CAP_VER[5] bitstream in HW FEC mode also 3/4, 5/6 and 7/8; with CAP_VER[6]
+// in HW FEC mode also 16-QAM and 64-QAM, the constellation then also taken from TPS).
 typedef struct {
     pthread_mutex_t mtx;
     DvbtTps  last;      // last valid frame (last.valid = 0 when none or expired)
@@ -299,7 +310,7 @@ static volatile int g_gi_search_restart = 0;   // set on retune: give the config
 static void rx_last_hint_current(FpgaCtrl* f);   // last good lock (defined with the AD9363 helpers)
 
 static int tps_supported(const DvbtTps* t) {
-    return t->constellation == 0 && t->hierarchy == 0 && t->mode == 0 &&
+    return (t->constellation == 0 || (g_fec_qam && t->constellation <= 2)) && t->hierarchy == 0 && t->mode == 0 &&
            (t->rate_hp <= 1 || (g_fec_all_rates && t->rate_hp <= 4));
 }
 
@@ -313,6 +324,7 @@ static void tps_reset(void) {
     pthread_mutex_unlock(&g_tps.mtx);
     g_fec_code_tps = -1;
     g_fec_code_act = -1;
+    g_constel = 0;
 }
 
 // Read the latest TPS frame (called every 50 ms from the receive loop). TPS_STAT is read
@@ -396,12 +408,14 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
     if (!tps_supported(&t) || ts_locked) return 0;
     int want23   = (t.rate_hp == 1) ? 1 : 0;
     int want_hw  = (t.rate_hp >= 2) ? t.rate_hp : -1;   // 3/4 .. 7/8: CTRL[13:11] (CAP_VER[5])
-    if (f->fec_auto || g_fec_rate_23 != want23 || g_fec_code_tps != want_hw) {
-        fprintf(stderr, "[tps] transmitter uses %s %s: setting the decoder to rate %s\n",
-                dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp), dvbt_tps_rate_str(t.rate_hp));
+    if (f->fec_auto || g_fec_rate_23 != want23 || g_fec_code_tps != want_hw || g_constel != t.constellation) {
+        fprintf(stderr, "[tps] transmitter uses %s %s: setting the decoder to %s rate %s\n",
+                dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp),
+                dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp));
         f->fec_auto = 0;
         g_fec_rate_23 = want23;
         g_fec_code_tps = want_hw;
+        g_constel = t.constellation;
         fpga_apply_ctrl(f, f->gi_sel, f->decim3);
         // The FEC is still searching (not TS-locked): changing its rate settings mid-search can
         // leave it without sync until the 3 s re-lock watchdog fires, so start it afresh
@@ -475,7 +489,8 @@ static void tps_status_json(const FpgaCtrl* f, char* out, size_t out_sz, char* n
         snprintf(note, note_sz, "Transmitter uses %s %s%s%s: this receiver decodes %s only",
                  dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp),
                  t.mode ? ", 8K" : "", t.hierarchy ? ", hierarchical" : "",
-                 g_fec_all_rates ? "QPSK 2K (code rates 1/2 to 7/8)" : "QPSK 1/2 and 2/3");
+                 g_fec_qam ? "QPSK, 16-QAM and 64-QAM 2K, non-hierarchical (code rates 1/2 to 7/8)"
+                 : g_fec_all_rates ? "QPSK 2K (code rates 1/2 to 7/8)" : "QPSK 1/2 and 2/3");
 }
 
 static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, int fec_auto) {
@@ -510,8 +525,10 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->mer_ok    = (cap & CAP_MER_BIT) ? 1 : 0;
     f->tps_ok    = (cap & CAP_TPS_BIT) ? 1 : 0;
     f->all_rates_ok = (cap & CAP_ALL_RATES_BIT) ? 1 : 0;
+    f->qam_ok    = (cap & CAP_QAM_BIT) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     g_fec_all_rates = (f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
+    g_fec_qam = (f->qam_ok && f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
     f->fec_auto  = (f->hw_fec_en && fec_auto) ? 1 : 0;
     f->fec_auto_default = f->fec_auto;
     // Channel-select probe: CTRL[5] reads back only on bitstreams that have it.
@@ -607,6 +624,7 @@ typedef struct {
     int       bw_mhz;
     int       gi;      // 0..3 = 1/32 .. 1/4
     int       code;    // 0..4 = 1/2 .. 7/8
+    int       constel; // 0..2 = QPSK, 16-QAM, 64-QAM (0 in files saved before QAM reception)
 } RxLastLock;
 static RxLastLock      g_rx_last;
 static pthread_mutex_t g_rx_last_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -633,27 +651,33 @@ static void rx_last_load(void) {
     long long fq, bw, gi, code;
     if (rx_last_num(buf, "freq_hz", &fq) || rx_last_num(buf, "bw_mhz", &bw) ||
         rx_last_num(buf, "gi", &gi) || rx_last_num(buf, "code", &code)) return;
+    long long con = 0;
+    if (rx_last_num(buf, "constellation", &con) || con < 0 || con > 2) con = 0;   // optional (older files)
     if (fq < 70000000LL || fq > 6000000000LL || bw < 1 || bw > 10 || gi < 0 || gi > 3 || code < 0 || code > 4) return;
     pthread_mutex_lock(&g_rx_last_mtx);
-    g_rx_last = (RxLastLock){1, fq, (int)bw, (int)gi, (int)code};
+    g_rx_last = (RxLastLock){1, fq, (int)bw, (int)gi, (int)code, (int)con};
     pthread_mutex_unlock(&g_rx_last_mtx);
-    fprintf(stderr, "[last] saved lock: %.3f MHz, %d MHz, GI %d, code %d\n", (double)fq / 1e6, (int)bw, (int)gi, (int)code);
+    fprintf(stderr, "[last] saved lock: %.3f MHz, %d MHz, GI %d, code %d, %s\n", (double)fq / 1e6, (int)bw, (int)gi,
+            (int)code, dvbt_tps_const_str((int)con));
 }
 
 // Record a good lock; writes the file only when something changed
-static void rx_last_record(long long freq_hz, int bw_mhz, int gi, int code) {
-    RxLastLock nl = {1, freq_hz, bw_mhz, gi & 3, code};
+static void rx_last_record(long long freq_hz, int bw_mhz, int gi, int code, int constel) {
+    RxLastLock nl = {1, freq_hz, bw_mhz, gi & 3, code, (constel >= 0 && constel <= 2) ? constel : 0};
     pthread_mutex_lock(&g_rx_last_mtx);
     int same = g_rx_last.valid && llabs(g_rx_last.freq_hz - freq_hz) <= RX_LAST_FREQ_TOL &&
-               g_rx_last.bw_mhz == bw_mhz && g_rx_last.gi == nl.gi && g_rx_last.code == code;
+               g_rx_last.bw_mhz == bw_mhz && g_rx_last.gi == nl.gi && g_rx_last.code == code &&
+               g_rx_last.constel == nl.constel;
     if (!same) g_rx_last = nl;
     pthread_mutex_unlock(&g_rx_last_mtx);
     if (same) return;
-    char buf[160];
-    int n = snprintf(buf, sizeof(buf), "{\"freq_hz\":%lld,\"bw_mhz\":%d,\"gi\":%d,\"code\":%d}\n",
-                     freq_hz, bw_mhz, nl.gi, code);
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"freq_hz\":%lld,\"bw_mhz\":%d,\"gi\":%d,\"code\":%d,\"constellation\":%d,\"modulation\":\"%s\"}\n",
+                     freq_hz, bw_mhz, nl.gi, code, nl.constel, dvbt_tps_const_str(nl.constel));
     if (n > 0 && dvbt_atomic_write_file(RX_LAST_FILE, 0644, buf, (size_t)n) == 0)
-        fprintf(stderr, "[last] saved: %.3f MHz, %d MHz, GI %d, code %d\n", (double)freq_hz / 1e6, bw_mhz, nl.gi, code);
+        fprintf(stderr, "[last] saved: %.3f MHz, %d MHz, GI %d, code %d, %s\n", (double)freq_hz / 1e6, bw_mhz, nl.gi,
+                code, dvbt_tps_const_str(nl.constel));
 }
 
 // The saved lock if it is for this channel (1), else 0
@@ -682,6 +706,7 @@ static void rx_cur_tuning(long long* freq_hz, int* bw_mhz) {
 static void rx_last_rate_hint(const RxLastLock* l) {
     g_fec_rate_23  = (l->code == 1) ? 1 : 0;
     g_fec_code_tps = (l->code >= 2) ? l->code : -1;
+    g_constel      = g_fec_qam ? l->constel : 0;
 }
 
 // On loss of signal: if the receiver is on the saved channel, point the FEC rate
@@ -693,7 +718,7 @@ static void rx_last_hint_current(FpgaCtrl* f) {
     RxLastLock last;
     if (!rx_last_for(cf, cbw, &last)) return;
     int code_now = (g_fec_code_tps >= 2) ? g_fec_code_tps : g_fec_rate_23;
-    if (code_now == last.code) return;
+    if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0)) return;
     rx_last_rate_hint(&last);
     if (f && f->regs) fpga_apply_ctrl(f, f->gi_sel, f->decim3);
 }
@@ -1131,6 +1156,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
         fcfo = (double)cfo / 4294967296.0 * eff_fs;
         carrier_hz = eff_fs / 2048.0;            // 2K carrier spacing (one integer-CFO bin)
         mer_ok = w->fpga->mer_ok ? 1 : 0;
+        // pilot_eq's MER block slices 16/64-QAM itself (CAP_VER[6]): same formula in every mode
         if (eq_l) mer_db = fpga_read_mer(w->fpga);
     }
 
@@ -1190,20 +1216,21 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     const char* rate_src = tps_applied ? "tps" : (fc && fc->fec_auto) ? "search" : "fixed";
     char decoder_json[384];
     snprintf(decoder_json, sizeof(decoder_json),
-             "{\"modulation\":\"QPSK\",\"code_rate\":\"%s\",\"guard_interval\":\"%s\",\"mode\":\"2K\","
+             "{\"modulation\":\"%s\",\"code_rate\":\"%s\",\"guard_interval\":\"%s\",\"mode\":\"2K\","
              "\"hierarchy\":\"none\",\"bandwidth_hz\":%ld,\"freq_hz\":%lld,\"follow_tps\":%s,"
              "\"code_rate_source\":\"%s\",\"code_rate_search\":%s,\"gi_search\":%s,\"hw_fec\":%s}",
-             fec_rate_text(), dvbt_tps_gi_str(gi_s), bw_hz, freq_hz, tps_ok_cap ? "true" : "false",
+             dvbt_tps_const_str(g_fec_qam ? g_constel : 0), fec_rate_text(), dvbt_tps_gi_str(gi_s), bw_hz, freq_hz, tps_ok_cap ? "true" : "false",
              rate_src, (fc && fc->fec_auto) ? "true" : "false",
              (tps_ok_cap && hw_fec) ? "true" : "false", hw_fec ? "true" : "false");
 
     // What this board and bitstream can decode
     char caps_json[384];
     snprintf(caps_json, sizeof(caps_json),
-             "{\"modulations\":[\"QPSK\"],\"code_rates\":[%s],"
+             "{\"modulations\":[%s],\"code_rates\":[%s],"
              "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],"
              "\"hierarchical\":false,\"bandwidths_mhz\":[2,4,6,7,8],"
              "\"hw_fec\":%s,\"tps\":%s,\"mer\":%s}",
+             g_fec_qam ? "\"QPSK\",\"16-QAM\",\"64-QAM\"" : "\"QPSK\"",
              all_rates ? "\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"" : "\"1/2\",\"2/3\"",
              (fc && fc->hw_fec_ok) ? "true" : "false", tps_ok_cap ? "true" : "false", mer_ok ? "true" : "false");
 
@@ -1661,8 +1688,8 @@ static void* http_worker_fn(void* arg) {
                         tps_reset();
                         if (use_last) {
                             rx_last_rate_hint(&last);
-                            fprintf(stderr, "[last] tuned to the saved channel: starting with GI %d, code %d\n",
-                                    last.gi, last.code);
+                            fprintf(stderr, "[last] tuned to the saved channel: starting with GI %d, code %d, %s\n",
+                                    last.gi, last.code, dvbt_tps_const_str(g_constel));
                         }
                         if (w->fpga && w->fpga->regs) {
                             w->fpga->fec_auto = w->fpga->fec_auto_default;   // new channel: TPS starts over
@@ -3995,7 +4022,7 @@ int main(int argc, char** argv) {
                         int cbw;
                         rx_cur_tuning(&cf, &cbw);
                         int code = (fpga.all_rates_ok) ? (int)((st >> 20) & 7U) : (hw_r23 ? 1 : 0);
-                        if (cf > 0 && cbw > 0 && code <= 4) rx_last_record(cf, cbw, fpga.gi_sel, code);
+                        if (cf > 0 && cbw > 0 && code <= 4) rx_last_record(cf, cbw, fpga.gi_sel, code, g_constel);
                         last_recorded = 1;
                     }
                 } else {
