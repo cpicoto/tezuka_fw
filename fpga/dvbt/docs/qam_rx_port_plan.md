@@ -272,6 +272,28 @@ dvbt_tx_daemon and dvbt_ssdpd running, ports 8088/8089 listening, TX idle (0x43C
 powered down); the updater confirmed the trial (`FW_CONFIRMED`) and recorded it in `installed.json`
 under the same build number 2026120805, so the next official build is still offered.
 
-Not yet checked on the air: no DVB-T signal was present at the receiver's last frequency
-(1255 MHz; SYM_COUNT stayed 0), so QPSK and QAM lock on the hardware wait for a transmitter
-(a loopback from this board's TX, or another board), with the user's OK before keying.
+**On-air self loopback** (8 Dec 2026, with the user's OK): the board's own TX2 into its RX2 on
+antennas, 435.25 MHz, 2 MHz, GI 1/32, TX attenuation -40 dB, test card TS, 15 to 20 s per mode.
+The RX was tuned only (frequency, bandwidth, port); it took the constellation and code rate from TPS
+by itself in every mode.
+
+| Mode | Lock after | Bad packets | MER | Notes |
+|---|---|---|---|---|
+| QPSK 2/3 | 1 s | 0 | 33.5 dB | |
+| 16-QAM 2/3 | 1 s | 0 | 32.5 dB | |
+| 16-QAM 3/4 | 1 s | 0 | 33.8 dB | FPGA counters: +24209 ok in 8 s, 0 RS fixes |
+| 16-QAM 7/8 | 1 s | 0 | 34.3 dB | |
+| 64-QAM 1/2 | 1 s | 0 | 35.1 dB | |
+| 64-QAM 2/3 | 1 s | 0 | 34.4 dB | |
+| 64-QAM 7/8 | 1 s | 0 | 34.4 dB | FPGA counters: +42371 ok in 8 s, 0 bad, 5290 RS fixes |
+
+At -60 dB the RX AGC ran out of gain (73 dB) and the signal stayed too weak to hold lock. One
+first 16-QAM 3/4 run read MER 19 dB; the rerun read 34 dB (probably a passing interferer).
+64-QAM 7/8 decodes cleanly but with RS corrections at 34 dB MER, consistent with the 3-bit Viterbi
+input costing most at that rate (section 9).
+
+Findings on the board software, not the QAM RTL:
+- The TX unkeys after 15 s without `POST /api/tx/heartbeat` (deadman); a scripted test must send it.
+- `dvbt_rx_daemon` adds 2^32 to `ok_pkts` / `bad_pkts` / `rs_fixes` in `/api/status` each time the
+  RX is retuned (the core's counters restart from 0 and the daemon's running total treats that as a
+  wrap). The FPGA registers (0x24..0x2C) are right; the API totals are not.
