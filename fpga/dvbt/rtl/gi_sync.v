@@ -51,12 +51,19 @@ module gi_sync #(
     reg [11:0] n_sym;
     reg [6:0]  cp_backoff;
 
+    // The FFT window starts cp_backoff samples before the end of the guard interval. An early
+    // start of d samples turns carrier k by 2 pi k d / 2048, and pilot_eq interpolates the
+    // channel between scattered pilots 12 carriers apart within one symbol: the turn between
+    // two pilots, 2 pi 12 d / 2048, must stay small. The same 8 samples (0.29 rad between
+    // pilots) in every mode; a backoff growing with the guard interval (GI/8, up to 64 samples
+    // and 2.4 rad at GI 1/4) cost 1.5 dB of MER at GI 1/8 and 13 dB at GI 1/4.
     always @(*) begin
+        cp_backoff = 7'd8;
         case (gi_sel)
-            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; cp_backoff = 7'd8;  end
-            2'b01: begin gi_len = 10'd128; n_sym = 12'd2176; cp_backoff = 7'd16; end
-            2'b10: begin gi_len = 10'd256; n_sym = 12'd2304; cp_backoff = 7'd32; end
-            default: begin gi_len = 10'd512; n_sym = 12'd2560; cp_backoff = 7'd64; end
+            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; end
+            2'b01: begin gi_len = 10'd128; n_sym = 12'd2176; end
+            2'b10: begin gi_len = 10'd256; n_sym = 12'd2304; end
+            default: begin gi_len = 10'd512; n_sym = 12'd2560; end
         endcase
     end
 
