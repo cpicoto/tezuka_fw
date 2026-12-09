@@ -51,6 +51,7 @@
 #include "iio_dma.h"
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
+#include "dvbt_aux.h"
 #include "dvbt_pts_probe.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
@@ -847,8 +848,22 @@ typedef struct {
     int      deadman_sec;      // drop TX if browser/control session heartbeat drops > N s (default 15; 5..180, 0=off on LAN only)
     int      max_tx_sec;       // hard max continuous TX time-out timer in seconds (default 180 = 3 min; 0=off, or 10..3600)
     int      ctrl_hb_required; // 1 when TX was started/armed from browser/app/remote control session
-    double   last_ctrl_hb_ts;  // now_sec() of last operator/admin heartbeat, TX start, or WS frame
+    double   last_ctrl_hb_ts;  // now_sec() of last operator/admin heartbeat, TX start, WS frame, or repeater input
+    double   rpt_last_rx_ts;   // now_sec() of the last TS payload from the local receiver (UDP from 127.0.0.1);
+                               // while the repeater retransmits a received signal, that input is the heartbeat
     int      safety_tripped;   // 1 = deadman tripped, 2 = TOT tripped (cleared on explicit TX start/stop)
+    double   tot_ref_t;        // TOT counts from the later of key-up and this (operating-mode changes)
+
+    // Repeater operating mode (doc/dvbt_repeater.md): repeater = keyed only while the input has a signal;
+    // netmode = keyed (signal or not) until NETMODE_HOLD_SEC after the last netmode API call, with the deadman and TOT
+    // raised to at least NETMODE_SAFETY_SEC; when the hold ends it falls back to repeater mode by itself.
+    // Not persisted: the daemon always starts in repeater mode.
+    int      netmode;
+    double   netmode_t0;       // now_sec() when netmode was entered (from repeater mode)
+    double   netmode_last_call; // now_sec() of the last netmode API call (entry or renewal)
+    double   netmode_until;    // now_sec() when it ends (netmode_last_call + NETMODE_HOLD_SEC)
+    char     netmode_by[32];   // who entered it (access-log user)
+    char     netmode_end[16];  // why the last netmode ended: expired | api | stop | safety | inhibit
 
     // Per-transmission summary (key-up to unkey), kept after unkey until the next key-up
     struct {
@@ -1096,12 +1111,30 @@ static void* net_ingest_thread(void* arg) {
         if (idx_u >= 0 && (pfds[idx_u].revents & POLLIN)) {
             int bn = 0;
             int cur_rcnt = ts_ring_count(&d->ring);
+            int rpt_payload = 0;   // TS payload packets from the local receiver (repeater input) in this wake-up
             for (int dg = 0; dg < 16; ++dg) {
-                ssize_t n = recv(ufd, udp_buf, sizeof(udp_buf), (dg == 0) ? 0 : MSG_DONTWAIT);
+                struct sockaddr_in src;
+                socklen_t srclen = sizeof(src);
+                ssize_t n = recvfrom(ufd, udp_buf, sizeof(udp_buf), (dg == 0) ? 0 : MSG_DONTWAIT,
+                                     (struct sockaddr*)&src, &srclen);
                 if (n <= 0) break;
+                int from_rx = (srclen >= (socklen_t)sizeof(src) && src.sin_family == AF_INET &&
+                               ntohl(src.sin_addr.s_addr) == INADDR_LOOPBACK);
                 for (ssize_t off = 0; off + 188 <= n; ) {
                     if (udp_buf[off] == 0x47) {
                         uint16_t pid = (uint16_t)(((udp_buf[off + 1] & 0x1F) << 8) | udp_buf[off + 2]);
+                        if (from_rx && pid != 0x1FFF && rpt_payload++ == 0) {
+                            // Repeater input counts as the control heartbeat: the RX daemon forwards to 127.0.0.1
+                            // only while it is TS-locked on a received signal, so an unattended repeater keeps its
+                            // deadman satisfied while it has something to retransmit (doc/dvbt_repeater.md,
+                            // "Deadman and the received signal"). Refreshed before this wake-up's packets reach
+                            // the ring, so the key-up they trigger never sees a stale heartbeat.
+                            double t = now_sec();
+                            pthread_mutex_lock(&d->lock);
+                            d->rpt_last_rx_ts = t;
+                            if (d->ctrl_hb_required) d->last_ctrl_hb_ts = t;
+                            pthread_mutex_unlock(&d->lock);
+                        }
                         if (pid == 0x1FFF && (cur_rcnt + bn) >= udp_soft_cap) {
                             off += 188;
                             continue;
@@ -1271,24 +1304,67 @@ static void stop_iio_writer(int* wfd, pid_t* pid) {
     }
 }
 
+#define NETMODE_HOLD_SEC   4200   // netmode ends this long (1 h 10 min) after its last netmode API call
+#define NETMODE_SAFETY_SEC 5400   // deadman and TOT are at least this long while in netmode (1 h 30 min)
+
+// Effective timers: the configured ones, raised to NETMODE_SAFETY_SEC while in netmode (0 = off stays
+// off). The configured values are never overwritten, so leaving netmode restores them by itself.
 static int tx_eff_deadman_sec_locked(const TxDaemon* d) {
+    if (d->netmode && d->deadman_sec > 0 && d->deadman_sec < NETMODE_SAFETY_SEC) return NETMODE_SAFETY_SEC;
     return d->deadman_sec;
 }
 
+static int tx_eff_tot_sec_locked(const TxDaemon* d) {
+    if (d->netmode && d->max_tx_sec > 0 && d->max_tx_sec < NETMODE_SAFETY_SEC) return NETMODE_SAFETY_SEC;
+    return d->max_tx_sec;
+}
+
+// Seconds the TOT has counted so far: from key-up, or from the last operating-mode change if later
+static double tx_tot_elapsed_locked(const TxDaemon* d, double now) {
+    if (!(d->on_air && d->sess.active && d->sess.t0 > 0.0)) return 0.0;
+    double ref = d->sess.t0 > d->tot_ref_t ? d->sess.t0 : d->tot_ref_t;
+    double e = now - ref;
+    return e > 0.0 ? e : 0.0;
+}
+
+// Remaining TOT seconds while on air, -1 when not counting
+static double tx_tot_rem_locked(const TxDaemon* d, double now) {
+    int tot = tx_eff_tot_sec_locked(d);
+    if (!d->on_air || tot <= 0) return -1.0;
+    double r = (double)tot - tx_tot_elapsed_locked(d, now);
+    return r > 0.0 ? r : 0.0;
+}
+
+// Leave netmode (caller holds d->lock): back to repeater-mode keying with the configured timers. The TOT
+// and the deadman restart from now, so a carrier that is still up on a received signal gets the full
+// repeater-mode TOT, and a controller has one deadman period to send its next heartbeat.
+static void netmode_leave_locked(TxDaemon* d, const char* why) {
+    if (!d->netmode) return;
+    double now = now_sec();
+    d->netmode = 0;
+    d->tot_ref_t = now;
+    if (d->last_ctrl_hb_ts > 0.0) d->last_ctrl_hb_ts = now;
+    snprintf(d->netmode_end, sizeof(d->netmode_end), "%s", why);
+}
+
 // Returns 0 = OK, 1 = deadman tripped (control session dropped), 2 = max TX TOT reached.
+// The deadman only counts while the carrier is up: armed standby (muted, LO off) radiates nothing, so an
+// unattended repeater waiting for a signal is never disarmed. A source that keys up with a stale heartbeat
+// (no controller, and not the local receiver's repeat feed, which refreshes it) trips on its first check.
 // Caller must hold d->lock.
 static int tx_safety_check_locked(const TxDaemon* d, int* out_limit_sec) {
     double now = now_sec();
     int eff_dm = tx_eff_deadman_sec_locked(d);
-    if (d->ctrl_hb_required && eff_dm > 0 && d->last_ctrl_hb_ts > 0.0) {
+    if (d->on_air && d->ctrl_hb_required && eff_dm > 0 && d->last_ctrl_hb_ts > 0.0) {
         if ((now - d->last_ctrl_hb_ts) > (double)eff_dm) {
             if (out_limit_sec) *out_limit_sec = eff_dm;
             return 1;
         }
     }
-    if (d->on_air && d->sess.active && d->max_tx_sec > 0 && d->sess.t0 > 0.0) {
-        if ((now - d->sess.t0) >= (double)d->max_tx_sec) {
-            if (out_limit_sec) *out_limit_sec = d->max_tx_sec;
+    int eff_tot = tx_eff_tot_sec_locked(d);
+    if (d->on_air && d->sess.active && eff_tot > 0 && d->sess.t0 > 0.0) {
+        if (tx_tot_elapsed_locked(d, now) >= (double)eff_tot) {
+            if (out_limit_sec) *out_limit_sec = eff_tot;
             return 2;
         }
     }
@@ -1435,6 +1511,7 @@ static void* tx_mod_thread(void* arg) {
         }
 
         pthread_mutex_lock(&d->lock);
+        int was_netmode = d->netmode;
         int disarmed = d->sdr_disarmed;
         int want = d->want_run && !d->inhibit && !disarmed;
         int safety_limit = 0;
@@ -1446,7 +1523,17 @@ static void* tx_mod_thread(void* arg) {
             d->ctrl_hb_required = 0;
             d->safety_tripped = safety_trip;
             want = 0;
+            netmode_leave_locked(d, "safety");
         }
+        // Netmode: ends by itself NETMODE_HOLD_SEC after its last netmode API call (back to repeater mode),
+        // and with anything that stops the transmitter (stop, inhibit, disarm, a safety trip)
+        char netmode_ended[16] = "";
+        if (d->netmode) {
+            if (!want) netmode_leave_locked(d, d->inhibit ? "inhibit" : "stop");
+            else if (now_sec() >= d->netmode_until) netmode_leave_locked(d, "expired");
+        }
+        if (was_netmode && !d->netmode) snprintf(netmode_ended, sizeof(netmode_ended), "%s", d->netmode_end);
+        int netmode = d->netmode;
         double prekey_until = want ? d->prekey_until : 0.0;
         uint64_t prekey_in0 = d->prekey_in0;
         int restart = d->restart_req;
@@ -1465,6 +1552,12 @@ static void* tx_mod_thread(void* arg) {
         strncpy(fpath, d->ts_file, sizeof(fpath) - 1);
         fpath[sizeof(fpath) - 1] = '\0';
         pthread_mutex_unlock(&d->lock);
+        if (netmode_ended[0]) {
+            char dt[96];
+            snprintf(dt, sizeof(dt), "Netmode ended (%s): back to repeater mode", netmode_ended);
+            dvbt_access_log("local", "system", "system", "NETMODE_END", dt);
+            fprintf(stderr, "[tx] %s\n", dt);
+        }
         if (safety_trip != 0) {
             ts_ring_reset_vox(&d->ring);
             char dt[128];
@@ -1495,6 +1588,11 @@ static void* tx_mod_thread(void* arg) {
             unkey_why = "no_freq";
             eof_drain_batches = 0;
         } else if (is_file || !vox) {
+            should_key = 1;
+            eof_drain_batches = 0;
+        } else if (netmode) {
+            // Netmode: keyed with or without a received signal (the multiplexer sends the tables, the aux
+            // input / test card, and the input whenever it is there)
             should_key = 1;
             eof_drain_batches = 0;
         } else {
@@ -1894,12 +1992,13 @@ static void* tx_mod_thread(void* arg) {
                         int is_tot = (wrc == -4);
                         pthread_mutex_lock(&d->lock);
                         int dm_lim = tx_eff_deadman_sec_locked(d);
-                        int tot_lim = d->max_tx_sec;
+                        int tot_lim = tx_eff_tot_sec_locked(d);
                         if (is_dm || is_tot) {
                             d->want_run = 0;
                             d->auto_key = 0;
                             d->ctrl_hb_required = 0;
                             d->safety_tripped = is_dm ? 1 : 2;
+                            netmode_leave_locked(d, "safety");
                         }
                         snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
                                  is_dm ? "deadman" : is_tot ? "tot" :
@@ -2912,7 +3011,9 @@ static int json_get_str_dec(const char* b, const char* k, char* out, size_t len)
 // Flat JSON keys (POST /api/mux/config merges only the keys it gets):
 //   enabled, default_service (0..3), default_audio, network_name,
 //   s<i>_enabled, s<i>_port (UDP, sources 1..3), s<i>_name, s<i>_provider, s<i>_lcn, s<i>_cap_kbps,
-//   s<i>_lang, s<i>_label (first audio), s<i>_event, s<i>_event_text
+//   s<i>_lang, s<i>_label (first audio), s<i>_event, s<i>_event_text,
+//   aux_enabled, aux_port, aux_group, aux_testcard, aux_lang, aux_label, aux_cap_kbps, default_audio_pid
+//   (repeater aux input and default audio; also set by POST /api/repeater/config, see doc/dvbt_repeater_dev.md)
 static void mux_defaults(Mux* m) {
     m->n_src = MUX_MAX_SRC;
     m->enabled = 0;
@@ -2928,6 +3029,60 @@ static void mux_defaults(Mux* m) {
         snprintf(s->audio_label[0], sizeof(s->audio_label[0]), "%s", i == 0 ? "RTMP" : (i == 1 ? "IAX" : ""));
     }
 }
+
+// A PID value: 1605, "1605" or "0x645". Returns it if 0 (= automatic) or 0x20..0x1FFE, else -1.
+static int json_get_pid(const char* b, const char* key) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* k = strstr(b, pat);
+    if (!k || (k = strchr(k + strlen(pat), ':')) == NULL) return -1;
+    while (*k == ':' || *k == ' ') k++;
+    const char* v = (*k == '"') ? k + 1 : k;
+    char* e = NULL;
+    long pid = strtol(v, &e, 0);
+    if (!e || e == v) return -1;
+    return (pid == 0 || (pid >= 0x20 && pid < 0x1FFF)) ? (int)pid : -1;
+}
+
+// Repeater keys (also accepted by POST /api/mux/config): aux_enabled, aux_port, aux_group, aux_testcard,
+// aux_lang, aux_label, aux_cap_kbps, default_audio_pid. Caller holds m->lock.
+static void mux_aux_config_apply_locked(Mux* m, const char* b) {
+    int iv;
+    double dv;
+    char sv[96];
+    if (json_get_bool(b, "aux_enabled", &iv) == 0) m->aux.enabled = iv;
+    if (json_get_double(b, "aux_port", &dv) == 0 && (dv == 0 || (dv >= 1024 && dv < 65536 && dv != 5000))) m->aux.port = (int)dv;
+    if (json_get_str_dec(b, "aux_group", sv, sizeof(sv)) == 0) {
+        struct in_addr ga;
+        if (!sv[0]) m->aux.group[0] = '\0';
+        else if (inet_pton(AF_INET, sv, &ga) == 1 && IN_MULTICAST(ntohl(ga.s_addr)))
+            snprintf(m->aux.group, sizeof(m->aux.group), "%.15s", sv);
+    }
+    if (json_get_bool(b, "aux_testcard", &iv) == 0) m->aux.testcard = iv;
+    if (json_get_str_dec(b, "aux_lang", sv, sizeof(sv)) == 0) snprintf(m->aux.lang, sizeof(m->aux.lang), "%.3s", sv);
+    if (json_get_str_dec(b, "aux_label", sv, sizeof(sv)) == 0) snprintf(m->aux.label, sizeof(m->aux.label), "%.12s", sv);
+    if (json_get_double(b, "aux_cap_kbps", &dv) == 0 && dv >= 0 && dv <= 20000) m->aux.cap_kbps = (int)dv;
+    {
+        int pid = json_get_pid(b, "default_audio_pid");
+        if (pid >= 0) m->default_audio_pid = (uint16_t)pid;
+    }
+    {
+        MuxSource* a = &m->aux.s;
+        pthread_mutex_lock(&a->lock);
+        a->cap_kbps = m->aux.cap_kbps;
+        pthread_mutex_unlock(&a->lock);
+        // the input's audio PIDs step around 0x644 / 0x645 while the aux input is on
+        MuxSource* s0 = &m->src[0];
+        pthread_mutex_lock(&s0->lock);
+        int want = m->aux.enabled ? 1 : 0;
+        if (s0->reserve_aux != want) {
+            s0->reserve_aux = want;
+            if (s0->n_es > 0) mux_map_es(s0, 1);
+        }
+        pthread_mutex_unlock(&s0->lock);
+    }
+}
+
 
 static void mux_config_apply(Mux* m, const char* b) {
     int iv;
@@ -2956,6 +3111,8 @@ static void mux_config_apply(Mux* m, const char* b) {
         if (i == 0) s->enabled = 1;                      // the main input is always service 1
         pthread_mutex_unlock(&s->lock);
     }
+    // repeater: aux input merged into service 1, default audio PID (doc/dvbt_repeater_dev.md)
+    mux_aux_config_apply_locked(m, b);
     pthread_mutex_unlock(&m->lock);
 }
 
@@ -2980,6 +3137,11 @@ static int mux_config_json(Mux* m, char* out, size_t sz) {
            i, s->sid, i, s->pid_base);
         pthread_mutex_unlock(&s->lock);
     }
+    MJ(",\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
+       "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u",
+       m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e1, sizeof(e1)),
+       m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e3, sizeof(e3)),
+       mux_json_esc(m->aux.label, e4, sizeof(e4)), m->aux.cap_kbps, m->default_audio_pid);
     MJ("}");
     pthread_mutex_unlock(&m->lock);
 #undef MJ
@@ -2991,7 +3153,7 @@ static const char* mux_cfg_path(void) {
 }
 
 static void mux_config_save(Mux* m) {
-    char j[4096];
+    char j[8192];
     int n = mux_config_json(m, j, sizeof(j));
     const char* path = mux_cfg_path();
     char tmp[96];
@@ -3008,7 +3170,7 @@ static void mux_config_load(Mux* m) {
     for (int i = 0; i < 2; ++i) {
         FILE* f = fopen(paths[i], "r");
         if (!f) continue;
-        char b[4096];
+        char b[8192];
         size_t n = fread(b, 1, sizeof(b) - 1, f);
         fclose(f);
         b[n] = '\0';
@@ -3016,6 +3178,103 @@ static void mux_config_load(Mux* m) {
         fprintf(stderr, "[mux] config loaded from %s (mux mode %s)\n", paths[i], m->enabled ? "ON" : "off");
         return;
     }
+}
+
+// ============================================================================
+// Repeater settings and operating mode (/api/repeater/*, doc/dvbt_repeater_dev.md)
+// ============================================================================
+// POST /api/repeater/config: only these keys (an operator may set them; the other mux keys stay admin-only):
+//   service_name, provider_name (service 1 in the SDT; "" = the callsign / "TEZUKA"), and the aux_* keys and
+//   default_audio_pid of mux_aux_config_apply_locked(). Persisted in mux.json with the mux settings.
+static void repeater_config_apply(Mux* m, const char* b) {
+    char sv[96];
+    pthread_mutex_lock(&m->lock);
+    MuxSource* s0 = &m->src[0];
+    pthread_mutex_lock(&s0->lock);
+    if (json_get_str_dec(b, "service_name", sv, sizeof(sv)) == 0) snprintf(s0->name, sizeof(s0->name), "%.32s", sv);
+    if (json_get_str_dec(b, "provider_name", sv, sizeof(sv)) == 0) snprintf(s0->provider, sizeof(s0->provider), "%.32s", sv);
+    pthread_mutex_unlock(&s0->lock);
+    mux_aux_config_apply_locked(m, b);
+    pthread_mutex_unlock(&m->lock);
+}
+
+static int repeater_config_json(Mux* m, char* out, size_t sz) {
+    char e1[200], e2[200], e3[64], e4[32], e5[64], e6[200];
+    pthread_mutex_lock(&m->lock);
+    MuxSource* s0 = &m->src[0];
+    pthread_mutex_lock(&s0->lock);
+    char nm[33];
+    mux_service_name(m, s0, 0, nm, sizeof(nm));
+    int n = snprintf(out, sz,
+        "{\"ok\":true,\"service_name\":\"%s\",\"provider_name\":\"%s\",\"service_name_on_air\":\"%s\","
+        "\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
+        "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u,\"mux_enabled\":%s}",
+        mux_json_esc(s0->name, e1, sizeof(e1)), mux_json_esc(s0->provider, e2, sizeof(e2)),
+        mux_json_esc(nm, e6, sizeof(e6)),
+        m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e3, sizeof(e3)),
+        m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e4, sizeof(e4)),
+        mux_json_esc(m->aux.label, e5, sizeof(e5)), m->aux.cap_kbps, m->default_audio_pid,
+        m->enabled ? "true" : "false");
+    pthread_mutex_unlock(&s0->lock);
+    pthread_mutex_unlock(&m->lock);
+    return n;
+}
+
+// GET /api/repeater/status and the reply of POST /api/repeater/mode
+static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
+    pthread_mutex_lock(&d->lock);
+    double now = now_sec();
+    int armed = d->want_run && d->auto_key && !d->inhibit && !d->sdr_disarmed && strcmp(d->source, "file") != 0;
+    int netmode = d->netmode, on_air = d->on_air;
+    double nm_rem = netmode ? d->netmode_until - now : -1.0;
+    if (netmode && nm_rem < 0.0) nm_rem = 0.0;
+    double nm_age = netmode ? now - d->netmode_t0 : -1.0;
+    double nm_call = netmode ? now - d->netmode_last_call : -1.0;
+    char by[80], end[40];
+    mux_json_esc(d->netmode_by, by, sizeof(by));
+    mux_json_esc(d->netmode_end, end, sizeof(end));
+    int dm = d->deadman_sec, tot = d->max_tx_sec;
+    int eff_dm = tx_eff_deadman_sec_locked(d), eff_tot = tx_eff_tot_sec_locked(d);
+    double tot_rem = tx_tot_rem_locked(d, now);
+    double rx_age = d->rpt_last_rx_ts > 0.0 ? now - d->rpt_last_rx_ts : -1.0;     // -1 = no repeater input yet
+    double hb_age = (d->ctrl_hb_required && d->last_ctrl_hb_ts > 0.0) ? now - d->last_ctrl_hb_ts : -1.0;
+    pthread_mutex_unlock(&d->lock);
+
+    pthread_mutex_lock(&m->lock);
+    MuxSource* a = &m->aux.s;
+    pthread_mutex_lock(&a->lock);
+    char org[32], cp[160];
+    mux_json_esc(m->aux.origin, org, sizeof(org));
+    mux_json_esc(m->aux.card_path, cp, sizeof(cp));
+    uint16_t av = 0, aa = 0;
+    for (int k = 0; k < a->n_es; ++k) {
+        if (a->es[k].is_video) av = a->es[k].out_pid;
+        if (a->es[k].is_audio) aa = a->es[k].out_pid;
+    }
+    int aux_run = mux_src_running(a, mux_now_ns());
+    int n = snprintf(out, sz,
+        "{\"ok\":true,\"mode\":\"%s\",\"armed\":%s,\"on_air\":%s,\"mux_enabled\":%s,"
+        "\"netmode\":{\"active\":%s,\"hold_s\":%d,\"remaining_s\":%.0f,\"since_s\":%.0f,\"since_last_call_s\":%.0f,"
+        "\"entered_by\":\"%s\",\"last_end\":\"%s\"},"
+        "\"safety\":{\"deadman_sec\":%d,\"max_tx_sec\":%d,\"eff_deadman_sec\":%d,\"eff_max_tx_sec\":%d,"
+        "\"netmode_min_sec\":%d,\"tot_rem_s\":%.0f,\"rx_input_age_s\":%.1f,\"hb_age_s\":%.1f},"
+        "\"pids\":{\"video\":%u,\"aux_video\":%u,\"aux_audio\":%u,\"default_audio_pid\":%u,\"clock\":\"%s\","
+        "\"input_present\":%s,\"input_video\":%s},"
+        "\"aux\":{\"enabled\":%s,\"origin\":\"%s\",\"running\":%s,\"on_air\":%s,\"port\":%d,\"endpoint_datagrams\":%llu,"
+        "\"endpoint_rtp\":%llu,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,"
+        "\"testcard\":%s,\"testcard_ok\":%s,\"testcard_path\":\"%s\",\"testcard_kbps\":%.0f,\"testcard_loop_s\":%.3f}}",
+        netmode ? "net" : "repeater", armed ? "true" : "false", on_air ? "true" : "false", m->enabled ? "true" : "false",
+        netmode ? "true" : "false", NETMODE_HOLD_SEC, nm_rem, nm_age, nm_call, by, end,
+        dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
+        MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_aux ? aa : 0, m->default_audio_pid,
+        (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
+        m->aux.enabled ? "true" : "false", org, aux_run ? "true" : "false", m->lay_aux ? "true" : "false", m->aux.port,
+        (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
+        (unsigned long long)a->in_pkts, (unsigned long long)a->out_pkts, (unsigned long long)a->drop_pkts,
+        m->aux.testcard ? "true" : "false", m->aux.card_ok ? "true" : "false", cp, m->aux.card_kbps, m->aux.card_loop_s);
+    pthread_mutex_unlock(&a->lock);
+    pthread_mutex_unlock(&m->lock);
+    return n;
 }
 
 // UDP ingest for extra source i (1..3): binds s<i>_port while the source is enabled, re-binds on change
@@ -3057,6 +3316,129 @@ static void* mux_udp_ingest_thread(void* arg) {
         while (off + 188 <= n && buf[off] != 0x47) off++;     // resync
         int np = (int)((n - off) / 188);
         if (np > 0) mux_source_push(&g_mux, si, buf + off, np, t);
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+// Aux input (repeater, dvbt_aux.h): the UDP / RTP endpoint on aux_port (optionally a multicast group), and
+// the looping test card whenever the endpoint has sent nothing for AUX_EP_IDLE_NS (if aux_testcard is on).
+// Runs only while mux mode and the aux input are both on; a switch between the two restarts the aux input
+// in the multiplexer (new PSI, clock and queue).
+static void* mux_aux_ingest_thread(void* arg) {
+    (void)arg;
+    int fd = -1, bound_port = 0;
+    char bound_group[16] = "";
+    static uint8_t buf[65536];
+    static AuxCard card;
+    char card_path[64] = "";
+    int64_t last_ep_ns = 0;
+    char origin[12] = "";
+    while (!g_stop) {
+        pthread_mutex_lock(&g_mux.lock);
+        int on = g_mux.enabled && g_mux.aux.enabled;
+        int port = on ? g_mux.aux.port : 0;
+        int use_card = on && g_mux.aux.testcard;
+        char group[16];
+        snprintf(group, sizeof(group), "%s", g_mux.aux.group);
+        pthread_mutex_unlock(&g_mux.lock);
+        if (port != bound_port || strcmp(group, bound_group) != 0) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            bound_port = 0; bound_group[0] = '\0';
+            if (port > 0) {
+                fd = socket(AF_INET, SOCK_DGRAM, 0);
+                int one = 1, rb = 1 << 20;
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+                struct sockaddr_in a;
+                memset(&a, 0, sizeof(a));
+                a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_ANY);
+                if (bind(fd, (struct sockaddr*)&a, sizeof(a)) == 0) {
+                    bound_port = port;
+                    if (group[0]) {
+                        struct ip_mreq mr;
+                        memset(&mr, 0, sizeof(mr));
+                        inet_pton(AF_INET, group, &mr.imr_multiaddr);
+                        mr.imr_interface.s_addr = htonl(INADDR_ANY);
+                        if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr)) != 0)
+                            fprintf(stderr, "[aux] join %s failed (errno %d)\n", group, errno);
+                    }
+                    snprintf(bound_group, sizeof(bound_group), "%s", group);
+                    fprintf(stderr, "[aux] endpoint: UDP/RTP TS on :%d%s%s\n", port, group[0] ? " group " : "", group);
+                } else {
+                    fprintf(stderr, "[aux] bind :%d failed (errno %d)\n", port, errno);
+                    close(fd); fd = -1;
+                }
+            }
+        }
+        if (!on) {
+            if (origin[0]) { mux_aux_restart(&g_mux, ""); origin[0] = '\0'; }
+            struct timespec sl = {0, 200000000L};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+        // endpoint datagrams (10 ms poll: also the test card's pacing tick)
+        if (fd >= 0) {
+            struct pollfd pf = {.fd = fd, .events = POLLIN, .revents = 0};
+            if (poll(&pf, 1, 10) > 0) {
+                ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                int off = n >= 188 ? aux_rtp_ts_offset(buf, (int)n) : -1;
+                if (off >= 0) {
+                    int np = (int)((n - off) / 188);
+                    int64_t t = mux_now_ns();
+                    if (strcmp(origin, "endpoint") != 0) {
+                        mux_aux_restart(&g_mux, "endpoint");
+                        snprintf(origin, sizeof(origin), "endpoint");
+                        fprintf(stderr, "[aux] endpoint stream started\n");
+                    }
+                    mux_aux_push(&g_mux, buf + off, np, t);
+                    last_ep_ns = t;
+                    pthread_mutex_lock(&g_mux.lock);
+                    g_mux.aux.ep_datagrams++;
+                    if (off > 0) g_mux.aux.ep_rtp++;
+                    pthread_mutex_unlock(&g_mux.lock);
+                }
+            }
+        } else {
+            struct timespec sl = {0, 10000000L};
+            nanosleep(&sl, NULL);
+        }
+        int64_t now = mux_now_ns();
+        int ep_live = strcmp(origin, "endpoint") == 0 && now - last_ep_ns < AUX_EP_IDLE_NS;
+        if (ep_live) continue;
+        if (use_card) {
+            if (strcmp(origin, "testcard") != 0) {
+                const char* want = access(AUX_CARD_USER, R_OK) == 0 ? AUX_CARD_USER : AUX_CARD_SYSTEM;
+                int ok = card.n > 0 && strcmp(card_path, want) == 0;
+                if (!ok) {
+                    int rc = aux_card_load(&card, want);
+                    snprintf(card_path, sizeof(card_path), "%s", want);
+                    ok = rc == 0;
+                    if (ok) fprintf(stderr, "[aux] test card %s: %d pkts, loop %.3f s, %.0f kbps\n",
+                                    want, card.n, card.period27 / 27e6, card.kbps);
+                    else fprintf(stderr, "[aux] test card %s: cannot load (%d)\n", want, rc);
+                    pthread_mutex_lock(&g_mux.lock);
+                    g_mux.aux.card_ok = ok;
+                    snprintf(g_mux.aux.card_path, sizeof(g_mux.aux.card_path), "%s", want);
+                    g_mux.aux.card_kbps = ok ? card.kbps : 0.0;
+                    g_mux.aux.card_loop_s = ok ? card.period27 / 27e6 : 0.0;
+                    pthread_mutex_unlock(&g_mux.lock);
+                }
+                if (!ok) {
+                    if (origin[0]) { mux_aux_restart(&g_mux, ""); origin[0] = '\0'; }
+                    struct timespec sl = {0, 500000000L};
+                    nanosleep(&sl, NULL);
+                    continue;
+                }
+                mux_aux_restart(&g_mux, "testcard");
+                snprintf(origin, sizeof(origin), "testcard");
+                aux_card_rewind(&card);
+            }
+            aux_card_pump(&card, &g_mux, now);
+        } else if (origin[0]) {                          // endpoint gone and no test card: aux input idle
+            mux_aux_restart(&g_mux, "");
+            origin[0] = '\0';
+        }
     }
     if (fd >= 0) close(fd);
     return NULL;
@@ -3128,11 +3510,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     }
     double on_air_s = (d->on_air && d->sess.active && d->sess.t0 > 0.0) ? (now_t - d->sess.t0) : 0.0;
     if (on_air_s < 0.0) on_air_s = 0.0;
-    double tot_rem = -1.0;
-    if (d->on_air && d->max_tx_sec > 0) {
-        tot_rem = (double)d->max_tx_sec - on_air_s;
-        if (tot_rem < 0.0) tot_rem = 0.0;
-    }
+    double tot_rem = tx_tot_rem_locked(d, now_t);
+    int eff_tot = tx_eff_tot_sec_locked(d);
+    double nm_rem = d->netmode ? d->netmode_until - now_t : -1.0;
+    if (d->netmode && nm_rem < 0.0) nm_rem = 0.0;
     DvbtKeyAssessment rtmp_ka;
     dvbt_stream_key_assess(d->rtmp_key, d->callsign, &rtmp_ka);
     char dev_name[DVBT_DEVNAME_MAX + 1];
@@ -3143,7 +3524,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
-             "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d},"
+             "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d,\"op_mode\":\"%s\",\"netmode_rem_s\":%.0f},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
              "\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\",\"rtmp_key_reason\":\"%s\","
@@ -3164,7 +3545,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->freq_mhz, d->bw_mhz, fec_code_to_str(d->fec_code), d->gi_sel, gi_sel_to_str(d->gi_sel),
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
-             eff_dm, dm_armed ? "true" : "false", dm_rem, d->max_tx_sec, tot_rem, on_air_s, d->safety_tripped,
+             eff_dm, dm_armed ? "true" : "false", dm_rem, eff_tot, tot_rem, on_air_s, d->safety_tripped,
+             d->netmode ? "net" : "repeater", nm_rem,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,
              d->udp_port, d->tcp_port, d->rtmp_port, d->rtmp_ready ? "true" : "false",
              rtmp_ka.weak ? "true" : "false", rtmp_ka.code, rtmp_ka.reason,
@@ -4317,6 +4699,10 @@ int main(int argc, char** argv) {
         pthread_t mt;
         if (pthread_create(&mt, NULL, mux_udp_ingest_thread, (void*)(intptr_t)si) == 0) pthread_detach(mt);
     }
+    {
+        pthread_t at;
+        if (pthread_create(&at, NULL, mux_aux_ingest_thread, NULL) == 0) pthread_detach(at);
+    }
     pthread_t net_tid, mod_tid, rtmp_tid, ntp_tid;
     pthread_create(&net_tid, NULL, net_ingest_thread, &g_tx);
     pthread_create(&mod_tid, NULL, tx_mod_thread, &g_tx);
@@ -4999,12 +5385,11 @@ int main(int argc, char** argv) {
                     double now_t = now_sec();
                     g_tx.last_ctrl_hb_ts = now_t;
                     int eff_dm = tx_eff_deadman_sec_locked(&g_tx);
-                    double on_air_s = (g_tx.on_air && g_tx.sess.active && g_tx.sess.t0 > 0.0) ? (now_t - g_tx.sess.t0) : 0.0;
-                    double tot_rem = (g_tx.on_air && g_tx.max_tx_sec > 0) ? ((double)g_tx.max_tx_sec - on_air_s) : -1.0;
-                    if (tot_rem < 0.0 && g_tx.on_air && g_tx.max_tx_sec > 0) tot_rem = 0.0;
+                    double tot_rem = tx_tot_rem_locked(&g_tx, now_t);
                     snprintf(j, sizeof(j),
-                             "{\"ok\":true,\"on_air\":%s,\"deadman_sec\":%d,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f}",
-                             g_tx.on_air ? "true" : "false", eff_dm, g_tx.max_tx_sec, tot_rem);
+                             "{\"ok\":true,\"on_air\":%s,\"deadman_sec\":%d,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"op_mode\":\"%s\"}",
+                             g_tx.on_air ? "true" : "false", eff_dm, tx_eff_tot_sec_locked(&g_tx), tot_rem,
+                             g_tx.netmode ? "net" : "repeater");
                     pthread_mutex_unlock(&g_tx.lock);
                     send_json(cfd, j);
                 }
@@ -5015,7 +5400,7 @@ int main(int argc, char** argv) {
                 snprintf(mj + n, sizeof(mj) - (size_t)n, "}");
                 send_json(cfd, mj);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/mux/config") == 0) {
-                char mj[4096];
+                char mj[8192];
                 mux_config_json(&g_mux, mj, sizeof(mj));
                 send_json(cfd, mj);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/mux/config") == 0) {
@@ -5028,9 +5413,110 @@ int main(int argc, char** argv) {
                     pthread_mutex_lock(&g_tx.lock);
                     if (g_tx.on_air && was != g_mux.enabled) g_tx.restart_req = 1;   // re-key in the new mode
                     pthread_mutex_unlock(&g_tx.lock);
-                    char mj[4096];
+                    char mj[8192];
                     mux_config_json(&g_mux, mj, sizeof(mj));
                     send_json(cfd, mj);
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/repeater/config") == 0) {
+                char rj[2048];
+                repeater_config_json(&g_mux, rj, sizeof(rj));
+                send_json(cfd, rj);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/repeater/status") == 0) {
+                char rj[3072];
+                repeater_status_json(&g_tx, &g_mux, rj, sizeof(rj));
+                send_json(cfd, rj);
+            } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/repeater/config") == 0 ||
+                                                       strcmp(path, "/api/repeater/default_audio") == 0)) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else {
+                    int is_da = strcmp(path, "/api/repeater/default_audio") == 0;
+                    int bad = 0;
+                    if (is_da) {
+                        int pid = json_get_pid(body, "pid");          // {"pid": 1605 | "0x645" | 0}
+                        if (pid < 0) bad = 1;
+                        else {
+                            pthread_mutex_lock(&g_mux.lock);
+                            g_mux.default_audio_pid = (uint16_t)pid;
+                            pthread_mutex_unlock(&g_mux.lock);
+                        }
+                    } else {
+                        repeater_config_apply(&g_mux, body);
+                    }
+                    if (bad) {
+                        send_json_ex(cfd, 400, "Bad Request", NULL,
+                                     "{\"ok\":false,\"error\":\"pid must be 0 (automatic) or an output PID 0x20..0x1FFE\"}");
+                    } else {
+                        mux_config_save(&g_mux);
+                        char dt[160], nm[33];
+                        pthread_mutex_lock(&g_mux.lock);
+                        snprintf(nm, sizeof(nm), "%s", g_mux.src[0].name);
+                        snprintf(dt, sizeof(dt), "Repeater settings: service \"%s\", aux %s :%d test card %s, default audio PID 0x%x",
+                                 nm, g_mux.aux.enabled ? "on" : "off", g_mux.aux.port, g_mux.aux.testcard ? "on" : "off",
+                                 g_mux.default_audio_pid);
+                        pthread_mutex_unlock(&g_mux.lock);
+                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), is_da ? "REPEATER_AUDIO" : "REPEATER_CONFIG", dt);
+                        char rj[2048];
+                        repeater_config_json(&g_mux, rj, sizeof(rj));
+                        send_json(cfd, rj);
+                    }
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/repeater/mode") == 0) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else {
+                    char mode[16] = "";
+                    (void)json_get_str(body, "mode", mode, sizeof(mode));
+                    int want_net = strcmp(mode, "net") == 0 || strcmp(mode, "netmode") == 0;
+                    int want_rep = strcmp(mode, "repeater") == 0;
+                    int code = 200;
+                    const char* err = NULL;
+                    char ev[24] = "", dt[160] = "";
+                    pthread_mutex_lock(&g_tx.lock);
+                    if (!want_net && !want_rep) {
+                        code = 400; err = "mode must be \"net\" or \"repeater\"";
+                    } else if (want_net) {
+                        int armed = g_tx.want_run && g_tx.auto_key && !g_tx.inhibit && !g_tx.sdr_disarmed &&
+                                    strcmp(g_tx.source, "file") != 0;
+                        double fq = g_tx.freq_mhz;
+                        if (!armed || fq < 70.0 || fq > 6000.0) {
+                            code = 409; err = "Start the repeater first (TX armed in auto-key on the network input, not inhibited)";
+                        } else {
+                            double now = now_sec();
+                            int renew = g_tx.netmode;
+                            if (!renew) {
+                                g_tx.netmode = 1;
+                                g_tx.netmode_t0 = now;
+                            }
+                            g_tx.tot_ref_t = now;                  // the TOT counts from the last netmode call
+                            g_tx.netmode_last_call = now;          // every netmode call restarts the 1 h 10 min
+                            g_tx.netmode_until = now + NETMODE_HOLD_SEC;
+                            g_tx.last_ctrl_hb_ts = now;            // and counts as a heartbeat
+                            snprintf(g_tx.netmode_by, sizeof(g_tx.netmode_by), "%s", req_user);
+                            g_tx.netmode_end[0] = '\0';
+                            snprintf(ev, sizeof(ev), "%s", renew ? "NETMODE_RENEW" : "NETMODE_ON");
+                            snprintf(dt, sizeof(dt), "Netmode %s: TX on until %d min after the last netmode call; deadman/TOT >= %d s",
+                                     renew ? "renewed" : "entered", NETMODE_HOLD_SEC / 60, NETMODE_SAFETY_SEC);
+                        }
+                    } else if (g_tx.netmode) {
+                        netmode_leave_locked(&g_tx, "api");
+                        snprintf(ev, sizeof(ev), "NETMODE_OFF");
+                        snprintf(dt, sizeof(dt), "Back to repeater mode (TX keyed only while the receiver has a signal)");
+                    }
+                    pthread_mutex_unlock(&g_tx.lock);
+                    if (err) {
+                        char ej[256];
+                        snprintf(ej, sizeof(ej), "{\"ok\":false,\"error\":\"%s\"}", err);
+                        send_json_ex(cfd, code, code == 400 ? "Bad Request" : "Conflict", NULL, ej);
+                    } else {
+                        if (ev[0]) {
+                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), ev, dt);
+                            fprintf(stderr, "[tx] %s\n", dt);
+                        }
+                        char rj[3072];
+                        repeater_status_json(&g_tx, &g_mux, rj, sizeof(rj));
+                        send_json(cfd, rj);
+                    }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf") == 0) {
                 perf_handle_get(cfd, raw_path);
@@ -5240,6 +5726,7 @@ int main(int argc, char** argv) {
                         g_tx.active_tx_callsign[0] = '\0';
                         g_tx.safety_tripped = 0;
                         g_tx.ctrl_hb_required = 0;
+                        netmode_leave_locked(&g_tx, "stop");       // a stop also ends netmode
                         ts_ring_reset_vox(&g_tx.ring);
                         if (g_tx.inhibit) {
                             g_tx.want_run = 0;

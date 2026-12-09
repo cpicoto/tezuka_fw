@@ -1,0 +1,198 @@
+// dvbt_aux.h - auxiliary input of the repeater multiplexer (see dvbt_mux.h, doc/dvbt_repeater_dev.md)
+//
+// The aux input is one MPEG-TS whose first video and first audio the multiplexer merges into service 1:
+//   - endpoint: MPEG-TS over UDP (raw, 1..7 x 188 bytes per datagram) or RTP (RFC 2250 / 3551 payload
+//     type 33, the 12-byte header plus CSRCs and extension are skipped), received on a listen port, with an
+//     optional IPv4 multicast group to join;
+//   - test card: a small pre-encoded TS (colour bars) looped while the endpoint sends nothing. Each loop
+//     is shifted forward by the loop length on PCR, PTS and DTS, and continuity counters run on across the
+//     loop point, so to the multiplexer it is one endless, continuous stream.
+//
+// Header-only; aux_card_* are also exercised by the host test (doc/dvbt_repeater_dev.md, "Host checks").
+#ifndef DVBT_AUX_H
+#define DVBT_AUX_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dvbt_mux.h"
+
+#define AUX_CARD_MAX_BYTES (4 * 1024 * 1024)
+#define AUX_CARD_USER   "/boot/dvbt/aux_testcard.ts"       // an operator's own card, if present
+#define AUX_CARD_SYSTEM "/usr/share/dvbt/aux_testcard.ts"  // installed by package/dvbt
+#define AUX_EP_IDLE_NS  1000000000LL                       // endpoint silent this long: test card
+
+typedef struct {
+    uint8_t* pkts;          // the file's packets without null packets
+    int64_t* t27;           // each one's time from the loop start (27 MHz)
+    int      n;
+    int64_t  period27;      // loop length (27 MHz), a whole number of 90 kHz ticks
+    double   kbps;          // average rate of the kept packets
+    // playback
+    int64_t  t0_ns;         // board time of loop 0, packet time 0
+    int64_t  loop;
+    int      idx;
+    uint8_t  cc[8192];
+    uint8_t  cc_seen[8192];
+} AuxCard;
+
+static inline void aux_card_free(AuxCard* c) {
+    free(c->pkts); free(c->t27);
+    memset(c, 0, sizeof(*c));
+}
+
+static inline void aux_card_rewind(AuxCard* c) { c->t0_ns = 0; c->loop = 0; c->idx = 0; }
+
+// Load a TS file: packet times from its PCRs (linear between PCRs, extrapolated at the ends), loop length
+// from its video PTS (last - first + one frame), else from its PCR rate. Returns 0 on success.
+static inline int aux_card_load(AuxCard* c, const char* path) {
+    aux_card_free(c);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 188 * 8 || sz > AUX_CARD_MAX_BYTES) { fclose(f); return -2; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)sz);
+    if (!buf) { fclose(f); return -3; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    int N = (int)(rd / 188);
+    for (int i = 0; i < N; ++i) if (buf[188 * i] != 0x47) { free(buf); return -4; }
+    // PCRs of the first PCR PID
+    int pcr_pid = -1, np = 0;
+    int* pi = (int*)malloc(sizeof(int) * (size_t)N);
+    double* pv = (double*)malloc(sizeof(double) * (size_t)N);
+    if (!pi || !pv) { free(buf); free(pi); free(pv); return -3; }
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* p = buf + 188 * i;
+        uint64_t pcr;
+        if (!mux_pcr_get(p, &pcr)) continue;
+        int pid = ((p[1] & 0x1F) << 8) | p[2];
+        if (pcr_pid < 0) pcr_pid = pid;
+        if (pid != pcr_pid) continue;
+        double v = (double)pcr;
+        while (np > 0 && v < pv[np - 1]) v += MUX_PCR_WRAP;   // unwrap
+        pi[np] = i; pv[np] = v; np++;
+    }
+    if (np < 2 || pi[np - 1] <= pi[0] || pv[np - 1] <= pv[0]) { free(buf); free(pi); free(pv); return -5; }
+    double tick_per_pkt = (pv[np - 1] - pv[0]) / (double)(pi[np - 1] - pi[0]);
+    // video PTS span
+    uint64_t pmin = 0, pmax = 0, fd = 0;
+    int have_pts = 0, vpid = -1;
+    uint64_t prev = 0;
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* p = buf + 188 * i;
+        int pid = ((p[1] & 0x1F) << 8) | p[2];
+        int dts_off, off = mux_pes_ts_offsets(p, &dts_off);
+        if (!off) continue;
+        uint8_t sid = p[off - 9 + 3];
+        if (sid < 0xE0 || sid > 0xEF) continue;
+        if (vpid < 0) vpid = pid;
+        if (pid != vpid) continue;
+        uint64_t v = mux_pes_ts_get(&p[off]);
+        if (!have_pts) { pmin = pmax = v; have_pts = 1; }
+        else {
+            if (v < pmin) pmin = v;
+            if (v > pmax) pmax = v;
+            uint64_t d = v > prev ? v - prev : prev - v;
+            if (d > 0 && (fd == 0 || d < fd)) fd = d;
+        }
+        prev = v;
+    }
+    // per-packet times (27 MHz, unwrapped), the kept packets and their offsets from packet 0
+    c->pkts = (uint8_t*)malloc((size_t)N * 188);
+    c->t27 = (int64_t*)malloc(sizeof(int64_t) * (size_t)N);
+    if (!c->pkts || !c->t27) { free(buf); free(pi); free(pv); aux_card_free(c); return -3; }
+    double t_first = pv[0] - (double)pi[0] * tick_per_pkt;
+    int seg = 0;
+    for (int i = 0; i < N; ++i) {
+        double t;
+        if (i <= pi[0]) t = pv[0] - (double)(pi[0] - i) * tick_per_pkt;
+        else if (i >= pi[np - 1]) t = pv[np - 1] + (double)(i - pi[np - 1]) * tick_per_pkt;
+        else {
+            while (seg + 1 < np && pi[seg + 1] < i) seg++;
+            double a = pv[seg], b = pv[seg + 1];
+            t = a + (b - a) * (double)(i - pi[seg]) / (double)(pi[seg + 1] - pi[seg]);
+        }
+        const uint8_t* p = buf + 188 * i;
+        if ((((p[1] & 0x1F) << 8) | p[2]) == 0x1FFF) continue;
+        memcpy(c->pkts + 188 * c->n, p, 188);
+        c->t27[c->n] = (int64_t)llround(t - t_first);
+        c->n++;
+    }
+    int64_t span_pcr = (int64_t)llround((double)N * tick_per_pkt);      // the whole file at its PCR rate
+    int64_t period = (have_pts && fd > 0 && pmax > pmin) ? (int64_t)((pmax - pmin + fd) * 300) : span_pcr;
+    int64_t last = c->n ? c->t27[c->n - 1] : 0;
+    int64_t min_period = last + (int64_t)llround(tick_per_pkt);
+    if (period < min_period) period = min_period;
+    period = ((period + 299) / 300) * 300;                               // whole 90 kHz ticks
+    c->period27 = period;
+    c->kbps = (double)c->n * 1504.0 / ((double)period / 27e6) / 1000.0;
+    free(buf); free(pi); free(pv);
+    aux_card_rewind(c);
+    memset(c->cc_seen, 0, sizeof(c->cc_seen));
+    return c->n > 0 ? 0 : -6;
+}
+
+// Push every packet that is due at now_ns into the aux input (si < 0) or mux source si; returns the number pushed
+static inline int aux_card_pump_src(AuxCard* c, Mux* m, int64_t now_ns, int si) {
+    if (!c->n || c->period27 <= 0) return 0;
+    if (!c->t0_ns) c->t0_ns = now_ns;
+    int pushed = 0;
+    uint8_t p[188];
+    for (int guard = 0; guard < 2000; ++guard) {
+        int64_t tt = c->loop * c->period27 + c->t27[c->idx];
+        int64_t t_ns = c->t0_ns + tt * 1000 / 27;
+        if (t_ns > now_ns) break;
+        if (now_ns - t_ns > 1000000000LL) {       // more than 1 s behind (stalled): re-anchor on now
+            c->t0_ns = now_ns - tt * 1000 / 27;
+            t_ns = now_ns;
+        }
+        memcpy(p, c->pkts + 188 * c->idx, 188);
+        uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+        int64_t shift27 = c->loop * c->period27;
+        if (shift27) {
+            uint64_t pcr;
+            if (mux_pcr_get(p, &pcr))
+                mux_pcr_set(p, (uint64_t)(((double)pcr + fmod((double)shift27, MUX_PCR_WRAP))) % (uint64_t)MUX_PCR_WRAP);
+            int dts_off, off = mux_pes_ts_offsets(p, &dts_off);
+            if (off) {
+                uint64_t sh = (uint64_t)(shift27 / 300) % (uint64_t)MUX_PTS_WRAP;
+                mux_pes_ts_set(&p[off], (mux_pes_ts_get(&p[off]) + sh) % (uint64_t)MUX_PTS_WRAP);
+                if (dts_off > 0) mux_pes_ts_set(&p[dts_off], (mux_pes_ts_get(&p[dts_off]) + sh) % (uint64_t)MUX_PTS_WRAP);
+            }
+        }
+        // continuity counters run on across the loop point
+        if (p[3] & 0x10) {
+            if (!c->cc_seen[pid]) { c->cc_seen[pid] = 1; c->cc[pid] = p[3] & 0x0F; }
+            p[3] = (uint8_t)((p[3] & 0xF0) | (c->cc[pid] & 0x0F));
+            c->cc[pid] = (uint8_t)((c->cc[pid] + 1) & 0x0F);
+        } else if (c->cc_seen[pid]) {
+            p[3] = (uint8_t)((p[3] & 0xF0) | ((c->cc[pid] - 1) & 0x0F));
+        }
+        if (si < 0) mux_aux_push(m, p, 1, t_ns);
+        else mux_source_push(m, si, p, 1, t_ns);
+        pushed++;
+        if (++c->idx >= c->n) { c->idx = 0; c->loop++; }
+    }
+    return pushed;
+}
+
+static inline int aux_card_pump(AuxCard* c, Mux* m, int64_t now_ns) { return aux_card_pump_src(c, m, now_ns, -1); }
+
+// Strip an RTP header (version 2, CSRCs, extension) in front of TS packets; returns the TS offset or -1
+static inline int aux_rtp_ts_offset(const uint8_t* b, int n) {
+    if (n >= 188 && b[0] == 0x47) return 0;
+    if (n < 12 + 188 || (b[0] & 0xC0) != 0x80) return -1;
+    int off = 12 + 4 * (b[0] & 0x0F);
+    if (b[0] & 0x10) {                                     // header extension
+        if (off + 4 > n) return -1;
+        off += 4 + 4 * ((b[off + 2] << 8) | b[off + 3]);
+    }
+    if (off + 188 > n || b[off] != 0x47) return -1;
+    return off;
+}
+
+#endif // DVBT_AUX_H

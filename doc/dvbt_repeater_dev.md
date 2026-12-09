@@ -1,0 +1,321 @@
+# DVB-T repeater: developer notes and API
+
+User guide: [dvbt_repeater.md](dvbt_repeater.md).
+
+## Architecture
+
+```
+ RF in -> dvbt_rx_daemon (:8088) --POST /api/repeat, while TS-locked--> UDP 127.0.0.1:5000 (7 x 188 B)
+                                                                              |
+ aux endpoint (UDP/RTP :aux_port)  --+                                        v
+ test card /usr/share/dvbt/aux_testcard.ts --+--> mux aux input      dvbt_tx_daemon ring -> mux source 0
+                                                        \                    /
+                                                         dvbt_mux.h mux_next() (CBR slot clock)
+                                                                   |
+                                                       PAT/PMT/SDT/NIT/EIT/TDT + media -> FEC -> RF
+```
+
+| File | Role |
+|---|---|
+| `app/dvbt/src/dvbt_mux.h` | Multiplexer. Source 0 = the repeater input (service 1); `Mux.aux` = the aux input merged into service 1; layout policy, PSI, clock mapping. |
+| `app/dvbt/src/dvbt_aux.h` | Aux input helpers: test card loader / looper (`AuxCard`), RTP header strip. |
+| `app/dvbt/src/dvbt_tx_daemon.c` | `mux_aux_ingest_thread`, config keys and persistence, netmode, `/api/repeater/*`. |
+| `app/dvbt/web/repeater.html` | Repeater page (Operating Mode and Service & Auxiliary Stream cards). Embedded by `Dashboard/dvbt.jsx` (DvbtRepeaterPage). |
+| `app/dvbt/assets/aux_testcard.ts` | Test card asset, installed by `package/dvbt/dvbt.mk` as `/usr/share/dvbt/aux_testcard.ts`. |
+
+Everything here needs mux mode (`/api/mux/config` `enabled`), which the
+repeater page turns on at Start. The aux input is ignored while mux mode is
+off.
+
+## PID policy and PSI
+
+Service 1 (SID 435, PMT 0x640) is built from source 0 (the received program)
+plus the aux input. Per output slot `mux_next()` evaluates the layout
+(`mux_aux_layout()`):
+
+- `lay_main`: source 0 is running (a packet within 2 s) and has a parsed PMT.
+- `lay_main_video`: ... and one of its streams is video (it always maps to 0x641).
+- `lay_aux`: the aux input is enabled, running and has a parsed PMT.
+- clock owner: source 0 if `lay_main`, else the aux input if `lay_aux`.
+
+| Stream | Output PID |
+|---|---|
+| source 0 first video | 0x641 |
+| source 0 audio | 0x642, then 0x646, 0x647, 0x648 while the aux input is enabled (0x644, 0x645 otherwise used by source 0's 2nd/3rd audio) |
+| source 0 WW7T data | 0x643 |
+| source 0 other streams | 0x649..0x64E; PCR-only 0x64F |
+| aux first video | 0x641 if `!lay_main_video`, else 0x644 |
+| aux first audio | 0x645 |
+| aux PCR-only (aux owns clock, PCR not on an ES) | 0x64E |
+| other aux streams | dropped |
+
+PMT of service 1: source 0 streams (omitted while `lay_aux && !lay_main`, so a
+stale input map never collides with the aux video on 0x641), then aux video
+and aux audio, then the WW7T data entry. The input video therefore stays the
+first video listed. PCR PID = source 0's while it owns the clock, else the aux
+input's.
+
+Any layout change, aux ES-map change or source ES-map change triggers an
+immediate PAT/PMT and holds all media (`pend_remap`) until that PMT is out;
+the version number is bumped by the existing content signature
+(`mux_version()`), so receivers see a new PMT version on every change. SDT
+running status of service 1 is "running" while the aux input is on air even
+without input. The SDT service / provider name come from `s0_name` /
+`s0_provider` (`service_name` / `provider_name` in the repeater API).
+
+### One program, one clock
+
+Source 0 and the aux input have independent clocks; both are recovered
+against the board's monotonic clock (`mux_cs_sample()`, model
+`t = cs_off + cs_k * pcr_ns`). While source 0 owns the clock, every aux PES
+header has its PTS/DTS mapped into source 0's time base
+(`mux_map_ts90()`: unwrap around the aux's last PCR, aux model -> board time ->
+inverse of source 0's model), and a PCR carried in an aux packet is re-stamped
+on source 0's clock (or stripped before source 0's clock is known). Aux PES
+starts are dropped until both clocks are locked (`unmapped_drops`). The
+decoder buffer delay of the aux streams is preserved: PTS minus PCR is the
+same as in the aux input. When the clock owner changes, the new owner's next
+PCR carries `discontinuity_indicator`.
+
+### Scheduling
+
+The aux input is never priority: source 0 (priority) is served first, the
+aux input gets the slots it leaves free (oldest-arrival order with the other
+non-priority sources) and is shed first on overload (queue expiry 1.5 s).
+`aux_cap_kbps` > 0 adds a token-bucket cap.
+
+### Default audio
+
+Receivers (HiDes IT9070 IRDs) play the first audio stream listed in the PMT.
+For the default service the PMT audio order is: `default_audio` (an index
+among source 0's audio streams) moved first, then `default_audio_pid`
+(an output PID, e.g. 0x645) moved first if it is an audio stream of the
+service right now. The WW7T directory (table 0xFD on 0x643) lists the audio
+in source order and names the first audio of that PMT order as its default
+audio PID. Both are `mux_out_default_audio()`.
+
+## Test card asset
+
+`app/dvbt/assets/aux_testcard.ts` (99 640 bytes): 720x480 29.97 fps H.264
+Main@3.0 SMPTE colour bars, 120 frames (4.004 s), IDR every 60 frames
+(2 s), no B-frames, no audio; CBR TS at 200 kbps with null padding (the mux
+drops the nulls: ~125 kbps of video plus the file's own tables, which the mux
+also drops). Generated with ffmpeg 6.1.1 (Ubuntu, WSL):
+
+```
+ffmpeg -f lavfi -i "smptebars=size=720x480:rate=30000/1001" -frames:v 120 -an \
+  -c:v libx264 -preset veryslow -tune stillimage -profile:v main -level:v 3.0 -pix_fmt yuv420p \
+  -x264-params "keyint=60:min-keyint=60:scenecut=0:bframes=0:nal-hrd=cbr:force-cfr=1" \
+  -b:v 60k -maxrate 60k -bufsize 240k \
+  -f mpegts -muxrate 200k -pcr_period 30 -muxdelay 0.5 \
+  -mpegts_service_id 1 -mpegts_pmt_start_pid 0x100 -mpegts_start_pid 0x101 \
+  -metadata service_name="AUX TEST" -metadata service_provider=TEZUKA aux_testcard.ts
+```
+
+An operator can drop another card at `/boot/dvbt/aux_testcard.ts` (SD card);
+it is used instead of the installed one (max 4 MB, needs PCRs; looping is
+seamless when its video PTS span plus one frame equals its length).
+
+Looping (`aux_card_load()` / `aux_card_pump()`): packet times come from the
+file's PCRs (linear between PCRs, extrapolated at both ends); the loop length is
+the video PTS span plus one frame (whole 90 kHz ticks). Loop k is pushed at
+`t0 + (k * period + t_pkt)` and has `k * period` added to its PCR, PTS and DTS;
+continuity counters run on across the loop point. Null packets are dropped at
+load. The arrival time given to the mux is the ideal send time, so the clock
+recovery sees a perfectly regular source.
+
+## Aux ingest thread
+
+`mux_aux_ingest_thread()` (TX daemon) runs while mux mode and `aux_enabled`
+are on:
+
+- binds UDP `aux_port` (INADDR_ANY, joins `aux_group` if set); a datagram is
+  raw TS (starts with 0x47) or RTP v2 (12-byte header + CSRCs + extension
+  skipped);
+- the first endpoint datagram switches the aux input to `origin = endpoint`
+  (`mux_aux_restart()`: queue, PSI and clock of the old stream forgotten);
+- after 1 s without endpoint data it switches to the test card (if
+  `aux_testcard`), else the aux input goes idle (`origin = ""`) and leaves the
+  PMT once its 2 s running window passes.
+
+## Operating mode and timers
+
+State in `TxDaemon` (not persisted; the daemon starts in repeater mode):
+`netmode`, `netmode_t0`, `netmode_last_call`, `netmode_until`,
+`netmode_by`, `netmode_end`, plus `tot_ref_t`.
+
+- Repeater mode: unchanged auto-key logic (keyed while the network input
+  receives packets, unkeyed after `unkey_idle_ms`, 2 s).
+- Netmode: `should_key = 1` in the TX loop regardless of input (with
+  `want_run`, auto-key, a valid frequency); in mux mode the multiplexer fills
+  the channel with tables, aux/test card and nulls.
+- Every `POST /api/repeater/mode {"mode":"net"}` sets
+  `netmode_until = now + NETMODE_HOLD_SEC` (4200 s = 1 h 10 min) and counts as
+  a control heartbeat. The TX loop checks `now >= netmode_until` every
+  iteration and then calls `netmode_leave_locked(d, "expired")`: back to
+  repeater mode.
+- Effective timers: `tx_eff_deadman_sec_locked()` and
+  `tx_eff_tot_sec_locked()` return the configured value raised to
+  `NETMODE_SAFETY_SEC` (5400 s) while in netmode (0 = off stays off). The
+  configured `deadman_sec` / `max_tx_sec` are never written, so "restore the
+  previous value" is automatic. The TOT counts from the later of key-up and
+  `tot_ref_t`, and every netmode call sets `tot_ref_t = now` (as it refreshes
+  the heartbeat): netmode ends at most 4200 s after the last call, so the
+  5400 s TOT and deadman never trip inside netmode; they remain the backstop
+  if the netmode timer itself failed.
+- Leaving netmode (`expired`, `api`, `stop`, `inhibit`, `safety`) sets
+  `tot_ref_t = now` and, if a heartbeat was ever seen, `last_ctrl_hb_ts = now`:
+  the repeater-mode TOT and deadman restart from that moment. Access log
+  events: `NETMODE_ON`, `NETMODE_RENEW`, `NETMODE_OFF`, `NETMODE_END`.
+- `/api/tx/stop`, inhibit, SDR disarm and safety trips end netmode.
+
+### Repeater input as the deadman heartbeat
+
+`net_ingest_thread()` reads the UDP input (:5000) with `recvfrom()`. A
+datagram whose source address is 127.0.0.1 is the local receiver's repeat
+feed: `dvbt_rx_daemon` sends there only while `/api/repeat` is on and it is
+TS-locked. On the first non-null TS packet (PID != 0x1FFF) from that source
+in a wake-up of the UDP path, before that wake-up pushes anything into the
+ring, the thread takes `d->lock` and sets `rpt_last_rx_ts = now` and, if
+`ctrl_hb_required`, `last_ctrl_hb_ts = now`. The received signal refreshes the
+same heartbeat that `/api/tx/heartbeat`, WS pings and netmode calls refresh;
+refreshing before the push guarantees the key-up those packets trigger sees a
+fresh heartbeat.
+
+`tx_safety_check_locked()` counts the deadman only while `on_air`. Armed
+standby (muted, LO off) radiates nothing, so it never disarms an unattended
+repeater waiting for a signal. Any other source that keys up after a long
+standby with no controller has a stale `last_ctrl_hb_ts` and trips on the
+first check after key-up, as it would have tripped in standby before this
+change.
+
+- Only the loopback UDP feed counts. Remote UDP/TCP senders, the local RTMP
+  remuxer (TCP) and the aux endpoint (:5010, separate thread) do not, so a
+  stream from the network still needs a live controller.
+- Null packets are not counted, so a feed of padding alone cannot hold the
+  deadman.
+- The TOT is not affected: it still limits each continuous key-up.
+- After the signal goes away the transmitter unkeys after `unkey_idle_ms`
+  and stays armed in standby indefinitely; the deadman does not run there.
+  A deadman trip (`safety_tripped = 1`, access log `TX_DEADMAN_MUTE`) now
+  only happens on the air.
+- Status: `GET /api/repeater/status` `safety.rx_input_age_s` (seconds since
+  the last repeater input packet, -1 = none yet) and `safety.hb_age_s`
+  (seconds since the last heartbeat of any kind, -1 = no heartbeat required).
+
+## API
+
+All on `dvbt_tx_daemon` (:8089, or the single-port proxy), JSON, behind
+pairing (401 `{"ok":false,"auth_required":true}` without a token: send
+`Authorization: Bearer <token>` or the `dvbt_auth` cookie). POST endpoints
+need the operator or admin role (403 otherwise), like `/api/repeat` and
+`/api/tx/*`. Error replies are `{"ok":false,"error":"..."}`.
+
+### GET /api/repeater/config
+
+Any paired device.
+
+```json
+{"ok":true,"service_name":"WW7ATS RPT","provider_name":"WWATS","service_name_on_air":"WW7ATS RPT",
+ "aux_enabled":true,"aux_port":5010,"aux_group":"","aux_testcard":true,"aux_lang":"eng",
+ "aux_label":"AllStar","aux_cap_kbps":0,"default_audio_pid":0,"mux_enabled":true}
+```
+
+### POST /api/repeater/config
+
+Operator or admin. Merges only the keys given; persisted in
+`/boot/dvbt/mux.json` (or `/tmp/dvbt_mux.json` without SD). Reply: as GET.
+Access log `REPEATER_CONFIG`.
+
+| Key | Type | Rule |
+|---|---|---|
+| `service_name` | string | service 1 name in the SDT / directory; up to 32 chars; "" = callsign |
+| `provider_name` | string | up to 32 chars; "" = "TEZUKA" |
+| `aux_enabled` | bool | aux input on / off |
+| `aux_port` | int | 0 (no endpoint) or 1024..65535, not 5000 |
+| `aux_group` | string | "" or an IPv4 multicast address |
+| `aux_testcard` | bool | test card while the endpoint is silent |
+| `aux_lang` | string | ISO 639 code of the aux audio (3 letters; "" = keep the stream's) |
+| `aux_label` | string | directory label of the aux audio, up to 12 chars |
+| `aux_cap_kbps` | int | 0 (no cap) .. 20000 |
+| `default_audio_pid` | int or string | 0 (automatic) or 0x20..0x1FFE; `1605`, `"1605"` or `"0x645"` |
+
+Invalid values are ignored (the key keeps its value). The same `aux_*` and
+`default_audio_pid` keys are accepted by `POST /api/mux/config` (admin) and
+returned by `GET /api/mux/config`.
+
+### POST /api/repeater/default_audio
+
+Operator or admin. Body `{"pid": 1605}` (or `"0x645"`, `0` = automatic).
+Sets `default_audio_pid` (persisted); the next PMT (within 100 ms) lists that
+audio first and the WW7T directory names it. Reply: as GET
+/api/repeater/config. 400 if `pid` is missing or out of range. Access log
+`REPEATER_AUDIO`.
+
+### POST /api/repeater/mode
+
+Operator or admin. Body `{"mode":"net"}` or `{"mode":"repeater"}`.
+
+- `net`: needs the transmitter armed in auto-key on a network source (not a
+  file), not inhibited / disarmed, with a TX frequency set; else 409. Enters
+  netmode, or renews it: either way netmode now ends 4200 s (1 h 10 min) from
+  this call unless renewed again. Counts as a heartbeat and restarts the TOT.
+- `repeater`: leaves netmode (no-op if not in it).
+- anything else: 400.
+
+Reply: the GET /api/repeater/status object.
+
+### GET /api/repeater/status
+
+Any paired device.
+
+```json
+{"ok":true,"mode":"net","armed":true,"on_air":true,"mux_enabled":true,
+ "netmode":{"active":true,"hold_s":4200,"remaining_s":4130,"since_s":70,"since_last_call_s":70,
+            "entered_by":"Chrome on Windows","last_end":""},
+ "safety":{"deadman_sec":15,"max_tx_sec":180,"eff_deadman_sec":5400,"eff_max_tx_sec":5400,
+           "netmode_min_sec":5400,"tot_rem_s":5330,"rx_input_age_s":0.1,"hb_age_s":0.1},
+ "pids":{"video":1601,"aux_video":1601,"aux_audio":1605,"default_audio_pid":1605,"clock":"aux",
+         "input_present":false,"input_video":false},
+ "aux":{"enabled":true,"origin":"testcard","running":true,"on_air":true,"port":5010,
+        "endpoint_datagrams":0,"endpoint_rtp":0,"in_pkts":51234,"out_pkts":50110,"drop_pkts":3,
+        "testcard":true,"testcard_ok":true,"testcard_path":"/usr/share/dvbt/aux_testcard.ts",
+        "testcard_kbps":139,"testcard_loop_s":4.004}}
+```
+
+`remaining_s`, `since_s`, `since_last_call_s` are -1 outside netmode;
+`last_end` is why the last netmode ended (`expired`, `api`, `stop`,
+`inhibit`, `safety`). `tot_rem_s` is -1 when not on air. `pids` and
+`aux.on_air` describe the multiplex as last built (they update while the
+transmitter is keyed).
+
+### Changes to existing endpoints
+
+- `GET /api/tx/status`: `safety.max_tx_sec` and `safety.deadman_sec` are the
+  effective values (raised in netmode), `safety.tot_rem_s` counts from the
+  later of key-up and the last mode change, and `safety.op_mode`
+  (`"repeater"` / `"net"`) and `safety.netmode_rem_s` are new.
+- `POST /api/tx/heartbeat`: reply also has `op_mode`; `max_tx_sec` is the
+  effective value.
+- `GET /api/mux/status`: new `default_audio_pid` and `aux` object (origin,
+  running, on_air, clock_owner, input_present, input_video, video_pid,
+  audio_pid, pcr_pid, packet counters, clock_locked, pts_mapped,
+  unmapped_drops, cap_kbps, es list).
+- `POST /api/tx/stop` ends netmode.
+
+## Host checks
+
+Done for this change (no hardware):
+
+- `gcc -Wall -Wextra` (x86-64, WSL) and `arm-linux-gnueabihf-gcc -O3
+  -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -Wall -Wextra` build
+  `dvbt_tx_daemon.c` without warnings.
+- A host bench (outside the tree) runs `mux_next()` at 1.5 Mbit/s for 35 s:
+  test card as aux only (aux video on 0x641, aux PCR), then the same card as
+  the "received" input on another time base (input video 0x641, aux video 0x644,
+  input PCR, aux PTS mapped), then the input gone (back to aux on 0x641). Checked:
+  PMT contents and version bump on each change, no CC errors, PCR continuous
+  except for the discontinuity-flagged owner switches, PTS - PCR of the aux video
+  the same before and after mapping (450..500 ms for this card), across loops.
+  With a card that has audio and `default_audio_pid = 0x645`, the PMT lists
+  0x645 before 0x642.

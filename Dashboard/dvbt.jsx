@@ -30,7 +30,9 @@ function DvbtWebcamPage() {
 }
 
 // Repeater: receives on one channel and retransmits the received program, with the DVB tables this
-// board builds, on another (app/dvbt/web/repeater.html).
+// board builds, on another (app/dvbt/web/repeater.html). The embedded page also holds the operating
+// mode (repeater / netmode), the service name, the aux stream / test card and the default audio PID
+// (dvbt_tx_daemon /api/repeater/*, doc/dvbt_repeater.md).
 function DvbtRepeaterPage() {
   return <DvbtFrame src="/DVB-T/repeater.html?embed=1" title="DVB-T Repeater" allow="autoplay" />;
 }

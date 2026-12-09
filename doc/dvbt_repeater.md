@@ -1,0 +1,154 @@
+# DVB-T repeater: user guide
+
+The DVB-T images can work as a repeater: the board receives a DVB-T signal on
+one channel and retransmits it on another, with DVB tables (PAT, PMT, SDT,
+NIT, EIT, TDT/TOT) that the board builds itself. It is run from the
+**DVB-T Repeater** page (Dashboard menu entry, or
+`http://<board>:8089/DVB-T/repeater.html`). The page needs a paired browser
+with the operator or admin role.
+
+Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
+
+## Starting and stopping
+
+1. Set the receive frequency and bandwidth (Receive card), and the transmit
+   frequency, bandwidth, modulation, FEC and guard interval (Transmit card).
+   The two channels must not overlap.
+2. Press **Start Repeater**. The page turns the multiplexer on, arms the
+   transmitter in auto-key mode on its network input and asks the receiver to
+   feed it the received stream.
+3. **Stop Repeater** stops the feed, mutes the transmitter (back to armed
+   standby) and ends netmode.
+
+### Deadman and the received signal
+
+The TX deadman mutes and disarms the transmitter when nothing has told it
+"still here" for longer than the deadman time (Safety Timers line on the page;
+"TRIPPED (session lost)" when it fired). Three things count as that heartbeat:
+
+- the repeater page while it is open (a heartbeat every 3 s);
+- another program calling `POST /api/tx/heartbeat` (or a netmode request);
+- **the received signal itself**: while the receiver is locked and feeding the
+  transmitter, every packet it forwards counts as a heartbeat.
+
+The deadman only counts while the transmitter is on the air. In armed standby
+(waiting for a signal, RF muted) nothing is transmitted, so the deadman never
+fires there. Together this means:
+
+- A repeater retransmitting a received signal never trips the deadman, even
+  with no page open.
+- When the signal goes away the transmitter unkeys (2 s later) and waits,
+  armed, for the next signal for as long as needed. No page or program has to
+  stay open for an unattended repeater.
+- Any other transmission (netmode, a stream sent over the network, the
+  browser webcam) still needs a page or program sending heartbeats: if the
+  transmitter is on the air and no heartbeat arrives within the deadman time,
+  it mutes and disarms, and Safety Timers shows "TRIPPED (session lost)" until
+  the repeater is started again.
+
+The TX time-out timer (TOT) still limits each continuous transmission, signal
+or not.
+
+## Operating modes
+
+| Mode | Transmitter |
+|---|---|
+| **Repeater mode** (default) | On only while the receiver has a signal (TS lock); off 2 s after the signal is lost. |
+| **Netmode** | On all the time, signal or not, until 1 h 10 min after the last netmode request. |
+
+Switch with the **Repeater mode** / **Netmode** buttons of the Operating Mode
+card, or with `POST /api/repeater/mode`.
+
+Netmode, exactly:
+
+- Entering netmode keys the transmitter at once, even with no received signal.
+  While nothing is received it sends the tables plus the auxiliary stream or
+  the test card (below), so receivers stay locked on the service.
+- Every netmode request (pressing **Renew netmode**, or another
+  `{"mode":"net"}` call) restarts the 1 h 10 min.
+- When 1 h 10 min have passed since the last netmode request with no new one,
+  the board goes back to repeater mode by itself: the transmitter then follows
+  the received signal again, and the configured deadman and TX time-out apply
+  again.
+- While in netmode the deadman (control-link heartbeat timeout) and the TX
+  time-out timer (TOT) are both at least 1 h 30 min. The values you configured
+  are not changed: they come back as soon as netmode ends. A timer that you
+  turned off (0) stays off.
+- Pressing **Repeater mode**, Stop Repeater, TX inhibit, SDR disarm or a safety
+  trip (deadman or TOT) ends netmode at once.
+- On leaving netmode the TX time-out and the deadman restart from that moment:
+  a carrier still up on a received signal gets the full repeater-mode TOT, and
+  the controller has one deadman period to send its next heartbeat.
+- Netmode is not remembered across a restart: the board always starts in
+  repeater mode.
+
+The Operating Mode card shows the time left in netmode and the deadman and
+TOT values in effect.
+
+## Service name
+
+The **Service name** (and **Provider name**) of the Service & Auxiliary Stream
+card are what receivers show for the transmitted service (DVB SDT, and the
+WW7T directory). Empty service name: the station callsign. Up to 32 printable
+ASCII characters. Saved on the SD card (`/boot/dvbt/mux.json`) with the other
+multiplexer settings, so it survives a reboot.
+
+## Auxiliary stream and test card
+
+An auxiliary MPEG-TS stream can be merged into the transmitted service: its
+first video stream (for example a future spectrum display) and its first audio
+stream (AllStar audio). Settings:
+
+| Setting | Meaning |
+|---|---|
+| Aux stream | On / Off. Off: nothing is added (as before). |
+| Aux UDP/RTP listen port | The board listens there (default 5010; 0 = no endpoint). Send MPEG-TS over UDP, 1 to 7 packets of 188 bytes per datagram, or RTP carrying MPEG-TS (payload type 33). Not 5000 (the repeater input). |
+| Multicast group | Optional IPv4 multicast group to join (e.g. 239.1.1.10); empty for unicast to the board. |
+| Test card when no aux stream | Colour bars are sent as the aux video whenever the aux endpoint has sent nothing for 1 s. |
+| Aux audio label | Name of the aux audio in the WW7T directory (default AllStar). |
+
+For example, from a PC with ffmpeg:
+
+```
+ffmpeg -re -i spectrum_and_allstar.ts -c copy -f mpegts udp://<board>:5010?pkt_size=1316
+```
+
+The test card is a 4 s loop of 720x480 H.264 colour bars, about 130 kbps on
+air on average (peaks paced at 200 kbps). It has no audio.
+
+### PIDs on air
+
+Service 1 keeps its usual layout (service id 435, PMT PID 0x640):
+
+| PID | Content |
+|---|---|
+| 0x641 | Video. The received video while the received signal has video; otherwise the aux video (or test card). |
+| 0x642 | Received audio (first audio stream) |
+| 0x643 | WW7T data / directory |
+| 0x644 | Aux video (or test card) while the received video is on 0x641 |
+| 0x645 | Aux audio (AllStar) |
+| 0x646..0x648 | Further received audio streams, while the aux stream is on (0x644 and 0x645 are kept for the aux stream) |
+
+So with no received signal (netmode) receivers see the aux video or the test
+card on the usual video PID 0x641; as soon as a signal is received, the
+retransmitted video takes 0x641 and the aux video moves to 0x644. Every change
+is announced with a new PMT version, which receivers follow without losing
+lock.
+
+### Default audio
+
+Receivers such as the HiDes IT9070 boxes play the **first audio stream listed
+in the PMT**. The **Default audio for receivers** setting (or
+`POST /api/repeater/default_audio`) picks which audio PID is listed first:
+Automatic keeps the received audio first; AllStar / aux audio (0x645) puts the
+AllStar audio first. Apps that read the WW7T directory on PID 0x643 get the
+same PID as the default audio PID. If the chosen PID is not on air at the
+moment (for example no aux stream), the order falls back to automatic.
+
+### Bit rate
+
+The received program has priority; the aux stream and test card only use the
+capacity it leaves free, and are dropped first when the channel is full. At
+2 MHz QPSK the channel carries about 1.5 Mbps (FEC 1/2) to 2 Mbps (FEC 2/3):
+the test card takes under 10 % of it. Watch the Drops column of the
+Transmitted Multiplex table; `aux_cap_kbps` (API) can cap the aux stream.

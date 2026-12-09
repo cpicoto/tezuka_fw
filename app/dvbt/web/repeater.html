@@ -10,6 +10,8 @@
   auto-key mode, so it keys up on the received stream and unkeys when the signal is lost, and in mux
   mode, so the transmitted TS is the received program plus the DVB tables this board builds
   (PAT/PMT/SDT/NIT/EIT p/f, TDT/TOT once the clock is synced).
+  Operating mode (repeater / netmode), service name, the auxiliary stream (or test card) merged into the
+  service and the default audio PID are set through dvbt_tx_daemon's /api/repeater/* (doc/dvbt_repeater.md).
 -->
 <style>
   :root {
@@ -49,7 +51,10 @@
   .top { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .bottom { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 16px; }
   @media (max-width: 1100px) { .bottom { grid-template-columns: 1fr 1fr; } .bottom .card.rep { grid-column: 1 / -1; } }
-  @media (max-width: 820px) { .top, .bottom { grid-template-columns: 1fr; } }
+  .ops { display: grid; grid-template-columns: 1fr 1.4fr; gap: 16px; }
+  @media (max-width: 820px) { .top, .bottom, .ops { grid-template-columns: 1fr; } }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .seg button.active { background: var(--accent); border-color: var(--accent); color: #1a1500; }
   .card { background: var(--panel); border: 1px solid var(--border-soft); border-radius: var(--r); padding: 16px; box-shadow: var(--shadow); min-width: 0; }
   .card h2 { margin: 0 0 12px 0; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
   .row { margin-bottom: 12px; }
@@ -257,7 +262,87 @@
         <button class="primary" id="btn-stop" type="button" style="flex:1;">Stop Repeater</button>
       </div>
       <div class="msg" id="msg"></div>
-      <div class="mono" style="margin-top:8px;line-height:1.5;">TX keys up only while the receiver has TS lock, and drops after 2 s without it. The repeater runs while this page is open: it keeps the TX deadman alive.</div>
+      <div class="mono" style="margin-top:8px;line-height:1.5;">In repeater mode TX keys up only while the receiver has TS lock, and drops after 2 s without it (netmode keeps it up: see Operating Mode). The repeater runs while this page, or another controller, keeps the TX deadman alive.</div>
+    </div>
+  </div>
+
+  <div class="ops">
+    <div class="card">
+      <h2><span>Operating Mode</span><span id="lbl-mode" class="mono">--</span></h2>
+      <div class="seg" role="group" aria-label="Operating mode">
+        <button id="btn-mode-rep" type="button">Repeater mode</button>
+        <button id="btn-mode-net" type="button">Netmode</button>
+      </div>
+      <div class="stats" style="margin-top:12px;">
+        <div class="stat"><div class="k">Netmode ends in</div><div class="v" id="s-net-rem">--</div></div>
+        <div class="stat"><div class="k">Deadman / TOT in effect</div><div class="v" id="s-net-timers">--</div></div>
+      </div>
+      <div class="msg" id="msg-mode"></div>
+      <div class="mono" style="margin-top:8px;line-height:1.5;">
+        <b>Repeater mode</b>: TX is on only while the receiver has a signal.
+        <b>Netmode</b>: TX stays on, signal or not, until 1 h 10 min after the last netmode request
+        (pressing Netmode again renews it); then it returns to repeater mode by itself. While in netmode the
+        deadman and the TX time-out are at least 1 h 30 min; the configured values come back afterwards.
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>Service &amp; Auxiliary Stream</span><span id="lbl-aux" class="mono">--</span></h2>
+      <div class="pair row">
+        <div>
+          <label><span>Service name (SDT)</span></label>
+          <input type="text" id="f-svc-name" maxlength="32" placeholder="callsign">
+        </div>
+        <div>
+          <label><span>Provider name</span></label>
+          <input type="text" id="f-svc-prov" maxlength="32" placeholder="TEZUKA">
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
+          <label><span>Aux stream</span></label>
+          <select id="f-aux-en">
+            <option value="0">Off</option>
+            <option value="1">On</option>
+          </select>
+        </div>
+        <div>
+          <label><span>Test card when no aux stream</span></label>
+          <select id="f-aux-card">
+            <option value="1">Colour bars</option>
+            <option value="0">Off</option>
+          </select>
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
+          <label><span>Aux UDP/RTP listen port</span></label>
+          <input type="number" id="f-aux-port" min="0" max="65535" step="1" placeholder="5010 (0 = none)">
+        </div>
+        <div>
+          <label><span>Multicast group (optional)</span></label>
+          <input type="text" id="f-aux-group" maxlength="15" placeholder="e.g. 239.1.1.10">
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
+          <label><span>Aux audio label</span></label>
+          <input type="text" id="f-aux-label" maxlength="12" placeholder="AllStar">
+        </div>
+        <div>
+          <label><span>Default audio for receivers</span></label>
+          <select id="f-def-audio">
+            <option value="0">Automatic (received audio)</option>
+            <option value="1605">AllStar / aux audio (0x645)</option>
+            <option value="1602">Received audio (0x642)</option>
+          </select>
+        </div>
+      </div>
+      <div class="btns"><button class="primary" id="btn-svc-save" type="button" style="flex:1;">Save</button></div>
+      <div class="msg" id="msg-svc"></div>
+      <div class="mono" style="margin-top:8px;line-height:1.5;" id="lbl-aux-hint">
+        Aux video goes on PID 0x641 while the received signal has no video there, else on 0x644; aux audio on 0x645.
+      </div>
     </div>
   </div>
 
@@ -617,7 +702,92 @@ async function pollMux() {
   lastMuxDrops = drops;
 }
 
+// ---- Operating mode, service name, aux stream (TX daemon /api/repeater/*) -------------------------
+let repS = null, repCfgLoaded = false;
+async function pollRep() {
+  try { repS = await api(TX_BASE, '/api/repeater/status'); } catch (e) { repS = null; }
+}
+function setDefAudio(pid) {
+  const sel = $('f-def-audio'), v = String(Number(pid) || 0);
+  if (![...sel.options].some((o) => o.value === v)) {
+    const o = document.createElement('option');
+    o.value = v; o.textContent = `PID 0x${Number(v).toString(16)}`;
+    sel.appendChild(o);
+  }
+  sel.value = v;
+}
+async function loadRepCfg() {
+  try {
+    const c = await api(TX_BASE, '/api/repeater/config');
+    $('f-svc-name').value = c.service_name || '';
+    $('f-svc-name').placeholder = c.service_name_on_air || 'callsign';
+    $('f-svc-prov').value = c.provider_name || '';
+    $('f-aux-en').value = c.aux_enabled ? '1' : '0';
+    $('f-aux-card').value = c.aux_testcard ? '1' : '0';
+    $('f-aux-port').value = String(c.aux_port || 0);
+    $('f-aux-group').value = c.aux_group || '';
+    $('f-aux-label').value = c.aux_label || '';
+    setDefAudio(c.default_audio_pid);
+    repCfgLoaded = true;
+  } catch (e) { /* retried by the poll below */ }
+}
+function setModeMsg(t, err) { const m = $('msg-mode'); m.textContent = t || ''; m.className = 'msg' + (err ? ' err' : ''); }
+async function setMode(mode) {
+  try {
+    repS = await api(TX_BASE, '/api/repeater/mode', { mode });
+    setModeMsg(mode === 'net' ? 'Netmode on: TX stays on for 1 h 10 min (press again to renew).' : 'Repeater mode: TX follows the received signal.');
+  } catch (e) { setModeMsg(e.message, true); }
+  renderRep();
+}
+$('btn-mode-rep').addEventListener('click', () => setMode('repeater'));
+$('btn-mode-net').addEventListener('click', () => setMode('net'));
+$('btn-svc-save').addEventListener('click', async () => {
+  const m = $('msg-svc');
+  const port = parseInt($('f-aux-port').value, 10);
+  const body = {
+    service_name: $('f-svc-name').value.trim(),
+    provider_name: $('f-svc-prov').value.trim(),
+    aux_enabled: $('f-aux-en').value === '1',
+    aux_testcard: $('f-aux-card').value === '1',
+    aux_port: isFinite(port) ? port : 0,
+    aux_group: $('f-aux-group').value.trim(),
+    aux_label: $('f-aux-label').value.trim(),
+    default_audio_pid: Number($('f-def-audio').value) || 0
+  };
+  try {
+    await api(TX_BASE, '/api/repeater/config', body);
+    m.textContent = 'Saved.'; m.className = 'msg';
+    await loadRepCfg();
+  } catch (e) { m.textContent = 'Save failed: ' + e.message; m.className = 'msg err'; }
+});
+function renderRep() {
+  const r = repS;
+  if (!r) { $('lbl-mode').textContent = '--'; return; }
+  const net = r.mode === 'net';
+  $('btn-mode-rep').classList.toggle('active', !net);
+  $('btn-mode-net').classList.toggle('active', net);
+  $('btn-mode-net').textContent = net ? 'Renew netmode' : 'Netmode';
+  $('lbl-mode').textContent = net ? 'NETMODE' : 'REPEATER';
+  const nm = r.netmode || {}, sf = r.safety || {};
+  $('s-net-rem').textContent = net ? fmtT(nm.remaining_s) : (nm.last_end ? `off (last: ${nm.last_end})` : 'off');
+  const dm = sf.eff_deadman_sec > 0 ? fmtT(sf.eff_deadman_sec) : 'off', tot = sf.eff_max_tx_sec > 0 ? fmtT(sf.eff_max_tx_sec) : 'off';
+  $('s-net-timers').textContent = `${dm} / ${tot}`;
+  const a = r.aux || {}, p = r.pids || {};
+  let auxTxt = 'aux off';
+  if (a.enabled) {
+    auxTxt = a.origin === 'endpoint' ? `aux stream on :${a.port}` : a.origin === 'testcard' ? 'test card' : 'no aux stream';
+    if (a.on_air && p.aux_video) auxTxt += `, video 0x${p.aux_video.toString(16)}`;
+    if (a.on_air && p.aux_audio) auxTxt += `, audio 0x${p.aux_audio.toString(16)}`;
+    if (a.testcard && !a.testcard_ok && a.testcard_path) auxTxt += ', test card missing';
+  }
+  $('lbl-aux').textContent = auxTxt;
+  $('lbl-aux-hint').textContent = (r.mux_enabled ? '' : 'The multiplexer is off: start the repeater to use these. ') +
+    'Aux video goes on PID 0x641 while the received signal has no video there, else on 0x644; aux audio on 0x645.' +
+    (a.testcard_kbps > 0 ? ` The test card uses about ${Math.round(a.testcard_kbps)} kbps.` : '');
+}
+
 function render() {
+  renderRep();
   const s = rxS, t = txS;
   // Receiver
   if (s) {
@@ -701,6 +871,7 @@ function render() {
   const lamp = $('lamp');
   let cls = 'idle', head = 'OFF', sub = 'The repeater is stopped.';
   if (t && t.inhibit) { cls = 'armed'; head = 'INHIBITED'; sub = 'TX inhibit is set: clear it on the Transmitter page.'; }
+  else if (feedOn && onAir && repS && repS.mode === 'net') { cls = 'live'; head = 'ON AIR - NETMODE'; sub = `${tsLocked ? 'Repeating' : 'No received signal, carrier held'}, netmode ends in ${fmtT((repS.netmode || {}).remaining_s)}`; }
   else if (feedOn && onAir) { cls = 'live'; head = 'ON AIR'; sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t.modulation || ''} ${t.fec_rate || ''} GI ${t.gi_str || ''}`; }
   else if (feedOn && txUp) { cls = 'armed'; head = 'ARMED'; sub = tsLocked ? 'Locked: keying up...' : 'Waiting for the receiver to lock.'; }
   else if (feedOn) { cls = 'armed'; head = 'TX STOPPED'; sub = 'The feed is on but the transmitter is not armed (deadman or TOT?). Start again.'; }
@@ -741,6 +912,9 @@ pollAll();
 setInterval(pollAll, 700);
 pollMux();
 setInterval(async () => { await pollMux(); render(); }, 2000);
+loadRepCfg();
+pollRep().then(render);
+setInterval(async () => { if (!repCfgLoaded) await loadRepCfg(); await pollRep(); renderRep(); }, 2000);
 
 // Video: start when the receiver locks, stop when it loses lock; watchdog for a stalled stream
 setInterval(() => {

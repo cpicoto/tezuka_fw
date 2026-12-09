@@ -1,0 +1,2 @@
+# MPEG-TS assets are binary (git would otherwise guess .ts = TypeScript text)
+assets/*.ts binary
