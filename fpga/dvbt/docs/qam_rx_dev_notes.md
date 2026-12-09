@@ -63,6 +63,15 @@ Branch `feat/dvbt-qam-rx`, December 2026.
 - **MER bench windows**: at 2 MHz bandwidth the decimator filters out-of-band noise, so MER reads
   about 4.8 dB above the set SNR; at GI 1/8 it reads about 1.5 dB lower (on QPSK too). These cases
   are reported, not pass/fail; the pass window is checked at 6 MHz, GI 1/32 only.
+- **Guard interval and the FFT window** (88fbe6f): gi_sync started the FFT window GI/8 samples
+  before the end of the guard interval (up to 64 samples at GI 1/4). An early start of d samples
+  turns carrier k by 2 pi k d / 2048, and pilot_eq interpolates the channel between scattered
+  pilots 12 carriers apart within one symbol, so the estimate was off by up to 2.4 rad between
+  pilots. QPSK and 16-QAM hid it in their margin; 64-QAM at GI 1/4 read 11 dB MER at 25 dB SNR
+  and never locked. It showed only on the air (the LibreSDR repeating 6 MHz 64-QAM GI 1/4): the
+  QAM bench had used GI 1/32 everywhere except one 16-QAM case at GI 1/8. A B210 capture of the
+  real signal run through the RTL bench, next to gr-dtv on the same capture, separated receiver
+  from RF in minutes. Now 8 samples at every GI. Bench every new mode at every guard interval.
 - **Constellation change without reset**: CTRL[15:14] takes effect at the next symbol and the FEC
   search flushes when the bits per group change. The daemon sets it with the code rate from TPS.
 - **Verilator lint**: function calls with blocking assignments inside always blocks raise
@@ -79,6 +88,19 @@ Branch `feat/dvbt-qam-rx`, December 2026.
   paths. Drive WSL from PowerShell.
 - **Vivado 2023.2** runs only when launched from PowerShell through `C:\msys64\usr\bin\bash.exe`;
   from Git Bash it exits silently.
+- **Vivado IP cache hides submodule changes**: the DVB-T RX block is synthesized out of context
+  and cached in `maia-sdr/maia-hdl/adi-hdl/ipcache`. A change to a submodule only (here
+  `gi_sync.v`) still hit the cache ("Using cached IP synthesis design for IP system_dvbt_rx_0_0"):
+  the build met timing and produced a bitstream bit-for-bit equal to the old one. After any RTL
+  change, compare `system_top.bin` (not `.bit`, whose header carries the date) with the previous
+  build's, check the synth log for that line, and move the `ipcache` entries whose `.xci` names
+  `system_dvbt_rx_0_0` out of the way before building.
+- **Stopping a build**: killing the bash that runs `build_bitstream.sh` leaves Vivado running.
+  A second build in the same folder then fails (`Failed to create Customization object ...`)
+  or races the orphan. Stop the whole process tree (`taskkill /T /F` on the `cmd.exe` parent of
+  `vivado.exe`) and check no `vivado.exe` is left before starting again.
+- **FFT window backoff vs pilot spacing** (found on the air, 88fbe6f): see the guard interval
+  item in section 3.
 - **Board file copies**: the boards have no sftp-server, so PuTTY `pscp` needs `-scp` (legacy
   protocol). `plink`/`pscp` take the host key with `-hostkey SHA256:...` (read it with
   `ssh-keyscan -t ed25519 <ip> | ssh-keygen -lf -`).
