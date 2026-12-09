@@ -328,6 +328,13 @@ sample; both reruns, 15 s each, were clean.) Repeating itself was not tested on 
 sets up the repeater parameters. Both boards were put back as found afterwards, including .156's
 repeater input (435.25 MHz RX1) with the feed on and its TX armed at 1255 MHz on TX1.
 
+**Live video, and front-end overload**: the user's OBS stream (RTMP into .158, 16-QAM 7/8, about
+5.3 Mbit/s) at 0 dB TX attenuation overloaded .156 a few metres away: RX gain pinned at 1 dB, TPS
+read correctly and GI/EQ locked, but MER about 11 dB (16-QAM 7/8 needs about 15 dB or more), so no
+TS lock. At -20 dB the gain rose to 11-12 dB, TS locked with 0 bad packets (a few RS fixes per
+second) and the video played. With the boards this close, keep the TX at -20 dB or lower, and
+read an RX gain pinned near its minimum as overload, not a weak signal.
+
 Findings on the board software, not the QAM RTL:
 - The TX unkeys after 15 s without `POST /api/tx/heartbeat` (deadman); a scripted test must send it.
 - `dvbt_rx_daemon` adds 2^32 to `ok_pkts` / `bad_pkts` / `rs_fixes` in `/api/status` each time the
