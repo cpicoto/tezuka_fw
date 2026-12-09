@@ -335,6 +335,28 @@ TS lock. At -20 dB the gain rose to 11-12 dB, TS locked with 0 bad packets (a fe
 second) and the video played. With the boards this close, keep the TX at -20 dB or lower, and
 read an RX gain pinned near its minimum as overload, not a weak signal.
 
+## 12. Guard interval fix on both boards (8 Dec 2026)
+
+Repeating 6 MHz 64-QAM 1/2 GI 1/4 from .156, the PlutoSky R2 read TPS but about 3 dB MER and
+never locked. A B210 capture of .156's signal (MER 21.2 dB in gr-dtv, 0.26 % bad packets with
+gr-dtv's hard decisions) through the RTL bench read 12.5 dB and no lock: a receiver bug, not RF.
+Cause and fix (88fbe6f): gi_sync's FFT window backoff grew with the guard interval (GI/8 samples),
+and pilot_eq's per-symbol interpolation between pilots 12 carriers apart cannot follow the phase
+slope that creates. 8 samples at every guard interval: 64-QAM 1/2 at 25 dB reads 24.0 dB at
+GI 1/4, 1/8 and 1/32 (before: 11.1, 19.5, 24.1), the capture decodes (22.1 dB, 0 bad), and
+`run_checks.sh` passes all 45 checks (16-QAM GI 1/8 now 19.04 dB like GI 1/32).
+
+Bitstreams rebuilt with the DVB-T RX IP cache entries moved aside (the first rebuild reused the
+cached netlist and came out identical; see the dev notes): PlutoSky R2 f3dbc6a (WNS +0.100 ns,
+WHS +0.049 ns, LUT 76.9 %), LibreSDR 136171d (WNS +0.172 ns, WHS +0.032 ns, LUT 82.9 %).
+Images: .158 `v0.3.24-dvbt.3-22-gf3dbc6a` (this branch), .156 `v0.3.24-dvbt.3-27-gc854555`
+(this branch plus the repeater, local build branch); each image's system_top.bin checked equal to
+the new Vivado output. Installed through the trial boot on both with the user's OK; both
+`FW_CONFIRMED`, RX CAP_VER 0x0006007F, daemons up. Previous images on the PC in
+`D:\Xilinx\build\ww7ats-plutoskyr2-qam\backup-158-658970f` and
+`D:\Xilinx\build\ww7ats-libre-qam\backup-156-361b7d2`, and in each board's
+`/boot/dvbt_update/backup`.
+
 Findings on the board software, not the QAM RTL:
 - The TX unkeys after 15 s without `POST /api/tx/heartbeat` (deadman); a scripted test must send it.
 - `dvbt_rx_daemon` adds 2^32 to `ok_pkts` / `bad_pkts` / `rs_fixes` in `/api/status` each time the
