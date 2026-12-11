@@ -1,39 +1,24 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// DVB-T RX Complete Hardware FEC Wrapper (Phase 2 FPGA PL Core)
+// DVB-T RX Complete Hardware FEC Wrapper (FPGA v9: 4-bit Soft, 5-Rate, QAM)
 // ============================================================================
 // Chains:
 //   sym_deinterleaver (groups of v = 2/4/6 8-bit coded-bit LLRs, iq_clk)
-//     -> 3-bit quantizer + 1024x18 dual-clock FIFO        (iq_clk -> fec_clk)
+//     -> 4-bit quantizer + 1024x24 dual-clock FIFO        (iq_clk -> fec_clk)
 //     -> serializer: v/2 soft pairs per group, one per read (fec_clk)
-//     -> dvbt_rx_depunc      (depuncturing 1/2 .. 7/8)
-//     -> dvbt_rx_viterbi     (K=7 64-state 3-bit soft Viterbi, TB=64, 2xRAMB36)
+//     -> dvbt_rx_depunc      (4-bit depuncturing 1/2 .. 7/8)
+//     -> dvbt_rx_viterbi     (K=7 64-state 4-bit soft Viterbi, TB=64, 2xRAMB36)
 //     -> dvbt_rx_sync_forney (0x47/0xB8 sync + Forney I=12,M=17 + 0xB8 SF sync)
 //     -> dvbt_rx_rs204       (RS(204,188) + DVB-T PRBS + 32-bit 47-word TS pack)
 //     -> 128x32 dual-clock FIFO                            (fec_clk -> iq_clk)
-//
-// Clocks: the decoder runs on fec_clk (50 MHz in hardware, from dvbt_rx_axi.v),
-// one Viterbi step per clock. On the sample clock it had 2112 clocks per 2K
-// symbol at 6 MHz, enough for rate 2/3 (2016 steps) but not 3/4 .. 7/8 (up to
-// 2646). Control comes in and status goes out through dvbt_cdc_bus.v; status
-// is a few cycles late. fec_clk_ok low (clock not running) holds the FEC in reset.
-//
-// Autonomous Rate & Puncture-Phase Acquisition (fec_clk):
-//   - If unlocked after 32,768 soft pairs (~6.7 ms @ 6 MHz, ~20 ms @ 2 MHz):
-//       * steps punc_phase through the alignments that can occur (2/3: 0, 1, 2;
-//         3/4: 0, 2; 5/6: 0, 2, 4; 7/8: 0, 2, 4, 6 -- a period of an even number of
-//         coded bits always starts on a soft pair), flushing depunc+viterbi+sync;
-//       * when the phases are exhausted and fec_auto == 1, moves to the next code
-//         rate (1/2 -> 2/3 -> 3/4 -> 5/6 -> 7/8 -> 1/2) until TS locks.
-//   - If fec_code_cfg changes (even in auto mode): immediately switches & flushes.
 // ============================================================================
 
 module dvbt_rx_fec (
     input  wire              clk,             // iq_clk (sample clock)
     input  wire              rst_n,           // iq_clk domain
 
-    input  wire              fec_clk,         // decoder clock
+    input  wire              fec_clk,         // decoder clock (50 MHz in HW)
     input  wire              fec_clk_ok,      // fec_clk is running (MMCM locked); async
 
     // Control inputs (iq_clk domain)
@@ -102,30 +87,30 @@ module dvbt_rx_fec (
     // soft pairs per group: 1 (QPSK), 2 (16-QAM), 3 (64-QAM)
     wire [1:0] cfg_npairs = (ctl_fec[5:4] == 2'd1) ? 2'd2 : ((ctl_fec[5:4] == 2'd2) ? 2'd3 : 2'd1);
 
-    // 3-bit unsigned soft quantization: (uint8_t)(s ^ 0x80) >> 5 == {~s[7], s[6:5]}
+    // 4-bit unsigned soft quantization: (uint8_t)(s ^ 0x80) >> 4 == {~s[7], s[6:4]}
     /* verilator lint_off UNUSEDSIGNAL */
-    function [2:0] q3;
+    function [3:0] q4;
         input [7:0] s;
-        q3 = {~s[7], s[6:5]};
+        q4 = {~s[7], s[6:4]};
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [17:0] in_q18 = {q3(in_grp[47:40]), q3(in_grp[39:32]), q3(in_grp[31:24]),
-                          q3(in_grp[23:16]), q3(in_grp[15:8]),  q3(in_grp[7:0])};
+    wire [23:0] in_q24 = {q4(in_grp[47:40]), q4(in_grp[39:32]), q4(in_grp[31:24]),
+                          q4(in_grp[23:16]), q4(in_grp[15:8]),  q4(in_grp[7:0])};
 
     wire        gf_full, gf_empty, gf_rd_en;
-    wire [17:0] gf_rd_data;
+    wire [23:0] gf_rd_data;
     reg         sp_overflow;      // iq_clk
     always @(posedge clk) begin
         if (!iq_rst_n)                 sp_overflow <= 1'b0;
         else if (in_valid && gf_full)  sp_overflow <= 1'b1;
     end
 
-    // One word per group: 1512 per symbol whatever the constellation
-    dvbt_async_fifo #(.W(18), .AW(10), .BLOCK_RAM(1)) u_grp_fifo (
+    // One word per group: 1512 per symbol whatever the constellation (1024x24 = 1x RAMB36E1)
+    dvbt_async_fifo #(.W(24), .AW(10), .BLOCK_RAM(1)) u_grp_fifo (
         .wclk    (clk),
         .wrst_n  (iq_rst_n),
         .w_en    (in_valid),
-        .w_data  (in_q18),
+        .w_data  (in_q24),
         .w_full  (gf_full),
         .rclk    (fec_clk),
         .rrst_n  (fec_rst_n),
@@ -135,17 +120,11 @@ module dvbt_rx_fec (
     );
 
     // ------------------------------------------------------------------------
-    // Serializer (fec_clk): groups -> soft pairs {uy, ux}, presented to the
-    // depuncturer as a FIFO read port (registered data the cycle after rd_en).
-    // ser_cur holds the group being read out (ser_cur_n pairs left, lowest
-    // first); a 2-word queue behind it is kept filled from the group FIFO (whose
-    // read data comes one clock after the read), so a new group follows the last
-    // pair of the previous one without a gap: one pair per clock in every mode.
-    // Invariant: words queued + read in flight <= 2.
+    // Serializer (fec_clk): groups -> 4-bit soft pairs {uy[3:0], ux[3:0]}
     // ------------------------------------------------------------------------
     wire        sp_empty, sp_rd_en;
-    reg  [5:0]  sp_rd_data;
-    reg  [17:0] ser_cur, ser_q0, ser_q1;
+    reg  [7:0]  sp_rd_data;
+    reg  [23:0] ser_cur, ser_q0, ser_q1;
     reg  [1:0]  ser_cur_n;
     reg  [1:0]  ser_qcnt;
     reg         ser_pend;
@@ -159,22 +138,22 @@ module dvbt_rx_fec (
 
     always @(posedge fec_clk) begin
         if (!fec_rst_n) begin
-            sp_rd_data <= 6'd0;
-            ser_cur    <= 18'd0;
-            ser_q0     <= 18'd0;
-            ser_q1     <= 18'd0;
+            sp_rd_data <= 8'd0;
+            ser_cur    <= 24'd0;
+            ser_q0     <= 24'd0;
+            ser_q1     <= 24'd0;
             ser_cur_n  <= 2'd0;
             ser_qcnt   <= 2'd0;
             ser_pend   <= 1'b0;
         end else begin
             ser_pend <= gf_rd_en;
-            if (ser_take) sp_rd_data <= ser_cur[5:0];
+            if (ser_take) sp_rd_data <= ser_cur[7:0];
             if (ser_pop) begin
                 ser_cur   <= ser_q0;
                 ser_cur_n <= cfg_npairs;
             end else begin
                 ser_cur_n <= ser_left;
-                if (ser_take) ser_cur <= {6'd0, ser_cur[17:6]};
+                if (ser_take) ser_cur <= {8'd0, ser_cur[23:8]};
             end
             case ({ser_pend, ser_pop})
                 2'b10: begin
@@ -224,7 +203,7 @@ module dvbt_rx_fec (
     wire [2:0] phase_step = (act_code == 3'd1) ? 3'd1 : 3'd2;
 
     wire       dep_valid;
-    wire [2:0] dep_ux, dep_uy;
+    wire [3:0] dep_ux, dep_uy;
     wire       dep_ex, dep_ey;
 
     wire       vit_valid;
