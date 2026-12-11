@@ -49,14 +49,23 @@ Branch `feat/dvbt-qam-rx`, December 2026.
 - **FEC clock headroom.** 64-QAM 7/8 needs 7938 Viterbi steps per 2K symbol. The board's FEC clock
   (50 MHz, 7.3x the sample clock) has room; the bench at 2x does not. QAM bench runs use 5x.
   An overflow shows in STATUS[26]; check it in any new bench case.
-- **LLR scaling before the 3-bit Viterbi input.** The AGC holds mean |Z| for QPSK; QAM's decision
+- **LLR scaling before the Viterbi input.** The AGC holds mean |Z| for QPSK; QAM's decision
   step is smaller, so QAM gets 2^k more gain (k = 1 for 16-QAM, 2 for 64-QAM). A further x2 helps
   at code rates 3/4 to 7/8 and hurts at 1/2 and 2/3, so the extra gain follows the configured code
   rate (`llr_hi_rate`). This was found by SNR sweeps, not by theory: run `sim/snr_sweep.sh` again
-  after any change to the soft-bit path.
-- **The 3-bit soft input is the limit at 7/8**: 16-QAM 7/8 is 1.9 dB and 64-QAM 7/8 about 2 dB
-  above the ETSI Gaussian thresholds, the other rates within 1.5 dB. A 4-bit Viterbi input is the
-  known next step if those modes matter.
+  after any change to the soft-bit path. Swept again with the 4-bit, 128-step decoder (x4 at the
+  high rates, x2 at all rates): the same setting is still the best.
+- **At 7/8 the traceback, not the 3-bit input, was the limit.** 16-QAM 7/8 was 1.9 dB and
+  64-QAM 7/8 about 2 dB above the ETSI Gaussian thresholds. Going to a 4-bit input alone gained
+  only 0 to 0.5 dB in the RTL bench. A C model of the inner code (`vitsim`, see section 13 of the
+  port plan) showed why: the traceback ran 64 steps from state 0, so bits were decided 64 to 127
+  steps back, and at 7/8 (6 of every 14 mother bits punctured) the survivors have not merged by
+  then. With unquantized input that alone put 64-QAM 7/8 more than 1.3 dB above an ideal decoder.
+  128-step blocks and traceback (decided 128 to 255 steps back) plus 4-bit input bring 16-QAM 7/8
+  and 64-QAM 7/8 within 0.9 and 0.7 dB of ETSI, 1 and 1.5 dB better than before. Starting the
+  traceback from the best state would also work but needs a 64-way compare tree.
+- **gr-dtv is not the bar at 7/8**: on the same noisy signals gr-dtv (hard-decision Viterbi) needs
+  16.0 dB (16-QAM 7/8) and 22.0 dB (64-QAM 7/8) SNR; the RTL now needs 14.0 and 20.0 dB.
 - **MER on QAM** needs a per-axis slicer to the constellation's levels (d = 1, 3, 5, 7) with the
   sums weighted by d; then the QPSK formula MER = ZH^2 / (2 ZZ HH - ZH^2) holds unchanged.
   It reads about 1 dB under the SNR as on QPSK.
