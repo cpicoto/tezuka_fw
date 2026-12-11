@@ -241,6 +241,16 @@ static void fpga_restart_fec(FpgaCtrl* f) {
 // Clean restart of the RX core and its xfft (enable 0 for 2 ms, settings kept): the
 // re-lock watchdog uses it, since parking the LO alone does not undo a stalled or
 // misaligned GI sync / xfft pipeline.
+// Increase of a 32-bit FPGA counter since the last read. The core restarts (retune, GI search,
+// re-lock watchdog) clear these counters to 0, so a value below the last read is a reset, and
+// everything counted since then is new; only a value close to the top before a small one is a
+// real 32-bit wrap. Without this, each restart added about 2^32 to the running totals.
+static uint32_t hw_counter_delta(uint32_t cur, uint32_t prev) {
+    if (cur >= prev) return cur - prev;
+    if (prev >= 0xF0000000U && cur < 0x10000000U) return cur - prev;   // wrap (modulo 2^32)
+    return cur;                                                         // counter was reset
+}
+
 static void fpga_restart_core(FpgaCtrl* f) {
     if (!f || !f->regs) return;
     uint32_t cur = f->regs[REG_CTRL];
@@ -3997,11 +4007,11 @@ int main(int argc, char** argv) {
                 uint32_t cur_ok  = fpga.regs[REG_TS_OK_PKTS];
                 uint32_t cur_bad = fpga.regs[REG_TS_BAD_PKTS];
                 uint32_t cur_fix = fpga.regs[REG_TS_RS_FIXES];
-                uint32_t hw_ok_delta  = (uint32_t)(cur_ok  - prev_hw_ok);
-                uint32_t hw_bad_delta = (uint32_t)(cur_bad - prev_hw_bad);
+                uint32_t hw_ok_delta  = hw_counter_delta(cur_ok, prev_hw_ok);
+                uint32_t hw_bad_delta = hw_counter_delta(cur_bad, prev_hw_bad);
                 tot_hw_ok  += hw_ok_delta;
                 tot_hw_bad += hw_bad_delta;
-                tot_hw_fix += (uint32_t)(cur_fix - prev_hw_fix);
+                tot_hw_fix += hw_counter_delta(cur_fix, prev_hw_fix);
                 prev_hw_ok = cur_ok; prev_hw_bad = cur_bad; prev_hw_fix = cur_fix;
 
                 uint64_t pkts_delta = ts.ok_pkts - last_rx_pkts;
