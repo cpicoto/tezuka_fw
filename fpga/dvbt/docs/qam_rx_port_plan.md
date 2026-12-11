@@ -362,3 +362,64 @@ Findings on the board software, not the QAM RTL:
 - `dvbt_rx_daemon` adds 2^32 to `ok_pkts` / `bad_pkts` / `rs_fixes` in `/api/status` each time the
   RX is retuned (the core's counters restart from 0 and the daemon's running total treats that as a
   wrap). The FPGA registers (0x24..0x2C) are right; the API totals are not.
+
+## 13. 4-bit soft Viterbi and 128-step traceback (10 Dec 2026)
+
+Goal: close the 7/8 gap of section 9 (16-QAM 7/8 1.9 dB, 64-QAM 7/8 about 2 dB above ETSI).
+
+**4-bit input alone was not enough.** With the soft input widened to 4 bits (quantizer
+`{~s[7], s[6:4]}`, 24-bit group FIFO word, depuncturer and Viterbi `SW` = 4, 9-bit path
+metrics normalized by 128), the RTL bench moved 64-QAM 7/8 from 21.5 to 21.0 dB SNR and left
+16-QAM 7/8 at 15.0 dB.
+
+**C model** (`sim/vitsim.c`: K=7 code, puncturing, Gray PAM per axis, AWGN, max-log LLRs, the
+RTL's 8-bit and N-bit quantizers, block traceback like the RTL). 64-QAM 7/8, Es/N0 at a BER of
+2e-4 after the Viterbi:
+
+| Decoder | Es/N0 |
+|---|---|
+| Unquantized, 256-step traceback from the best state (reference) | 20.0 dB |
+| Unquantized, 64-step blocks from state 0 (the RTL's traceback) | above 21.3 dB |
+| 3-bit, 64-step blocks from state 0 (the first RTL) | about 21.5 dB |
+| 4-bit, 64-step blocks from the best state | about 20.2 dB |
+| 4-bit, 128-step blocks from state 0 (this version) | about 20.1 dB |
+
+So the traceback was the main loss: it started from state 0 and ran 64 steps, deciding each bit
+only 64 to 127 steps back, too short at 7/8. 16-QAM 7/8 showed the same (about 15.8 -> 14.4 dB).
+128-step blocks and traceback (`TBL` = 7) cost only wider counters, 128-bit LIFOs and survivor
+RAMs of 1024 x 64 (four RAMB36 instead of two, so that at 100 % duty the decode never reads a slot
+being rewritten). A best-state start would need a 64-way compare tree for a similar result.
+
+**RTL bench** (`sim/snr_sweep.sh`, 0.5 dB steps, threshold = lowest SNR from which every point
+decodes with 0 bad packets; C/N = SNR + 0.8 dB):
+
+| Mode | 1/2 | 2/3 | 3/4 | 5/6 | 7/8 |
+|---|---|---|---|---|---|
+| 16-QAM, C/N now | 9.3 | 11.3 | 12.8 | 14.3 | 14.8 |
+| 16-QAM, section 9 (1 dB grid) | 9.8 | 11.8 | 13.8 | 14.8 | 15.8 |
+| 16-QAM, ETSI | 8.8 | 11.1 | 12.5 | 13.5 | 13.9 |
+| 64-QAM, C/N now | 13.8 | 16.8 | 18.3 | 19.8 | 20.8 |
+| 64-QAM, section 9 (1 dB grid) | 14.8 | 17.8 | 18.8 | 20.8 | 22.8 |
+| 64-QAM, ETSI | 14.4 | 16.5 | 18.0 | 19.3 | 20.1 |
+
+Measured on the same 0.5 dB grid before and after: 16-QAM 7/8 15.0 -> 14.0 dB SNR, 64-QAM 7/8
+21.5 -> 20.0 dB, QPSK 7/8 9.0 -> 7.5 dB; QPSK 1/2 and 2/3 unchanged (3.0 and 5.0 dB). Every mode
+is now within 0.9 dB of ETSI. The LLR gain was swept again (x2 more at 3/4..7/8, x2 at all rates):
+the existing setting stays the best. `run_checks.sh`: 46/46 PASS.
+
+**gr-dtv on the same noisy signals** (`sim/grdtv/grdtv_rx.py`, hard-decision Viterbi): 16-QAM 7/8
+decodes from 16.0 dB, 64-QAM 7/8 from 22.0 dB SNR. The RTL is now 2 dB better than gr-dtv at 7/8
+(it was 1.0 and 0.5 dB better).
+
+**Bitstreams** (Vivado 2023.2, maia-sdr ba62a78, DVB-T RX IP cache entries moved aside first;
+each `system_top.bin` checked different from the previous build's):
+
+| Board | WNS | WHS | LUT | BRAM tiles | DSP | system_top.bin sha256 |
+|---|---|---|---|---|---|---|
+| PlutoSky R2 | +0.100 ns | +0.015 ns | 77.7 % | 93 (66.4 %) | 85.0 % | 0a443889... |
+| LibreSDR | +0.111 ns | +0.011 ns | 83.8 % | 93 (66.4 %) | 90.5 % | 5df13177... |
+
+Against the guard-interval-fix builds (section 12): about +0.8 % LUT and +2.5 BRAM tiles, the
+larger survivor RAMs. Hold slack is smaller than before (+0.049 / +0.032 ns) but met. Running the
+two Vivado builds at the same time failed the second one at block-design creation ("Failed to
+create Customization object"); build one board at a time. Not yet tested on a board.
