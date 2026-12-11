@@ -21,61 +21,33 @@
 //                           [4] decim3_en (0=1x 6MHz, 1=3x Remez FIR 2MHz)
 //                           [5] rx_chan2 (0=RX1: I0/Q0, 1=RX2: I1/Q1)
 //                           [6] hw_fec_en (0=packed soft bits, 1=HW FEC 188B TS)
-//                           [7] fec_rate_23 (0=Rate 1/2, 1=Rate 2/3; used when [13:11] = 0)
-//                           [8] fec_auto (1=auto-search the code rate while unlocked)
+//                           [7] fec_rate_23 (0=Rate 1/2, 1=Rate 2/3)
+//                           [8] fec_auto (1=auto-search Rate 1/2 <-> 2/3)
 //                           [10:9] pilot_smooth: smoothing of the scattered-pilot channel
 //                             estimate across frequency (00=off, 01=3, 10=5, 11=7 taps).
 //                             Reset value 00 = the original single-symbol estimator.
 //                             Software detects support by reading the bits back.
-//                           [13:11] fec_code (CAP_VER bit 5): 0 = use [7], 1..4 = Rate
-//                             2/3, 3/4, 5/6, 7/8 (Rate 1/2: 0 with [7] = 0)
-//                           [15:14] constellation (CAP_VER bit 6): 0 = QPSK, 1 = 16-QAM,
-//                             2 = 64-QAM (3 = QPSK). 16/64-QAM decode with the HW FEC only
-//                             ([6] = 1); the soft-bit DMA mode is QPSK only. A change takes
-//                             effect at the next OFDM symbol and restarts the HW FEC search
-//                             (no soft reset needed). Reads 0 without the HW FEC.
 //   0x04 MAGIC       (RO) : 32'h44564254 ("DVBT")
 //   0x08 STATUS      (RO) : [0] gi_locked, [1] eq_locked, [3:2] l_mod4,
 //                           [8:4] agc_shift, [15:9] icfo_shift (signed 7-bit),
-//                           [16] ts_locked, [17] active rate is 2/3,
-//                           [19:18] active_punc_phase[1:0],
-//                           [22:20] active code rate (0..4 = 1/2 .. 7/8),
-//                           [25:23] active_punc_phase, [26] FEC FIFO overflow
-//                           since reset (decoder slower than the signal)
+//                           [16] ts_locked, [17] active_fec_23,
+//                           [19:18] active_punc_phase
 //   0x0C CFO_INC     (RO) : signed 32-bit fractional CFO NCO phase increment
 //   0x10 CORR_PEAK   (RO) : 32-bit GI correlation peak magnitude
 //   0x14 SYM_COUNT   (RO) : 32-bit OFDM symbols emitted by gi_sync
 //   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
 //   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
-//   0x20 CAP_VER     (RO) : 32'h0006007F (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
-//                           bit3=MER telemetry at 0x30..0x3C, bit4=TPS at 0x40..0x48,
-//                           bit5=HW FEC on its own 50 MHz clock with code rates
-//                           1/2 .. 7/8, CTRL[13:11], STATUS[26:20],
-//                           bit6=16-QAM and 64-QAM reception, CTRL[15:14], MER sums
-//                           with 16/64-QAM decisions, same MER formula)
+//   0x20 CAP_VER     (RO) : 32'h00060007 (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
-//   0x30 MER_ZZ      (RO) : MER sum ZZ, bits [47:16] (pilot_eq MER block)
-//   0x34 MER_ZH      (RO) : MER sum ZH, bits [47:16]
-//   0x38 MER_HH      (RO) : MER sum HH, bits [47:16]
-//   0x3C MER_COUNT   (RO) : [15:0] readings so far; a new set of sums each 64 symbols
-//                           (cleared while EQ is unlocked). MER = ZH^2 / (2 ZZ HH - ZH^2).
-//                           The four registers are read separately, so read MER_COUNT
-//                           before and after the sums and retry if it changed.
-//   0x40 TPS_LO      (RO) : last complete TPS frame, bits [31:0] = s36..s67 (s67 in bit 0)
-//   0x44 TPS_MID     (RO) : frame bits [63:32] = s4..s35
-//   0x48 TPS_STAT    (RO) : [3:0] frame bits [67:64] = s0..s3 (s0 in bit 3),
-//                           [10:4] weak symbols in s1..s67, [31:16] TPS_COUNT (frames
-//                           decoded; aligned on the sync word by pilot_eq, cleared while
-//                           EQ is unlocked). Software checks the BCH parity. Read
-//                           TPS_STAT before and after the bits and retry if it changed.
 // ============================================================================
 
 module dvbt_rx_axi #(
     parameter integer C_S_AXI_ADDR_WIDTH = 7,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
-    parameter integer ENABLE_HW_FEC      = 1
+    parameter integer ENABLE_HW_FEC      = 1,
+    parameter integer FFT_IN_BITREV      = 0
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -138,8 +110,8 @@ module dvbt_rx_axi #(
 );
 
     localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
-    // bit 3: MER telemetry registers 0x30..0x3C, bit 4: TPS registers 0x40..0x48,
-    // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8, bit 6: 16/64-QAM (CTRL[15:14])
+    // v9 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC (4-bit), bit3=MER (0x30..0x3C),
+    //        bit4=TPS (0x40..0x48), bit5=50MHz 5-rate FEC, bit6=16/64-QAM RX
     localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_007F : 32'h0004_001B;
 
     // ------------------------------------------------------------------------
@@ -457,7 +429,6 @@ module dvbt_rx_axi #(
     wire       iq_fec_auto    = iq_ctrl[8];
     wire [1:0] iq_sp_smooth   = iq_ctrl[10:9];
     wire [1:0] iq_constel     = iq_ctrl[15:14];
-    // Code rate: CTRL[13:11] when set, else CTRL[7] (older software)
     wire [2:0] iq_fec_code    = (iq_ctrl[13:11] != 3'd0) ? iq_ctrl[13:11] : {2'b00, iq_fec_rate_23};
 
     assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
@@ -500,7 +471,8 @@ module dvbt_rx_axi #(
     wire signed [15:0] core_im_in = sel2 ? im2_in : im_in;
 
     dvbt_rx_core #(
-        .ENABLE_HW_FEC(ENABLE_HW_FEC)
+        .ENABLE_HW_FEC (ENABLE_HW_FEC),
+        .FFT_IN_BITREV (FFT_IN_BITREV)
     ) u_dvbt_rx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst),
