@@ -153,3 +153,14 @@ capacity it leaves free, and are dropped first when the channel is full. At
 2 MHz QPSK the channel carries about 1.5 Mbps (FEC 1/2) to 2 Mbps (FEC 2/3):
 the test card takes under 10 % of it. Watch the Drops column of the
 Transmitted Multiplex table; `aux_cap_kbps` (API) can cap the aux stream.
+
+The line under the Transmit settings compares the received program (its
+packets without the null packets) plus the aux stream with the capacity of
+the transmit settings. It turns orange when they do not both fit, or when the
+multiplexer is already dropping aux packets, and red when the received program
+itself is losing packets. Each warning names the slowest faster transmit mode,
+at the same bandwidth and guard interval, that carries both.
+
+Mind that the repeater output must be faster than its input to carry anything
+extra: a 2 MHz 64-QAM 2/3 input (6.03 Mbps) fills a 6 MHz QPSK 2/3 output
+(also 6.03 Mbps) completely. With that input use QPSK 3/4 or faster at 6 MHz.

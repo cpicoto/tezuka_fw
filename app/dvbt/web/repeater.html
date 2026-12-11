@@ -491,15 +491,59 @@ function txMuxBps() {
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[$('f-fec').value] || 2/3) * (188 / 204));
 }
 let rxTsMbps = 0;
-let muxDropping = false;          // the repeated program lost packets in the mux over the last poll
+let auxMbps = 0, auxDropping = false;   // aux input rate, and whether the mux shed aux packets since the last poll
+let muxDropping = false;         // the repeated program lost packets in the mux over the last poll
 let lastMuxDrops = -1;
+// Payload of the received program: the received TS less its null packets (the TX daemon's
+// payload_pct is the non-null share of what the repeat feed delivered over the last second)
+function rxPayloadMbps() {
+  if (!(rxTsMbps > 0)) return 0;   // also covers the first call, before the status pollers are set up
+  const pct = txS ? Number(txS.payload_pct) : -1;
+  return pct >= 0 && pct <= 100 ? rxTsMbps * pct / 100 : 0;
+}
+// The slowest TX mode at the chosen bandwidth and guard interval that is faster than the current
+// one and carries need_bps with ~5 % room for the tables, '' when even 64-QAM 7/8 does not
+function txModeFor(needBps) {
+  const capBps = txMuxBps();
+  const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
+  const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
+  const opts = [];
+  for (const [m, bits, name] of [['QPSK', 2, 'QPSK'], ['16QAM', 4, '16-QAM'], ['64QAM', 6, '64-QAM']]) {
+    if ($('f-mod').querySelector(`option[value="${m}"]`)?.disabled) continue;
+    for (const [f, r] of [['1/2', 1/2], ['2/3', 2/3], ['3/4', 3/4], ['5/6', 5/6], ['7/8', 7/8]]) {
+      opts.push({ bps: (fs / (2048 + gLen)) * (1512 * bits) * r * (188 / 204), txt: `${name} ${f}` });
+    }
+  }
+  opts.sort((x, y) => x.bps - y.bps);
+  const o = opts.find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
+  return o ? `${o.txt} (${(o.bps / 1e6).toFixed(2)} Mbps)` : '';
+}
 function updateRateLabels() {
   const cap = txMuxBps() / 1e6;
   $('lbl-mux-info').textContent = `${cap.toFixed(3)} Mbps`;
   const hint = $('lbl-rate-hint');
+  const pay = rxPayloadMbps();
+  const auxOn = auxMbps > 0;
+  const need = pay + auxMbps;
+  const bw6 = Number($('f-tx-bw').value) === 6;
   if (muxDropping) {
-    hint.textContent = `The received program does not fit in ${cap.toFixed(2)} Mbps (the mux is dropping packets): pick a higher FEC, a shorter guard interval, a higher-order modulation or 6 MHz.`;
+    const sug = txModeFor((pay > 0 ? need : rxTsMbps) * 1e6);
+    hint.textContent = `The received program does not fit in ${cap.toFixed(2)} Mbps (the mux is dropping packets): ` +
+      (sug ? `use at least ${sug} at this bandwidth and guard interval${bw6 ? '' : ', or 6 MHz'}.` : `pick a shorter guard interval${bw6 ? '' : ' or 6 MHz'}.`);
     hint.style.color = 'var(--red)';
+  } else if (auxOn && pay > 0 && (auxDropping || need > cap * 0.97)) {
+    // The aux input is never priority: it gets what the received program leaves and is shed first
+    const sug = txModeFor(need * 1e6);
+    hint.textContent = `No room for the aux stream: the received program (${pay.toFixed(2)} Mbps without null packets) ` +
+      `plus the aux stream (${auxMbps.toFixed(2)} Mbps) need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps, so the mux ` +
+      `${auxDropping ? 'is dropping' : 'will drop'} aux packets (the received program keeps priority). ` +
+      (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even 64-QAM 7/8 is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
+    hint.style.color = 'var(--accent)';
+  } else if (pay > 0) {
+    hint.textContent = `The received program (${pay.toFixed(2)} Mbps without null packets)` +
+      (auxOn ? ` and the aux stream (${auxMbps.toFixed(2)} Mbps)` : '') +
+      ` fit in ${cap.toFixed(2)} Mbps, ${Math.max(0, cap - need).toFixed(2)} Mbps to spare.`;
+    hint.style.color = '';
   } else if (rxTsMbps > 0) {
     // The mux drops the received null packets and tables and adds its own tables (~1-2 %), so a
     // received TS at or above the TX capacity can still fit: only the program's payload has to.
@@ -709,8 +753,22 @@ async function pollMux() {
 
 // ---- Operating mode, service name, aux stream (TX daemon /api/repeater/*) -------------------------
 let repS = null, repCfgLoaded = false;
+let lastAux = null;   // aux packet counters at the last poll (auxMbps / auxDropping are set here)
 async function pollRep() {
   try { repS = await api(TX_BASE, '/api/repeater/status'); } catch (e) { repS = null; }
+  const a = repS && repS.aux;
+  const now = performance.now();
+  if (a && a.enabled && a.running) {
+    const inP = Number(a.in_pkts) || 0, dropP = Number(a.drop_pkts) || 0;
+    if (lastAux && inP >= lastAux.inP && now > lastAux.t) {
+      auxMbps = (inP - lastAux.inP) * 188 * 8 / ((now - lastAux.t) / 1000) / 1e6;
+      auxDropping = dropP > lastAux.dropP;
+    }
+    lastAux = { inP, dropP, t: now };
+    if (a.origin === 'testcard' && Number(a.testcard_kbps) > 0 && !(auxMbps > 0)) auxMbps = Number(a.testcard_kbps) / 1000;
+  } else {
+    auxMbps = 0; auxDropping = false; lastAux = null;
+  }
 }
 function setDefAudio(pid) {
   const sel = $('f-def-audio'), v = String(Number(pid) || 0);
