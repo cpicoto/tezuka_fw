@@ -5,10 +5,13 @@
 // ============================================================================
 // Chains:
 //   sym_deinterleaver (groups of v = 2/4/6 8-bit coded-bit LLRs, iq_clk)
-//     -> 3-bit quantizer + 1024x18 dual-clock FIFO        (iq_clk -> fec_clk)
+//     -> SW-bit quantizer + 1024x(6*SW) dual-clock FIFO   (iq_clk -> fec_clk)
 //     -> serializer: v/2 soft pairs per group, one per read (fec_clk)
 //     -> dvbt_rx_depunc      (depuncturing 1/2 .. 7/8)
-//     -> dvbt_rx_viterbi     (K=7 64-state 3-bit soft Viterbi, TB=64, 2xRAMB36)
+//     -> dvbt_rx_viterbi     (K=7 64-state SW-bit soft Viterbi, TB=64, 2xRAMB36)
+//
+// SW = soft bits per coded bit into the Viterbi: 4 (3 in the first version, which
+// cost about 1-1.5 dB at code rate 7/8 on 16/64-QAM).
 //     -> dvbt_rx_sync_forney (0x47/0xB8 sync + Forney I=12,M=17 + 0xB8 SF sync)
 //     -> dvbt_rx_rs204       (RS(204,188) + DVB-T PRBS + 32-bit 47-word TS pack)
 //     -> 128x32 dual-clock FIFO                            (fec_clk -> iq_clk)
@@ -29,7 +32,9 @@
 //   - If fec_code_cfg changes (even in auto mode): immediately switches & flushes.
 // ============================================================================
 
-module dvbt_rx_fec (
+module dvbt_rx_fec #(
+    parameter SW = 4
+) (
     input  wire              clk,             // iq_clk (sample clock)
     input  wire              rst_n,           // iq_clk domain
 
@@ -102,18 +107,19 @@ module dvbt_rx_fec (
     // soft pairs per group: 1 (QPSK), 2 (16-QAM), 3 (64-QAM)
     wire [1:0] cfg_npairs = (ctl_fec[5:4] == 2'd1) ? 2'd2 : ((ctl_fec[5:4] == 2'd2) ? 2'd3 : 2'd1);
 
-    // 3-bit unsigned soft quantization: (uint8_t)(s ^ 0x80) >> 5 == {~s[7], s[6:5]}
+    // SW-bit unsigned soft quantization: (uint8_t)(s ^ 0x80) >> (8 - SW) == {~s[7], s[6:8-SW]}
+    localparam GW = 6 * SW;           // one group word: up to three soft pairs
     /* verilator lint_off UNUSEDSIGNAL */
-    function [2:0] q3;
+    function [SW-1:0] qs;
         input [7:0] s;
-        q3 = {~s[7], s[6:5]};
+        qs = {~s[7], s[6:8-SW]};
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [17:0] in_q18 = {q3(in_grp[47:40]), q3(in_grp[39:32]), q3(in_grp[31:24]),
-                          q3(in_grp[23:16]), q3(in_grp[15:8]),  q3(in_grp[7:0])};
+    wire [GW-1:0] in_q18 = {qs(in_grp[47:40]), qs(in_grp[39:32]), qs(in_grp[31:24]),
+                            qs(in_grp[23:16]), qs(in_grp[15:8]),  qs(in_grp[7:0])};
 
     wire        gf_full, gf_empty, gf_rd_en;
-    wire [17:0] gf_rd_data;
+    wire [GW-1:0] gf_rd_data;
     reg         sp_overflow;      // iq_clk
     always @(posedge clk) begin
         if (!iq_rst_n)                 sp_overflow <= 1'b0;
@@ -121,7 +127,7 @@ module dvbt_rx_fec (
     end
 
     // One word per group: 1512 per symbol whatever the constellation
-    dvbt_async_fifo #(.W(18), .AW(10), .BLOCK_RAM(1)) u_grp_fifo (
+    dvbt_async_fifo #(.W(GW), .AW(10), .BLOCK_RAM(1)) u_grp_fifo (
         .wclk    (clk),
         .wrst_n  (iq_rst_n),
         .w_en    (in_valid),
@@ -144,8 +150,8 @@ module dvbt_rx_fec (
     // Invariant: words queued + read in flight <= 2.
     // ------------------------------------------------------------------------
     wire        sp_empty, sp_rd_en;
-    reg  [5:0]  sp_rd_data;
-    reg  [17:0] ser_cur, ser_q0, ser_q1;
+    reg  [2*SW-1:0] sp_rd_data;
+    reg  [GW-1:0]   ser_cur, ser_q0, ser_q1;
     reg  [1:0]  ser_cur_n;
     reg  [1:0]  ser_qcnt;
     reg         ser_pend;
@@ -159,22 +165,22 @@ module dvbt_rx_fec (
 
     always @(posedge fec_clk) begin
         if (!fec_rst_n) begin
-            sp_rd_data <= 6'd0;
-            ser_cur    <= 18'd0;
-            ser_q0     <= 18'd0;
-            ser_q1     <= 18'd0;
+            sp_rd_data <= {2*SW{1'b0}};
+            ser_cur    <= {GW{1'b0}};
+            ser_q0     <= {GW{1'b0}};
+            ser_q1     <= {GW{1'b0}};
             ser_cur_n  <= 2'd0;
             ser_qcnt   <= 2'd0;
             ser_pend   <= 1'b0;
         end else begin
             ser_pend <= gf_rd_en;
-            if (ser_take) sp_rd_data <= ser_cur[5:0];
+            if (ser_take) sp_rd_data <= ser_cur[2*SW-1:0];
             if (ser_pop) begin
                 ser_cur   <= ser_q0;
                 ser_cur_n <= cfg_npairs;
             end else begin
                 ser_cur_n <= ser_left;
-                if (ser_take) ser_cur <= {6'd0, ser_cur[17:6]};
+                if (ser_take) ser_cur <= {{2*SW{1'b0}}, ser_cur[GW-1:2*SW]};
             end
             case ({ser_pend, ser_pop})
                 2'b10: begin
@@ -224,7 +230,7 @@ module dvbt_rx_fec (
     wire [2:0] phase_step = (act_code == 3'd1) ? 3'd1 : 3'd2;
 
     wire       dep_valid;
-    wire [2:0] dep_ux, dep_uy;
+    wire [SW-1:0] dep_ux, dep_uy;
     wire       dep_ex, dep_ey;
 
     wire       vit_valid;
@@ -279,7 +285,7 @@ module dvbt_rx_fec (
         end
     end
 
-    dvbt_rx_depunc u_depunc (
+    dvbt_rx_depunc #(.SW(SW)) u_depunc (
         .clk          (fec_clk),
         .rst_n        (fec_rst_n),
         .flush        (fec_flush),
@@ -295,7 +301,7 @@ module dvbt_rx_fec (
         .out_ey       (dep_ey)
     );
 
-    dvbt_rx_viterbi u_viterbi (
+    dvbt_rx_viterbi #(.SW(SW)) u_viterbi (
         .clk       (fec_clk),
         .rst_n     (fec_rst_n),
         .flush     (fec_flush),

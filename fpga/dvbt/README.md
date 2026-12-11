@@ -142,14 +142,18 @@ The plan, the GNU Radio gr-dtv reference chain used to check it and the results 
   `Z = Y conj(H)` and `|H|^2` (the MER block's product, no extra DSP); the threshold
   `T = 2u = 2 (3/4) |H|^2 / sqrt(10 or 42)` is formed by shifts and adds. Every carrier keeps its
   `|H|^2` (CSI) weight. The per-symbol AGC is followed by a gain of 2 (16-QAM) or 4 (64-QAM) so
-  that the constellation step lands where the 3-bit FEC quantizer was set for QPSK.
+  that the constellation step lands where the FEC quantizer was set for QPSK.
 - `sym_deinterleaver.v`: six 4K x 8 ping-pong banks, one per bit `y0..y5`. Symbol and bit
   deinterleaving are both applied on the write side (a ROM gives each carrier's slot as
   `{w / 126, w % 126}`, `dvbt_2k_slot_init.vh`), so the read side walks one address per clock and
   gets the coded bits in transmitted order (demux `b0 b2 b4 b1 b3 b5` / `b0 b2 b1 b3` / `b0 b1`).
   QPSK goes through the same path, bit for bit as before.
-- `dvbt_rx_fec.v`: one 18-bit word (up to three 3-bit soft pairs) per carrier position through the
+- `dvbt_rx_fec.v`: one 24-bit word (up to three 4-bit soft pairs) per carrier position through the
   dual-clock FIFO, and a serializer that hands the depuncturer one pair per clock.
+- `dvbt_rx_viterbi.v`: 4-bit soft input (`SW`) and 128-step traceback blocks (`TBL` = 7), so each
+  bit is decided 128 to 255 steps back; at code rate 7/8 this is worth 1 dB (16-QAM) and 1.5 dB
+  (64-QAM) over the first version's 3-bit input and 64-step blocks (`docs/qam_rx_port_plan.md`
+  section 13).
 
 Register: `CTRL[15:14]` = constellation (0 QPSK, 1 16-QAM, 2 64-QAM), taking effect at the next
 OFDM symbol (the HW FEC restarts its search). `dvbt_rx_daemon` sets it from TPS together with the
