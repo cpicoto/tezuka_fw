@@ -13,7 +13,8 @@ Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
 
 1. Set the receive frequency and bandwidth (Receive card), and the transmit
    frequency, bandwidth, modulation, FEC and guard interval (Transmit card).
-   The two channels must not overlap.
+   The two channels must not overlap. The RF ports default to RX1 and TX1;
+   a port you change is remembered in that browser.
 2. Press **Start Repeater**. The page turns the multiplexer on, arms the
    transmitter in auto-key mode on its network input and asks the receiver to
    feed it the received stream.

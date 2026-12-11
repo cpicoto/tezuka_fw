@@ -449,8 +449,12 @@ async function api(base, path, body) {
 const PREFS_KEY = 'dvbt_repeater_prefs_v1';
 const MUX_SNAPSHOT_KEY = 'dvbt_repeater_mux_snapshot_v1';
 const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg'];
+// The repeater defaults to RX1 and TX1. Ports saved before that default (no ports_v) are ignored once,
+// so an older RX2/TX2 choice does not come back; a port picked from now on is remembered.
+const PORT_FIELDS = ['f-rx-port', 'f-tx-port'];
+const PORTS_V = 2;
 function savePrefs() {
-  const p = {};
+  const p = { ports_v: PORTS_V };
   FIELDS.forEach((id) => { p[id] = $(id).value; });
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch (e) {}
 }
@@ -463,6 +467,7 @@ let havePrefs = false;
   FIELDS.forEach((id) => {
     const el = $(id), v = p[id];
     if (v == null) return;
+    if (PORT_FIELDS.includes(id) && p.ports_v !== PORTS_V) return;
     if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === String(v))) return;
     el.value = String(v);
   });
@@ -798,7 +803,6 @@ function render() {
     if (!formInit && s.freq_hz > 0 && !havePrefs) {
       $('f-rx-freq').value = (s.freq_hz / 1e6).toFixed(3);
       $('f-rx-bw').value = String(bw);
-      $('f-rx-port').value = String(s.rf_port === 2 ? 2 : 1);
     }
     const o2 = $('f-rx-port').querySelector('option[value="2"]');
     o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
@@ -830,7 +834,6 @@ function render() {
       if (t.fec_rate) $('f-fec').value = t.fec_rate;
       if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
       if (t.modulation) $('f-mod').value = t.modulation;
-      if (t.rf_port === 1 || t.rf_port === 2) $('f-tx-port').value = String(t.rf_port);
     }
     ['16QAM', '64QAM'].forEach((m) => {
       const o = $('f-mod').querySelector(`option[value="${m}"]`);
