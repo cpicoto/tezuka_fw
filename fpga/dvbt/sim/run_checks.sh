@@ -8,6 +8,7 @@
 #   4. TPS and every code rate (QPSK), then 16-QAM and 64-QAM (CTRL[15:14]) end to end
 #   5. QAM golden vectors (grdtv/make_qam_vectors.py on the TX core's 16/64-QAM output with noise):
 #      dvbt_qam_demap.v and sym_deinterleaver.v bit-exact against dvbt_qam_softbits_ref.py
+#   6. gi_sync locks on the matching guard interval and never on a wrong one (all 16 pairs, 6 dB SNR)
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -157,6 +158,26 @@ for cfg in "1 16qam 20" "2 64qam 25"; do
   done
   rm -f "$T/vec_$2.cs16" "$T/vec_$2_$3dB.cs16"
 done
+
+# 6. gi_sync against the guard interval: it must lock on the matching GI and stay unlocked on a wrong one.
+#    The receiver daemon's fast GI search (app/dvbt/src/dvbt_gi_search.h) relies on exactly this.
+vb --Mdir "$T/gisync" --top-module gi_sync rtl/gi_sync.v "$D/sim/tb_gi_sync.cpp" -o tb >"$T/gisync_build.log" 2>&1 \
+  || bad "build tb_gi_sync"
+gi_match=0; gi_wrong=0; : >"$T/gisync.log"
+for g in 0 1 2 3; do
+  "$T/txcore/tb" "$T/gi_$g.cs16" 0 0 500 0 0 4096 "$g" >/dev/null 2>&1 || bad "tb_tx_core GI $g"
+  python3 "$D/sim/addnoise.py" "$T/gi_$g.cs16" "$T/gi_$g" 6 >/dev/null 2>&1 || bad "addnoise.py GI $g"
+  n=$(( $(stat -c %s "$T/gi_${g}_6dB.cs16") / 4 ))
+  for sel in 0 1 2 3; do
+    r=$("$T/gisync/tb" "$T/gi_${g}_6dB.cs16" "$T/gi_out.cs16" "$sel" 0 "$n" 2>/dev/null | grep "^Locked")
+    echo "signal GI $g, gi_sel $sel: $r" >>"$T/gisync.log"
+    if [ "$g" = "$sel" ]; then echo "$r" | grep -q YES && gi_match=$((gi_match + 1))
+    else echo "$r" | grep -q NO && gi_wrong=$((gi_wrong + 1)); fi
+  done
+  rm -f "$T/gi_$g.cs16" "$T/gi_${g}_6dB.cs16" "$T/gi_out.cs16"
+done
+[ $gi_match = 4 ] && ok "gi_sync locks on the matching GI (4 of 4, 6 dB SNR)" || { bad "gi_sync matching GI ($gi_match of 4)"; cat "$T/gisync.log"; }
+[ $gi_wrong = 12 ] && ok "gi_sync stays unlocked on a wrong GI (12 of 12, 6 dB SNR)" || { bad "gi_sync wrong GI ($gi_wrong of 12 unlocked)"; cat "$T/gisync.log"; }
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail

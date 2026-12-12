@@ -46,6 +46,7 @@
 #include <unistd.h>
 #include "dvbt_auth.h"
 #include "dvbt_tps.h"
+#include "dvbt_gi_search.h"
 #include "dvbt_devname.h"
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
@@ -3827,6 +3828,8 @@ int main(int argc, char** argv) {
         double t_unlock_start = 0.0, t_ts_lock_start = 0.0;
         int gi_step = 0, last_recorded = 0, prev_eq_l = 0, prev_ts_l = 0, sig_edge_fired = 0;
         double t_last_acq = 0.0, gain_ref = -1000.0;
+        GiFast gi_fast = {0, 0, 0.0};                    // fast GI round (dvbt_gi_search.h)
+        double gain_now = -1000.0, gain_lock = -1000.0;  // AGC gain: this tick, and at the last equalizer lock
         uint64_t last_rx_pkts = 0;
         uint32_t prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
         uint32_t prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
@@ -3928,11 +3931,14 @@ int main(int argc, char** argv) {
                 // means a signal has just appeared. On the channel of the last good lock, go to
                 // the saved GI at once and give it a full search step, rather than finishing a
                 // step on another GI (up to GI_SEARCH_S lost). No effect with manual gain.
+                gain_now = -1000.0;
                 if (web_port > 0 && fpga.tps_ok) {
                     char gb[32], ga[48];
                     snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
                     if (sysfs_read_str(ga, gb, sizeof(gb)) == 0) {
                         double g = strtod(gb, NULL);
+                        gain_now = g;
+                        if (hw_eq_l) gain_lock = g;
                         if (gain_ref < -500.0 || g > gain_ref) gain_ref = g;
                         else gain_ref += (g - gain_ref) * 0.01;   // follows a steady level in ~5 s
                         if (g >= gain_ref - 2.0) sig_edge_fired = 0;
@@ -3954,6 +3960,7 @@ int main(int argc, char** argv) {
                                 }
                                 t_gi_search = now;
                             }
+                            gi_fast_arm(&gi_fast, fpga.gi_sel);   // a signal just appeared: fast GI round
                         }
                     }
                 }
@@ -3965,6 +3972,11 @@ int main(int argc, char** argv) {
                 // the signal goes, then every other step (saved, other, saved, other, ...);
                 // elsewhere the GIs are tried in turn (1/32 -> 1/16 -> 1/8 -> 1/4). Each step
                 // restarts the core cleanly, also when the GI stays the same.
+                // Fast round first (dvbt_gi_search.h): while a signal is present, gi_sync still unlocked
+                // after GI_FAST_S means the GI is wrong, so the other three are tried at once, one
+                // GI_FAST_S each, and the round ends back on the GI it started on. It runs when a
+                // signal appears (the AGC edge above) and when the equalizer loses lock with the AGC
+                // gain still at its locked level (the transmitter changed GI without going off).
                 // Equalizer lock regained: start the FEC afresh rather than waiting for the
                 // 3 s re-lock watchdog (the FEC may have latched a false sync on noise)
                 if (hw_eq_l && !prev_eq_l) {
@@ -3981,12 +3993,33 @@ int main(int argc, char** argv) {
                     else if (t_unlock_start == 0.0) {
                         t_unlock_start = now;
                         rx_last_hint_current(&fpga);   // FEC search starts at the saved code rate
+                        // lock lost with the signal still there (gain as while locked): fast GI round
+                        if (gain_now > -500.0 && gain_lock > -500.0 && gain_now <= gain_lock + GI_FAST_SIG_DB)
+                            gi_fast_arm(&gi_fast, fpga.gi_sel);
                     }
+                    int sig_present = sig_edge_fired ||
+                        (gain_now > -500.0 && gain_lock > -500.0 && gain_now <= gain_lock + GI_FAST_SIG_DB);
+                    int fast_gi = -1;
                     if (hw_eq_l || t_gi_search == 0.0 || g_gi_search_restart) {
+                        if (g_gi_search_restart) gain_lock = -1000.0;   // retuned: another channel, another level
+                        if (hw_eq_l || g_gi_search_restart) gi_fast_stop(&gi_fast);
                         t_gi_search = now;
                         g_gi_search_restart = 0;
                         gi_step = 0;
+                    } else if ((fast_gi = gi_fast_step(&gi_fast, fpga.gi_sel, (int)(st & 1U), sig_present, now)) >= 0) {
+                        fprintf(stderr, "[gi] signal present, GI sync not locked with GI %s: trying GI %s (fast)\n",
+                                dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(fast_gi));
+                        fpga_apply_gi(&fpga, fast_gi);
+                        pthread_mutex_lock(&g_web.stats_lock);
+                        g_web.gi_sel = fast_gi;
+                        pthread_mutex_unlock(&g_web.stats_lock);
+                        t_gi_search = now;
+                    } else if (gi_fast_active(&gi_fast) && !(st & 1U)) {
+                        // a round is running and timing this GI: the slow search waits for it (at most
+                        // 4 x GI_FAST_S). A GI that locks gi_sync gets the slow search's full step.
+                        t_gi_search = now;
                     } else if (now - t_gi_search >= (fpga.decim3 ? 3.0 * GI_SEARCH_S : GI_SEARCH_S)) {
+                        gi_fast_stop(&gi_fast);   // GI sync locked but no equalizer lock: back to the slow search
                         long long cf;
                         int cbw;
                         rx_cur_tuning(&cf, &cbw);
