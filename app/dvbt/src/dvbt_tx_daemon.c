@@ -3522,8 +3522,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     double mux_ovl_s = 0.0;
     uint64_t mux_ovf = 0;
     int mux_ovl = mux_overload_get(&g_mux, 0, &mux_ovl_s, &mux_ovf);
-    char chg_json[400];
+    char chg_json[400], ctl_json[400];
     dvbt_control_change_json(chg_json, sizeof(chg_json));   // who last changed the transmitter (issue 16)
+    dvbt_claim_status_json(ctl_json, sizeof(ctl_json));     // who holds the control claim, if anyone
 
     pthread_mutex_lock(&d->lock);
     char sessj[768];
@@ -3577,7 +3578,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
              "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
-             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,\"last_change\":%s}",
+             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,\"last_change\":%s,\"control\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3616,7 +3617,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
              sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
-             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf, chg_json);
+             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf, chg_json, ctl_json);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -4273,6 +4274,32 @@ static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
 
+// The automatic control claim of whoever started the transmitter lives as long as the transmission
+static void* claim_auto_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        sleep(2);
+        pthread_mutex_lock(&g_tx.lock);
+        int on = g_tx.want_run;
+        pthread_mutex_unlock(&g_tx.lock);
+        dvbt_claim_auto_tick(on);
+    }
+    return NULL;
+}
+
+// Requests that change the transmitter's live configuration or key it: refused while another controller
+// holds the control claim (dvbt_auth.h). Not /api/tx/stop and /api/tx/inhibit: taking the station off
+// the air is never refused. Not the heartbeat, presets, pairing or admin endpoints.
+static int tx_path_needs_control(const char* path) {
+    static const char* const k[] = {
+        "/api/tx/start", "/api/tx/iq_gain", "/api/tx/atten", "/api/mux/config",
+        "/api/repeater/config", "/api/repeater/default_audio", "/api/repeater/mode",
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i)
+        if (strcmp(path, k[i]) == 0) return 1;
+    return 0;
+}
+
 // ============================================================================
 // Firmware updater bridge (/api/admin/fwupdate): the dashboard's Versions page asks dvbt_fwupdate
 // (doc/dvbt_fwupdate.md) to check or install now. The updater keeps its own rules: signed manifest,
@@ -4844,6 +4871,8 @@ int main(int argc, char** argv) {
     pthread_create(&mod_tid, NULL, tx_mod_thread, &g_tx);
     pthread_create(&rtmp_tid, NULL, rtmp_remux_thread, &g_tx);
     pthread_create(&ntp_tid, NULL, ntp_sync_thread, &g_tx);
+    pthread_t claim_tid;
+    if (pthread_create(&claim_tid, NULL, claim_auto_thread, NULL) == 0) pthread_detach(claim_tid);
     perf_start(perf_tx_status_cb, &g_stop);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -5114,8 +5143,19 @@ int main(int argc, char** argv) {
             // All remaining endpoints are for paired devices only
             int req_role = DVBT_ROLE_NONE;
             char req_user[32] = {0};
+            char req_key[64], ctl_j[960], ctl_what[64];
+            int ctl_code = 0;
+            dvbt_claim_request_key(req, raw_path, client_ip, req_key, sizeof(req_key));
+            snprintf(ctl_what, sizeof(ctl_what), "%.8s %.50s", method, path);
             if (!dvbt_auth_check_request_role(req, raw_path, req_user, sizeof(req_user), &req_role)) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
+            } else if ((ctl_code = dvbt_claim_http(method, path, body, req_key, req_user, client_ip,
+                                                   dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
+                // control claim: /api/control/status, /claim, /release (dvbt_auth.h)
+                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error", NULL, ctl_j);
+            } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
+                       dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
+                send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/devices") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
@@ -5930,6 +5970,7 @@ int main(int argc, char** argv) {
                                      tx_rf_port_active(g_tx.fpga),
                                      g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
                             dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
+                            dvbt_claim_auto_take(req_key, req_user, client_ip);   // holds the board while on the air
                             char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                         }
@@ -5963,6 +6004,7 @@ int main(int argc, char** argv) {
                     if (!was_disarmed) {
                         rf_tx_mute();
                         dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
+                        dvbt_claim_auto_tick(0);                                  // off the air: the automatic claim ends
                     }
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }

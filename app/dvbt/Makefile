@@ -21,7 +21,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search
+TESTS := tb_mux_overload tb_gi_search tb_control_claim
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -29,9 +29,13 @@ tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+tb_control_claim: test/tb_control_claim.c src/dvbt_auth.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
+	./tb_control_claim
 
 clean:
 	rm -f $(BINS) $(TESTS)

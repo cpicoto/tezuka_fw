@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <time.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -864,6 +865,246 @@ DVBT_AUTH_FN void dvbt_access_log_ctl(const char* ip, const char* user, const ch
                                       const char* event, const char* detail) {
     dvbt_access_log(ip, user, role, event, detail);
     dvbt_control_change(ip, user, event, detail);
+}
+
+// ---- Control claim (issue 16) ------------------------------------------------
+// A soft lock on the board's live configuration, shared by the RX and TX daemons through one file in
+// /tmp (gone at reboot). A controller claims the board with a purpose and a time to live and renews it
+// while it works. While a claim is held, requests from any other controller that retune the receiver
+// or configure / key the transmitter are refused with 423 and the owner's name. Another controller can
+// take the claim over, but only with an explicit {"override":true}: its user is asked first, the
+// take-over is logged, and the previous owner sees it as the board's last change. Nothing a remote
+// party does moves the board without that deliberate step.
+// Stopping or inhibiting the transmitter is never refused: anybody may take a station off the air.
+// Owner identity: the paired device id ("dev:<id>"), or the client address when pairing is off.
+// Besides explicit claims, the TX daemon holds an automatic one for whoever started the transmitter,
+// for as long as it is on the air (short time to live, renewed by the daemon, dropped at TX stop).
+#define DVBT_CLAIM_TTL_DEFAULT 120
+#define DVBT_CLAIM_TTL_MIN     10
+#define DVBT_CLAIM_TTL_MAX     43200          // 12 h (a long unattended test)
+
+typedef struct {
+    int       active;                         // a claim is held and has not expired
+    int       autohold;                       // held by the TX daemon while its owner's transmission runs
+    char      key[64], name[40], ip[48], purpose[64];
+    long long since, expires;                 // CLOCK_MONOTONIC seconds (wall time jumps at NTP sync)
+} DvbtClaim;
+
+static inline const char* dvbt_claim_file_path(void) {
+    const char* e = getenv("DVBT_CLAIM_FILE");
+    return (e && e[0]) ? e : "/tmp/dvbt_control_claim.json";
+}
+
+static inline long long dvbt_claim_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec;
+}
+
+// The requester's identity for the claim: "dev:<paired id>" or "ip:<address>"
+DVBT_AUTH_FN void dvbt_claim_request_key(const char* req, const char* raw_path, const char* client_ip,
+                                         char* out, size_t sz) {
+    char tok[65], id[16] = "";
+    if (dvbt_auth_extract_token(req, raw_path, tok) && dvbt_pair_token_valid(tok, NULL, 0, id, sizeof(id)) && id[0])
+        snprintf(out, sz, "dev:%s", id);
+    else
+        snprintf(out, sz, "ip:%s", client_ip ? client_ip : "");
+}
+
+DVBT_AUTH_FN int dvbt_claim_load(DvbtClaim* c) {
+    memset(c, 0, sizeof(*c));
+    FILE* f = fopen(dvbt_claim_file_path(), "r");
+    if (!f) return 0;
+    char buf[640] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    long long v = 0;
+    int ab = 0;
+    if (dvbt_auth_jstr(buf, "key", c->key, sizeof(c->key)) != 0 || !c->key[0]) return 0;
+    if (dvbt_auth_jbool(buf, "auto", &ab) == 0) c->autohold = ab ? 1 : 0;
+    (void)dvbt_auth_jstr(buf, "name", c->name, sizeof(c->name));
+    (void)dvbt_auth_jstr(buf, "ip", c->ip, sizeof(c->ip));
+    (void)dvbt_auth_jstr(buf, "purpose", c->purpose, sizeof(c->purpose));
+    if (dvbt_auth_jll(buf, "since", &v) == 0) c->since = v;
+    if (dvbt_auth_jll(buf, "expires", &v) == 0) c->expires = v;
+    long long now = dvbt_claim_now();
+    // a file from before a reboot cannot exist (/tmp), but never trust times from the future
+    c->active = (c->expires > now && c->since <= now && c->expires - now <= DVBT_CLAIM_TTL_MAX) ? 1 : 0;
+    return c->active;
+}
+
+DVBT_AUTH_FN int dvbt_claim_save(const DvbtClaim* c) {
+    char buf[640];
+    int n = snprintf(buf, sizeof(buf), "{\"key\":\"%s\",\"name\":\"%s\",\"ip\":\"%s\",\"purpose\":\"%s\",\"auto\":%s,\"since\":%lld,\"expires\":%lld}\n",
+                     c->key, c->name, c->ip, c->purpose, c->autohold ? "true" : "false", c->since, c->expires);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return -1;
+    return dvbt_atomic_write_file(dvbt_claim_file_path(), 0600, buf, (size_t)n);
+}
+
+// The two daemons and the TX daemon's renewal thread all change the file: one at a time
+static inline int dvbt_claim_lock(void) {
+    char p[160];
+    snprintf(p, sizeof(p), "%.150s.lock", dvbt_claim_file_path());
+    int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) flock(fd, LOCK_EX);
+    return fd;
+}
+static inline void dvbt_claim_unlock(int fd) {
+    if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+}
+
+#define DVBT_CLAIM_AUTO_TTL 30
+// TX start: the controller that keys the transmitter holds the board while it is on the air, unless a
+// claim (its own) is already there. Renewed by dvbt_claim_auto_tick().
+DVBT_AUTH_FN void dvbt_claim_auto_take(const char* req_key, const char* user, const char* ip) {
+    int lk = dvbt_claim_lock();
+    DvbtClaim c;
+    if (!dvbt_claim_load(&c)) {
+        memset(&c, 0, sizeof(c));
+        c.autohold = 1;
+        snprintf(c.key, sizeof(c.key), "%s", req_key);
+        dvbt_auth_sanitize_text(user && user[0] ? user : ip, c.name, sizeof(c.name));
+        dvbt_auth_sanitize_text(ip ? ip : "", c.ip, sizeof(c.ip));
+        snprintf(c.purpose, sizeof(c.purpose), "transmitting");
+        c.since = dvbt_claim_now();
+        c.expires = c.since + DVBT_CLAIM_AUTO_TTL;
+        (void)dvbt_claim_save(&c);
+    }
+    dvbt_claim_unlock(lk);
+}
+
+// Every couple of seconds in the TX daemon, and at TX stop: keep the automatic claim alive while the
+// transmitter is on, drop it when it is not. Explicit claims are left alone.
+DVBT_AUTH_FN void dvbt_claim_auto_tick(int tx_on) {
+    int lk = dvbt_claim_lock();
+    DvbtClaim c;
+    if (dvbt_claim_load(&c) && c.autohold) {
+        if (tx_on) { c.expires = dvbt_claim_now() + DVBT_CLAIM_AUTO_TTL; (void)dvbt_claim_save(&c); }
+        else unlink(dvbt_claim_file_path());
+    }
+    dvbt_claim_unlock(lk);
+}
+
+// {"claimed":true,"owner":"..","owner_ip":"..","purpose":"..","auto":bool,"since_s":N,"expires_s":N[,"mine":bool]}
+// req_key NULL: no "mine" (the daemons' status JSON, built without a requester)
+DVBT_AUTH_FN int dvbt_claim_json(const DvbtClaim* c, const char* req_key, char* out, size_t sz) {
+    char mine[24] = "";
+    if (req_key) snprintf(mine, sizeof(mine), ",\"mine\":%s", (c->active && strcmp(c->key, req_key) == 0) ? "true" : "false");
+    if (!c->active) return snprintf(out, sz, "{\"claimed\":false%s}", mine);
+    long long now = dvbt_claim_now();
+    return snprintf(out, sz, "{\"claimed\":true,\"owner\":\"%s\",\"owner_ip\":\"%s\",\"purpose\":\"%s\",\"auto\":%s,\"since_s\":%lld,\"expires_s\":%lld%s}",
+                    c->name, c->ip, c->purpose, c->autohold ? "true" : "false", now - c->since, c->expires - now, mine);
+}
+
+// The claim for a status JSON ("control": ...)
+DVBT_AUTH_FN int dvbt_claim_status_json(char* out, size_t sz) {
+    DvbtClaim c;
+    dvbt_claim_load(&c);
+    return dvbt_claim_json(&c, NULL, out, sz);
+}
+
+static int dvbt_claim_refusal(const DvbtClaim* c, const char* req_key, char* out, size_t sz) {
+    char cj[400];
+    dvbt_claim_json(c, req_key, cj, sizeof(cj));
+    return snprintf(out, sz, "{\"ok\":false,\"error\":\"control_claimed\",\"message\":\"In use by %s%s%s. "
+                    "Take over with POST /api/control/claim and override true.\",\"control\":%s}",
+                    c->name[0] ? c->name : c->ip, c->purpose[0] ? ": " : "", c->purpose, cj);
+}
+
+// Guard for a state-changing request. Returns 1 when another controller holds the claim: the 423 body is
+// in out and the attempt is in the access log (what = the request, e.g. "POST /api/config").
+DVBT_AUTH_FN int dvbt_claim_check(const char* req_key, const char* ip, const char* user, const char* role,
+                                  const char* what, char* out, size_t sz) {
+    DvbtClaim c;
+    if (!dvbt_claim_load(&c) || strcmp(c.key, req_key) == 0) return 0;
+    dvbt_claim_refusal(&c, req_key, out, sz);
+    char dt[128];
+    snprintf(dt, sizeof(dt), "%.40s refused: in use by %.39s", what, c.name[0] ? c.name : c.ip);
+    dvbt_access_log(ip, user, role, "CONTROL_BLOCKED", dt);
+    return 1;
+}
+
+// /api/control/status (GET), /api/control/claim and /api/control/release (POST). Returns the HTTP code
+// with the body in out, or 0 when the request is not one of these.
+//   claim body:   {"purpose":"bench matrix","ttl_s":600,"override":false}   (all optional)
+//   release body: {"override":false}
+static int dvbt_claim_http_locked(const char* method, const char* path, const char* body, const char* req_key,
+                                  const char* user, const char* ip, const char* role, char* out, size_t sz);
+DVBT_AUTH_FN int dvbt_claim_http(const char* method, const char* path, const char* body, const char* req_key,
+                                 const char* user, const char* ip, const char* role, char* out, size_t sz) {
+    if (strncmp(path, "/api/control/", 13) != 0) return 0;
+    const char* sub = path + 13;
+    if (strcmp(method, "POST") == 0 && (strcmp(sub, "claim") == 0 || strcmp(sub, "release") == 0)) {
+        int lk = dvbt_claim_lock();
+        int rc = dvbt_claim_http_locked(method, path, body, req_key, user, ip, role, out, sz);
+        dvbt_claim_unlock(lk);
+        return rc;
+    }
+    return dvbt_claim_http_locked(method, path, body, req_key, user, ip, role, out, sz);
+}
+
+static int dvbt_claim_http_locked(const char* method, const char* path, const char* body, const char* req_key,
+                                  const char* user, const char* ip, const char* role, char* out, size_t sz) {
+    const char* sub = path + 13;
+    int is_get = strcmp(method, "GET") == 0, is_post = strcmp(method, "POST") == 0;
+    DvbtClaim c;
+    int active = dvbt_claim_load(&c);
+    int mine = active && strcmp(c.key, req_key) == 0;
+    char cj[400], dt[128];
+    if (is_get && strcmp(sub, "status") == 0) {
+        dvbt_claim_json(&c, req_key, cj, sizeof(cj));
+        snprintf(out, sz, "{\"ok\":true,\"control\":%s}", cj);
+        return 200;
+    }
+    if (!is_post || (strcmp(sub, "claim") != 0 && strcmp(sub, "release") != 0)) return 0;
+    int override = 0;
+    (void)dvbt_auth_jbool(body ? body : "", "override", &override);
+    if (active && !mine && !override) {
+        dvbt_claim_refusal(&c, req_key, out, sz);
+        snprintf(dt, sizeof(dt), "POST %.30s refused: in use by %.39s", path, c.name[0] ? c.name : c.ip);
+        dvbt_access_log(ip, user, role, "CONTROL_BLOCKED", dt);
+        return 423;
+    }
+    if (strcmp(sub, "release") == 0) {
+        if (active) {
+            unlink(dvbt_claim_file_path());
+            if (mine) snprintf(dt, sizeof(dt), "Control released");
+            else      snprintf(dt, sizeof(dt), "Control of %.39s released by another controller", c.name[0] ? c.name : c.ip);
+            dvbt_access_log_ctl(ip, user, role, mine ? "CONTROL_RELEASE" : "CONTROL_OVERRIDE", dt);
+        }
+        snprintf(out, sz, "{\"ok\":true,\"control\":{\"claimed\":false,\"mine\":false}}");
+        return 200;
+    }
+    DvbtClaim n;
+    memset(&n, 0, sizeof(n));
+    long long ttl = DVBT_CLAIM_TTL_DEFAULT, now = dvbt_claim_now();
+    (void)dvbt_auth_jll(body ? body : "", "ttl_s", &ttl);
+    if (ttl < DVBT_CLAIM_TTL_MIN) ttl = DVBT_CLAIM_TTL_MIN;
+    if (ttl > DVBT_CLAIM_TTL_MAX) ttl = DVBT_CLAIM_TTL_MAX;
+    char purpose[64] = "";
+    int has_purpose = dvbt_auth_jstr(body ? body : "", "purpose", purpose, sizeof(purpose)) == 0;
+    n.active = 1;
+    snprintf(n.key, sizeof(n.key), "%s", req_key);
+    dvbt_auth_sanitize_text(user && user[0] ? user : ip, n.name, sizeof(n.name));
+    dvbt_auth_sanitize_text(ip ? ip : "", n.ip, sizeof(n.ip));
+    if (has_purpose) dvbt_auth_sanitize_text(purpose, n.purpose, sizeof(n.purpose));
+    else if (mine)   snprintf(n.purpose, sizeof(n.purpose), "%s", c.purpose);       // a renewal keeps it
+    n.since = mine ? c.since : now;
+    n.expires = now + ttl;
+    if (dvbt_claim_save(&n) != 0) {
+        snprintf(out, sz, "{\"ok\":false,\"error\":\"cannot store the claim\"}");
+        return 500;
+    }
+    if (!mine) {                                   // a renewal is not logged
+        if (active) snprintf(dt, sizeof(dt), "Control taken over from %.39s%s%.40s", c.name[0] ? c.name : c.ip,
+                             n.purpose[0] ? ": " : "", n.purpose);
+        else        snprintf(dt, sizeof(dt), "Control claimed for %lld s%s%.60s", ttl, n.purpose[0] ? ": " : "", n.purpose);
+        dvbt_access_log_ctl(ip, user, role, active ? "CONTROL_OVERRIDE" : "CONTROL_CLAIM", dt);
+    }
+    dvbt_claim_json(&n, req_key, cj, sizeof(cj));
+    snprintf(out, sz, "{\"ok\":true,\"control\":%s}", cj);
+    return 200;
 }
 
 DVBT_AUTH_FN int dvbt_access_log_clear(const char* ip, const char* admin_user) {
