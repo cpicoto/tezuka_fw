@@ -494,6 +494,8 @@ let rxTsMbps = 0;
 let auxMbps = 0, auxDropping = false;   // aux input rate, and whether the mux shed aux packets since the last poll
 let muxDropping = false;         // the repeated program lost packets in the mux over the last poll
 let lastMuxDrops = -1;
+let muxDropInfo = '';            // what the mux cut: share of the program and the streams hit (firmware with overflow counters)
+let lastMuxIn = -1;
 // Payload of the received program: the received TS less its null packets (the TX daemon's
 // payload_pct is the non-null share of what the repeat feed delivered over the last second)
 function rxPayloadMbps() {
@@ -529,7 +531,8 @@ function updateRateLabels() {
   if (muxDropping) {
     const sug = txModeFor((pay > 0 ? need : rxTsMbps) * 1e6);
     hint.textContent = `The received program does not fit in ${cap.toFixed(2)} Mbps (the mux is dropping packets): ` +
-      (sug ? `use at least ${sug} at this bandwidth and guard interval${bw6 ? '' : ', or 6 MHz'}.` : `pick a shorter guard interval${bw6 ? '' : ' or 6 MHz'}.`);
+      (sug ? `use at least ${sug} at this bandwidth and guard interval${bw6 ? '' : ', or 6 MHz'}.` : `pick a shorter guard interval${bw6 ? '' : ' or 6 MHz'}.`) +
+      muxDropInfo;
     hint.style.color = 'var(--red)';
   } else if (auxOn && pay > 0 && (auxDropping || need > cap * 0.97)) {
     // The aux input is never priority: it gets what the received program leaves and is shed first
@@ -746,9 +749,23 @@ async function pollTx() {
 async function pollMux() {
   try { muxS = (await api(TX_BASE, '/api/mux/status')).mux; } catch (e) { muxS = null; }
   const s0 = muxS && muxS.enabled && (muxS.sources || [])[0];
-  const drops = s0 ? Number(s0.drop_pkts) || 0 : -1;
-  muxDropping = drops >= 0 && lastMuxDrops >= 0 && drops > lastMuxDrops;
+  // overflow_drops counts only what the output had no room for; older firmware has drop_pkts alone
+  const hasOvf = s0 && s0.overflow_drops !== undefined;
+  const drops = s0 ? Number(hasOvf ? s0.overflow_drops : s0.drop_pkts) || 0 : -1;
+  const inP = s0 ? Number(s0.in_pkts) || 0 : -1;
+  const dDrop = drops >= 0 && lastMuxDrops >= 0 ? drops - lastMuxDrops : 0;
+  const dIn = inP >= 0 && lastMuxIn >= 0 ? inP - lastMuxIn : 0;
+  muxDropping = dDrop > 0 || !!(s0 && s0.overload);
+  muxDropInfo = '';
+  if (muxDropping && hasOvf) {
+    const hit = (s0.es || []).filter((e) => Number(e.drop_pkts) > 0).map((e) => e.kind);
+    const kinds = [...new Set(hit)].join(', ');
+    muxDropInfo = (dIn > 0 && dDrop > 0 ? ` About ${Math.min(100, Math.round(100 * dDrop / dIn))} % of the input is being dropped` : ' Packets are being dropped') +
+      (kinds ? ` (${kinds})` : '') + `, ${drops.toLocaleString()} packets so far` +
+      (Number(s0.overload_s) > 0 ? `, for ${Math.round(Number(s0.overload_s))} s` : '') + '.';
+  }
   lastMuxDrops = drops;
+  lastMuxIn = inP;
 }
 
 // ---- Operating mode, service name, aux stream (TX daemon /api/repeater/*) -------------------------

@@ -20,7 +20,16 @@ dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_d
 dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
-clean:
-	rm -f $(BINS)
+# Host checks (no hardware): make test
+TESTS := tb_mux_overload
 
-.PHONY: all clean
+tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+test: $(TESTS)
+	./tb_mux_overload
+
+clean:
+	rm -f $(BINS) $(TESTS)
+
+.PHONY: all clean test

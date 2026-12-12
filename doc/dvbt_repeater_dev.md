@@ -280,7 +280,9 @@ Any paired device.
  "aux":{"enabled":true,"origin":"testcard","running":true,"on_air":true,"port":5010,
         "endpoint_datagrams":0,"endpoint_rtp":0,"in_pkts":51234,"out_pkts":50110,"drop_pkts":3,
         "testcard":true,"testcard_ok":true,"testcard_path":"/usr/share/dvbt/aux_testcard.ts",
-        "testcard_kbps":139,"testcard_loop_s":4.004}}
+        "testcard_kbps":139,"testcard_loop_s":4.004},
+ "input":{"in_pkts":105673,"out_pkts":20110,"drop_pkts":84301,"overflow_drops":84290,
+          "overflow_episodes":1,"overload":true,"overload_s":19.6}}
 ```
 
 `remaining_s`, `since_s`, `since_last_call_s` are -1 outside netmode;
@@ -302,6 +304,30 @@ transmitter is keyed).
   audio_pid, pcr_pid, packet counters, clock_locked, pts_mapped,
   unmapped_drops, cap_kbps, es list).
 - `POST /api/tx/stop` ends netmode.
+
+### Output overload (input larger than the output can carry)
+
+The mux drops what the output mode has no room for: the oldest queued packets
+of the repeated program once they are 500 ms old (or the queue is full). The
+output stays a valid TS (continuity counters are restamped), so the drop is
+only visible in these counters:
+
+- `GET /api/mux/status`, per source: `overflow_drops` (packets dropped for lack
+  of output capacity; `drop_pkts` also includes the other causes: a PMT change
+  flushing the queue, PIDs without an output PID), `overflow_other_drops` (the
+  part on PIDs outside the PMT), `overflow_episodes`, `overload` and
+  `overload_s`; per elementary stream: `drop_pkts`. Top level: `overload`
+  (any program source). The aux input has `overflow_drops` too; it is shed
+  first by design and does not raise `overload`.
+- `GET /api/repeater/status`: the `input` object above (mux source 0).
+- `GET /api/tx/status`: `mux_overload`, `mux_overload_s`, `mux_overflow_drops`.
+- `overload` is true once packets have been dropped for 3 s without a 2 s
+  pause, and falls 2 s after the last drop.
+- Access log: `MUX_OVERLOAD` when the flag rises and `MUX_OVERLOAD_END` (with
+  the packet count) when it falls.
+
+The mux does not choose what to drop: all streams of the program lose packets
+in arrival order.
 
 ## Host checks
 
