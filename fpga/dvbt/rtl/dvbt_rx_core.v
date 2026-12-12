@@ -16,7 +16,8 @@
 // ============================================================================
 
 module dvbt_rx_core #(
-    parameter integer ENABLE_HW_FEC = 1
+    parameter integer ENABLE_HW_FEC = 1,
+    parameter integer FFT_IN_BITREV = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -31,7 +32,7 @@ module dvbt_rx_core #(
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
-    input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK); HW FEC only for QAM
+    input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -62,12 +63,12 @@ module dvbt_rx_core #(
     output wire [4:0]  agc_shift,
     output wire [31:0] corr_peak_mag,
     output wire [31:0] sym_count,
-    // MER telemetry from pilot_eq (see the MER block there)
+    // MER telemetry from pilot_eq
     output wire [31:0] mer_sum_zz,
     output wire [31:0] mer_sum_zh,
     output wire [31:0] mer_sum_hh,
     output wire [15:0] mer_count,
-    // TPS telemetry from pilot_eq (see the TPS block there)
+    // TPS telemetry from pilot_eq
     output wire [67:0] tps_bits,
     output wire [6:0]  tps_weak,
     output wire [15:0] tps_count,
@@ -132,7 +133,9 @@ module dvbt_rx_core #(
     wire        eq_sym_odd;
     wire        eq_last;
 
-    pilot_eq u_pilot_eq (
+    pilot_eq #(
+        .FFT_IN_BITREV (FFT_IN_BITREV)
+    ) u_pilot_eq (
         .clk           (clk),
         .rst_n         (core_rst_n),
         .gi_locked     (gi_locked),
@@ -170,7 +173,7 @@ module dvbt_rx_core #(
     wire [47:0] grp_llr;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [1:0]  grp_constel;
-    wire [15:0] unused_eq_soft = {eq_re, eq_im};   // the QPSK soft bits are also in eq_llr
+    wire [15:0] unused_eq_soft = {eq_re, eq_im};
     /* verilator lint_on UNUSEDSIGNAL */
 
     sym_deinterleaver u_sym_deinterleaver (
