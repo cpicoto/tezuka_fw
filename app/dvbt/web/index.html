@@ -1161,6 +1161,10 @@ async function pollStatus() {
       const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
       document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
       document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
+      // input_strong: the AGC is near the bottom of its range (firmware with the level warning)
+      document.getElementById('s-rf').style.color = s.input_strong ? 'var(--red)' : '';
+      document.getElementById('s-rf').title = s.input_strong ? (s.input_note || 'Input very strong') : '';
+      if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
       const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {

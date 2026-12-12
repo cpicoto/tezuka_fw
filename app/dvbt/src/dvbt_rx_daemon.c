@@ -929,6 +929,7 @@ typedef struct {
     double          sys_rssi_db;
     char            sys_gain_mode[32];
     int             sys_net_lock;
+    int             sys_strong_cnt;   // consecutive 1 s samples with the AGC gain at or below rx_strong_gain_db()
 
     // Shared FEC & runtime telemetry snapshot
     int             ts_locked;
@@ -1034,9 +1035,24 @@ static void sysfs_cache_invalidate(WebServer* w) {
     pthread_mutex_unlock(&w->sysfs_lock);
 }
 
+// Input too strong (issue 12). With an AGC mode the AD9361 lowers its gain as the input rises. In the full
+// gain table the LNA, mixer and TIA are at (or one step from) their minimum from about 9 dB above the
+// bottom of the table down: below that only the baseband filter gain is left, so the AGC can no longer
+// unload the front end. On the bench the MER was about 2 dB low with the gain at 7 dB on 435 MHz and normal
+// 4 dB of input lower. The table starts at -1 dB below 1.3 GHz, -3 dB up to 4 GHz and -10 dB above.
+// A warning level, not a measurement: the chip has no clip indicator we read.
+#define RX_STRONG_MARGIN_DB 9.0
+#define RX_STRONG_SAMPLES   2      // consecutive 1 s readings before the status says so
+static double rx_strong_gain_db(long long freq_hz) {
+    double table_min = (freq_hz < 1300000000LL) ? -1.0 : (freq_hz < 4000000000LL) ? -3.0 : -10.0;
+    return table_min + RX_STRONG_MARGIN_DB;
+}
+
+static int rx_gain_is_agc(const char* gain_mode) { return strcmp(gain_mode, "manual") != 0; }
+
 static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long* fs_hz,
                             char* gmode, size_t gmode_sz, double* gain_db, double* rssi_db,
-                            int* net_lock_active) {
+                            int* net_lock_active, int* input_strong) {
     double now = now_sec();
     pthread_mutex_lock(&w->sysfs_lock);
     if (w->sysfs_last_ts == 0.0 || (now - w->sysfs_last_ts) >= 1.0) {
@@ -1071,6 +1087,8 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
         w->sys_rssi_db = rdb;
         snprintf(w->sys_gain_mode, sizeof(w->sys_gain_mode), "%s", gm);
         w->sys_net_lock = dvbt_net_lock_is_active(&nl);
+        if (rx_gain_is_agc(gm) && gdb <= rx_strong_gain_db(fhz)) { if (w->sys_strong_cnt < 1000) w->sys_strong_cnt++; }
+        else w->sys_strong_cnt = 0;
         w->sysfs_last_ts = now;
         w->sysfs_reads++;
     }
@@ -1081,6 +1099,7 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
     *rssi_db = w->sys_rssi_db;
     snprintf(gmode, gmode_sz, "%s", w->sys_gain_mode);
     *net_lock_active = w->sys_net_lock;
+    if (input_strong) *input_strong = w->sys_strong_cnt >= RX_STRONG_SAMPLES;
     pthread_mutex_unlock(&w->sysfs_lock);
 }
 
@@ -1089,10 +1108,10 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     long bw_hz = g_cached_bw_hz, fs_hz = g_cached_fs_hz;
     double gain_db = g_cached_gain_db, rssi_db = 0.0;
     char gain_mode[32];
-    int net_lock_active = 0;
+    int net_lock_active = 0, input_strong = 0;
 
     sysfs_cache_get(w, &freq_hz, &bw_hz, &fs_hz, gain_mode, sizeof(gain_mode),
-                    &gain_db, &rssi_db, &net_lock_active);
+                    &gain_db, &rssi_db, &net_lock_active, &input_strong);
     int rf_port = (g_rf_port == 2) ? 2 : 1;
     int port_sel_ok = (w->fpga && w->fpga->regs && w->fpga->chan_sel_ok) ? 1 : 0;
     int smooth_ok = (w->fpga && w->fpga->regs && w->fpga->smooth_ok) ? 1 : 0;
@@ -1147,6 +1166,12 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     int hw_ts_l = 0;
     char tps_json[768], tps_note[160];
     tps_status_json(w->fpga, tps_json, sizeof(tps_json), tps_note, sizeof(tps_note));
+    // rx_note: the TPS note first, then the input level warning
+    char input_note[128] = "", rx_note[300];
+    if (input_strong)
+        snprintf(input_note, sizeof(input_note), "Input very strong (AGC gain %.0f dB): the front end may be overloaded, "
+                 "reduce the level into the receiver", gain_db);
+    snprintf(rx_note, sizeof(rx_note), "%s%s%s", tps_note, (tps_note[0] && input_note[0]) ? ". " : "", input_note);
     double fcfo = 0.0, mer_db = -1.0, carrier_hz = 0.0;
     uint32_t dma_w = 0;
     if (w->fpga && w->fpga->regs) {
@@ -1267,6 +1292,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
              "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,\"tps\":%s,\"rx_note\":\"%s\","
+             "\"input_strong\":%s,\"input_note\":\"%s\",\"input_strong_gain_db\":%.0f,"
              "\"decoder\":%s,\"capabilities\":%s,\"locks\":%s,\"cfo_hz\":%.1f,\"ts_bitrate_bps\":%lld,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
              "\"fpga\":{\"present\":%s,\"hw_fec\":%s,\"gi_locked\":%s,\"eq_locked\":%s,\"decim3\":%s,"
@@ -1284,7 +1310,8 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              rf_port, port_sel_ok ? "true" : "false",
              smooth_taps, smooth_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
-             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db, tps_json, tps_note,
+             ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db, tps_json, rx_note,
+             input_strong ? "true" : "false", input_note, rx_strong_gain_db(freq_hz),
              decoder_json, caps_json, locks_json, cfo_hz, ts_bps,
              cpu_tot, cpu_main, cpu_acs, cpu_ber, cpu_st2, g_pv_every,
              fpga_present ? "true" : "false",
@@ -3085,7 +3112,7 @@ static void rx_write_perf_file(int ts_locked, uint64_t okp, uint64_t badp, uint6
     double gain_db = g_cached_gain_db, rssi_db = 0.0;
     char gmode[32] = "";
     int net_lock = 0;
-    sysfs_cache_get(&g_web, &freq_hz, &bw_hz, &fs_hz, gmode, sizeof(gmode), &gain_db, &rssi_db, &net_lock);
+    sysfs_cache_get(&g_web, &freq_hz, &bw_hz, &fs_hz, gmode, sizeof(gmode), &gain_db, &rssi_db, &net_lock, NULL);
     // Raw PL counters for /api/perf "fpga" (the TX daemon's sampler turns them into rates)
     unsigned fsym = 0, fwords = 0;
     int fdec3 = 0, have_f = 0, hwfec = 0;
