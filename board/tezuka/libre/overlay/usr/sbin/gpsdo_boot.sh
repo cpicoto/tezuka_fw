@@ -86,9 +86,11 @@ if [ "$(manual_mode)" -eq 0 ] && [ "$(locked)" -eq 1 ]; then
     if [ "$(abs "$e")" -le "$FAST_OK" ]; then log "already locked, err $e, dac $(dac): nothing to do"; exit 0; fi
 fi
 
-# best starting code: the live DAC if the loop was running and not railed
+# best starting code: the live DAC if the loop was locked and not railed. An unlocked loop (cold boot,
+# no reference yet) sits on the IP's own default code, which is not this unit's center: on the bench that
+# held the DAC at 10240 and left the board about 12 ppm off with no reference connected.
 code=$CENTER_DEFAULT
-if [ "$(manual_mode)" -eq 0 ]; then d=$(dac); [ "$d" -gt 0 ] && [ "$d" -lt 65535 ] && code=$d; fi
+if [ "$(manual_mode)" -eq 0 ] && [ "$(locked)" -eq 1 ]; then d=$(dac); [ "$d" -gt 0 ] && [ "$d" -lt 65535 ] && code=$d; fi
 set_manual "$code"
 log "manual hold at $code, waiting for a usable reference"
 until reference_ok; do sleep "$WAIT_REF"; done
