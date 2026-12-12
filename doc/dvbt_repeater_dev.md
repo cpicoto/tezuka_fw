@@ -361,7 +361,7 @@ without knowing about each other. The control claim is a soft lock shared by bot
 The owner is the paired device (its id), or the client address when pairing is off. The status JSON of
 both daemons carries the same object as `control`, without `mine`.
 
-While a claim is held, these requests from any other controller are refused with
+While a claim is held and the board is in enforcing mode (see below), these requests from any other controller are refused with
 `423 {"ok":false,"error":"control_claimed","message":"In use by ...","control":{...}}` and logged as
 `CONTROL_BLOCKED`:
 
@@ -379,9 +379,11 @@ Automatic claim: the controller that starts the transmitter holds the board whil
 (`"auto":true`, purpose `transmitting`), unless it already holds an explicit claim. It ends at TX stop
 or inhibit, and 30 s after the TX daemon dies.
 
-Warn-only mode: with the word `warn` in `/boot/dvbt/control_claim_mode`, claims are kept and shown
-(`"enforced":false`) but another controller's request goes through and is only logged
-(`CONTROL_WARN`); the owner learns of it through `last_change`. Without the file, requests are refused.
+Two modes. Warn-only is the default: claims are kept and shown (`"enforced":false`), another
+controller's request goes through and is logged as `CONTROL_WARN`, and the owner learns of it through
+`last_change`. Clients without a take-over dialog (the phone and Windows apps) keep working.
+Enforcing: with the word `enforce` in `/boot/dvbt/control_claim_mode`, the refusals described above
+apply (`"enforced":true`). Claiming a board that another controller holds needs `override` in both modes.
 
 A script that needs the board for a long run claims it first and renews before `ttl_s` runs out:
 

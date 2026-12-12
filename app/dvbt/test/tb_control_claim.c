@@ -32,6 +32,10 @@ static int log_has(const char* needle) {
 
 int main(void) {
     setenv("DVBT_CLAIM_FILE", "tb_claim.json", 1);
+    unsetenv("DVBT_CLAIM_MODE");
+    if (access("/boot/dvbt/control_claim_mode", F_OK) != 0)
+        CHECK(dvbt_claim_warn_only(), "the default mode is not warn-only");
+    setenv("DVBT_CLAIM_MODE", "enforce", 1);        // the checks below are for the enforcing mode
     setenv("DVBT_ACCESS_LOG_FILE", "tb_claim_access.log", 1);
     unlink("tb_claim.json"); unlink("tb_claim_access.log");
     char chg[400];

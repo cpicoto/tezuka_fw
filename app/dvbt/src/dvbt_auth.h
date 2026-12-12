@@ -872,7 +872,7 @@ DVBT_AUTH_FN void dvbt_access_log_ctl(const char* ip, const char* user, const ch
 // /tmp (gone at reboot). A controller claims the board with a purpose and a time to live and renews it
 // while it works. While a claim is held, requests from any other controller that retune the receiver
 // or configure / key the transmitter are refused with 423 and the owner's name. Another controller can
-// take the claim over, but only with an explicit {"override":true}: its user is asked first, the
+// (in enforcing mode; the default is warn-only, see dvbt_claim_warn_only) take the claim over, but only with an explicit {"override":true}: its user is asked first, the
 // take-over is logged, and the previous owner sees it as the board's last change. Nothing a remote
 // party does moves the board without that deliberate step.
 // Stopping or inhibiting the transmitter is never refused: anybody may take a station off the air.
@@ -895,18 +895,20 @@ static inline const char* dvbt_claim_file_path(void) {
     return (e && e[0]) ? e : "/tmp/dvbt_control_claim.json";
 }
 
-// Warn-only mode: the file /boot/dvbt/control_claim_mode holding the word warn (or DVBT_CLAIM_MODE=warn).
-// Claims are still kept and shown, but another controller's request is let through and only logged.
-// Without the file, requests are refused (423).
+// Warn-only mode, the default: claims are kept and shown, but another controller's request is let
+// through and only logged (and the owner sees it as the board's last change). Clients without a
+// take-over dialog (the phone and Windows apps) keep working.
+// Enforcing: the file /boot/dvbt/control_claim_mode holding the word enforce (or DVBT_CLAIM_MODE=enforce):
+// another controller's request is refused (423) until it takes the claim over.
 static inline int dvbt_claim_warn_only(void) {
     const char* e = getenv("DVBT_CLAIM_MODE");
-    if (e && e[0]) return strncmp(e, "warn", 4) == 0;
-    char b[8] = {0};
+    if (e && e[0]) return strncmp(e, "enforce", 7) != 0;
+    char b[12] = {0};
     FILE* f = fopen("/boot/dvbt/control_claim_mode", "r");
-    if (!f) return 0;
+    if (!f) return 1;
     size_t n = fread(b, 1, sizeof(b) - 1, f);
     fclose(f);
-    return n >= 4 && strncmp(b, "warn", 4) == 0;
+    return !(n >= 7 && strncmp(b, "enforce", 7) == 0);
 }
 
 static inline long long dvbt_claim_now(void) {
