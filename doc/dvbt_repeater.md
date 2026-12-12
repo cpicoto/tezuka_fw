@@ -164,3 +164,28 @@ at the same bandwidth and guard interval, that carries both.
 Mind that the repeater output must be faster than its input to carry anything
 extra: a 2 MHz 64-QAM 2/3 input (6.03 Mbps) fills a 6 MHz QPSK 2/3 output
 (also 6.03 Mbps) completely. With that input use QPSK 3/4 or faster at 6 MHz.
+
+## Known limit: 2 MHz 64-QAM 7/8 on 23 cm
+
+At 1265 MHz, a 2 MHz 64-QAM 7/8 signal decodes with about 8 uncorrectable packets per second, in
+blocks of 8, although the receiver shows a normal MER (about 26 dB) and stays locked. Use 64-QAM 5/6
+or a lower mode at 2 MHz on 23 cm, or 6 MHz bandwidth for 7/8.
+
+Bench result (PlutoSky R2 and LibreSDR, dvbt.7 with the 64-QAM full-rate TX bitstream, December 2026):
+
+| Frequency | Bandwidth | Mode | Result |
+|---|---|---|---|
+| 1265 MHz | 2 MHz | 64-QAM 7/8, GI 1/32 | about 8 bad packets per second, MER 25 to 27 dB |
+| 435.25 MHz | 2 MHz | 64-QAM 7/8, GI 1/32 | clean (0 bad packets, MER 26 dB) |
+| 1265 MHz | 6 MHz | 64-QAM 7/8, GI 1/32 | clean |
+
+It does not depend on which board transmits or receives, on the source (repeater or file), on the
+receiver gain mode, on the level over 10 dB, or on the reference clock offset (13 ppm or 1 ppm).
+No counter on either side reports a fault and the FEC decoder does not overrun.
+
+Most likely cause (it fits every result above; phase noise was not measured directly): close-in phase
+noise of the AD936x local oscillator. It rises with frequency, and at 2 MHz the carriers are 1116 Hz
+apart (3348 Hz at 6 MHz), so phase wander within one symbol becomes interference between carriers.
+The equalizer removes the phase error common to a symbol, not that interference; MER is an average
+over 64 symbols and hardly moves, while the worst symbols fail at 7/8, the code rate with the least
+margin. This is a limit of the radio chip, not of the DVB-T cores.
