@@ -1091,7 +1091,7 @@ let rxUserRole = 'admin';
 let rxAuthEnabled = false;
 async function loadRxRole() {
   try {
-    const r = await fetch(AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    const r = await fetch(TX_AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
     if (!r.ok) return;
     const a = await r.json();
     if (a && a.ok) {
