@@ -374,6 +374,9 @@ jobs:
           ls -la "${ARTIFACT}/"
 
       - name: Attest artifact with SBOM
+        # Sigstore outages (HTTP 500 from the transparency log) must not block
+        # a release; the SBOM still ships inside each zip under bom/.
+        continue-on-error: true
         uses: actions/attest@v4
         with:
           subject-path: ${{ github.workspace }}/build/${{ matrix.board }}.zip
