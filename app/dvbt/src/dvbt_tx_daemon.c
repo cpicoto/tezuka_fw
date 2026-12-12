@@ -4230,6 +4230,47 @@ static void send_json(int fd, const char* j) {
 }
 
 // ============================================================================
+// Firmware updater bridge (/api/admin/fwupdate): the dashboard's Versions page asks dvbt_fwupdate
+// (doc/dvbt_fwupdate.md) to check or install now. The updater keeps its own rules: signed manifest,
+// sha256 of every file, never while the transmitter is in use, trial boot with rollback.
+// ============================================================================
+#define FWUPDATE_BIN    "/usr/sbin/dvbt_fwupdate"
+#define FWUPDATE_STATUS "/tmp/dvbt_fwupdate.json"
+
+// Run "dvbt_fwupdate <a1> [a2]" detached (double fork: no zombie, survives this daemon). 0 = started.
+static int fwupdate_spawn(const char* a1, const char* a2) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        if (fork() != 0) _exit(0);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); }
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execl(FWUPDATE_BIN, "dvbt_fwupdate", a1, a2, (char*)NULL);
+        _exit(127);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return 0;
+}
+
+// {"ok":true,"installed":bool,"on_air":bool,"status":{...the updater's status file...}}
+static void build_fwupdate_json(int on_air, char* out, size_t out_sz) {
+    char st[1536] = "";
+    FILE* f = fopen(FWUPDATE_STATUS, "r");
+    if (f) {
+        size_t n = fread(st, 1, sizeof(st) - 1, f);
+        fclose(f);
+        st[n] = '\0';
+        while (n > 0 && (st[n - 1] == '\n' || st[n - 1] == '\r' || st[n - 1] == ' ')) st[--n] = '\0';
+        if (n == 0 || st[0] != '{' || st[n - 1] != '}') st[0] = '\0';   // partial or foreign file
+    }
+    snprintf(out, out_sz, "{\"ok\":true,\"installed\":%s,\"on_air\":%s,\"status\":%s}",
+             access(FWUPDATE_BIN, X_OK) == 0 ? "true" : "false", on_air ? "true" : "false",
+             st[0] ? st : "{\"state\":\"unknown\"}");
+}
+
+// ============================================================================
 // Minimal RFC 6455 WebSocket Binary Ingest (/ws/tx) for Browser WebCodecs TX
 // ============================================================================
 static inline uint32_t sha1_rol(uint32_t v, int bits) { return (v << bits) | (v >> (32 - bits)); }
@@ -5136,6 +5177,43 @@ int main(int argc, char** argv) {
                 } else {
                     dvbt_access_log_clear(client_ip, req_user);
                     send_json(cfd, "{\"ok\":true}");
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/fwupdate") == 0) {
+                if (!dvbt_role_is_admin(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else {
+                    pthread_mutex_lock(&g_tx.lock);
+                    int fw_air = g_tx.on_air;
+                    pthread_mutex_unlock(&g_tx.lock);
+                    char j[2048];
+                    build_fwupdate_json(fw_air, j, sizeof(j));
+                    send_json(cfd, j);
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/fwupdate") == 0) {
+                if (!dvbt_role_is_admin(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized POST /api/admin/fwupdate");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else {
+                    char act[16] = "";
+                    json_get_str(body, "action", act, sizeof(act));
+                    int do_install = strcmp(act, "install") == 0;
+                    pthread_mutex_lock(&g_tx.lock);
+                    int fw_air = g_tx.on_air;
+                    pthread_mutex_unlock(&g_tx.lock);
+                    if (!do_install && strcmp(act, "check") != 0) {
+                        send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Specify action: check|install\"}");
+                    } else if (access(FWUPDATE_BIN, X_OK) != 0) {
+                        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no updater (dvbt_fwupdate)\"}");
+                    } else if (do_install && fw_air) {
+                        send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"Transmitter is on air. Stop transmitting, then install.\"}");
+                    } else if (fwupdate_spawn(do_install ? "install" : "check", do_install ? "--now" : NULL) != 0) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not start the updater\"}");
+                    } else {
+                        if (do_install)
+                            dvbt_access_log(client_ip, req_user, "admin", "FW_INSTALL_REQ",
+                                            "Dashboard asked dvbt_fwupdate to install now (the board reboots if an update installs)");
+                        send_json(cfd, "{\"ok\":true,\"started\":true}");
+                    }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/sdr_mode") == 0) {
                 if (!dvbt_role_is_admin(req_role)) {

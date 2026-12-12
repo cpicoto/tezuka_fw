@@ -230,6 +230,20 @@ Events in `/boot/dvbt/access.log`: `FW_AVAILABLE`, `FW_STAGED`, `FW_INSTALL`, `F
 `FW_CONFIRMED`, `FW_ROLLBACK`, `FW_SKIP`, `FW_BAD_SIGNATURE`, `FW_ERROR`. Network failures go only
 to the status and `/tmp/dvbt_fwupdate.log`, so a board without Internet does not fill the log.
 
+## Dashboard button
+
+The dashboard's Versions page (`Dashboard/pages2.jsx`) shows the updater's status under the GitHub
+check, with **Check update server** and **Install update**. They call `dvbt_tx_daemon`:
+
+- `GET /api/admin/fwupdate`: `{"ok", "installed", "on_air", "status": <the status JSON>}`.
+- `POST /api/admin/fwupdate` with `{"action":"check"}` or `{"action":"install"}`: starts
+  `dvbt_fwupdate check` or `dvbt_fwupdate install --now` in the background and returns at once.
+
+Both need a paired admin device. Install is refused (409) while the transmitter is on air and is
+logged as `FW_INSTALL_REQ`; the updater's own checks (signatures, sha256, TX idle, trial boot and
+rollback) apply as with the command. The button is enabled when the status is `available` or
+`staged`, which means the update server (`url`, not GitHub) has a newer signed build for this board.
+
 ## First deployment
 
 The updater can only replace an image that already has it. Load the first image with it by hand
