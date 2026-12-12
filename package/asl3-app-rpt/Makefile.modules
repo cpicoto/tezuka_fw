@@ -1,0 +1,41 @@
+# Out-of-tree build of the ASL3 modules against a configured Asterisk source
+# tree (AST_SRC). Run from the app_rpt source directory. The flags follow
+# Asterisk's own Makefile.moddir_rules.
+
+MODULES = app_rpt chan_usrp chan_echolink res_rpt_http_registrations
+MODDIR  = /usr/lib/asterisk/modules
+
+MODCFLAGS = $(CFLAGS) -fPIC -DPIC -pthread -D_REENTRANT -D_GNU_SOURCE \
+	-Wall -Wno-format-truncation -Wno-stringop-truncation \
+	-I$(AST_SRC)/include -Iinclude -Idahdi-include
+
+modflags = -DAST_MODULE=\"$(1)\" -DAST_MODULE_SELF_SYM=__internal_$(1)_self
+
+APP_RPT_SRCS = apps/app_rpt.c $(sort $(wildcard apps/app_rpt/rpt_*.c))
+APP_RPT_OBJS = $(APP_RPT_SRCS:.c=.o)
+
+all: $(MODULES:=.so)
+
+$(APP_RPT_OBJS): %.o: %.c
+	$(CC) $(MODCFLAGS) $(call modflags,app_rpt) -c -o $@ $<
+
+app_rpt.so: $(APP_RPT_OBJS)
+	$(CC) -shared $(LDFLAGS) -pthread -o $@ $^ -lcrypto -lcurl -lm
+
+chan_%.o: channels/chan_%.c
+	$(CC) $(MODCFLAGS) $(call modflags,chan_$*) -c -o $@ $<
+
+res_%.o: res/res_%.c
+	$(CC) $(MODCFLAGS) $(call modflags,res_$*) -c -o $@ $<
+
+chan_echolink.so: LIBS = -lz
+res_rpt_http_registrations.so: LIBS = -lcurl
+
+%.so: %.o
+	$(CC) -shared $(LDFLAGS) -pthread -o $@ $^ $(LIBS) -lm
+
+install: all
+	install -d $(DESTDIR)$(MODDIR)
+	install -m 0755 $(MODULES:=.so) $(DESTDIR)$(MODDIR)/
+
+.PHONY: all install

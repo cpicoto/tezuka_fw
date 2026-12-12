@@ -14,6 +14,7 @@
   {"board": "nano",               "defconfig": "nano_defconfig"},
   {"board": "plutoskyr2",         "defconfig": "plutoskyr2_defconfig"},
   {"board": "plutoskyr2_dvbt",    "defconfig": "plutoskyr2_dvbt_defconfig"},
+  {"board": "plutoskyr2_dvbt_asl", "defconfig": "plutoskyr2_dvbt_asl_defconfig"},
   {"board": "signalsdrpro",       "defconfig": "signalsdrpro_defconfig"},
   {"board": "pciesdr7010",        "defconfig": "pciesdr7010_defconfig"},
   {"board": "opensdrlab7010mini", "defconfig": "opensdrlab7010mini_defconfig"}
