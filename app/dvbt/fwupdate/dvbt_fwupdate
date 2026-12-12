@@ -198,6 +198,27 @@ allowed() {
 
 sha_of() { sha256sum "$1" 2> /dev/null | cut -d' ' -f1; }
 
+# fetch URL FILE [HEADERS]: download URL to FILE; the response headers go to
+# HEADERS when given. curl checks the server's certificate (ca-certificates),
+# which BusyBox wget does not, so it is used whenever the clock is good enough
+# to judge a certificate's dates. Before the clock is set (no NTP yet) wget is
+# used: the manifest's signatures, not TLS, are what make an update trusted.
+fetch() {
+	if clock_ok && command -v curl > /dev/null 2>&1; then
+		if [ -n "$3" ]; then
+			curl -fsS --proto '=http,https' --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+				-D "$3" -o "$2" "$1" 2> /dev/null
+		else
+			curl -fsS --proto '=http,https' --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+				-o "$2" "$1" 2> /dev/null
+		fi
+	elif [ -n "$3" ]; then
+		wget -S -q -T 30 -O "$2" "$1" 2> "$3"
+	else
+		wget -q -T 60 -O "$2" "$1" 2> /dev/null
+	fi
+}
+
 free_kb() { df -Pk "$BOOT" | awk 'NR == 2 { print $4 }'; }
 
 # ---- manifest -------------------------------------------------------------------
@@ -210,14 +231,14 @@ fetch_manifest() {
 	[ -s "$PUBKEY_PQ" ] || { soft_err "no ML-DSA update public key in this image ($PUBKEY_PQ)"; return 1; }
 	dl=$RUN/dl
 	rm -rf "$dl"; mkdir -p "$dl"
-	if ! wget -S -q -T 30 -O "$dl/manifest.json" "$URL" 2> "$dl/headers"; then
+	if ! fetch "$URL" "$dl/manifest.json" "$dl/headers"; then
 		soft_err "manifest download failed: $URL"; return 1
 	fi
 	save_server_date "$dl/headers"
-	if ! wget -q -T 30 -O "$dl/manifest.sig" "$URL.sig" 2> /dev/null; then
+	if ! fetch "$URL.sig" "$dl/manifest.sig"; then
 		soft_err "signature download failed: $URL.sig"; return 1
 	fi
-	if ! wget -q -T 30 -O "$dl/manifest.pqsig" "$URL.mldsa87.sig" 2> /dev/null; then
+	if ! fetch "$URL.mldsa87.sig" "$dl/manifest.pqsig"; then
 		soft_err "signature download failed: $URL.mldsa87.sig"; return 1
 	fi
 	sz=$(wc -c < "$dl/manifest.json")
@@ -340,7 +361,13 @@ staged_ok() {
 # download URL FILE: in the background at low priority, abandoned when TX starts.
 download() {
 	rm -f "$2"
-	nice -n 19 wget -q -T 60 -O "$2" "$1" 2> /dev/null &
+	# The downloader itself is the background job, so the kill below stops it.
+	if clock_ok && command -v curl > /dev/null 2>&1; then
+		nice -n 19 curl -fsS --proto '=http,https' --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+			-o "$2" "$1" 2> /dev/null &
+	else
+		nice -n 19 wget -q -T 60 -O "$2" "$1" 2> /dev/null &
+	fi
 	pid=$!
 	while kill -0 "$pid" 2> /dev/null; do
 		sleep 2
@@ -469,7 +496,7 @@ health() {
 		ps | grep -q '[d]vbt_rx_daemon' || { HEALTH="dvbt_rx_daemon not running"; return 1; }
 	fi
 	netstat -ltn 2> /dev/null | grep -q ':8089 ' || { HEALTH="TX web/API port 8089 not listening"; return 1; }
-	wget -q -T 15 -O /dev/null "$URL" 2> /dev/null || { HEALTH="update server unreachable: $URL"; return 1; }
+	fetch "$URL" /dev/null || { HEALTH="update server unreachable: $URL"; return 1; }
 	HEALTH=ok
 	return 0
 }
