@@ -293,6 +293,43 @@
 </div>
 
 <script>
+// ---- Change notice (issue 16) ---------------------------------------------------------------------
+// Several controllers share a board and only poll it. The daemons report who last changed their
+// configuration ("last_change" in the status JSON); when that moves and this page did not just send
+// a request itself, say who changed what. Notice only: nothing is blocked.
+const chgNotice = (() => {
+  let own = 0, el = null, timer = 0;
+  const seen = {};
+  const f0 = window.fetch.bind(window);
+  window.fetch = (u, o) => {
+    if (o && String(o.method || '').toUpperCase() === 'POST') own = Date.now();
+    return f0(u, o);
+  };
+  function show(text) {
+    if (!el) {
+      el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:9999;max-width:92vw;' +
+        'padding:10px 16px;border-radius:8px;background:#7a4a00;color:#fff;font:14px system-ui,sans-serif;' +
+        'box-shadow:0 4px 18px rgba(0,0,0,.45);cursor:pointer';
+      el.title = 'Click to dismiss';
+      el.addEventListener('click', () => { el.style.display = 'none'; });
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.style.display = '';
+    clearTimeout(timer);
+    timer = setTimeout(() => { el.style.display = 'none'; }, 20000);
+  }
+  return (what, s) => {
+    const c = s && s.last_change;
+    if (!c || typeof c.seq !== 'number') return;      // firmware without the notice
+    const prev = seen[what];
+    seen[what] = c.seq;
+    if (prev === undefined || prev === c.seq || c.seq === 0) return;
+    if (Date.now() - own < 3000) return;               // this page's own request
+    show(`${what} changed by ${c.by || c.ip || 'another controller'}: ${c.detail || c.event || ''}`);
+  };
+})();
 const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
 if (IS_EMBED) {
   document.body.classList.add('embedded');
@@ -775,6 +812,7 @@ async function poll() {
     if (r.status === 401) { showAuthGate(true); return; }
     showAuthGate(false);
     const s = await r.json();
+    chgNotice('Transmitter', s);
     inhibitNow = !!s.inhibit;
     const bState = document.getElementById('b-state');
     const banner = document.getElementById('status-banner');

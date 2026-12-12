@@ -3522,6 +3522,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     double mux_ovl_s = 0.0;
     uint64_t mux_ovf = 0;
     int mux_ovl = mux_overload_get(&g_mux, 0, &mux_ovl_s, &mux_ovf);
+    char chg_json[400];
+    dvbt_control_change_json(chg_json, sizeof(chg_json));   // who last changed the transmitter (issue 16)
 
     pthread_mutex_lock(&d->lock);
     char sessj[768];
@@ -3575,7 +3577,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
              "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
-             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu}",
+             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,\"last_change\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3614,7 +3616,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
              sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
-             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf);
+             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf, chg_json);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -5674,7 +5676,7 @@ int main(int argc, char** argv) {
                                  nm, g_mux.aux.enabled ? "on" : "off", g_mux.aux.port, g_mux.aux.testcard ? "on" : "off",
                                  g_mux.default_audio_pid);
                         pthread_mutex_unlock(&g_mux.lock);
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), is_da ? "REPEATER_AUDIO" : "REPEATER_CONFIG", dt);
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), is_da ? "REPEATER_AUDIO" : "REPEATER_CONFIG", dt);
                         char rj[2048];
                         repeater_config_json(&g_mux, rj, sizeof(rj));
                         send_json(cfd, rj);
@@ -5729,7 +5731,7 @@ int main(int argc, char** argv) {
                         send_json_ex(cfd, code, code == 400 ? "Bad Request" : "Conflict", NULL, ej);
                     } else {
                         if (ev[0]) {
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), ev, dt);
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), ev, dt);
                             fprintf(stderr, "[tx] %s\n", dt);
                         }
                         char rj[3072];
@@ -5927,7 +5929,7 @@ int main(int argc, char** argv) {
                                      fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
                                      tx_rf_port_active(g_tx.fpga),
                                      g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
                             char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                         }
@@ -5960,7 +5962,7 @@ int main(int argc, char** argv) {
                     pthread_mutex_unlock(&g_tx.lock);
                     if (!was_disarmed) {
                         rf_tx_mute();
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
                     }
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
@@ -6087,7 +6089,7 @@ int main(int argc, char** argv) {
                     int do_mute = (inh && !g_tx.sdr_disarmed) ? 1 : 0;
                     pthread_mutex_unlock(&g_tx.lock);
                     if (do_mute) rf_tx_mute();
-                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_INHIBIT",
+                    dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_INHIBIT",
                                     inh ? "TX INHIBIT enabled" : "TX INHIBIT cleared");
                     char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }

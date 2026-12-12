@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <errno.h>
+#include <pthread.h>
 
 // ============================================================================
 // Access control shared by dvbt_tx_daemon (:8089) and dvbt_rx_daemon (:8088):
@@ -825,6 +826,44 @@ DVBT_AUTH_FN void dvbt_access_log(const char* ip, const char* user, const char* 
         }
         for (int i = 0; i < DVBT_ACCESS_LOG_MAX; ++i) free(ring[i]);
     }
+}
+
+// ---- Last control change (issue 16) -----------------------------------------
+// Several controllers (web pages, the phone apps) share a board and only poll its status. The daemon
+// keeps who last changed its configuration and what, and puts it in its status JSON as "last_change",
+// so every controller can tell its user that someone else retuned or keyed the board. Notice only:
+// nothing is refused. Per process (the RX and TX daemons each have their own).
+static pthread_mutex_t g_dvbt_chg_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct { unsigned seq; time_t ts; char ip[48], by[40], event[32], detail[128]; } g_dvbt_chg;
+
+DVBT_AUTH_FN void dvbt_control_change(const char* ip, const char* user, const char* event, const char* detail) {
+    pthread_mutex_lock(&g_dvbt_chg_mtx);
+    g_dvbt_chg.seq++;
+    g_dvbt_chg.ts = time(NULL);
+    dvbt_auth_sanitize_text(ip ? ip : "", g_dvbt_chg.ip, sizeof(g_dvbt_chg.ip));
+    dvbt_auth_sanitize_text(user ? user : "", g_dvbt_chg.by, sizeof(g_dvbt_chg.by));
+    dvbt_auth_sanitize_text(event ? event : "", g_dvbt_chg.event, sizeof(g_dvbt_chg.event));
+    dvbt_auth_sanitize_text(detail ? detail : "", g_dvbt_chg.detail, sizeof(g_dvbt_chg.detail));
+    pthread_mutex_unlock(&g_dvbt_chg_mtx);
+}
+
+// {"seq":N,"age_s":S,"by":"device name","ip":"..","event":"RX_TUNE","detail":".."}; seq 0 = none since start
+DVBT_AUTH_FN int dvbt_control_change_json(char* out, size_t sz) {
+    pthread_mutex_lock(&g_dvbt_chg_mtx);
+    int n;
+    if (!g_dvbt_chg.seq) n = snprintf(out, sz, "{\"seq\":0}");
+    else n = snprintf(out, sz, "{\"seq\":%u,\"age_s\":%lld,\"by\":\"%s\",\"ip\":\"%s\",\"event\":\"%s\",\"detail\":\"%s\"}",
+                      g_dvbt_chg.seq, (long long)(time(NULL) - g_dvbt_chg.ts), g_dvbt_chg.by, g_dvbt_chg.ip,
+                      g_dvbt_chg.event, g_dvbt_chg.detail);
+    pthread_mutex_unlock(&g_dvbt_chg_mtx);
+    return n;
+}
+
+// A control action: the access log entry and the last-change record
+DVBT_AUTH_FN void dvbt_access_log_ctl(const char* ip, const char* user, const char* role,
+                                      const char* event, const char* detail) {
+    dvbt_access_log(ip, user, role, event, detail);
+    dvbt_control_change(ip, user, event, detail);
 }
 
 DVBT_AUTH_FN int dvbt_access_log_clear(const char* ip, const char* admin_user) {
