@@ -1158,6 +1158,11 @@ parse_cmd () {
       # makes wg setconf's address parser choke on an empty token.
       sed -i -e $'s/\r$//' -e 's/[[:space:]]*,[[:space:]]*$//' "$tmp"
       grep -q '^\[Interface\]' "$tmp" || { rm -f "$tmp"; return; }
+      # wg-quick runs PreUp/PostUp/PreDown/PostDown lines as shell commands
+      # (root), and this broker takes commands from anybody on the network:
+      # drop them, and SaveConfig, which lets wg-quick rewrite the file.
+      grep -viE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' "$tmp" > "$tmp.f"
+      mv "$tmp.f" "$tmp"
       install -D -m 600 -o root -g root "$tmp" "$WG_CONF"
       rm -f "$tmp"
       if [ "$(fw_printenv -n wireguard_enabled 2>/dev/null)" = "1" ]; then
