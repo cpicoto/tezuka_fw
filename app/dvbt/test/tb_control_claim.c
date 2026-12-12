@@ -101,6 +101,14 @@ int main(void) {
     dvbt_claim_auto_tick(1);
     CHECK(blocked(A, "Bench PC", "10.0.0.1") && !blocked(B, "Phone", "10.0.0.2"), "automatic claim came back after an override");
 
+    // warn-only mode: the claim stays, the other controller is let through and logged
+    setenv("DVBT_CLAIM_MODE", "warn", 1);
+    CHECK(!blocked(A, "Bench PC", "10.0.0.1") && log_has("CONTROL_WARN"), "warn-only mode still refuses, or does not log");
+    CHECK(http("GET", "/api/control/status", "", A, "Bench PC", "10.0.0.1") == 200 && strstr(out, "\"owner\":\"Phone\"") &&
+          strstr(out, "\"enforced\":false"), "warn-only status: %s", out);
+    setenv("DVBT_CLAIM_MODE", "enforce", 1);
+    CHECK(blocked(A, "Bench PC", "10.0.0.1"), "enforce mode does not refuse");
+
     // a device name with quotes and control characters cannot break the JSON
     http("POST", "/api/control/release", "", B, "Phone", "10.0.0.2");
     CHECK(http("POST", "/api/control/claim", "{\"purpose\":\"a\\\"b\"}", A, "Bad\"Name\n", "10.0.0.1") == 200 && !strstr(out, "Bad\"Name"), "unsanitized name: %s", out);

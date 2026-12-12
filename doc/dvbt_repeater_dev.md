@@ -379,6 +379,10 @@ Automatic claim: the controller that starts the transmitter holds the board whil
 (`"auto":true`, purpose `transmitting`), unless it already holds an explicit claim. It ends at TX stop
 or inhibit, and 30 s after the TX daemon dies.
 
+Warn-only mode: with the word `warn` in `/boot/dvbt/control_claim_mode`, claims are kept and shown
+(`"enforced":false`) but another controller's request goes through and is only logged
+(`CONTROL_WARN`); the owner learns of it through `last_change`. Without the file, requests are refused.
+
 A script that needs the board for a long run claims it first and renews before `ttl_s` runs out:
 
 ```sh

@@ -895,6 +895,20 @@ static inline const char* dvbt_claim_file_path(void) {
     return (e && e[0]) ? e : "/tmp/dvbt_control_claim.json";
 }
 
+// Warn-only mode: the file /boot/dvbt/control_claim_mode holding the word warn (or DVBT_CLAIM_MODE=warn).
+// Claims are still kept and shown, but another controller's request is let through and only logged.
+// Without the file, requests are refused (423).
+static inline int dvbt_claim_warn_only(void) {
+    const char* e = getenv("DVBT_CLAIM_MODE");
+    if (e && e[0]) return strncmp(e, "warn", 4) == 0;
+    char b[8] = {0};
+    FILE* f = fopen("/boot/dvbt/control_claim_mode", "r");
+    if (!f) return 0;
+    size_t n = fread(b, 1, sizeof(b) - 1, f);
+    fclose(f);
+    return n >= 4 && strncmp(b, "warn", 4) == 0;
+}
+
 static inline long long dvbt_claim_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -993,8 +1007,9 @@ DVBT_AUTH_FN int dvbt_claim_json(const DvbtClaim* c, const char* req_key, char* 
     if (req_key) snprintf(mine, sizeof(mine), ",\"mine\":%s", (c->active && strcmp(c->key, req_key) == 0) ? "true" : "false");
     if (!c->active) return snprintf(out, sz, "{\"claimed\":false%s}", mine);
     long long now = dvbt_claim_now();
-    return snprintf(out, sz, "{\"claimed\":true,\"owner\":\"%s\",\"owner_ip\":\"%s\",\"purpose\":\"%s\",\"auto\":%s,\"since_s\":%lld,\"expires_s\":%lld%s}",
-                    c->name, c->ip, c->purpose, c->autohold ? "true" : "false", now - c->since, c->expires - now, mine);
+    return snprintf(out, sz, "{\"claimed\":true,\"owner\":\"%s\",\"owner_ip\":\"%s\",\"purpose\":\"%s\",\"auto\":%s,\"since_s\":%lld,\"expires_s\":%lld,\"enforced\":%s%s}",
+                    c->name, c->ip, c->purpose, c->autohold ? "true" : "false", now - c->since, c->expires - now,
+                    dvbt_claim_warn_only() ? "false" : "true", mine);
 }
 
 // The claim for a status JSON ("control": ...)
@@ -1018,8 +1033,13 @@ DVBT_AUTH_FN int dvbt_claim_check(const char* req_key, const char* ip, const cha
                                   const char* what, char* out, size_t sz) {
     DvbtClaim c;
     if (!dvbt_claim_load(&c) || strcmp(c.key, req_key) == 0) return 0;
-    dvbt_claim_refusal(&c, req_key, out, sz);
     char dt[128];
+    if (dvbt_claim_warn_only()) {       // let it through; the log and the owner's change notice say who did it
+        snprintf(dt, sizeof(dt), "%.40s while in use by %.39s (warn only)", what, c.name[0] ? c.name : c.ip);
+        dvbt_access_log(ip, user, role, "CONTROL_WARN", dt);
+        return 0;
+    }
+    dvbt_claim_refusal(&c, req_key, out, sz);
     snprintf(dt, sizeof(dt), "%.40s refused: in use by %.39s", what, c.name[0] ? c.name : c.ip);
     dvbt_access_log(ip, user, role, "CONTROL_BLOCKED", dt);
     return 1;
