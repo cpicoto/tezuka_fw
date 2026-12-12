@@ -160,6 +160,37 @@
     border-radius: var(--r-sm);
     padding: 10px 12px;
   }
+  /* Analog signal meter (panel-meter style) beside the stat tiles */
+  .telemetry { display: flex; gap: 10px; margin-top: 14px; align-items: stretch; }
+  .telemetry .stats-grid { flex: 1 1 0; min-width: 0; margin-top: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .meter {
+    flex: 0 0 clamp(190px, 32%, 260px);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+  }
+  .meter svg { display: block; width: 100%; height: auto; border-radius: 7px; transition: filter 0.6s; }
+  .meter.lit svg { filter: drop-shadow(0 0 9px rgba(245, 170, 60, 0.30)); }
+  .meter #m-dim { transition: opacity 0.6s; }
+  .meter.lit #m-dim { opacity: 0; }
+  .meter-read {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-feature-settings: "tnum";
+    font-size: 0.68rem;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.25;
+  }
+  .meter-read.over { color: var(--red); }
+  @media (max-width: 560px) {
+    /* Phone: the meter takes the place of two tiles' height; the tiles flow around it */
+    .telemetry { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+    .telemetry .stats-grid { display: contents; }
+    .meter { grid-row: span 2; }
+    .meter-read { font-size: 0.6rem; }
+  }
   .more-stats { margin-top: 12px; }
   .more-stats summary { cursor: pointer; font-size: 0.78rem; color: var(--muted); user-select: none; }
   .more-stats summary:hover { color: var(--text); }
@@ -279,11 +310,52 @@
       <div class="mono" id="player-info">Player: idle</div>
     </div>
 
+    <div class="telemetry">
+    <div class="meter" id="meter" title="Signal strength. With AGC it is read from the receiver gain (the gain falls as the signal rises); in manual gain it is read from the RSSI. The line below gives the gain and the RSSI in dB.">
+      <svg id="meter-svg" viewBox="0 0 300 160" role="img" aria-label="Signal meter">
+        <defs>
+          <radialGradient id="m-face" cx="50%" cy="46%" r="72%">
+            <stop offset="0" stop-color="#fff7d4"/>
+            <stop offset="0.45" stop-color="#ffe49c"/>
+            <stop offset="0.85" stop-color="#f2b24c"/>
+            <stop offset="1" stop-color="#d48a2c"/>
+          </radialGradient>
+          <linearGradient id="m-bezel" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#3a3a3c"/>
+            <stop offset="0.5" stop-color="#151516"/>
+            <stop offset="1" stop-color="#242426"/>
+          </linearGradient>
+          <linearGradient id="m-glass" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fff" stop-opacity="0.34"/>
+            <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+          <radialGradient id="m-vig" cx="50%" cy="50%" r="75%">
+            <stop offset="0.6" stop-color="#3a1c00" stop-opacity="0"/>
+            <stop offset="1" stop-color="#3a1c00" stop-opacity="0.38"/>
+          </radialGradient>
+          <clipPath id="m-clip"><rect x="10" y="9" width="280" height="141" rx="5"/></clipPath>
+        </defs>
+        <rect x="0" y="0" width="300" height="160" rx="9" fill="url(#m-bezel)"/>
+        <rect x="8" y="7" width="284" height="145" rx="6" fill="#0a0a0a"/>
+        <rect x="10" y="9" width="280" height="141" rx="5" fill="url(#m-face)"/>
+        <g id="m-scale" clip-path="url(#m-clip)" font-family="'Arial Narrow', 'Helvetica Neue', Arial, sans-serif" fill="#2b1a08" text-anchor="middle"></g>
+        <g clip-path="url(#m-clip)">
+          <line id="m-shadow" x1="153" y1="228" x2="153" y2="50" stroke="#3a1c00" stroke-opacity="0.22" stroke-width="2.2" stroke-linecap="round"/>
+          <line id="m-needle" x1="150" y1="225" x2="150" y2="48" stroke="#1c1108" stroke-width="1.5" stroke-linecap="round"/>
+          <ellipse cx="150" cy="152" rx="27" ry="11" fill="#17130f"/>
+          <rect x="10" y="9" width="280" height="141" fill="url(#m-vig)"/>
+          <rect id="m-dim" x="10" y="9" width="280" height="141" fill="#1a0f04" opacity="0.5"/>
+          <path d="M10 9 H290 V46 Q150 74 10 46 Z" fill="url(#m-glass)" opacity="0.5"/>
+        </g>
+      </svg>
+      <div class="meter-read" id="meter-read">--</div>
+    </div>
     <div class="stats-grid">
       <div class="stat"><div class="k">TS Bitrate</div><div class="v" id="s-tsrate">-- Mbps</div></div>
       <div class="stat" title="Modulation error ratio: how clean the received constellation is. Higher is better."><div class="k">MER</div><div class="v" id="s-mer">--</div></div>
       <div class="stat"><div class="k">Signal / Gain</div><div class="v" id="s-rf">--</div></div>
       <div class="stat" title="Transport packets the decoder could not correct, as a share of all packets in the last few seconds"><div class="k">Packet errors</div><div class="v" id="s-errp">--</div></div>
+    </div>
     </div>
     <details class="more-stats">
       <summary>Details</summary>
@@ -859,6 +931,162 @@ function setBadge(id, text, cls) {
   el.className = 'badge ' + cls;
 }
 
+// ---- Analog signal meter -------------------------------------------------------------------
+// In the AGC modes the AD9363 lowers its gain as the input rises, about 1 dB per dB, so the
+// signal strength is the inverse of gain_db. The three constants below are the calibration.
+// They were measured on a LibreSDR at 435 MHz in slow attack (gain 62 dB at the weakest signal
+// that still decodes, 8 dB at a very strong one). The gain range differs per band and per
+// board (gain table, LNA, filters): change them here if the needle sits wrong on yours.
+const METER_GAIN_WEAK = 62;   // gain_db at the left end of the scale (S1, weakest decodable)
+const METER_GAIN_S9   = 18;   // gain_db where the normal scale ends and the red section starts
+const METER_GAIN_FULL = 8;    // gain_db at the right end of the red section (front end near overload)
+// Manual gain: the gain no longer follows the signal, but the AD9363 RSSI does. rssi_db is a
+// positive figure that grows as the signal gets weaker, and in AGC it sat about this many dB
+// above gain_db over the whole measured range, so rssi_db minus this stands in for the gain.
+const METER_RSSI_MINUS_GAIN = 21.5;
+
+const meter = (() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const PX = 150, PY = 225;            // needle pivot, below the bottom edge of the face
+  const SWEEP = 42;                    // degrees either side of vertical for scale 0..1
+  const R_SIG = 165, R_MAR = 120;      // radii of the SIGNAL arc and the lower arc
+  const REST = -0.07, PEG = 1.05;      // mechanical stops, as a fraction of the scale
+  const SPAN = METER_GAIN_WEAK - METER_GAIN_FULL;
+  const X_S9 = (METER_GAIN_WEAK - METER_GAIN_S9) / SPAN;
+  const DB_PER_S = (METER_GAIN_WEAK - METER_GAIN_S9) / 8;   // S1..S9 spread over the normal scale
+  const RED = '#b3261e', INK = '#2b1a08';
+
+  const box = document.getElementById('meter');
+  const scale = document.getElementById('m-scale');
+  const needle = document.getElementById('m-needle');
+  const shadow = document.getElementById('m-shadow');
+  const read = document.getElementById('meter-read');
+  const svg = document.getElementById('meter-svg');
+
+  const ang = (x) => -SWEEP + x * 2 * SWEEP;
+  const pt = (r, x) => {
+    const a = ang(x) * Math.PI / 180;
+    return [PX + r * Math.sin(a), PY - r * Math.cos(a)];
+  };
+  const el = (name, attrs, text) => {
+    const e = document.createElementNS(NS, name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    scale.appendChild(e);
+    return e;
+  };
+  const arc = (r, x0, x1, attrs) => {
+    const [ax, ay] = pt(r, x0), [bx, by] = pt(r, x1);
+    el('path', Object.assign({ d: `M${ax.toFixed(2)} ${ay.toFixed(2)} A${r} ${r} 0 0 1 ${bx.toFixed(2)} ${by.toFixed(2)}`, fill: 'none' }, attrs));
+  };
+  const tick = (x, r0, r1, color, w) => {
+    const [ax, ay] = pt(r0, x), [bx, by] = pt(r1, x);
+    el('line', { x1: ax.toFixed(2), y1: ay.toFixed(2), x2: bx.toFixed(2), y2: by.toFixed(2), stroke: color, 'stroke-width': w });
+  };
+  const label = (x, r, txt, size, color) => {
+    const [lx, ly] = pt(r, x);
+    el('text', { x: lx.toFixed(2), y: (ly + size * 0.35).toFixed(2), 'font-size': size, 'font-weight': 700, fill: color || INK }, txt);
+  };
+
+  // Upper arc: S units, then a red section above S9
+  arc(R_SIG, 0, X_S9, { stroke: INK, 'stroke-width': 1.6 });
+  arc(R_SIG + 2.2, X_S9, 1, { stroke: RED, 'stroke-width': 6 });
+  for (let s = 1; s <= 9; s++) {
+    const x = (s - 1) * DB_PER_S / SPAN, major = (s % 2) === 1;
+    tick(x, R_SIG, R_SIG + (major ? 9 : 5), INK, major ? 1.6 : 1.1);
+    if (major) label(x, R_SIG + 17, String(s), 12);
+  }
+  const overDb = METER_GAIN_S9 - METER_GAIN_FULL;
+  for (let d = 5; d <= overDb; d += 5) {
+    const x = X_S9 + d / SPAN, major = (d % 10) === 0;
+    tick(x, R_SIG, R_SIG + (major ? 9 : 5), RED, major ? 1.6 : 1.1);
+    if (major) label(x, R_SIG + 17, '+' + d, 11, RED);
+  }
+  el('text', { x: 150, y: 29, 'font-size': 10.5, 'font-weight': 700, 'letter-spacing': 2.2 }, 'SIGNAL');
+
+  // Lower arc: the same needle read as dB above the weakest decodable signal
+  arc(R_MAR, 0, 1, { stroke: INK, 'stroke-width': 1.2 });
+  for (let d = 0; d <= SPAN; d += 5) {
+    const x = d / SPAN, major = (d % 10) === 0;
+    tick(x, R_MAR, R_MAR + (major ? 6 : 3.5), INK, major ? 1.3 : 0.9);
+    if (major) label(x, R_MAR + 12.5, String(d), 8.5);
+  }
+  el('text', { x: 150, y: 124, 'font-size': 8.5, 'font-weight': 700, 'letter-spacing': 1.6 }, 'MARGIN dB');
+
+  // Needle movement: a damped spring, stiffer on the way up than on the way down, so the
+  // needle rises fast with a little overshoot and falls back slowly, like a real movement.
+  let pos = REST, vel = 0, target = REST, raf = 0, last = 0;
+  const still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function draw() {
+    const a = ang(pos).toFixed(2);
+    needle.setAttribute('transform', `rotate(${a} ${PX} ${PY})`);
+    shadow.setAttribute('transform', `rotate(${a} ${PX} ${PY})`);
+  }
+  function step(t) {
+    let dt = Math.min(0.05, (t - last) / 1000);
+    last = t;
+    while (dt > 0) {                       // fixed small steps keep the spring stable
+      const h = Math.min(dt, 0.008);
+      const up = target > pos;
+      const w = up ? 13 : 5.5, z = up ? 0.5 : 0.85;
+      vel += (w * w * (target - pos) - 2 * z * w * vel) * h;
+      pos += vel * h;
+      if (pos < REST) { pos = REST; vel = -0.25 * vel; }    // bounce softly off the stops
+      if (pos > PEG) { pos = PEG; vel = -0.25 * vel; }
+      dt -= h;
+    }
+    draw();
+    if (Math.abs(target - pos) < 0.0004 && Math.abs(vel) < 0.002) { pos = target; draw(); raf = 0; return; }
+    raf = requestAnimationFrame(step);
+  }
+  function moveTo(x) {
+    target = Math.max(REST, Math.min(PEG, x));
+    if (still) { pos = target; vel = 0; draw(); return; }
+    if (!raf) { last = performance.now(); raf = requestAnimationFrame(step); }
+  }
+  draw();
+
+  function sText(g) {
+    const s = 1 + (METER_GAIN_WEAK - g) / DB_PER_S;
+    if (s < 1) return 'below S1';
+    if (s <= 9.05) return 'S' + Math.round(s);
+    return 'S9+' + Math.round(METER_GAIN_S9 - g);
+  }
+
+  // s: the /api/status object of the page's own poll, or null when the receiver did not answer
+  function update(s) {
+    const online = !!s && s.freq_hz > 0;
+    box.classList.toggle('lit', online);
+    if (!online) {
+      moveTo(REST);
+      read.textContent = s ? 'receiver offline' : 'no answer';
+      read.className = 'meter-read';
+      svg.setAttribute('aria-label', 'Signal meter: receiver offline');
+      return;
+    }
+    const gain = Number(s.gain_db), rssi = Number(s.rssi_db);
+    const manual = s.gain_mode === 'manual';
+    const haveRssi = isFinite(rssi) && rssi > 0;      // 0 means the daemon could not read it
+    // The gain the AGC would have settled at for this signal
+    let g = NaN;
+    if (!manual) { if (isFinite(gain)) g = gain; }
+    else if (haveRssi) g = rssi - METER_RSSI_MINUS_GAIN;
+    const nums = `${manual ? 'manual' : 'gain'} ${isFinite(gain) ? gain.toFixed(0) : '--'} \u00b7 rssi ${haveRssi ? rssi.toFixed(1) : '--'}`;
+    let head, over = false;
+    if (!s.ts_locked) { moveTo(REST); head = 'no lock'; }
+    else if (!isFinite(g)) { moveTo(REST); head = manual ? 'not live' : '--'; }
+    else {
+      moveTo((METER_GAIN_WEAK - g) / SPAN);
+      over = g < METER_GAIN_S9;
+      head = sText(g);
+    }
+    read.textContent = `${head} \u00b7 ${nums}`;
+    read.className = 'meter-read' + (over ? ' over' : '');
+    svg.setAttribute('aria-label', `Signal meter: ${head}`);
+  }
+  return { update };
+})();
+
 let rxUserRole = 'admin';
 let rxAuthEnabled = false;
 async function loadRxRole() {
@@ -914,6 +1142,7 @@ async function pollStatus() {
 
     document.getElementById('s-tsrate').textContent = `${s.ts_mbps.toFixed(2)} Mbps`;
     updateQuality(s);
+    meter.update(s);
     document.getElementById('s-clients').textContent = s.http_clients;
 
     const rxPortSel = document.getElementById('f-rx-port');
@@ -953,6 +1182,7 @@ async function pollStatus() {
       document.getElementById('s-rf').textContent = 'offline';
     }
   } catch (e) {
+    meter.update(null);
     if (IS_HTTPS) {
       document.getElementById('cfg-msg').innerHTML =
         `HTTPS API blocked by self-signed cert — <a href="${RX_BASE}/api/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8488</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
