@@ -1485,6 +1485,8 @@ static void* tx_mod_thread(void* arg) {
     uint32_t und_win_base = 0;
     double   und_win_t0 = 0.0;
     int      emer_logged = 0;
+    int      mux_ovl_logged = 0;  // an overload episode of the main program is in the access log
+    uint64_t mux_ovl_drops0 = 0;
 
     while (!g_stop) {
         // Out-of-band emergency stop: SIGUSR1 or `touch /tmp/dvbt_tx_inhibit`
@@ -1557,6 +1559,27 @@ static void* tx_mod_thread(void* arg) {
             snprintf(dt, sizeof(dt), "Netmode ended (%s): back to repeater mode", netmode_ended);
             dvbt_access_log("local", "system", "system", "NETMODE_END", dt);
             fprintf(stderr, "[tx] %s\n", dt);
+        }
+        {   // mux mode: the main program does not fit in the output (packets are being dropped). One log
+            // entry when it starts and one when it ends, so an unattended repeater leaves a trace.
+            double ovl_s = 0.0;
+            uint64_t ovf = 0;
+            int ovl = mux_on && mux_overload_get(&g_mux, 0, &ovl_s, &ovf);
+            if (ovl && !mux_ovl_logged) {
+                char dt[160];
+                snprintf(dt, sizeof(dt), "Input does not fit in the output (%d kbit/s): dropping packets for %.0f s, %llu so far",
+                         dvbt_muxrate_bps(bw, fec_c, gi, mod_c) / 1000, ovl_s, (unsigned long long)(ovf - mux_ovl_drops0));
+                dvbt_access_log("local", "system", "system", "MUX_OVERLOAD", dt);
+                fprintf(stderr, "[mux] %s\n", dt);
+                mux_ovl_logged = 1;
+            } else if (!ovl && mux_ovl_logged) {
+                char dt[128];
+                snprintf(dt, sizeof(dt), "Overload ended: %llu packets dropped", (unsigned long long)(ovf - mux_ovl_drops0));
+                dvbt_access_log("local", "system", "system", "MUX_OVERLOAD_END", dt);
+                fprintf(stderr, "[mux] %s\n", dt);
+                mux_ovl_logged = 0;
+            }
+            if (!mux_ovl_logged) mux_ovl_drops0 = ovf;
         }
         if (safety_trip != 0) {
             ts_ring_reset_vox(&d->ring);
@@ -3241,6 +3264,14 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     pthread_mutex_unlock(&d->lock);
 
     pthread_mutex_lock(&m->lock);
+    // the repeated program (mux source 0): what the output could not carry
+    MuxSource* s0 = &m->src[0];
+    pthread_mutex_lock(&s0->lock);
+    double in_ovl_s = 0.0;
+    int in_ovl = mux_src_overload(s0, mux_now_ns(), &in_ovl_s);
+    uint64_t in_in = s0->in_pkts, in_out = s0->out_pkts, in_drop = s0->drop_pkts, in_ovf = s0->ovf_pkts;
+    uint64_t in_ovf_ep = s0->ovf_episodes;
+    pthread_mutex_unlock(&s0->lock);
     MuxSource* a = &m->aux.s;
     pthread_mutex_lock(&a->lock);
     char org[32], cp[160];
@@ -3262,7 +3293,9 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         "\"input_present\":%s,\"input_video\":%s},"
         "\"aux\":{\"enabled\":%s,\"origin\":\"%s\",\"running\":%s,\"on_air\":%s,\"port\":%d,\"endpoint_datagrams\":%llu,"
         "\"endpoint_rtp\":%llu,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,"
-        "\"testcard\":%s,\"testcard_ok\":%s,\"testcard_path\":\"%s\",\"testcard_kbps\":%.0f,\"testcard_loop_s\":%.3f}}",
+        "\"testcard\":%s,\"testcard_ok\":%s,\"testcard_path\":\"%s\",\"testcard_kbps\":%.0f,\"testcard_loop_s\":%.3f},"
+        "\"input\":{\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"overflow_drops\":%llu,"
+        "\"overflow_episodes\":%llu,\"overload\":%s,\"overload_s\":%.1f}}",
         netmode ? "net" : "repeater", armed ? "true" : "false", on_air ? "true" : "false", m->enabled ? "true" : "false",
         netmode ? "true" : "false", NETMODE_HOLD_SEC, nm_rem, nm_age, nm_call, by, end,
         dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
@@ -3271,7 +3304,9 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         m->aux.enabled ? "true" : "false", org, aux_run ? "true" : "false", m->lay_aux ? "true" : "false", m->aux.port,
         (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
         (unsigned long long)a->in_pkts, (unsigned long long)a->out_pkts, (unsigned long long)a->drop_pkts,
-        m->aux.testcard ? "true" : "false", m->aux.card_ok ? "true" : "false", cp, m->aux.card_kbps, m->aux.card_loop_s);
+        m->aux.testcard ? "true" : "false", m->aux.card_ok ? "true" : "false", cp, m->aux.card_kbps, m->aux.card_loop_s,
+        (unsigned long long)in_in, (unsigned long long)in_out, (unsigned long long)in_drop, (unsigned long long)in_ovf,
+        (unsigned long long)in_ovf_ep, (m->enabled && in_ovl) ? "true" : "false", in_ovl_s);
     pthread_mutex_unlock(&a->lock);
     pthread_mutex_unlock(&m->lock);
     return n;
@@ -3483,6 +3518,11 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     char clkref[128];
     vcxo_status_json(clkref, sizeof(clkref));
 
+    // mux mode: the main program is being cut because the output mode is too slow for it (issue 13)
+    double mux_ovl_s = 0.0;
+    uint64_t mux_ovf = 0;
+    int mux_ovl = mux_overload_get(&g_mux, 0, &mux_ovl_s, &mux_ovf);
+
     pthread_mutex_lock(&d->lock);
     char sessj[768];
     sess_json(d, sessj, sizeof(sessj));
@@ -3534,7 +3574,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s}",
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3572,7 +3613,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
-             sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj);
+             sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
+             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf);
     pthread_mutex_unlock(&d->lock);
 }
 
