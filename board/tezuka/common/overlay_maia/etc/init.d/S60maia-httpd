@@ -25,11 +25,29 @@ case "$1" in
             exit 1
         fi
         cd /root || exit
-        start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
+        if /usr/sbin/net_sdr_enabled; then
+            start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
+        else
+            # Network SDR access is off (DVB-T images, /usr/sbin/net_sdr_enabled):
+            # maia-httpd's API retunes and keys the transceiver for any client, so
+            # it listens on the loopback interface only. dvbt_tx_daemon forwards
+            # the Maia pages to it for paired users with the right role (-M 8000
+            # in S99dvbt). The Dashboard itself is static files: busybox httpd
+            # serves /root on port 80, socat adds TLS on 443.
+            start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 127.0.0.1:8000
+            [ -f /mnt/jffs2/maia-sdr-ca.crt ] && ln -sf /mnt/jffs2/maia-sdr-ca.crt /root/ca.crt
+            httpd -p 80 -h /root -c /etc/dash-httpd.conf
+            if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
+                socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert=/mnt/jffs2/maia-httpd.crt,key=/mnt/jffs2/maia-httpd.key,verify=0 \
+                    TCP:127.0.0.1:80,nodelay > /dev/null 2>&1 < /dev/null &
+            fi
+        fi
         cd - > /dev/null || exit
         ;;
     stop)
         printf "Stopping maia-httpd: "
+        pkill -f "httpd -p 80 -h /root" 2> /dev/null
+        pkill -f "OPENSSL-LISTEN:443," 2> /dev/null
         if start-stop-daemon -K -q -p /var/run/maia-httpd.pid 2>/dev/null; then
             echo "OK"
         else
