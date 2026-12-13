@@ -35,6 +35,82 @@ const fwApi = async (body) => {
 };
 const FW_BUSY_STATES = ['downloading', 'rebooting', 'waiting_reboot'];
 
+// Root password warning, on the *_dvbt images. Every board ships with the same public factory
+// password for root (SSH). Until it is changed, a banner says so on every page and offers the
+// change. It goes through dvbt_tx_daemon's /api/admin/rootpw (administrators of a paired browser
+// only); a browser that is not paired sees no banner.
+const rootPwApi = async (body) => {
+  const r = await fetch(fwTxBase() + '/api/admin/rootpw', body
+    ? { method: 'POST', cache: 'no-store', headers: fwAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) }
+    : { cache: 'no-store', headers: fwAuthHeaders() });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  return j;
+};
+
+function RootPwBanner() {
+  const [isDefault, setIsDefault] = useS2(false);
+  const [open, setOpen] = useS2(false);
+  const [cur, setCur] = useS2('');
+  const [pw1, setPw1] = useS2('');
+  const [pw2, setPw2] = useS2('');
+  const [busy, setBusy] = useS2(false);
+  const [err, setErr] = useS2('');
+  const [done, setDone] = useS2('');
+  const refresh = async () => {
+    try { const j = await rootPwApi(); setIsDefault(!!j.default); } catch (e) { /* not paired, or an older daemon */ }
+  };
+  useE2(() => {
+    if (!FW_HAS_UPDATER) return undefined;
+    refresh();
+    const t = setInterval(refresh, 60000);
+    return () => clearInterval(t);
+  }, []);
+  if (!FW_HAS_UPDATER || (!isDefault && !done)) return null;
+  const box = { margin: '12px 18px 0', padding: '12px 14px', border: '1px solid var(--warn)', borderRadius: 8, background: 'color-mix(in oklab, var(--warn) 10%, transparent)', fontSize: 13, lineHeight: 1.5 };
+  const inp = { padding: '6px 8px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--panel)', color: 'inherit', minWidth: 190 };
+  if (done) {
+    return (
+      <div style={{ ...box, borderColor: 'var(--ok)', background: 'color-mix(in oklab, var(--ok) 10%, transparent)' }}>
+        {done} <button className="btn ghost" style={{ marginLeft: 10 }} onClick={() => setDone('')}>Close</button>
+      </div>
+    );
+  }
+  const submit = async (e) => {
+    e.preventDefault();
+    setErr('');
+    if (pw1 !== pw2) { setErr('The two new passwords are not the same.'); return; }
+    if (pw1.length < 10) { setErr('The new password needs at least 10 characters.'); return; }
+    setBusy(true);
+    try {
+      const j = await rootPwApi({ current: cur, new_password: pw1 });
+      setDone(j.saved === false
+        ? 'Root password changed, but it could not be saved in flash: it lasts until the next reboot.'
+        : 'Root password changed. Use the new one for SSH from now on.');
+      setIsDefault(false); setOpen(false); setCur(''); setPw1(''); setPw2('');
+    } catch (ex) { setErr(ex.message || 'Request failed'); }
+    setBusy(false);
+  };
+  return (
+    <div style={box}>
+      <strong>This board still has the factory root password.</strong>{' '}
+      Anyone on the network who knows it can log in over SSH with full control of the board.
+      {!open && <button className="btn primary" style={{ marginLeft: 10 }} onClick={() => setOpen(true)}>Change it</button>}
+      {open && (
+        <form onSubmit={submit} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginTop: 10 }}>
+          <input style={inp} type="password" autoComplete="current-password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} />
+          <input style={inp} type="password" autoComplete="new-password" placeholder="New password (10 or more)" value={pw1} onChange={(e) => setPw1(e.target.value)} />
+          <input style={inp} type="password" autoComplete="new-password" placeholder="New password again" value={pw2} onChange={(e) => setPw2(e.target.value)} />
+          <button className="btn primary" type="submit" disabled={busy || !pw1}>{busy ? 'Changing…' : 'Change password'}</button>
+          <button className="btn ghost" type="button" onClick={() => { setOpen(false); setErr(''); }}>Cancel</button>
+          {err && <span style={{ color: 'var(--warn)', flexBasis: '100%' }}>{err}</span>}
+        </form>
+      )}
+    </div>
+  );
+}
+
 // useState backed by localStorage: initial value comes from the last saved
 // browser value (falling back to `initial` if never saved), and every
 // subsequent change is persisted automatically — so re-opening the DATV
@@ -2903,4 +2979,4 @@ function ClockRef({ d }) {
   );
 }
 
-Object.assign(window, { DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });
+Object.assign(window, { RootPwBanner, DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });

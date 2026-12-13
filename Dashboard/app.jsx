@@ -194,6 +194,7 @@ function App() {
       <Sidebar route={route} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={op} />
       <div className="main">
         <Topbar onMenu={() => setCollapsed((c) => !c)} route={route} mqtt={d.mqtt} ver={ver} deviceName={op.deviceName} />
+        <RootPwBanner />
         <div className="scroll" key={route}>{page()}</div>
       </div>
 

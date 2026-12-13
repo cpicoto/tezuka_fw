@@ -4296,6 +4296,57 @@ static int fwupdate_spawn(const char* a1, const char* a2) {
     return 0;
 }
 
+// Root password bridge (/api/admin/rootpw): the dashboard warns while root still has the factory
+// password and lets an administrator change it. /usr/sbin/dvbt_rootpw does the work; the passwords go
+// to it on stdin. Returns its exit code (0 = ok), -1 when it could not be run; msg gets its one line.
+#define ROOTPW_BIN "/usr/sbin/dvbt_rootpw"
+
+static int rootpw_run(const char* mode, const char* input, char* msg, size_t msg_sz) {
+    int in_p[2], out_p[2];
+    if (msg_sz) msg[0] = '\0';
+    if (pipe(in_p) != 0) return -1;
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); return -1; }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, STDERR_FILENO);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execl(ROOTPW_BIN, "dvbt_rootpw", mode, (char*)NULL);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    if (input && input[0]) {
+        size_t len = strlen(input), off = 0;
+        while (off < len) {
+            ssize_t w = write(in_p[1], input + off, len - off);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            off += (size_t)w;
+        }
+    }
+    close(in_p[1]);
+    size_t got = 0;
+    while (msg_sz && got < msg_sz - 1) {
+        ssize_t r = read(out_p[0], msg + got, msg_sz - 1 - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    if (msg_sz) msg[got] = '\0';
+    close(out_p[0]);
+    for (size_t i = 0; i < got; i++) {
+        char c = msg[i];
+        if (c == '\n' || c == '\r') { msg[i] = '\0'; break; }
+        if (c == '"' || c == '\\' || (unsigned char)c < 0x20) msg[i] = ' ';
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 // {"ok":true,"installed":bool,"on_air":bool,"status":{...the updater's status file...}}
 static void build_fwupdate_json(int on_air, char* out, size_t out_sz) {
     char st[1536] = "";
@@ -5255,6 +5306,54 @@ int main(int argc, char** argv) {
                             dvbt_access_log(client_ip, req_user, "admin", "FW_INSTALL_REQ",
                                             "Dashboard asked dvbt_fwupdate to install now (the board reboots if an update installs)");
                         send_json(cfd, "{\"ok\":true,\"started\":true}");
+                    }
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/rootpw") == 0) {
+                if (!dvbt_role_is_admin(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else if (access(ROOTPW_BIN, X_OK) != 0) {
+                    send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no dvbt_rootpw\"}");
+                } else {
+                    char m[128];
+                    int rc = rootpw_run("status", NULL, m, sizeof(m));
+                    if (rc != 0) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not read the password state\"}");
+                    } else {
+                        send_json(cfd, strcmp(m, "default") == 0 ? "{\"ok\":true,\"default\":true}" : "{\"ok\":true,\"default\":false}");
+                    }
+                }
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/rootpw") == 0) {
+                if (!dvbt_role_is_admin(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized POST /api/admin/rootpw");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else if (access(ROOTPW_BIN, X_OK) != 0) {
+                    send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no dvbt_rootpw\"}");
+                } else {
+                    char cur[130] = "", npw[130] = "", in[272], m[160], j[256];
+                    if (json_get_str_dec(body, "current", cur, sizeof(cur) - 1) != 0 ||
+                        json_get_str_dec(body, "new_password", npw, sizeof(npw) - 1) != 0 || !npw[0]) {
+                        send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Specify current and new_password\"}");
+                    } else {
+                        snprintf(in, sizeof(in), "%s\n%s\n", cur, npw);
+                        int rc = rootpw_run("set", in, m, sizeof(m));
+                        memset(in, 0, sizeof(in));
+                        memset(cur, 0, sizeof(cur));
+                        memset(npw, 0, sizeof(npw));
+                        if (rc == 0 || rc == 4) {
+                            dvbt_access_log(client_ip, req_user, "admin", "ROOT_PW_CHANGED",
+                                            rc == 0 ? "Root password changed and saved" : "Root password changed, not saved in flash");
+                            snprintf(j, sizeof(j), "{\"ok\":true,\"saved\":%s,\"message\":\"%s\"}", rc == 0 ? "true" : "false", m);
+                            send_json(cfd, j);
+                        } else if (rc == 2) {
+                            dvbt_access_log(client_ip, req_user, "admin", "ROOT_PW_DENIED", "Wrong current root password");
+                            sleep(2);
+                            send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"The current password is not right\"}");
+                        } else if (rc == 3) {
+                            snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"%s\"}", m[0] ? m : "New password refused");
+                            send_json_ex(cfd, 400, "Bad Request", NULL, j);
+                        } else {
+                            send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not change the password\"}");
+                        }
                     }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/sdr_mode") == 0) {
