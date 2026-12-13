@@ -431,6 +431,36 @@
     <div class="msg" id="cfg-msg"></div>
 
     <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Forward to Repeater (another board)</h2>
+    <div class="mono" style="line-height:1.5;margin-bottom:8px;">
+      Sends the received transport stream to a repeater on another board, which carries it as one more
+      service. Make the feed key on that repeater's page (Remote Receivers) and enter it here.
+    </div>
+    <div class="form-row">
+      <label for="f-fwd-host"><span>Repeater address</span><span id="lbl-fwd-state">--</span></label>
+      <input type="text" id="f-fwd-host" maxlength="63" placeholder="IP address or host name of the repeater board" spellcheck="false">
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:1;">
+        <label for="f-fwd-port"><span>Port</span></label>
+        <input type="number" id="f-fwd-port" min="1" max="65535" step="1" placeholder="8089">
+      </div>
+      <div style="flex:1;">
+        <label for="f-fwd-slot"><span>Slot</span></label>
+        <select id="f-fwd-slot"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+      </div>
+    </div>
+    <div class="form-row">
+      <label for="f-fwd-key"><span>Feed key</span><span id="lbl-fwd-key">--</span></label>
+      <input type="password" id="f-fwd-key" maxlength="64" placeholder="leave empty to keep the stored key" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="btn-group" style="margin-top: 10px;">
+      <button class="primary" id="btn-fwd-on" type="button" style="flex:1;">Save &amp; Start Forwarding</button>
+      <button id="btn-fwd-off" type="button" style="flex:1;">Stop Forwarding</button>
+    </div>
+    <div class="msg" id="fwd-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
     <h2>Direct Stream URLs</h2>
     <div class="mono" style="word-break:break-all;">
       HTTP TS: <span id="url-http"></span><br>
@@ -874,6 +904,59 @@ async function applyConfig() {
   }
 }
 document.getElementById('btn-apply').addEventListener('click', applyConfig);
+
+// ---- Forward to a repeater on another board: GET / POST /api/forward --------------------------------
+let fwdFormInit = false;
+function renderFwd(j) {
+  const st = document.getElementById('lbl-fwd-state');
+  if (!fwdFormInit) {
+    document.getElementById('f-fwd-host').value = j.host || '';
+    document.getElementById('f-fwd-port').value = j.port || 8089;
+    document.getElementById('f-fwd-slot').value = String(j.slot || 1);
+    fwdFormInit = true;
+  }
+  document.getElementById('lbl-fwd-key').textContent = j.key_set ? 'a key is stored' : 'no key stored';
+  if (!j.enabled) { st.textContent = 'off'; st.style.color = ''; }
+  else if (j.connected) {
+    st.textContent = (j.ts_locked ? 'connected, sending' : 'connected, waiting for a signal') +
+      ` (${Number(j.sent_pkts).toLocaleString()} packets` + (j.drop_pkts > 0 ? `, ${Number(j.drop_pkts).toLocaleString()} dropped` : '') + ')';
+    st.style.color = 'var(--green, #5c5)';
+  } else { st.textContent = 'not connected' + (j.error ? ': ' + j.error : ''); st.style.color = 'var(--red, #e55)'; }
+}
+async function pollFwd() {
+  try {
+    const r = await fetch(RX_BASE + '/api/forward', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 404) { document.getElementById('lbl-fwd-state').textContent = 'not available on this firmware'; return; }
+    if (!r.ok) return;
+    renderFwd(await r.json());
+  } catch (e) {}
+}
+async function postFwd(body) {
+  const msg = document.getElementById('fwd-msg');
+  try {
+    const r = await fetch(RX_BASE + '/api/forward', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
+    const j = await r.json();
+    msg.textContent = j.ok ? (j.enabled ? 'Saved. Forwarding is on.' : 'Forwarding is off.') : `Error: ${j.error || 'failed'}`;
+    if (j.ok) { document.getElementById('f-fwd-key').value = ''; renderFwd(j); }
+  } catch (e) { msg.textContent = 'Request failed: ' + e.message; }
+}
+document.getElementById('btn-fwd-on').addEventListener('click', () => {
+  const body = {
+    enabled: true,
+    host: document.getElementById('f-fwd-host').value.trim(),
+    port: parseInt(document.getElementById('f-fwd-port').value, 10) || 8089,
+    slot: parseInt(document.getElementById('f-fwd-slot').value, 10) || 1
+  };
+  const k = document.getElementById('f-fwd-key').value.trim();
+  if (k) body.key = k;
+  postFwd(body);
+});
+document.getElementById('btn-fwd-off').addEventListener('click', () => postFwd({ enabled: false }));
+pollFwd();
+setInterval(pollFwd, 2000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.

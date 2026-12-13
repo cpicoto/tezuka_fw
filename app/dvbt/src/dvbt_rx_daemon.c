@@ -50,6 +50,8 @@
 #include "dvbt_devname.h"
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
+#include "dvbt_feed.h"
+#include <netdb.h>
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -1459,6 +1461,258 @@ static int parse_json_str(const char* body, const char* key, char* out, size_t l
     return 0;
 }
 
+// ---- TS forward to a repeater on another board (GET / POST /api/forward; dvbt_feed.h) --------------------
+// While on, and only while the receiver has TS lock, the decoded TS also goes over one TCP connection to
+// the feed slot of a repeater on another board, which carries it as one more service of its multiplex.
+// The credential is that slot's feed key (made on the repeater page); it is kept on this board's SD card
+// (rx_forward.json) and is never returned by the API.
+#define FWD_CFG_FILE   "/boot/dvbt/rx_forward.json"
+#define FWD_RING_PKTS  8192u                     // 1.5 MB: 2 s at 6 Mbit/s
+typedef struct {
+    pthread_mutex_t lock;                        // configuration and status
+    int       enabled, port, slot;
+    char      host[64];
+    char      key[FEED_KEY_HEX + 1];
+    unsigned  cfg_gen;                           // bumps on every configuration change: the link restarts
+    int       connected;
+    char      err[96];
+    double    t_conn;
+    uint64_t  connects;
+    // ring: one producer (the decoder, ts_emit_packet) and one consumer (fwd_thread_fn)
+    uint8_t*  ring;
+    uint64_t  wr, rd;                            // packets (atomic)
+    uint64_t  sent_pkts, drop_pkts;              // atomic
+    int       active;                            // atomic: the link is up, the decoder may fill the ring
+} RxFwd;
+static RxFwd g_fwd = {.lock = PTHREAD_MUTEX_INITIALIZER, .port = 8089, .slot = 1};
+
+// decoder thread: one decoded TS packet (the caller checked g_fwd.active and TS lock)
+static inline void fwd_push(const uint8_t pkt[188]) {
+    if (pkt[1] == 0x1F && pkt[2] == 0xFF) return;                // null packets carry nothing
+    uint64_t w = __atomic_load_n(&g_fwd.wr, __ATOMIC_RELAXED);
+    uint64_t r = __atomic_load_n(&g_fwd.rd, __ATOMIC_ACQUIRE);
+    if (w - r >= FWD_RING_PKTS) { __atomic_fetch_add(&g_fwd.drop_pkts, 1, __ATOMIC_RELAXED); return; }
+    memcpy(g_fwd.ring + (size_t)(w % FWD_RING_PKTS) * 188, pkt, 188);
+    __atomic_store_n(&g_fwd.wr, w + 1, __ATOMIC_RELEASE);
+}
+
+static const char* fwd_cfg_path(void) {
+    return (dvbt_boot_sd_mounted() && access("/boot/dvbt", W_OK) == 0) ? FWD_CFG_FILE : "/tmp/dvbt_rx_forward.json";
+}
+
+// caller holds g_fwd.lock
+static void fwd_save_locked(void) {
+    char j[320];
+    int n = snprintf(j, sizeof(j), "{\"enabled\":%s,\"host\":\"%s\",\"port\":%d,\"slot\":%d,\"key\":\"%s\"}\n",
+                     g_fwd.enabled ? "true" : "false", g_fwd.host, g_fwd.port, g_fwd.slot, g_fwd.key);
+    if (n > 0 && dvbt_atomic_write_file(fwd_cfg_path(), 0600, j, (size_t)n) != 0)
+        fprintf(stderr, "[fwd] could not write %s\n", fwd_cfg_path());
+    memset(j, 0, sizeof(j));
+}
+
+static int fwd_host_ok(const char* h) {
+    size_t n = strlen(h);
+    if (n == 0 || n > 63) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        char c = h[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static int fwd_json_bool(const char* b, const char* k, int* out) {
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", k);
+    const char* p = strstr(b, pat);
+    if (!p || (p = strchr(p + strlen(pat), ':')) == NULL) return -1;
+    p++;
+    while (*p == ' ') p++;
+    if (strncmp(p, "true", 4) == 0 || *p == '1') { *out = 1; return 0; }
+    if (strncmp(p, "false", 5) == 0 || *p == '0') { *out = 0; return 0; }
+    return -1;
+}
+
+// Merge the keys given ({"enabled","host","port","slot","key"}). 0 = ok, else -1 with a message.
+// from_file: no validation message needed and nothing is saved.
+static int fwd_config_apply(const char* b, int from_file, char* err, size_t err_sz) {
+    char host[96] = "", key[96] = "";
+    double dv;
+    int en = -1, have_host, have_key, port = -1, slot = -1;
+    have_host = parse_json_str(b, "host", host, sizeof(host)) == 0;
+    have_key = parse_json_str(b, "key", key, sizeof(key)) == 0;
+    (void)fwd_json_bool(b, "enabled", &en);
+    if (parse_json_double(b, "port", &dv) == 0) port = (int)dv;
+    if (parse_json_double(b, "slot", &dv) == 0) slot = (int)dv;
+    if (have_host && host[0] && !fwd_host_ok(host)) { snprintf(err, err_sz, "host must be an IP address or a host name"); return -1; }
+    if (have_key && key[0] && !feed_is_hex(key, FEED_KEY_HEX)) { snprintf(err, err_sz, "the feed key is 64 hex digits"); return -1; }
+    if (port != -1 && (port < 1 || port > 65535)) { snprintf(err, err_sz, "port must be 1..65535"); return -1; }
+    if (slot != -1 && (slot < 1 || slot > 3)) { snprintf(err, err_sz, "slot must be 1..3"); return -1; }
+    pthread_mutex_lock(&g_fwd.lock);
+    if (have_host) snprintf(g_fwd.host, sizeof(g_fwd.host), "%.63s", host);
+    if (have_key) snprintf(g_fwd.key, sizeof(g_fwd.key), "%.64s", key);
+    if (port != -1) g_fwd.port = port;
+    if (slot != -1) g_fwd.slot = slot;
+    if (en != -1) g_fwd.enabled = en;
+    int rc = 0;
+    if (g_fwd.enabled && (!g_fwd.host[0] || !g_fwd.key[0])) {
+        g_fwd.enabled = 0;
+        if (!from_file) { snprintf(err, err_sz, "set the repeater address and the feed key first"); rc = -1; }
+    }
+    g_fwd.cfg_gen++;
+    g_fwd.err[0] = '\0';
+    if (!from_file) fwd_save_locked();
+    pthread_mutex_unlock(&g_fwd.lock);
+    memset(key, 0, sizeof(key));
+    return rc;
+}
+
+static void fwd_config_load(void) {
+    const char* paths[2] = {FWD_CFG_FILE, "/tmp/dvbt_rx_forward.json"};
+    for (int i = 0; i < 2; ++i) {
+        FILE* f = fopen(paths[i], "r");
+        if (!f) continue;
+        char b[512], err[96];
+        size_t n = fread(b, 1, sizeof(b) - 1, f);
+        fclose(f);
+        b[n] = '\0';
+        (void)fwd_config_apply(b, 1, err, sizeof(err));
+        memset(b, 0, sizeof(b));
+        return;
+    }
+}
+
+// GET /api/forward (the key itself is never returned)
+static void fwd_status_json(char* out, size_t sz, int ts_locked) {
+    pthread_mutex_lock(&g_fwd.lock);
+    snprintf(out, sz,
+             "{\"ok\":true,\"enabled\":%s,\"host\":\"%s\",\"port\":%d,\"slot\":%d,\"key_set\":%s,"
+             "\"connected\":%s,\"connected_s\":%.0f,\"connects\":%llu,\"error\":\"%s\","
+             "\"sent_pkts\":%llu,\"drop_pkts\":%llu,\"ts_locked\":%s}",
+             g_fwd.enabled ? "true" : "false", g_fwd.host, g_fwd.port, g_fwd.slot, g_fwd.key[0] ? "true" : "false",
+             g_fwd.connected ? "true" : "false", g_fwd.connected ? now_sec() - g_fwd.t_conn : -1.0,
+             (unsigned long long)g_fwd.connects, g_fwd.err,
+             (unsigned long long)__atomic_load_n(&g_fwd.sent_pkts, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_fwd.drop_pkts, __ATOMIC_RELAXED),
+             ts_locked ? "true" : "false");
+    pthread_mutex_unlock(&g_fwd.lock);
+}
+
+static int fwd_connect(const char* host, int port, char* err, size_t err_sz) {
+    struct addrinfo hints, *res = NULL;
+    char ps[8];
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    snprintf(ps, sizeof(ps), "%d", port);
+    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) { snprintf(err, err_sz, "cannot resolve %.60s", host); return -1; }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { freeaddrinfo(res); snprintf(err, err_sz, "no socket"); return -1; }
+    struct timeval tv = {5, 0};
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));   // also bounds connect()
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0) { snprintf(err, err_sz, "cannot reach %.48s:%d", host, port); close(fd); return -1; }
+    return fd;
+}
+
+// sleep up to ms, ending early when the daemon stops or the configuration changes
+static void fwd_wait(int ms, unsigned gen) {
+    for (int t = 0; t < ms && !g_stop; t += 100) {
+        pthread_mutex_lock(&g_fwd.lock);
+        unsigned g = g_fwd.cfg_gen;
+        pthread_mutex_unlock(&g_fwd.lock);
+        if (g != gen) return;
+        struct timespec sl = {0, 100000000L};
+        nanosleep(&sl, NULL);
+    }
+}
+
+static void* fwd_thread_fn(void* arg) {
+    (void)arg;
+    static uint8_t null_pkt[188];
+    memset(null_pkt, 0xFF, sizeof(null_pkt));
+    null_pkt[0] = 0x47; null_pkt[1] = 0x1F; null_pkt[2] = 0xFF; null_pkt[3] = 0x10;
+    uint8_t* buf = (uint8_t*)malloc(64 * 188);
+    int backoff_ms = 5000;
+    while (!g_stop && buf) {
+        char host[64], key[FEED_KEY_HEX + 1], err[96] = "";
+        pthread_mutex_lock(&g_fwd.lock);
+        int en = g_fwd.enabled, port = g_fwd.port, slot = g_fwd.slot;
+        unsigned gen = g_fwd.cfg_gen;
+        snprintf(host, sizeof(host), "%s", g_fwd.host);
+        snprintf(key, sizeof(key), "%s", g_fwd.key);
+        pthread_mutex_unlock(&g_fwd.lock);
+        if (!en) { memset(key, 0, sizeof(key)); fwd_wait(500, gen); continue; }
+
+        int fd = fwd_connect(host, port, err, sizeof(err));
+        if (fd >= 0 && feed_client_handshake(fd, host, slot, key, err, sizeof(err)) != 0) { close(fd); fd = -1; }
+        memset(key, 0, sizeof(key));
+        if (fd < 0) {
+            pthread_mutex_lock(&g_fwd.lock);
+            if (g_fwd.cfg_gen == gen) snprintf(g_fwd.err, sizeof(g_fwd.err), "%s", err);
+            pthread_mutex_unlock(&g_fwd.lock);
+            fwd_wait(backoff_ms, gen);                       // 5, 10, 20, 40, 60 s: stays under the repeater's limiter
+            backoff_ms = backoff_ms >= 30000 ? 60000 : backoff_ms * 2;
+            continue;
+        }
+        backoff_ms = 5000;
+        pthread_mutex_lock(&g_fwd.lock);
+        g_fwd.connected = 1; g_fwd.t_conn = now_sec(); g_fwd.connects++; g_fwd.err[0] = '\0';
+        pthread_mutex_unlock(&g_fwd.lock);
+        fprintf(stderr, "[fwd] feeding %s:%d slot %d\n", host, port, slot);
+        __atomic_store_n(&g_fwd.rd, __atomic_load_n(&g_fwd.wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fwd.active, 1, __ATOMIC_RELEASE);
+        double t_sent = now_sec(), t_chk = t_sent;
+        const char* why = "stopped";
+        while (!g_stop) {
+            uint64_t r = __atomic_load_n(&g_fwd.rd, __ATOMIC_RELAXED);
+            uint64_t w = __atomic_load_n(&g_fwd.wr, __ATOMIC_ACQUIRE);
+            double t = now_sec();
+            if (w != r) {
+                int n = (w - r > 64) ? 64 : (int)(w - r);
+                for (int k = 0; k < n; ++k)
+                    memcpy(buf + (size_t)k * 188, g_fwd.ring + (size_t)((r + (uint64_t)k) % FWD_RING_PKTS) * 188, 188);
+                if (feed_send_all(fd, buf, (size_t)n * 188) != 0) { why = "connection lost"; break; }
+                __atomic_store_n(&g_fwd.rd, r + (uint64_t)n, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_fwd.sent_pkts, (uint64_t)n, __ATOMIC_RELAXED);
+                t_sent = t;
+            } else {
+                if (t - t_sent > FEED_KEEPALIVE_MS / 1000.0) {      // nothing to send (no lock): keep the link up
+                    if (feed_send_all(fd, null_pkt, 188) != 0) { why = "connection lost"; break; }
+                    t_sent = t;
+                }
+                struct timespec sl = {0, 5000000L};
+                nanosleep(&sl, NULL);
+            }
+            if (t - t_chk > 0.25) {                                 // configuration changed, or the repeater closed
+                t_chk = t;
+                char c;
+                ssize_t rr = recv(fd, &c, 1, MSG_DONTWAIT);
+                if (rr == 0 || (rr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    why = "closed by the repeater"; break;
+                }
+                pthread_mutex_lock(&g_fwd.lock);
+                unsigned g = g_fwd.cfg_gen;
+                pthread_mutex_unlock(&g_fwd.lock);
+                if (g != gen) { why = ""; break; }
+            }
+        }
+        __atomic_store_n(&g_fwd.active, 0, __ATOMIC_RELEASE);
+        close(fd);
+        pthread_mutex_lock(&g_fwd.lock);
+        g_fwd.connected = 0;
+        if (g_fwd.cfg_gen == gen) snprintf(g_fwd.err, sizeof(g_fwd.err), "%s", why);
+        pthread_mutex_unlock(&g_fwd.lock);
+        fprintf(stderr, "[fwd] link to %s:%d ended%s%s\n", host, port, why[0] ? ": " : "", why);
+        fwd_wait(2000, gen);
+    }
+    free(buf);
+    return NULL;
+}
+
 static int send_json_resp(int fd, int code, const char* status, const char* body,
                           int keep_alive, int no_store) {
     char out[2560];
@@ -1747,6 +2001,33 @@ static void* http_worker_fn(void* arg) {
                         char jbuf[8192];
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
                         send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
+                    }
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/forward") == 0) {
+                char fj[640];
+                fwd_status_json(fj, sizeof(fj), w->ts_locked);
+                send_rc = send_json_resp(cfd, 200, "OK", fj, keep_alive, 1);
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/forward") == 0) {
+                // TS forward to a repeater on another board: {"enabled","host","port","slot","key"}. Same role as /api/repeat.
+                if (!dvbt_role_can_tx(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_FORWARD_BLOCKED", "Insufficient role for the TS forward");
+                    send_rc = send_json_resp(cfd, 403, "Forbidden",
+                                             "{\"ok\":false,\"error\":\"Operator or Admin role required\"}",
+                                             keep_alive, 1);
+                } else {
+                    char ferr[96] = "", fj[640];
+                    if (fwd_config_apply(hdr_end + 4, 0, ferr, sizeof(ferr)) != 0) {
+                        snprintf(fj, sizeof(fj), "{\"ok\":false,\"error\":\"%s\"}", ferr);
+                        send_rc = send_json_resp(cfd, 400, "Bad Request", fj, keep_alive, 1);
+                    } else {
+                        char dt[160];
+                        pthread_mutex_lock(&g_fwd.lock);
+                        snprintf(dt, sizeof(dt), "TS forward %s -> %.63s:%d slot %d", g_fwd.enabled ? "on" : "off",
+                                 g_fwd.host, g_fwd.port, g_fwd.slot);
+                        pthread_mutex_unlock(&g_fwd.lock);
+                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_FORWARD_CONFIG", dt);
+                        fwd_status_json(fj, sizeof(fj), w->ts_locked);
+                        send_rc = send_json_resp(cfd, 200, "OK", fj, keep_alive, 1);
                     }
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/repeat") == 0) {
@@ -2759,6 +3040,7 @@ static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     } else if (ts->rep_fill > 0) {
         ts->rep_fill = 0;   // lock lost or repeater off: drop the partial datagram
     }
+    if (__atomic_load_n(&g_fwd.active, __ATOMIC_RELAXED) && g_web.ts_locked) fwd_push(pkt);   // POST /api/forward
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -3690,6 +3972,12 @@ int main(int argc, char** argv) {
     } while (0)
     // 1 Hz receiver housekeeping (idle unlock, /api/perf freshness, ADC DMA overflows, ring fill)
     if (pthread_create(&hk_tid, NULL, rx_housekeeping_fn, NULL) == 0) hk_started = 1;
+    {   // TS forward to a repeater on another board (POST /api/forward)
+        g_fwd.ring = (uint8_t*)malloc((size_t)FWD_RING_PKTS * 188);
+        fwd_config_load();
+        pthread_t fwd_tid;
+        if (g_fwd.ring && pthread_create(&fwd_tid, NULL, fwd_thread_fn, NULL) == 0) pthread_detach(fwd_tid);
+    }
     rx_last_load();
     if (fpga_base != 0) {
         int want_hw_fec = (!force_sw_fec && !ts_relay_mode) ? 1 : 0;

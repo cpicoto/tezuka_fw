@@ -165,6 +165,67 @@ Mind that the repeater output must be faster than its input to carry anything
 extra: a 2 MHz 64-QAM 2/3 input (6.03 Mbps) fills a 6 MHz QPSK 2/3 output
 (also 6.03 Mbps) completely. With that input use QPSK 3/4 or faster at 6 MHz.
 
+## Remote receivers: programs from other boards
+
+A receiver on another board can send the transport stream it decodes to this repeater over the
+network. The repeater carries it as one more service of the transmitted multiplex, next to the
+locally received program: up to three remote receivers, services 2 to 4.
+
+| | Service id | PMT PID | Video | Audio |
+|---|---|---|---|---|
+| Local program (service 1) | 435 | 0x640 | 0x641 | 0x642 |
+| Remote receiver, slot 1 | 436 | 0x650 | 0x651 | 0x652 |
+| Remote receiver, slot 2 | 437 | 0x660 | 0x661 | 0x662 |
+| Remote receiver, slot 3 | 438 | 0x670 | 0x671 | 0x672 |
+
+Each service keeps its own clock (PCR); the first program of the remote stream is carried.
+
+### Setting it up
+
+1. On the **repeater** page, card **Remote Receivers**: type a service name on a free slot and press
+   **Add remote receiver**. The page shows the **feed key** of that slot once. Copy it.
+2. On the **other board's receiver page** (`http://<other board>:8088/`), card **Forward to
+   Repeater**: enter the repeater's address, port 8089, the slot number and the feed key, then
+   **Save & Start Forwarding**.
+3. The Remote Receivers card shows the link: "waiting for the receiver", "connected, no signal" or
+   "signal", with the rate and the packets cut for lack of room.
+
+The receiver sends only while it has a signal (TS lock). It reconnects by itself after a network
+break or a restart of either board; both boards remember the settings on their SD card.
+
+### Who may feed the transmitter
+
+- A feed key is made for one slot and opens only that slot's stream input. It is not a pairing
+  token: it cannot change settings, start the transmitter or read anything.
+- The key itself never crosses the network (the receiver proves it knows the key) and the repeater
+  stores only a check value. **New key** replaces it and disconnects the receiver until it has the
+  new one; **Delete** removes the feed and its service.
+- A wrong key is logged (`FEED_REJECT` in the access log) and that address has to wait 2 s, then
+  4 s ... up to 60 s before its next attempt.
+- No feeds exist until you add one.
+
+### May key TX
+
+By default a remote receiver only adds its program while the repeater is already on the air (local
+signal, or netmode). Tick **May key TX** to let it put the repeater on the air by itself: while
+that receiver is locked on a signal the transmitter keys up, even with no local signal, and unkeys
+2 s after the signal is gone. Its signal then also counts as the deadman heartbeat, like the local
+receiver's. The TX time-out timer still limits each transmission. This needs the repeater started
+(armed, multiplexer on).
+
+### Capacity
+
+The local program keeps priority. Remote receivers share what it leaves, in slot order, and are cut
+first when the output mode is too slow; the card turns orange or red and names the slowest faster
+mode that carries everything. A cap per remote receiver can be set with `cap_kbps` (API).
+
+## The transmitted stream on a PC
+
+`http://<board>:8089/stream.ts` (paired device) is the transport stream exactly as it is
+transmitted, all services included, without the null packets (`?nulls=1` keeps them). It flows
+only while the transmitter is on the air. HiDesReceiver reads it with its "Repeater output"
+source, lists the programs and re-sends each one on its own UDP port for OBS. Up to 4 clients.
+
 ## Known limit: 2 MHz 64-QAM 7/8 on 23 cm
 
 At 1265 MHz, a 2 MHz 64-QAM 7/8 signal decodes with about 8 uncorrectable packets per second, in

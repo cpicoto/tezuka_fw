@@ -53,6 +53,7 @@
 #include "dvbt_mux.h"
 #include "dvbt_aux.h"
 #include "dvbt_pts_probe.h"
+#include "dvbt_feed.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -993,6 +994,30 @@ static void sess_json(TxDaemon* d, char* out, size_t sz) {   // d->lock held
 
 static TxDaemon g_tx;
 
+// ---- Output tap: the TS exactly as it goes to the modulator, for GET /stream.ts (paired devices) ---------
+// One writer (the modulator thread) and lock-free readers that each keep their own position and skip ahead
+// when they fall a whole ring behind. Nothing is copied while no client is connected.
+#define TAP_PKTS        16384                    // 3.0 MB: 4 s at 6 Mbit/s
+#define TAP_BYTES       ((uint64_t)TAP_PKTS * 188u)
+#define TAP_MAX_CLIENTS 4
+static uint8_t* g_tap_buf = NULL;
+static uint64_t g_tap_wr = 0;                    // bytes ever written (atomic)
+static int      g_tap_clients = 0;               // atomic
+static inline void tap_push(const uint8_t pkt[188]) {
+    if (!g_tap_buf || __atomic_load_n(&g_tap_clients, __ATOMIC_RELAXED) <= 0) return;
+    uint64_t w = __atomic_load_n(&g_tap_wr, __ATOMIC_RELAXED);
+    memcpy(g_tap_buf + (size_t)(w % TAP_BYTES), pkt, 188);
+    __atomic_store_n(&g_tap_wr, w + 188, __ATOMIC_RELEASE);
+}
+
+// ---- Remote receivers: a feed that is allowed to key the transmitter (feed code further down) -------------
+// mux_now_ns() of the last TS payload packet from such a feed; 0 = none yet (atomic)
+static int64_t g_feed_key_ns = 0;
+static inline int feed_key_recent(double idle_s) {
+    int64_t t = __atomic_load_n(&g_feed_key_ns, __ATOMIC_RELAXED);
+    return t != 0 && (mux_now_ns() - t) < (int64_t)(idle_s * 1e9);
+}
+
 // UDP (:5000) + TCP (:5000) MPEG-TS ingest thread (always listening when running)
 static void* net_ingest_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
@@ -1666,6 +1691,14 @@ static void* tx_mod_thread(void* arg) {
             }
             pthread_mutex_unlock(&d->ring.mtx);
             should_key = has_data || prekey;
+            if (!should_key && feed_key_recent(idle_s)) {
+                // A remote receiver that is allowed to key has a signal (doc/dvbt_repeater.md, "Remote
+                // receivers"): its program is a service of the multiplex, so this needs mux mode.
+                pthread_mutex_lock(&g_mux.lock);
+                int mux_cfg_on = g_mux.enabled;
+                pthread_mutex_unlock(&g_mux.lock);
+                if (mux_cfg_on) should_key = 1;
+            }
             // last_rx_time 0 with input seen before: /api/tx/stop cleared the ring (a stop, not an idle)
             unkey_why = eof_drained ? "eof" : (last_rx <= 0.0 ? "stop" : "idle");
         }
@@ -1972,6 +2005,7 @@ static void* tx_mod_thread(void* arg) {
                     pkts_since_sdt++;
                 }
             }
+            tap_push(pkt);                          // GET /stream.ts: the output as transmitted
             int use_hw_tx_fec = tx_fpga_has_hw_fec(d->fpga);
             int push_ready = 0;
             uint32_t push_bytes = 0;
@@ -3319,7 +3353,9 @@ static void* mux_udp_ingest_thread(void* arg) {
     uint8_t buf[65536];
     while (!g_stop) {
         pthread_mutex_lock(&g_mux.lock);
-        int want = g_mux.enabled && g_mux.src[si].enabled ? g_mux.src[si].port : 0;
+        // a slot given to a remote receiver (kind "feed") takes its TS from the feed link, not from UDP
+        int want = g_mux.enabled && g_mux.src[si].enabled && strcmp(g_mux.src[si].kind, "feed") != 0
+                   ? g_mux.src[si].port : 0;
         pthread_mutex_unlock(&g_mux.lock);
         if (want != bound) {
             if (fd >= 0) { close(fd); fd = -1; }
@@ -4272,6 +4308,491 @@ static void send_json(int fd, const char* j) {
 }
 
 // ============================================================================
+// Remote receivers ("feeds"): another board's receiver sends its TS over the feed link (dvbt_feed.h) and
+// the multiplexer carries it as service 2..4 (mux sources 1..3). doc/dvbt_repeater_dev.md, "Remote receivers".
+//
+// Access: every feed has its own key, valid for its slot only; the daemon keeps the verifier derived from
+// it (feeds.json), never the key. A feed connection can do one thing: push TS into its slot. It may key
+// the transmitter only if the operator turned "can key" on for that feed.
+// Lock order: g_feed_lock before g_mux.lock / g_tx.lock (never the other way round).
+// ============================================================================
+#define FEED_CFG_FILE    "/boot/dvbt/feeds.json"
+#define FEED_MAX_PENDING 4                       // connections between the 101 reply and their proof
+
+typedef struct {
+    // configuration (persisted)
+    int       configured, enabled, can_key;
+    char      name[33];
+    char      verifier[65];
+    long long created;
+    // runtime
+    unsigned  gen;                               // bumps on connect, re-key, turn-off, delete: older connections end
+    int       connected;
+    char      peer[48];
+    double    t_conn, t_last;
+    uint64_t  in_pkts, null_pkts, connects, rejects, sync_losses;
+    double    kbps;
+} FeedSlot;
+
+static FeedSlot        g_feed[MUX_MAX_SRC];      // [1..3]; [0] unused (source 0 is the local input)
+static pthread_mutex_t g_feed_lock = PTHREAD_MUTEX_INITIALIZER;
+static FeedRl          g_feed_rl;
+static int             g_feed_pending = 0;
+static int             g_http_port = 8089;   // this daemon's HTTP port (the feed link connects to it)
+
+static const char* feed_cfg_path(void) {
+    return (dvbt_boot_sd_mounted() && access("/boot/dvbt", W_OK) == 0) ? FEED_CFG_FILE : "/tmp/dvbt_feeds.json";
+}
+
+// caller holds g_feed_lock
+static void feed_config_save_locked(void) {
+    char j[1536], nm[200];
+    size_t pos = 0;
+    pos += (size_t)snprintf(j + pos, sizeof(j) - pos, "{\"version\":1");
+    for (int i = 1; i < MUX_MAX_SRC; ++i) {
+        const FeedSlot* f = &g_feed[i];
+        if (!f->configured) continue;
+        pos += (size_t)snprintf(j + pos, sizeof(j) - pos,
+                                ",\"f%d_enabled\":%s,\"f%d_can_key\":%s,\"f%d_name\":\"%s\",\"f%d_verifier\":\"%s\",\"f%d_created\":%lld",
+                                i, f->enabled ? "true" : "false", i, f->can_key ? "true" : "false",
+                                i, mux_json_esc(f->name, nm, sizeof(nm)), i, f->verifier, i, f->created);
+    }
+    pos += (size_t)snprintf(j + pos, sizeof(j) - pos, "}\n");
+    const char* path = feed_cfg_path();
+    if (dvbt_atomic_write_file(path, 0600, j, pos) != 0)
+        fprintf(stderr, "[feed] could not write %s\n", path);
+}
+
+// The mux shows a slot that belongs to a feed as kind "feed" (its UDP port is then not opened)
+static void feed_sync_mux_locked(void) {
+    pthread_mutex_lock(&g_mux.lock);
+    for (int i = 1; i < MUX_MAX_SRC; ++i)
+        snprintf(g_mux.src[i].kind, sizeof(g_mux.src[i].kind), "%s", g_feed[i].configured ? "feed" : "udp");
+    pthread_mutex_unlock(&g_mux.lock);
+}
+
+static void feed_config_load(void) {
+    const char* paths[2] = {FEED_CFG_FILE, "/tmp/dvbt_feeds.json"};
+    pthread_mutex_lock(&g_feed_lock);
+    for (int pi = 0; pi < 2; ++pi) {
+        FILE* fp = fopen(paths[pi], "r");
+        if (!fp) continue;
+        char b[2048];
+        size_t n = fread(b, 1, sizeof(b) - 1, fp);
+        fclose(fp);
+        b[n] = '\0';
+        for (int i = 1; i < MUX_MAX_SRC; ++i) {
+            FeedSlot* f = &g_feed[i];
+            char key[32], sv[96];
+            int iv;
+            double dv;
+            snprintf(key, sizeof(key), "f%d_verifier", i);
+            if (json_get_str(b, key, sv, sizeof(sv)) != 0 || !feed_is_hex(sv, 64)) continue;
+            snprintf(f->verifier, sizeof(f->verifier), "%.64s", sv);
+            f->configured = 1;
+            f->enabled = 1;
+            snprintf(key, sizeof(key), "f%d_enabled", i);
+            if (json_get_bool(b, key, &iv) == 0) f->enabled = iv;
+            snprintf(key, sizeof(key), "f%d_can_key", i);
+            if (json_get_bool(b, key, &iv) == 0) f->can_key = iv;
+            snprintf(key, sizeof(key), "f%d_name", i);
+            if (json_get_str_dec(b, key, sv, sizeof(sv)) == 0) snprintf(f->name, sizeof(f->name), "%.32s", sv);
+            snprintf(key, sizeof(key), "f%d_created", i);
+            if (json_get_double(b, key, &dv) == 0) f->created = (long long)dv;
+        }
+        break;
+    }
+    feed_sync_mux_locked();
+    pthread_mutex_unlock(&g_feed_lock);
+}
+
+// GET /api/repeater/feeds. key != NULL: the new key of slot key_slot, shown this once.
+static int feed_status_json(char* out, size_t sz, const char* key, int key_slot) {
+    size_t pos = 0;
+    double now = now_sec();
+    int64_t now_ns = mux_now_ns();
+#define FJ(...) do { int _n = snprintf(out + pos, pos < sz ? sz - pos : 0, __VA_ARGS__); if (_n > 0) pos += (size_t)_n; } while (0)
+    pthread_mutex_lock(&g_feed_lock);
+    pthread_mutex_lock(&g_mux.lock);
+    FJ("{\"ok\":true,\"mux_enabled\":%s,\"port\":%d,", g_mux.enabled ? "true" : "false", g_http_port);
+    if (key) FJ("\"slot\":%d,\"key\":\"%s\",", key_slot, key);
+    FJ("\"feeds\":[");
+    for (int i = 1; i < MUX_MAX_SRC; ++i) {
+        const FeedSlot* f = &g_feed[i];
+        MuxSource* s = &g_mux.src[i];
+        char nm[200], pe[100], sn0[33], sn[200];
+        mux_service_name(&g_mux, s, i, sn0, sizeof(sn0));
+        pthread_mutex_lock(&s->lock);
+        double ovl_s = 0.0;
+        int ovl = mux_src_overload(s, now_ns, &ovl_s);
+        FJ("%s{\"slot\":%d,\"configured\":%s,\"enabled\":%s,\"can_key\":%s,\"name\":\"%s\",\"created\":%lld,"
+           "\"connected\":%s,\"peer\":\"%s\",\"connected_s\":%.0f,\"age_s\":%.1f,\"kbps\":%.0f,"
+           "\"in_pkts\":%llu,\"null_pkts\":%llu,\"connects\":%llu,\"rejects\":%llu,\"sync_losses\":%llu,"
+           "\"service_id\":%u,\"service_name\":\"%s\",\"pmt_pid\":%u,\"mux_source_enabled\":%s,\"running\":%s,"
+           "\"cap_kbps\":%d,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"overflow_drops\":%llu,\"overload\":%s}",
+           i > 1 ? "," : "", i, f->configured ? "true" : "false", f->enabled ? "true" : "false",
+           f->can_key ? "true" : "false", mux_json_esc(f->name, nm, sizeof(nm)), f->created,
+           f->connected ? "true" : "false", mux_json_esc(f->connected ? f->peer : "", pe, sizeof(pe)),
+           f->connected ? now - f->t_conn : -1.0, (f->connected && f->t_last > 0.0) ? now - f->t_last : -1.0,
+           f->connected ? f->kbps : 0.0,
+           (unsigned long long)f->in_pkts, (unsigned long long)f->null_pkts, (unsigned long long)f->connects,
+           (unsigned long long)f->rejects, (unsigned long long)f->sync_losses,
+           s->sid, mux_json_esc(sn0, sn, sizeof(sn)), s->pid_base, s->enabled ? "true" : "false",
+           mux_src_running(s, now_ns) ? "true" : "false", s->cap_kbps,
+           (unsigned long long)s->out_pkts, (unsigned long long)s->drop_pkts, (unsigned long long)s->ovf_pkts,
+           ovl ? "true" : "false");
+        pthread_mutex_unlock(&s->lock);
+    }
+    FJ("]}");
+    pthread_mutex_unlock(&g_mux.lock);
+    pthread_mutex_unlock(&g_feed_lock);
+#undef FJ
+    return (int)pos;
+}
+
+// POST /api/repeater/feeds {"action":"create|update|rekey|delete","slot":1..3,"name":"..","can_key":bool,
+// "enabled":bool,"cap_kbps":n}. Returns 0, or an HTTP status with a message. new_key (65 bytes) is filled
+// by create and rekey; *slot_out is the slot acted on.
+static int feed_config_post(const char* body, char* new_key, int* slot_out, char* err, size_t err_sz, char* what, size_t what_sz) {
+    char action[16] = "", name[96] = "";
+    double dv;
+    int iv, slot = 0, have_name, have_cap = 0, cap = 0;
+    new_key[0] = '\0';
+    (void)json_get_str(body, "action", action, sizeof(action));
+    if (json_get_double(body, "slot", &dv) == 0) slot = (int)dv;
+    have_name = json_get_str_dec(body, "name", name, sizeof(name)) == 0;
+    if (have_name) {
+        for (char* c = name; *c; ++c) if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7E) *c = '?';
+        name[32] = '\0';
+    }
+    if (json_get_double(body, "cap_kbps", &dv) == 0 && dv >= 0 && dv <= 20000) { have_cap = 1; cap = (int)dv; }
+    int is_create = strcmp(action, "create") == 0, is_update = strcmp(action, "update") == 0;
+    int is_rekey = strcmp(action, "rekey") == 0, is_delete = strcmp(action, "delete") == 0;
+    if (!is_create && !is_update && !is_rekey && !is_delete) {
+        snprintf(err, err_sz, "action must be create, update, rekey or delete");
+        return 400;
+    }
+    int rc = 0, src_enable = -1;
+    pthread_mutex_lock(&g_feed_lock);
+    if (is_create && slot == 0)
+        for (int i = 1; i < MUX_MAX_SRC && !slot; ++i) if (!g_feed[i].configured) slot = i;
+    if (slot < 1 || slot >= MUX_MAX_SRC) {
+        snprintf(err, err_sz, is_create ? "all %d feed slots are in use" : "slot must be 1..%d", MUX_MAX_SRC - 1);
+        rc = is_create ? 409 : 400;
+    } else {
+        FeedSlot* f = &g_feed[slot];
+        if (is_create && f->configured) {
+            snprintf(err, err_sz, "slot %d already has a feed (delete it, or use rekey)", slot);
+            rc = 409;
+        } else if (!is_create && !f->configured) {
+            snprintf(err, err_sz, "slot %d has no feed", slot);
+            rc = 404;
+        } else if (is_delete) {
+            unsigned g = f->gen + 1;
+            memset(f, 0, sizeof(*f));
+            f->gen = g;
+            src_enable = 0;
+            snprintf(what, what_sz, "Feed slot %d deleted", slot);
+        } else {
+            if (is_create || is_rekey) {
+                char ver[65];
+                if (dvbt_rand_hex(32, new_key) != 0 || feed_verifier_from_key(new_key, ver) != 0) {
+                    new_key[0] = '\0';
+                    snprintf(err, err_sz, "could not make a feed key");
+                    rc = 500;
+                } else {
+                    if (is_create) {
+                        unsigned g = f->gen;
+                        memset(f, 0, sizeof(*f));
+                        f->gen = g;
+                        f->configured = 1;
+                        f->enabled = 1;
+                        f->created = (long long)time(NULL);
+                        src_enable = 1;
+                        // a received program is far above the 800 kbit/s default cap of an extra slot:
+                        // no cap unless one is asked for (the local program has priority anyway)
+                        if (!have_cap) { have_cap = 1; cap = 0; }
+                    }
+                    snprintf(f->verifier, sizeof(f->verifier), "%s", ver);
+                    f->gen++;                        // a connection made with the old key ends
+                }
+            }
+            if (rc == 0) {
+                if (have_name) snprintf(f->name, sizeof(f->name), "%s", name);
+                if (json_get_bool(body, "can_key", &iv) == 0) f->can_key = iv;
+                if (json_get_bool(body, "enabled", &iv) == 0 && iv != f->enabled) {
+                    f->enabled = iv;
+                    if (!iv) f->gen++;
+                    src_enable = iv;
+                }
+                snprintf(what, what_sz, "Feed slot %d %s: \"%s\", %s, can key %s", slot,
+                         is_create ? "created" : is_rekey ? "re-keyed" : "updated", f->name,
+                         f->enabled ? "on" : "off", f->can_key ? "yes" : "no");
+            }
+        }
+        if (rc == 0) {
+            feed_config_save_locked();
+            feed_sync_mux_locked();
+            // the feed's name is the service name; the slot follows the feed's on / off
+            MuxSource* s = &g_mux.src[slot];
+            pthread_mutex_lock(&g_mux.lock);
+            pthread_mutex_lock(&s->lock);
+            if (src_enable >= 0) s->enabled = src_enable;
+            if (have_name && !is_delete) snprintf(s->name, sizeof(s->name), "%s", name);
+            if (have_cap && !is_delete) s->cap_kbps = cap;
+            pthread_mutex_unlock(&s->lock);
+            pthread_mutex_unlock(&g_mux.lock);
+        }
+    }
+    pthread_mutex_unlock(&g_feed_lock);
+    if (rc == 0) mux_config_save(&g_mux);
+    *slot_out = slot;
+    return rc;
+}
+
+typedef struct { int cfd; int slot; char ip[48]; char nonce[FEED_NONCE_HEX + 1]; } FeedArg;
+
+// One feed connection, from the 101 reply on: check the proof, then move TS into the slot's mux source.
+static void* feed_ingest_thread(void* arg) {
+    FeedArg* a = (FeedArg*)arg;
+    int cfd = a->cfd, si = a->slot, ok = 0, can_key = 0;
+    unsigned my_gen = 0;
+    char line[128], dt[200], nm[33] = "";
+    FeedSlot* f = &g_feed[si];
+    int ln = feed_recv_line(cfd, line, sizeof(line), FEED_HANDSHAKE_S * 1000);
+    double now = now_sec();
+    pthread_mutex_lock(&g_feed_lock);
+    if (ln == FEED_PROOF_HEX && f->configured && f->enabled && feed_proof_ok(f->verifier, a->nonce, si, line)) {
+        ok = 1;
+        feed_rl_ok(&g_feed_rl, a->ip, now);
+        my_gen = ++f->gen;                           // an older connection of this slot ends
+        f->connected = 1;
+        snprintf(f->peer, sizeof(f->peer), "%s", a->ip);
+        f->t_conn = now; f->t_last = 0.0; f->kbps = 0.0;
+        f->connects++;
+        can_key = f->can_key;
+    } else {
+        feed_rl_fail(&g_feed_rl, a->ip, now);
+        f->rejects++;
+    }
+    snprintf(nm, sizeof(nm), "%s", f->name);
+    g_feed_pending--;
+    pthread_mutex_unlock(&g_feed_lock);
+    if (!ok) {
+        snprintf(dt, sizeof(dt), "Feed slot %d: wrong or missing proof", si);
+        dvbt_access_log(a->ip, "feed", "feed", "FEED_REJECT", dt);
+        (void)feed_send_all(cfd, "NO\n", 3);
+        close(cfd);
+        free(a);
+        return NULL;
+    }
+    snprintf(dt, sizeof(dt), "Feed slot %d \"%s\" connected%s", si, nm, can_key ? " (can key)" : "");
+    dvbt_access_log(a->ip, "feed", "feed", "FEED_CONNECT", dt);
+    (void)feed_send_all(cfd, "OK\n", 3);
+
+    struct timeval tv = {1, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    static const int kPk = 64;
+    uint8_t* buf = (uint8_t*)malloc((size_t)kPk * 188 * 2);
+    uint8_t* outb = buf ? buf + (size_t)kPk * 188 : NULL;
+    size_t have = 0;
+    double t_last = now, t_rate = now, hb_t = 0.0;
+    uint64_t rate_pk = 0;
+    const char* why = "daemon stopping";
+    while (!g_stop && buf) {
+        ssize_t n = recv(cfd, buf + have, (size_t)kPk * 188 - have, 0);
+        double t = now_sec();
+        if (n == 0) { why = "closed by the receiver"; break; }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { why = "connection lost"; break; }
+            n = 0;
+        }
+        if (n > 0) { t_last = t; have += (size_t)n; }
+        if (t - t_last > FEED_IDLE_TIMEOUT_S) { why = "silent (no keep-alive)"; break; }
+
+        int full = (int)(have / 188), no = 0, nulls = 0, bad = 0;
+        for (int k = 0; k < full; ++k) {
+            const uint8_t* p = buf + (size_t)k * 188;
+            if (p[0] != 0x47) { bad = 1; break; }
+            if ((((p[1] & 0x1F) << 8) | p[2]) == 0x1FFF) { nulls++; continue; }
+            memcpy(outb + (size_t)no * 188, p, 188);
+            no++;
+        }
+        have -= (size_t)full * 188;
+        if (have && full) memmove(buf, buf + (size_t)full * 188, have);
+
+        pthread_mutex_lock(&g_feed_lock);
+        int stale = (f->gen != my_gen) || !f->enabled || !f->configured;
+        can_key = f->can_key;
+        if (!stale) {
+            f->in_pkts += (uint64_t)no;
+            f->null_pkts += (uint64_t)nulls;
+            if (bad) f->sync_losses++;
+            if (no > 0) f->t_last = t;
+            rate_pk += (uint64_t)no;
+            if (t - t_rate >= 1.0) {
+                f->kbps = (double)rate_pk * 1.504 / (t - t_rate);
+                rate_pk = 0; t_rate = t;
+            }
+        }
+        pthread_mutex_unlock(&g_feed_lock);
+        if (stale) { why = "replaced, re-keyed or turned off"; break; }
+        if (bad) { why = "not a transport stream (sync lost)"; break; }
+
+        if (no > 0) {
+            if (can_key) {
+                // Like the local receiver's feed (net_ingest_thread): the signal a remote receiver is locked on
+                // counts as the control heartbeat, refreshed before its packets can key the transmitter.
+                if (t - hb_t > 0.25) {
+                    hb_t = t;
+                    pthread_mutex_lock(&g_tx.lock);
+                    if (g_tx.ctrl_hb_required) g_tx.last_ctrl_hb_ts = t;
+                    pthread_mutex_unlock(&g_tx.lock);
+                }
+                __atomic_store_n(&g_feed_key_ns, mux_now_ns(), __ATOMIC_RELAXED);
+            }
+            mux_source_push(&g_mux, si, outb, no, mux_now_ns());
+        }
+    }
+    pthread_mutex_lock(&g_feed_lock);
+    if (f->gen == my_gen) { f->connected = 0; f->kbps = 0.0; }
+    pthread_mutex_unlock(&g_feed_lock);
+    snprintf(dt, sizeof(dt), "Feed slot %d \"%s\" ended: %s", si, nm, why);
+    dvbt_access_log(a->ip, "feed", "feed", "FEED_CLOSE", dt);
+    free(buf);
+    close(cfd);
+    free(a);
+    return NULL;
+}
+
+// GET /api/feed/push?slot=N with "Upgrade: dvbt-feed" (no pairing token: the feed key is the credential).
+// Returns 1 when the connection now belongs to a feed thread, 0 when a reply was sent and cfd is still ours.
+static int feed_handle_push(int cfd, const char* req, const char* raw_path, const char* peer_ip) {
+    static const char* r404 = "HTTP/1.1 404 Not Found\r\n" DVBT_SEC_HDRS "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    static const char* r429 = "HTTP/1.1 429 Too Many Requests\r\n" DVBT_SEC_HDRS "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    static const char* r503 = "HTTP/1.1 503 Service Unavailable\r\n" DVBT_SEC_HDRS "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    static const char* r400 = "HTTP/1.1 400 Bad Request\r\n" DVBT_SEC_HDRS "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    const char* up = strcasestr(req, "\r\nUpgrade:");
+    const char* q = strstr(raw_path, "slot=");
+    int slot = q ? atoi(q + 5) : 0;
+    if (!up || !strcasestr(up, "dvbt-feed")) { send_all(cfd, r400, strlen(r400)); return 0; }
+    const char* rep = NULL;
+    FeedArg* a = NULL;
+    pthread_mutex_lock(&g_feed_lock);
+    if (slot < 1 || slot >= MUX_MAX_SRC || !g_feed[slot].configured || !g_feed[slot].enabled) rep = r404;
+    else if (feed_rl_wait(&g_feed_rl, peer_ip, now_sec()) > 0.0) rep = r429;
+    else if (g_feed_pending >= FEED_MAX_PENDING) rep = r503;
+    else if ((a = (FeedArg*)calloc(1, sizeof(*a))) == NULL || dvbt_rand_hex(FEED_NONCE_HEX / 2, a->nonce) != 0) rep = r503;
+    else g_feed_pending++;
+    pthread_mutex_unlock(&g_feed_lock);
+    if (rep) { free(a); send_all(cfd, rep, strlen(rep)); return 0; }
+    a->cfd = cfd;
+    a->slot = slot;
+    snprintf(a->ip, sizeof(a->ip), "%s", peer_ip);
+    char hdr[200];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: dvbt-feed\r\nConnection: Upgrade\r\nX-Feed-Nonce: %s\r\n\r\n",
+                      a->nonce);
+    struct timeval tv0 = {0, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    struct timeval tvs = {5, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tvs, sizeof(tvs));
+    pthread_t tid;
+    if (feed_send_all(cfd, hdr, (size_t)hl) != 0 || pthread_create(&tid, NULL, feed_ingest_thread, a) != 0) {
+        pthread_mutex_lock(&g_feed_lock);
+        g_feed_pending--;
+        pthread_mutex_unlock(&g_feed_lock);
+        free(a);
+        return 0;
+    }
+    pthread_detach(tid);
+    return 1;
+}
+
+// ---- GET /stream.ts: the transmitted TS for a PC (tap ring near the top of this file) ---------------------
+typedef struct { int cfd; int nulls; } TapArg;
+
+static void* tap_client_thread(void* arg) {
+    TapArg* a = (TapArg*)arg;
+    int cfd = a->cfd, keep_nulls = a->nulls;
+    free(a);
+    static const size_t kChunk = 188 * 348;          // 65 kB
+    uint8_t* chunk = (uint8_t*)malloc(kChunk);
+    struct timeval tvs = {5, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tvs, sizeof(tvs));
+    int sndbuf = 262144;
+    setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    uint64_t rd = __atomic_load_n(&g_tap_wr, __ATOMIC_ACQUIRE);
+    while (!g_stop && chunk) {
+        uint64_t wr = __atomic_load_n(&g_tap_wr, __ATOMIC_ACQUIRE);
+        if (wr - rd > TAP_BYTES - 64u * 188u) { rd = wr; continue; }      // a whole ring behind: skip to live
+        if (wr == rd) {                                                    // nothing new: wait, notice a closed peer
+            struct pollfd pf = {.fd = cfd, .events = POLLIN, .revents = 0};
+            if (poll(&pf, 1, 20) > 0) {
+                char c[64];
+                ssize_t r = recv(cfd, c, sizeof(c), MSG_DONTWAIT);
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+            }
+            continue;
+        }
+        size_t n = (size_t)(wr - rd);
+        if (n > kChunk) n = kChunk;
+        size_t off = (size_t)(rd % TAP_BYTES), first = (size_t)(TAP_BYTES - off);
+        if (first > n) first = n;
+        memcpy(chunk, g_tap_buf + off, first);
+        if (n > first) memcpy(chunk + first, g_tap_buf, n - first);
+        if (__atomic_load_n(&g_tap_wr, __ATOMIC_ACQUIRE) - rd > TAP_BYTES - 188u) {   // overwritten while copying
+            rd = __atomic_load_n(&g_tap_wr, __ATOMIC_ACQUIRE);
+            continue;
+        }
+        rd += n;
+        size_t len = n;
+        if (!keep_nulls) {
+            len = 0;
+            for (size_t o = 0; o + 188 <= n; o += 188) {
+                if ((((chunk[o + 1] & 0x1F) << 8) | chunk[o + 2]) == 0x1FFF) continue;
+                if (len != o) memmove(chunk + len, chunk + o, 188);
+                len += 188;
+            }
+        }
+        if (len > 0 && feed_send_all(cfd, chunk, len) != 0) break;
+    }
+    free(chunk);
+    __atomic_fetch_sub(&g_tap_clients, 1, __ATOMIC_RELEASE);
+    close(cfd);
+    return NULL;
+}
+
+// Returns 1 when the connection now belongs to a tap thread.
+static int tap_handle_stream(int cfd, const char* raw_path) {
+    if (!g_tap_buf || __atomic_add_fetch(&g_tap_clients, 1, __ATOMIC_ACQ_REL) > TAP_MAX_CLIENTS) {
+        if (g_tap_buf) __atomic_fetch_sub(&g_tap_clients, 1, __ATOMIC_RELEASE);
+        send_json_ex(cfd, 503, "Service Unavailable", NULL, "{\"ok\":false,\"error\":\"Too many stream clients\"}");
+        return 0;
+    }
+    static const char* hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: video/mp2t\r\n"
+        DVBT_SEC_HDRS
+        "Cache-Control: no-cache, no-store, no-transform\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    TapArg* a = (TapArg*)calloc(1, sizeof(*a));
+    pthread_t tid;
+    struct timeval tv0 = {0, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    if (a) { a->cfd = cfd; a->nulls = strstr(raw_path, "nulls=1") != NULL; }
+    if (!a || feed_send_all(cfd, hdr, strlen(hdr)) != 0 || pthread_create(&tid, NULL, tap_client_thread, a) != 0) {
+        free(a);
+        __atomic_fetch_sub(&g_tap_clients, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    pthread_detach(tid);
+    return 1;
+}
+
+// ============================================================================
 // Firmware updater bridge (/api/admin/fwupdate): the dashboard's Versions page asks dvbt_fwupdate
 // (doc/dvbt_fwupdate.md) to check or install now. The updater keeps its own rules: signed manifest,
 // sha256 of every file, never while the transmitter is in use, trial boot with rollback.
@@ -4829,6 +5350,9 @@ int main(int argc, char** argv) {
     mux_init(&g_mux);
     mux_defaults(&g_mux);
     mux_config_load(&g_mux);
+    feed_config_load();                              // remote receivers (feeds.json): their slots become kind "feed"
+    g_http_port = port;
+    g_tap_buf = (uint8_t*)malloc((size_t)TAP_BYTES); // GET /stream.ts ring; without it the endpoint answers 503
     for (int si = 1; si < MUX_MAX_SRC; ++si) {
         pthread_t mt;
         if (pthread_create(&mt, NULL, mux_udp_ingest_thread, (void*)(intptr_t)si) == 0) pthread_detach(mt);
@@ -5108,6 +5632,10 @@ int main(int argc, char** argv) {
                     send_json_ex(cfd, 200, "OK", ck, j);
                 }
             }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, FEED_PATH) == 0) {
+            // TS feed from another board's receiver: its credential is the feed key of its slot (dvbt_feed.h),
+            // not a pairing token, and all it can do is push TS into that slot.
+            if (feed_handle_push(cfd, req, raw_path, peer_ip)) continue;   // cfd now owned by the feed thread
         } else {
             // All remaining endpoints are for paired devices only
             int req_role = DVBT_ROLE_NONE;
@@ -5644,6 +6172,34 @@ int main(int argc, char** argv) {
                 char rj[3072];
                 repeater_status_json(&g_tx, &g_mux, rj, sizeof(rj));
                 send_json(cfd, rj);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/stream.ts") == 0) {
+                // the transmitted TS (all services), for a PC; flows only while on the air
+                if (tap_handle_stream(cfd, raw_path)) continue;            // cfd now owned by the tap thread
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/repeater/feeds") == 0) {
+                char fj[4096];
+                feed_status_json(fj, sizeof(fj), NULL, 0);
+                send_json(cfd, fj);
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/repeater/feeds") == 0) {
+                if (!dvbt_role_can_tx(req_role)) {
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
+                } else {
+                    char fkey[65], ferr[128] = "", fwhat[200] = "";
+                    int fslot = 0;
+                    int frc = feed_config_post(body, fkey, &fslot, ferr, sizeof(ferr), fwhat, sizeof(fwhat));
+                    if (frc != 0) {
+                        char ej[200];
+                        snprintf(ej, sizeof(ej), "{\"ok\":false,\"error\":\"%s\"}", ferr);
+                        send_json_ex(cfd, frc, frc == 400 ? "Bad Request" : frc == 404 ? "Not Found" :
+                                               frc == 409 ? "Conflict" : "Internal Server Error", NULL, ej);
+                    } else {
+                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FEED_CONFIG", fwhat);
+                        char fj[4096];
+                        feed_status_json(fj, sizeof(fj), fkey[0] ? fkey : NULL, fslot);
+                        send_json(cfd, fj);
+                        memset(fj, 0, sizeof(fj));
+                    }
+                    memset(fkey, 0, sizeof(fkey));
+                }
             } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/repeater/config") == 0 ||
                                                        strcmp(path, "/api/repeater/default_audio") == 0)) {
                 if (!dvbt_role_can_tx(req_role)) {

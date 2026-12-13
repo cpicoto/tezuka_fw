@@ -17,7 +17,7 @@ User guide: [dvbt_repeater.md](dvbt_repeater.md).
 
 | File | Role |
 |---|---|
-| `app/dvbt/src/dvbt_mux.h` | Multiplexer. Source 0 = the repeater input (service 1); `Mux.aux` = the aux input merged into service 1; layout policy, PSI, clock mapping. |
+| `app/dvbt/src/dvbt_mux.h` | Multiplexer. Source 0 = the repeater input (service 1); sources 1..3 = further services (UDP, or a remote receiver's feed, see "Remote receivers (feeds) and the output stream"); `Mux.aux` = the aux input merged into service 1; layout policy, PSI, clock mapping. |
 | `app/dvbt/src/dvbt_aux.h` | Aux input helpers: test card loader / looper (`AuxCard`), RTP header strip. |
 | `app/dvbt/src/dvbt_tx_daemon.c` | `mux_aux_ingest_thread`, config keys and persistence, netmode, `/api/repeater/*`. |
 | `app/dvbt/web/repeater.html` | Repeater page (Operating Mode and Service & Auxiliary Stream cards). Embedded by `Dashboard/dvbt.jsx` (DvbtRepeaterPage). |
@@ -329,9 +329,145 @@ only visible in these counters:
 The mux does not choose what to drop: all streams of the program lose packets
 in arrival order.
 
+## Remote receivers (feeds) and the output stream
+
+```
+ board B: dvbt_rx_daemon --TCP, feed link (dvbt_feed.h)--> board A: dvbt_tx_daemon :8089
+          ts_emit_packet -> fwd ring -> fwd_thread_fn          feed_handle_push -> feed_ingest_thread
+                                                                     |  mux_source_push(slot 1..3)
+                                                                     v
+                                              dvbt_mux.h mux_next() -> tap_push() -> FEC -> RF
+                                                                          |
+                                                              GET :8089/stream.ts (tap_client_thread)
+```
+
+| File | Role |
+|---|---|
+| `app/dvbt/src/dvbt_feed.h` | Feed link: protocol constants, HMAC-SHA256, key -> verifier -> proof, failed-login limiter, the receiver's handshake. |
+| `app/dvbt/src/dvbt_tx_daemon.c` | `g_feed[]` store and `feeds.json`, `feed_handle_push`, `feed_ingest_thread`, `/api/repeater/feeds`, key-up from a feed (`g_feed_key_ns`), output tap and `/stream.ts`. |
+| `app/dvbt/src/dvbt_rx_daemon.c` | `g_fwd`, `fwd_thread_fn`, `/api/forward`, `rx_forward.json`. |
+
+### Feed link
+
+One TCP connection from the receiver to the repeater's HTTP port. No pairing token is involved.
+
+```
+ receiver -> repeater   GET /api/feed/push?slot=<1..3> HTTP/1.1
+                        Upgrade: dvbt-feed
+ repeater -> receiver   HTTP/1.1 101 Switching Protocols
+                        X-Feed-Nonce: <32 hex digits, new for every connection>
+ receiver -> repeater   <64 hex digits>\n     HMAC-SHA256(verifier, "dvbt-feed-v1|<nonce>|<slot>")
+ repeater -> receiver   OK\n                  (or NO\n and close)
+ receiver -> repeater   188-byte TS packets
+```
+
+- Feed key: 32 random bytes as 64 hex digits. `verifier = SHA-256("dvbt-feed-v1:" + key)`. The
+  repeater keeps the verifier (`/boot/dvbt/feeds.json`, or `/tmp/dvbt_feeds.json` without SD); the
+  receiver keeps the key (`/boot/dvbt/rx_forward.json`, mode 0600 where the file system has modes).
+  Who reads `feeds.json` can feed that slot, nothing more.
+- Before the 101: 404 if the slot has no enabled feed, 429 while that address is held back after a
+  wrong proof (2, 4 ... 60 s, table of 16 addresses keyed on the TCP peer address), 503 with more
+  than 4 connections waiting for their proof. The proof has 5 s to arrive.
+- A newly accepted connection ends the slot's previous one (`gen`), so a receiver that restarted is
+  not locked out by its own half-open connection. Re-key, turn-off and delete end it too.
+- The receiver sends one null packet every 2 s while it has nothing to send; the repeater drops
+  null packets and closes a connection that is silent for 15 s, or whose data is not TS (0x47 lost).
+- The receiver retries after 5, 10, 20, 40, 60 s; it only fills its ring (8192 packets) while the
+  link is up and it has TS lock.
+- The link is not encrypted: the TS can be read on the network path. The key cannot.
+- The mux slot of a feed has kind `feed`; its UDP port (`s<i>_port`) is then not opened. The
+  unauthenticated UDP inputs of slots without a feed are unchanged.
+
+### Key-up and deadman from a feed
+
+Only for a feed with `can_key`. `feed_ingest_thread` stores `mux_now_ns()` in `g_feed_key_ns` for
+every batch with TS payload (null packets do not count) and, at most every 250 ms and before the
+push, refreshes `last_ctrl_hb_ts` if `ctrl_hb_required`. The TX loop's auto-key branch keys when
+`feed_key_recent(idle_s)` and mux mode is on, next to the existing "ring has data" test, and unkeys
+after `unkey_idle_ms`. It does not touch `rpt_last_rx_ts`. Netmode, inhibit, disarm and TOT are
+unchanged. A feed without `can_key` never keys and never refreshes the heartbeat.
+
+### Output stream
+
+`tap_push()` copies every packet handed to the FEC (mux mode or not) into a 16384-packet ring while
+at least one client is connected. `GET /stream.ts` (any paired device) hands the socket to
+`tap_client_thread`: its own read position, skip to live when a whole ring behind, null packets
+removed unless `?nulls=1`, 5 s send timeout, 4 clients (503 beyond). Nothing flows off the air.
+
+### API
+
+`GET /api/repeater/feeds` (paired device):
+
+```json
+{"ok":true,"mux_enabled":true,"port":8089,"feeds":[
+ {"slot":1,"configured":true,"enabled":true,"can_key":false,"name":"RX SITE B","created":1797000000,
+  "connected":true,"peer":"192.168.1.156","connected_s":120,"age_s":0.0,"kbps":1043,
+  "in_pkts":83120,"null_pkts":0,"connects":1,"rejects":0,"sync_losses":0,
+  "service_id":436,"service_name":"RX SITE B","pmt_pid":1616,"mux_source_enabled":true,"running":true,
+  "cap_kbps":0,"out_pkts":83000,"drop_pkts":0,"overflow_drops":0,"overload":false},
+ {"slot":2,"configured":false, ...}, {"slot":3, ...}]}
+```
+
+`POST /api/repeater/feeds` (operator or admin), access log `FEED_CONFIG`:
+
+| `action` | Body | Effect |
+|---|---|---|
+| `create` | `slot` (optional: first free), `name`, `can_key`, `cap_kbps` (default 0 = no cap) | New feed; the reply has `"slot"` and `"key"` (the only time the key is returned). Turns the mux slot on. 409 if the slot is used or none is free. |
+| `update` | `slot`, any of `name`, `can_key`, `enabled`, `cap_kbps` | `enabled:false` closes the connection and turns the mux slot off. |
+| `rekey` | `slot` | New key in the reply; the old connection is closed. |
+| `delete` | `slot` | Removes the feed; the mux slot goes back to kind `udp`, off. |
+
+The feed's name is the service name (`s<i>_name`). Errors: 400 (bad action or slot), 404 (no feed
+on the slot), 409, 500. Other access log events: `FEED_CONNECT`, `FEED_REJECT`, `FEED_CLOSE`.
+
+`GET /api/forward` on `dvbt_rx_daemon` (:8088, paired device); the key is never returned:
+
+```json
+{"ok":true,"enabled":true,"host":"192.168.1.158","port":8089,"slot":1,"key_set":true,
+ "connected":true,"connected_s":120,"connects":1,"error":"","sent_pkts":83120,"drop_pkts":0,"ts_locked":true}
+```
+
+`POST /api/forward` (operator or admin): merges `enabled`, `host`, `port`, `slot`, `key`; 400 with
+a message for a malformed value, or when turned on without an address and a key. Access log
+`RX_FORWARD_CONFIG`.
+
+The repeater page's Start no longer turns a feed's mux slot off, and Stop no longer restores it
+from its snapshot: a feed's slot follows the feed.
+
+### Board test plan (not run yet)
+
+Bench frequency 1265 MHz, never 1255 MHz; on the PlutoSky R2 (.158) only TX2. Check
+`devmem 0x43C40000` reads 0 before touching a board. A = repeater, B = second board.
+
+1. Install the image on A and B. Unkeyed: `/api/repeater/feeds` lists 3 free slots, `/api/forward`
+   is off, pages show the two new cards, `make test` results match the host.
+2. Feed without key-up: add a feed on A (slot 1), configure B's forward. With B locked on a test
+   signal and A not keyed: card shows "signal", A stays off the air.
+3. Start the repeater on A with a local signal: a receiver on the output sees services 435 and 436
+   with their own names, video and audio; no continuity errors over 10 minutes; PCR clock locked on
+   both services (`/api/mux/status`).
+4. Capacity: choose an output mode too slow for both: the local program has no drops
+   (`overflow_drops` 0 on source 0), the feed is cut and the card names a faster mode.
+5. May key TX: with no local signal, tick it and put a signal on B: A keys within about 1 s and
+   carries service 436; remove B's signal: A unkeys after 2 s; no deadman trip with no page open;
+   the TOT still ends a long transmission.
+6. Robustness: wrong key on B (FEED_REJECT, back-off), re-key on A, pull B's network cable for 30 s,
+   reboot A, reboot B: the link comes back each time without touching either page.
+7. Output stream: while A is on the air, `ffprobe http://A:8089/stream.ts` (with the token) lists
+   both programs; 5th client gets 503; CPU load of `dvbt_tx_daemon` with and without a client.
+8. HiDesReceiver: Repeater output source lists both programs with rates; per-program forwarding to
+   two OBS media sources plays both; the window does not show up as a receiver in the MDI host.
+9. Two feeds at once (third board on slot 2), and a feed whose station changes (new PMT).
+
 ## Host checks
 
-Done for this change (no hardware):
+`make -C app/dvbt test` builds and runs: `tb_mux_overload`, `tb_gi_search`, `tb_mux_feeds` (three
+sources with the same input PIDs on their own clocks: three services in the PAT, per-service PID
+blocks, no continuity errors; under overload the local program loses nothing and the feeds are cut;
+a feed alone is still carried) and `tb_feed` (HMAC-SHA256 against RFC 4231, key / verifier / proof,
+the limiter, the handshake over a socket pair with good key, wrong key, wrong slot, no feed).
+
+For the aux input change (no hardware):
 
 - `gcc -Wall -Wextra` (x86-64, WSL) and `arm-linux-gnueabihf-gcc -O3
   -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -Wall -Wextra` build

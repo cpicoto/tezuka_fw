@@ -11,17 +11,17 @@ BINS := dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd
 
 all: $(BINS)
 
-dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h
+dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search
+TESTS := tb_mux_overload tb_gi_search tb_mux_feeds tb_feed
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -29,9 +29,17 @@ tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+tb_mux_feeds: test/tb_mux_feeds.c src/dvbt_mux.h src/dvbt_si.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+tb_feed: test/tb_feed.c src/dvbt_feed.h src/dvbt_auth.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
+	./tb_mux_feeds
+	./tb_feed
 
 clean:
 	rm -f $(BINS) $(TESTS)

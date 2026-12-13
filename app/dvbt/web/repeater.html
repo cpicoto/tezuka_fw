@@ -347,6 +347,31 @@
   </div>
 
   <div class="card">
+    <h2><span>Remote Receivers (TS from other boards, one service each)</span><span class="mono" id="lbl-feeds">--</span></h2>
+    <table class="tables">
+      <thead><tr><th>Slot</th><th>Name (service)</th><th>Link</th><th>Rate</th><th>Drops</th><th>May key TX</th><th>Actions</th></tr></thead>
+      <tbody id="feed-rows"><tr><td colspan="7" class="mono">--</td></tr></tbody>
+    </table>
+    <div id="feed-key-box" style="display:none;margin-top:10px;padding:10px;border:1px solid var(--accent);border-radius:var(--r-sm);">
+      <div style="font-size:0.82rem;margin-bottom:6px;" id="feed-key-title">Feed key</div>
+      <input type="text" id="feed-key" readonly spellcheck="false" autocomplete="off">
+      <div class="btns" style="margin-top:8px;">
+        <button type="button" id="btn-feed-copy">Copy</button>
+        <button type="button" id="btn-feed-hide">Done (forget it here)</button>
+      </div>
+      <div class="mono" style="margin-top:6px;line-height:1.5;">
+        Shown this once: this board keeps only a check value. Enter it on the other board's receiver page
+        (Forward to repeater) with this board's address, port <span id="feed-port">8089</span> and the slot number.
+        The key opens nothing but this slot's TS input.
+      </div>
+    </div>
+    <div class="msg" id="msg-feed"></div>
+    <div class="mono" style="margin-top:8px;line-height:1.5;" id="lbl-feed-hint">
+      The local program keeps priority; remote receivers share what it leaves and are cut first, slot 1 before slot 2.
+    </div>
+  </div>
+
+  <div class="card">
     <h2><span>Transmitted Multiplex (tables built on this board)</span><span class="mono" id="lbl-si">--</span></h2>
     <table class="tables">
       <thead><tr><th>Service</th><th>SID</th><th>PMT</th><th>Streams (in → out PID)</th><th>In pkts</th><th>Drops</th><th>PCR clock</th></tr></thead>
@@ -619,7 +644,9 @@ $('btn-start').addEventListener('click', async () => {
       snap = { enabled: !!mc.enabled, s1_enabled: !!mc.s1_enabled, s2_enabled: !!mc.s2_enabled, s3_enabled: !!mc.s3_enabled };
       try { localStorage.setItem(MUX_SNAPSHOT_KEY, JSON.stringify(snap)); } catch (e) {}
     }
-    await api(TX_BASE, '/api/mux/config', { enabled: true, s1_enabled: false, s2_enabled: false, s3_enabled: false });
+    // Slots that belong to a remote receiver (a feed) stay as the feed is set; the other extra slots go off
+    const fon = [1, 2, 3].map((i) => feedOn(i));
+    await api(TX_BASE, '/api/mux/config', { enabled: true, s1_enabled: fon[0], s2_enabled: fon[1], s3_enabled: fon[2] });
     // 3. Transmitter: armed on the network input, keyed by the stream (auto-key)
     setMsg('Arming the transmitter...');
     await api(TX_BASE, '/api/tx/start', {
@@ -656,6 +683,7 @@ $('btn-stop').addEventListener('click', async () => {
   try { snap = JSON.parse(localStorage.getItem(MUX_SNAPSHOT_KEY) || 'null'); } catch (e) {}
   if (snap) {
     try {
+      [1, 2, 3].forEach((i) => { if (feedCfg(i)) delete snap[`s${i}_enabled`]; });   // a feed's slot follows the feed
       await api(TX_BASE, '/api/mux/config', snap);
       try { localStorage.removeItem(MUX_SNAPSHOT_KEY); } catch (e) {}
     } catch (e) { errs.push(e.message); }
@@ -979,6 +1007,132 @@ function render() {
     setBadge('b-mux', 'MUX: --', '');
   }
 }
+
+// ---- Remote receivers (feeds): GET / POST /api/repeater/feeds ---------------------------------------
+let feedS = null, feedSig = '', feedBusy = false;
+const feedCfg = (i) => !!(feedS && (feedS.feeds || []).some((f) => f.slot === i && f.configured));
+const feedOn = (i) => !!(feedS && (feedS.feeds || []).some((f) => f.slot === i && f.configured && f.enabled));
+const hEsc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function setFeedMsg(text, isErr) { const m = $('msg-feed'); m.textContent = text || ''; m.className = 'msg' + (isErr ? ' err' : ''); }
+async function pollFeeds() {
+  try { feedS = await api(TX_BASE, '/api/repeater/feeds'); }
+  catch (e) { feedS = null; $('lbl-feeds').textContent = 'not available on this firmware'; }
+  renderFeeds();
+}
+async function feedPost(body, okText) {
+  if (feedBusy) return null;
+  feedBusy = true;
+  try {
+    const j = await api(TX_BASE, '/api/repeater/feeds', body);
+    feedS = j;
+    if (j.key) {
+      $('feed-key').value = j.key;
+      $('feed-key-title').textContent = `Feed key for slot ${j.slot}`;
+      $('feed-port').textContent = String(j.port || 8089);
+      $('feed-key-box').style.display = '';
+      delete j.key;
+    }
+    setFeedMsg(okText || 'Saved.');
+    feedSig = '';
+    renderFeeds();
+    return j;
+  } catch (e) { setFeedMsg(e.message, true); return null; }
+  finally { feedBusy = false; }
+}
+$('btn-feed-copy').addEventListener('click', async () => {
+  const el = $('feed-key');
+  try { await navigator.clipboard.writeText(el.value); setFeedMsg('Key copied.'); }
+  catch (e) { el.select(); setFeedMsg('Select the key and copy it by hand.'); }
+});
+$('btn-feed-hide').addEventListener('click', () => { $('feed-key').value = ''; $('feed-key-box').style.display = 'none'; });
+$('feed-rows').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-act]');
+  if (!b) return;
+  const slot = Number(b.dataset.slot), act = b.dataset.act;
+  if (act === 'create') {
+    const name = ($(`feed-name-${slot}`).value || '').trim();
+    feedPost({ action: 'create', slot, name: name || `RX ${slot + 1}`, can_key: false }, `Slot ${slot} added. Copy its key now.`);
+  } else if (act === 'toggle') {
+    feedPost({ action: 'update', slot, enabled: b.dataset.on !== '1' });
+  } else if (act === 'rekey') {
+    if (confirm(`Make a new key for slot ${slot}? The receiver now feeding it is disconnected until it gets the new key.`))
+      feedPost({ action: 'rekey', slot }, `New key for slot ${slot}. Copy it now.`);
+  } else if (act === 'delete') {
+    if (confirm(`Delete the remote receiver on slot ${slot}? Its service leaves the multiplex.`))
+      feedPost({ action: 'delete', slot }, `Slot ${slot} deleted.`);
+  } else if (act === 'rename') {
+    feedPost({ action: 'update', slot, name: ($(`feed-name-${slot}`).value || '').trim() });
+  }
+});
+$('feed-rows').addEventListener('change', (ev) => {
+  const c = ev.target.closest('input[data-cankey]');
+  if (!c) return;
+  const slot = Number(c.dataset.cankey);
+  if (c.checked && !confirm(`Let the receiver on slot ${slot} key the transmitter?\n\nWhile that receiver is locked on a signal the repeater ` +
+      'goes on the air even with no local signal, and that signal holds the deadman. The TX time-out still applies.')) {
+    c.checked = false;
+    return;
+  }
+  feedPost({ action: 'update', slot, can_key: c.checked });
+});
+function renderFeeds() {
+  const j = feedS;
+  if (!j) return;
+  const fs = j.feeds || [];
+  // rebuild the rows only when the set-up changes, so a name being typed is not wiped by the poll
+  const sig = JSON.stringify(fs.map((f) => [f.slot, f.configured, f.enabled, f.can_key, f.name]));
+  if (sig !== feedSig) {
+    feedSig = sig;
+    $('feed-rows').innerHTML = fs.map((f) => f.configured
+      ? `<tr><td>${f.slot}</td>` +
+        `<td><input type="text" id="feed-name-${f.slot}" maxlength="32" value="${hEsc(f.name)}" style="width:13em;padding:3px 6px;"> ` +
+        `<button type="button" data-act="rename" data-slot="${f.slot}">Set</button><div id="feed-sid-${f.slot}"></div></td>` +
+        `<td id="feed-link-${f.slot}">--</td><td id="feed-rate-${f.slot}">--</td><td id="feed-drop-${f.slot}">--</td>` +
+        `<td><input type="checkbox" data-cankey="${f.slot}" ${f.can_key ? 'checked' : ''}></td>` +
+        `<td><button type="button" data-act="toggle" data-slot="${f.slot}" data-on="${f.enabled ? 1 : 0}">${f.enabled ? 'Turn off' : 'Turn on'}</button> ` +
+        `<button type="button" data-act="rekey" data-slot="${f.slot}">New key</button> ` +
+        `<button type="button" data-act="delete" data-slot="${f.slot}">Delete</button></td></tr>`
+      : `<tr><td>${f.slot}</td><td><input type="text" id="feed-name-${f.slot}" maxlength="32" placeholder="service name, e.g. RX SITE B" style="width:13em;padding:3px 6px;"></td>` +
+        `<td colspan="4" style="color:var(--muted)">free</td>` +
+        `<td><button type="button" data-act="create" data-slot="${f.slot}">Add remote receiver</button></td></tr>`).join('');
+  }
+  let total = 0, cut = 0, live = 0;
+  for (const f of fs) {
+    if (!f.configured) continue;
+    const link = $(`feed-link-${f.slot}`);
+    if (!link) continue;
+    $(`feed-sid-${f.slot}`).textContent = `service ${f.service_id}, PMT 0x${Number(f.pmt_pid).toString(16)}`;
+    const sig2 = !f.enabled ? 'off' : !f.connected ? 'waiting for the receiver' :
+      (f.running ? `${hEsc(f.peer)}: signal` : `${hEsc(f.peer)}: connected, no signal`);
+    link.textContent = sig2 + (f.enabled && !f.mux_source_enabled ? ' (slot off in the mux)' : '');
+    link.style.color = f.connected && f.running ? 'var(--green)' : '';
+    const mbps = f.running ? Number(f.kbps) / 1000 : 0;
+    $(`feed-rate-${f.slot}`).textContent = f.running ? `${mbps.toFixed(2)} Mbps` + (f.cap_kbps > 0 ? ` (cap ${f.cap_kbps} kbps)` : '') : '--';
+    const dc = $(`feed-drop-${f.slot}`);
+    dc.textContent = Number(f.overflow_drops || 0).toLocaleString();
+    dc.style.color = f.overload ? 'var(--red)' : '';
+    total += mbps;
+    if (f.running) live++;
+    if (f.overload) cut++;
+  }
+  const n = fs.filter((f) => f.configured).length;
+  $('lbl-feeds').textContent = n ? `${n} set up, ${live} with a signal` + (j.mux_enabled ? '' : ' (mux off: start the repeater)') : 'none set up';
+  const hint = $('lbl-feed-hint');
+  const cap = txMuxBps() / 1e6, need = rxPayloadMbps() + auxMbps + total;
+  if (total > 0 && (cut > 0 || need > cap * 0.97)) {
+    const sug = txModeFor(need * 1e6);
+    hint.textContent = `The local program, the aux stream and the remote receivers need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps: ` +
+      `the mux ${cut > 0 ? 'is cutting' : 'will cut'} the remote receivers (the local program keeps priority). ` +
+      (sug ? `To carry them all, use at least ${sug} at this bandwidth and guard interval.` : 'Even 64-QAM 7/8 is too slow here: use a wider channel, a shorter guard interval or lower input rates.');
+    hint.style.color = cut > 0 ? 'var(--red)' : 'var(--accent)';
+  } else {
+    hint.textContent = (total > 0 ? `Remote receivers: ${total.toFixed(2)} Mbps; with the local program ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps. ` : '') +
+      'The local program keeps priority; remote receivers share what it leaves and are cut first.';
+    hint.style.color = '';
+  }
+}
+pollFeeds();
+setInterval(pollFeeds, 2000);
 
 let polling = false;
 async function pollAll() {
