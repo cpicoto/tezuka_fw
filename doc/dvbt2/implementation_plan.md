@@ -1,0 +1,608 @@
+# DVB-T2 and H.265: implementation plan for issue 5
+
+Status: plan only (13 Dec 2026). No firmware, FPGA or daemon change has been
+made for it, nothing was built, and no board was contacted.
+
+This is the phased plan for cpicoto/tezuka_fw issue 5, "Add DVB-T2 and H.265
+(HEVC) handling", on branch `feat/plutoskyr2-dvbt`. It has three companions
+in this folder:
+
+| File | What it is |
+|---|---|
+| `dvbt2_port_plan.md` | The detailed DVB-T2 design study of 10 Dec 2026: block-by-block transmit and receive chains, bit rates, the LDPC throughput table, API fields. This plan does not repeat it; section numbers below such as "port plan 6.1" point into it. |
+| `validation_plan.md` | How each phase is proven: USRP B210 captures and replay, and commercial DVB-T2 receivers. |
+| `issue_5_update.md` | The text put into the GitHub issue, and the list of sub-issues (not created yet). |
+
+Every statement is one of three kinds, and the text says which:
+
+- **Decided**: settled by the user, or fixed by the hardware or the standard.
+- **Recommended**: my proposal, to be confirmed by the user or by a measurement.
+- **Unknown**: not known today; the plan names the step that finds out.
+
+Figures carry their basis: [repo] read in this tree, [given] supplied with
+the task by the session that owns the boards, [std] ETSI EN 302 755 V1.4.1,
+[pub] a published third-party figure with its source in section 11, [est] my
+own estimate, not measured.
+
+## 1. Summary
+
+| Question | Answer | Kind |
+|---|---|---|
+| Order of work | H.265 first (no FPGA change), then T2 transmit, then T2 receive | Decided (issue 5) |
+| Who receives T2 | The user's own boards for now; commercial T2 receivers serve as a check of the transmitter | Decided (user, 11 Dec, port plan 13) |
+| First T2 receive target | 2 MHz, weak-signal modes | Decided (user, 11 Dec) |
+| Profile | T2-Base, single PLP, SISO, 2K FFT, 16k FEC frames | Recommended |
+| T2-Lite | Later, as signalling plus two code rates on the same hardware | Recommended |
+| Bands and bandwidths | 70 cm and 23 cm; 6 MHz (standard), the scaled "2 MHz" (not standard) and standard 1.7 MHz | Decided (user, 13 Dec); how 1.7 MHz is clocked is still to be tried on a board |
+| Transmit architecture | Coding and framing in the daemon, IFFT and guard interval in the existing FPGA core | Recommended |
+| Receive architecture | Front end in the FPGA, LDPC in software on the ARM first | Recommended |
+| Does a hardware LDPC decoder fit a Zynq-7020 next to the DVB-T receiver | No, by estimate. It needs a second bitstream that drops the DVB-T hardware receive FEC | Recommended, and Unknown until synthesized |
+| Does software LDPC keep up | At 2 MHz QPSK probably; at 2 MHz 16-QAM only with a good signal; at 6 MHz no | Unknown until measured in phase T0 |
+| Boards that run T2 | PlutoSky R2 and LibreSDR (Zynq-7020), transmit and receive. The Pluto+ (Zynq-7010) stays DVB-T only | Decided (user, 13 Dec) |
+| H.265 and the HiDes receivers | The HV-120 decodes MPEG-2 and H.264 only, by its documentation: an H.265 program will show no picture on it. H.265 is therefore a per-transmission choice, not a new default | Decided by the hardware, pending a test on the user's unit |
+| Existing T2 code in `app/zynqrx` | A usable FEC library (LDPC with a NEON decoder, BCH, interleavers, demapper); not a receiver | Assessed in section 3 |
+
+The one result that changes the earlier study: the tree already contains a
+tested software LDPC decoder for exactly these codes, written for this CPU.
+The software receive back end therefore starts from working code, and the
+phase T0 throughput measurement is a build and a benchmark, not a
+development task.
+
+## 2. Where we start
+
+### 2.1 Boards
+
+| Board | Address | FPGA | DVB-T today | Role |
+|---|---|---|---|---|
+| PlutoSky R2 | 192.168.1.158 | Zynq-7020 | receive + transmit, hardware FEC | the user's on-air station |
+| LibreSDR | 192.168.1.156 | Zynq-7020 | receive + transmit, hardware FEC | bench repeater |
+| Pluto+ | 192.168.1.130 | Zynq-7010 | transmit only, FEC in software | transmit only |
+
+### 2.2 FPGA utilisation
+
+Two sets of figures exist and they do not agree exactly. Both are totals;
+neither splits the DVB-T cores from the rest of the design.
+
+| Board | [given] with this task | [repo] last figures written in the tree |
+|---|---|---|
+| PlutoSky R2 | about 74 % LUT | 77.7 % LUT, 93 BRAM tiles (66.4 %), DSP 85.0 % (187 of 220), WNS +0.100 ns, WHS +0.015 ns |
+| LibreSDR | about 80 % LUT, 175 DSP, 90 BRAM tiles | 83.8 % LUT, 93 BRAM tiles, DSP 90.5 % (199 of 220), WNS +0.111 ns, WHS +0.011 ns |
+| Pluto+ | 84 % LUT | 14 016 LUT of 17 600 (80 %), 77 of 80 DSP, 54.5 of 60 BRAM |
+
+[repo] sources: `fpga/dvbt/docs/qam_rx_port_plan.md` (the 4-bit Viterbi
+builds, last table) and `fpga/dvbt/docs/vivado_integration.md` (Pluto+).
+The difference is probably the receiver changes under review this week
+(pull requests 7, 8, 28, 30, 32); I did not check which build each figure
+belongs to. **Unknown**, and the first task of phase T0: one utilisation
+report per board from the bitstream that is actually installed, with the
+per-block split from `fpga/dvbt/scripts/fpga_util_hier.tcl`.
+
+What both sets agree on:
+
+- A Zynq-7020 has 53 200 LUT, 220 DSP and 140 BRAM tiles. At 74 to 84 %
+  LUT, 9 000 to 14 000 LUT are unused, but timing is met by only 0.1 ns,
+  so not all of that is usable. The earlier study takes about 88 % as the
+  ceiling [est], which leaves 2 000 to 7 500 LUT for new logic.
+- DSP is the scarce resource on the LibreSDR (21 to 45 free).
+- The Pluto+ has 2 800 to 3 600 LUT, 3 DSP and 5.5 BRAM tiles free. Nothing
+  that needs a multiplier or a memory fits there.
+
+### 2.3 Software and tools already in the tree [repo]
+
+- DVB-T 2K cores, QPSK to 64-QAM, Viterbi and Reed-Solomon in hardware
+  (`fpga/dvbt/rtl`), with Verilator benches and the gr-dtv reference flow
+  (`fpga/dvbt/sim/grdtv`: `grdtv_tx.py`, `grdtv_rx.py`,
+  `make_qam_vectors.py`, `run_phase0.sh`).
+- Daemons `dvbt_tx_daemon` and `dvbt_rx_daemon` (`app/dvbt/src`), the
+  repeater multiplexer `dvbt_mux.h`, and since commit feaccde remote
+  receivers as extra services.
+- ffmpeg on the image, cut down to what the daemons use
+  (`configs/plutoskyr2_dvbt_defconfig`). It already has the HEVC parser,
+  the HEVC decoder and the bitstream filters `hevc_mp4toannexb` and
+  `hevc_metadata`. It has no HEVC encoder, and no SRT protocol.
+- The transmit daemon starts ffmpeg (as `ffmpeg_remux`) with H.264-only
+  bitstream filters hard-coded in two places:
+  `h264_mp4toannexb,h264_metadata=...` for RTMP ingest and
+  `h264_metadata=...` for the browser path (`dvbt_tx_daemon.c`, the two
+  `execl` calls). An HEVC stream cannot pass through these as they are.
+- The multiplexer already treats stream type 0x24 (HEVC) as video
+  (`mux_is_video()`), and copies the input's stream type to the output PMT.
+- Test cards (`test_pattern.ts`, `test_smpte.ts`, `test_motion.ts`, and the
+  aux card `app/dvbt/assets/aux_testcard.ts`) are H.264 files made on a PC
+  by `tools/make_testcards.py` with libx264. The board never encodes video.
+- The receiver page decodes video in the browser; the transmit page's
+  browser camera path uses an H.264 encoder compiled to WebAssembly
+  (`app/dvbt/wasm_h264`).
+
+## 3. The DVB-T2 code already under `app/zynqrx`
+
+Nobody had assessed these files. I read the headers and the structure of
+the sources; I did not build or run them (this task builds nothing).
+
+`app/zynqrx` is a DVB-S / DVB-S2 software demodulator for the Zynq's two
+Cortex-A9 cores. Its README says it was cut out of a larger project,
+"OnAir" (branch `dvb-arm`, commit 444d411), and reduced to the DVB-S/S2
+receiver. It is GPL-3.0. The T2 files came along because DVB-S2 and DVB-T2
+share their LDPC and BCH codes.
+
+| File | Contents | State in this tree |
+|---|---|---|
+| `include/dect2/ldpc.h`, `src/ldpc.cpp` | LDPC for the 360-fold quasi-cyclic DVB codes: encoder; a plain min-sum decoder; a layered float decoder; a layered 8-bit decoder with a NEON kernel for 32-bit ARM (16 checks per vector); early stop, a stall test for frames that will not converge, a per-frame time limit | **Complete, and in use** by the DVB-S2 receiver |
+| `include/dect2/t2fec.h`, `src/t2fec.cpp` | T2 data path: BCH encode and decode for both frame sizes; bit interleaver (parity and column twist) as index maps; QAM mapping and soft demapping for QPSK to 256-QAM, with and without rotation and cyclic Q delay, plus an exact reference demapper; cell and time interleaver, both directions; baseband scrambler; BBHEADER build and parse (normal and high-efficiency mode); CRC-8 | **Complete** (637 lines). The DVB-S2 receiver uses the LDPC and BCH parts; the T2-only parts (interleavers, rotated demapper) are compiled but nothing in this tree calls them |
+| `include/dect2/t2fec_tables.h`, `src/t2fec_tables.cpp` | 14 LDPC address tables (six 64k rates; eight 16k rates including the T2-Lite 1/3 and 2/5), column-twist and demultiplexer tables, constellations, BCH polynomials. The file header says they were extracted from the gr-dvbt2 transmitter | **Complete** |
+| `include/dect2/t2.h` | P1 carrier set, S1 and S2 patterns, FFT modes, guard intervals, sample rate per bandwidth including 1.7 MHz | **Header only**: no source file defines these tables here |
+| `include/dect2/t2l1.h` | L1-pre and L1-post: fields, packing, CRC-32, the L1 FEC chain, encoder and decoder, P2 cell distribution | **Header only** |
+| `include/dect2/t2pilots.h` | Pilot map for every FFT size and pattern PP1 to PP8, P2 and frame-closing symbols, tone reservation, pilot values | **Header only** |
+| `include/dect2/t2gen.h` | A complete T2 frame generator (P1, P2, data symbols, real payload through the FEC chain) | **Header only** |
+| `include/dect2/dvbt.h`, `src/dvbt.cpp` | A software DVB-T chain (2K and 8K, hierarchical modes), both directions | Complete; plain C++ on this CPU, described as slow |
+
+What it is not: there is no T2 receiver here. P1 detection, symbol timing,
+channel estimation, the frequency de-interleaver, the frame de-mapper and
+the receiver loop are missing, and four headers describe code that was not
+copied. The headers show that the parent project has all of it (generator,
+L1, pilots). A project of that name is public under GPL-3.0-or-later
+[pub, README read on a fork, section 11]: its README describes automatic
+DVB-T2 reception including T2-Lite, short FEC frames and 1.7 MHz, and a
+command-line decoder that reads IQ files. **Unknown**: whether the public
+tree matches the commit `app/zynqrx` was cut from, and whether it handles
+2K at 6 MHz. Checking both is a half-day task in phase T0; the commit
+history of `app/zynqrx` is by F5OEO, the upstream author of this
+firmware, who can be asked (open question 8).
+
+Verdict:
+
+- **As a software receiver: no.** About the second half of a T2 receiver
+  is present (everything after the frame de-mapper), none of the first.
+- **As the FEC library for the daemons: yes, and this is the main use.**
+  The LDPC decoder is the expensive part of the software back end, and it
+  exists, tuned for this CPU, with the right tables for all six T2-Base
+  16k rates and the two T2-Lite ones. BCH, both interleavers, the demapper
+  and baseband framing are also there. This replaces most of the code the
+  earlier study expected to write for `dvbt2_tx.h` and `dvbt2_rx.h`.
+  It is C++20 and the daemons are C, so it is linked as a library behind a
+  small C interface or run as a helper process; that is a phase T0 choice.
+- **As a reference model: partly.** Its tables come from gr-dvbt2, so it is
+  not independent of gr-dtv on table content. Its algorithms are
+  independent code, which makes it a useful second opinion for the
+  interleavers and the demapper once it is checked against gr-dtv.
+- It settles one open point of the earlier study: `dvbs_ldpc_tables.cpp`
+  states that the DVB-S2 and T2 tables are identical except normal 2/3 and
+  short 3/5.
+
+A measured data point comes with it [repo, `app/zynqrx/README.md`]: on the
+Zynq the whole DVB-S2 receiver decodes QPSK 2/3 at 0.5 Msym/s (1.0 Mbit/s
+of coded bits) "at the edge of real time" on two cores, 0.5 dB above
+threshold, and LDPC is named as one of five main costs, below the 22 % and
+19 % of the two largest. If LDPC is at most 19 % of 2.6 CPU-seconds per
+Msym/s, the decoder handles at least 4 Mbit/s of coded bits per core near
+threshold [est, derived from those two figures; the README does not state
+the LDPC share]. That is consistent with the earlier study's 2 to 5 Mbit/s
+guess and is the number phase T0 replaces with a measurement.
+
+## 4. Decisions that gate feasibility
+
+Details and standard references are in the port plan, sections 2 and 6.
+
+### 4.1 Profile: T2-Base, with T2-Lite later
+
+- **Recommended: T2-Base** (P1 signals T2_SISO), built so that T2-Lite is
+  an addition and not a second design.
+- T2-Lite is a subset of T2 for low-power receivers: 16k FEC frames only,
+  two extra low code rates (1/3 and 2/5), and a ceiling of 4 Mbit/s on the
+  transport stream [std Annex I]. Our hardware choice (2K, 16k) is legal in
+  both profiles. T2-Lite then costs two LDPC tables, which are already in
+  `t2fec_tables.cpp`, two demultiplexer tables, and the other P1 code.
+- Why not T2-Lite first: the 4 Mbit/s ceiling excludes most 6 MHz modes,
+  and whether a given consumer receiver accepts a T2-Lite-only signal is
+  **Unknown** (validation plan, part 2).
+
+### 4.2 FFT size: 2K only
+
+- **Recommended: 2K.** It has the same 1 705 carriers and the same four
+  guard intervals as DVB-T 2K, so guard-interval sync, both FFT cores, the
+  guard-interval inserter and the x3 filters carry over unchanged.
+- Any other size needs a second FFT configuration, which costs DSP and
+  block RAM that the LibreSDR does not have. 1K is not allowed in T2-Lite.
+- Cost: consumer broadcasts use 8K to 32K, so 2K is the least exercised
+  mode in consumer receivers. It is in the standard and in the DVB
+  verification streams (VV010-2KFFT), but whether every box handles it is
+  **Unknown** until tested.
+
+### 4.3 Bandwidths
+
+T2 uses the DVB-T sample-rate rule, 8/7 of the channel width, for 5 to
+8 MHz; 1.7 MHz has its own rate, 131/71 MS/s [std Table 65].
+
+| Channel | Sample rate | On our boards | Standard T2? | Consumer receiver |
+|---|---|---|---|---|
+| 6 MHz | 48/7 MS/s | as today, full duplex | yes | should lock (the user is in a 6 MHz country, most boxes are sold for 7 and 8 MHz: check per model) |
+| "2 MHz" | 16/7 MS/s | as today (x3 filters), full duplex | **no** | will not lock: no receiver offers 2 MHz |
+| 1.7 MHz | 131/71 MS/s | AD936x at 3 x 131/71 with the existing x3 filters; duplex only with another 1.7 MHz channel [est, not tried] | yes | only receivers whose chip and firmware offer 1.7 MHz |
+| 5, 7, 8 MHz | 40/7, 8, 64/7 MS/s | simplex, AD936x rate changed | yes | yes |
+
+- **Decided**: the scaled 2 MHz mode is the working mode between the
+  user's boards (answer of 11 Dec).
+- What "2 MHz is not a T2 bandwidth" means in practice: a 2 MHz T2 signal
+  from this firmware is a 6 MHz T2 signal clocked three times slower. It
+  is 1.90 MHz wide with carriers 1 116 Hz apart. Only an SDR-based
+  receiver (another board, or a capture) can decode it. Commercial
+  receivers can check the transmitter only at 6 MHz, or at 1.7, 5, 7 or
+  8 MHz. The validation plan uses a capture replayed three times faster to
+  put the very same samples in front of a commercial receiver.
+- **Recommended**: 6 MHz and scaled 2 MHz in the first transmit version.
+  Standard 1.7 MHz only if a receiver the user owns takes it; it is a
+  clock-plan change in the daemon, to be tried on a board, with no RTL.
+
+### 4.4 PLPs, constellations, code rates for a first version
+
+| Item | First version | Kind |
+|---|---|---|
+| PLPs | one, transport stream input, normal mode | Recommended (the gr-dtv reference transmitter has the same limit) |
+| Antennas | SISO | Recommended |
+| FEC frame | 16k (16 200 bits) | Recommended: a 64k decoder needs four times the memory |
+| Code rates | 1/2, 3/5, 2/3, 3/4, 4/5, 5/6 | Recommended |
+| Constellations, transmit | QPSK, 16-QAM, 64-QAM, 256-QAM | Recommended (software mapping, no cost) |
+| Constellations, receive | QPSK and 16-QAM in the software back end; 64-QAM and 256-QAM only with the hardware back end | Recommended |
+| Rotation | off by default; transmit can enable it; receive in software only | Recommended |
+| Guard interval and pilots | GI 1/32 with PP4 as default; the other 2K pairs selectable | Recommended |
+| Time interleaver | off, or one FEC block per interleaver block | Recommended; consumer-receiver acceptance **Unknown** |
+| Frame length | about 60 ms (200 symbols at 6 MHz, 60 at 2 MHz) | Recommended, for fast lock after key-up |
+| Not planned | MISO, multiple PLPs, FEF, TFS, PAPR reduction, 64k frames, FFT sizes other than 2K | |
+
+### 4.5 The LDPC decoder: does it fit, does it keep up
+
+This decides whether T2 receive exists at all, so it is stated per option.
+Rates the decoder must take in (coded bits, port plan 2.4): 3.3 / 6.7 /
+10 Mbit/s at 2 MHz and 10 / 20 / 30 Mbit/s at 6 MHz for QPSK / 16-QAM /
+64-QAM.
+
+| Option | Covers | Cost | Fits Zynq-7020? | Fits Zynq-7010? | Basis |
+|---|---|---|---|---|---|
+| A. Software on the ARM (`ldpc.cpp`, 8-bit NEON) | 2 MHz QPSK; 2 MHz 16-QAM with a good signal | 0 LUT; most of one CPU core near threshold | yes, no FPGA change for the decoder | no receiver on this board | [est] from [repo] figures, section 3 |
+| B. Hardware, 15 lanes at 100 MHz | all of 2 MHz; 6 MHz to 16-QAM at full iterations, 64-QAM with fewer | 4 000 to 7 000 LUT, 12 to 20 BRAM, no DSP, plus about 1 500 to 2 000 LUT for demapper and de-interleaver | not next to the DVB-T receive FEC; yes in a second bitstream without it | no | [est], port plan 6.1; no decoder was synthesized |
+| C. Hardware, 30 lanes | 6 MHz to 256-QAM | 7 000 to 12 000 LUT, 14 to 24 BRAM | only if the second bitstream has the room | no | [est] |
+| D. Fully parallel | far more than needed | 40 000 LUT or more | no | no | [est] |
+
+Plain statements:
+
+- Every hardware figure in that table is a guess built on totals. No
+  decoder has been synthesized for these devices and the tree has no
+  per-block utilisation of today's bitstreams. Section 11 lists published
+  third-party sizes as a sanity check; they are for other decoders and
+  other devices.
+- With today's bitstream at 74 to 84 % LUT and 0.1 ns of slack, option B
+  does not fit beside the DVB-T receiver on either Zynq-7020 [est].
+  Removing the DVB-T hardware receive FEC (Viterbi, Reed-Solomon, the
+  Forney de-interleaver) frees the room; how much exactly is **Unknown**
+  until the per-block report of phase T0.
+- The Zynq-7010 cannot hold any T2 receiver. It cannot hold the DVB-T one.
+- Option A needs no FPGA resources for decoding but shares two CPU cores
+  with the transmit coding, the multiplexer, ffmpeg and the web server. A
+  T2-to-T2 repeater in software is the worst case and may not hold.
+
+### 4.6 Options, and the recommendation
+
+| Option | What it is | For | Against |
+|---|---|---|---|
+| 1. Transmit only first | T2 transmit in today's bitstream on all three boards | small FPGA change (400 to 800 LUT, no DSP, no BRAM [est]); useful alone with commercial receivers; gives the signal source for everything after | no T2 link between boards yet |
+| 2. Software LDPC on the ARM | FPGA front end, decoding in the daemon | reuses `ldpc.cpp`; matches the 2 MHz-first answer; no second bitstream if the front end fits | 2 MHz QPSK, perhaps 16-QAM; front end is 3 500 to 6 000 LUT and 6 to 14 DSP [est], tight on the LibreSDR |
+| 3. Separate `dvbt2` bitstream | hardware LDPC in place of the DVB-T hardware receive FEC, chosen at boot | the only way to 6 MHz T2 receive | a reboot to change standard; a T-in / T2-out repeater still works, T2-in at 6 MHz needs this bitstream; the highest-risk work |
+| 4. One bitstream, core selected at run time | both hardware receivers present | best to use | does not fit by estimate; re-examine with real numbers |
+| 5. Bought IP core | a commercial T2 demodulator or LDPC core | saves the riskiest work | licence cost and a licence that does not fit a GPL firmware; no vendor publishes sizes for 7-series, and the one full-rate DVB-S2 decoder with public figures (section 11) is about 42 000 LUT, most of the device |
+
+**Recommended path: 1, then 2, then decide on 3.** Transmit first on all
+boards. Then the receive front end with software LDPC for 2 MHz, in
+today's bitstream if the phase T0 report shows it fits, otherwise in a
+first `dvbt2` bitstream. The hardware decoder is a separate decision,
+taken only if 6 MHz receive is wanted and after an out-of-context
+synthesis of the decoder alone.
+
+## 5. Phases
+
+Each phase lists what must be true to start (entry) and what must be shown
+to finish (exit). "Board step" means a step that needs the user's yes in
+the window of the session doing it, and the user's OK before any
+transmitter keys. Effort is focused working time, [est] throughout.
+
+### Phase H: H.265 pass-through (1 to 2 weeks, no FPGA change)
+
+Entry: none. It can start now and does not touch the FPGA work under
+review.
+
+| Step | Work |
+|---|---|
+| H1. Ingest and PMT | Find the video codec of an incoming stream and choose the ffmpeg bitstream filters to match (`hevc_mp4toannexb`, `hevc_metadata=aud=insert`), in place of the hard-coded H.264 ones. RTMP carries HEVC only as "enhanced RTMP": OBS Studio has sent HEVC that way since 29.1 (at first to YouTube only), and ffmpeg gained it during 2023 (patches for the FLV side in June, the RTMP protocol side in September). Whether the image's ffmpeg accepts it on its listening RTMP port, and which OBS versions offer it for a custom server, is **Unknown** and is the first thing to test on a PC build with the same options. MPEG-TS over UDP or TCP on port 5000 needs no container change. PMT stream type 0x24 on output. SRT is asked for in the issue but ffmpeg on the image has no SRT protocol: adding it enlarges the image and the network-facing code, so it is a separate yes/no (open question 7). |
+| H2. Test cards | `tools/make_testcards.py --codec hevc` (libx265 on the PC): the three transmit cards and the aux card as H.265, same PIDs and rates, plus low-rate versions for the modes H.265 makes possible (for example 1.0 Mbit/s). Selection in the API and pages. The board does not encode: a Cortex-A9 cannot encode HEVC in real time, and no encoder is on the image. |
+| H3. Repeater multiplexer | Host tests in `app/dvbt/test` with an HEVC program: PCR/PTS mapping, the directory table, default-audio ordering, aux video on 0x641/0x644 with an HEVC input, a mix of H.264 and HEVC services, remote-receiver feeds carrying HEVC. |
+| H4. Pages | Show the codec on the receiver, repeater and Dashboard pages; detect whether the browser can decode HEVC and say so; fall back to stream statistics. Optional: a still picture every few seconds made on the board with the HEVC decoder that is already in ffmpeg (CPU cost **Unknown**, measure before promising it). The browser camera path stays H.264. |
+| H5. Receivers | Find out which receivers in use decode HEVC, and write it down (validation plan, tests H1 to H3). The HiDes HV-120 is documented as MPEG-2 and H.264 only, so the pages must warn before an H.265 program goes out on a channel that HiDes receivers watch. |
+
+Exit:
+
+- Host: the daemon's ingest tests pass with H.264 and HEVC inputs on every
+  input path; the multiplexer tests pass with HEVC; no change in the
+  H.264 results.
+- Board step: an HEVC stream from OBS or ffmpeg is transmitted over DVB-T
+  and decoded by one HEVC-capable receiver, 10 minutes with 0 bad packets;
+  an H.264 stream still behaves as before; the repeater passes an HEVC
+  program with the aux card.
+- Documented: which receivers decode HEVC and which do not.
+
+Risk: low. The open points are the RTMP variant and receivers that take
+DVB-T but have only an H.264 decoder.
+
+### Phase T0: T2 reference chain, measurements, decisions (1.5 to 2.5 weeks)
+
+Entry: none for the PC work; the per-block utilisation report needs the
+Vivado machine free and the receiver pull requests settled, so that the
+figures describe the bitstream that will be extended.
+
+Work (port plan 9, phase 0, with these changes):
+
+- gr-dtv T2 transmitter script, Python reference model, golden vectors,
+  as in `fpga/dvbt/sim/grdtv`.
+- Build `app/zynqrx`'s `ldpc.cpp` and `t2fec.cpp` on the host; check the
+  encoder, interleavers and mapper bit-exact against gr-dtv dumps. This
+  both validates the library and gives the second reference.
+- Try the public OnAir command-line decoder on a gr-dtv file in the
+  first-version mode (2K, 16k frames, 48/7 MS/s). If it decodes, it is
+  the independent reference decoder for every capture test.
+- Board step, RF muted: decoder throughput for the six 16k rates at
+  threshold and at threshold plus 3 dB, with the daemons running;
+  transmit-chain cells per second; DMA at the symbol-mode data rate.
+- Utilisation report per board with the per-block split.
+- A first cabled test with a gr-dtv signal from the B210 into the
+  commercial receivers the user has (validation plan, test S0). This needs
+  no firmware and answers the receiver questions before any is written.
+
+Exit: the reference chain decodes every first-version mode; the three
+measurements and the utilisation split are written into this document in
+place of the estimates; the decisions of section 4 are confirmed or
+changed with the user; the receivers' behaviour at 2K, 16k, 6 MHz and
+short frames is known. Nothing ships.
+
+Risk: low.
+
+### Phase T1: T2 transmit (2 to 3 weeks)
+
+Entry: T0 exit; symbol-mode word format chosen; the ARM transmit chain
+measured fast enough for at least 2 MHz.
+
+Work: transmit coding and framing in the daemon on top of the FEC
+library; L1 signalling; "symbol mode" input and the P1 record in
+`dvbt_tx_core.v`; the `standard` field and the `t2` object in the API,
+presets and pages; a rate function shared by the daemon and the pages;
+bitstreams for the three boards.
+
+Exit:
+
+- Simulation: the daemon's chain bit-exact against gr-dtv in every mode;
+  the transmit core's output decodes in the reference model at every
+  guard interval, 6 and 2 MHz; all DVB-T checks unchanged.
+- Three bitstreams meet timing; utilisation deltas recorded.
+- Board steps: validation plan tests B1 to B4 (B210 capture decodes) and
+  S1 to S6 (a commercial receiver plays the test card at 6 MHz); 10
+  minutes without underrun at the highest supported mode; a DVB-T in,
+  T2 out repeater runs.
+
+Risk: low to medium: ARM throughput at 6 MHz, and commercial receivers'
+tolerance for 2K, short frames and no time interleaving.
+
+Ships as: T2 transmit on all three boards.
+
+### Phase T2: T2 receive, front end with software LDPC (3 to 4 weeks)
+
+Entry: T1 exit (it is the signal source); measured decoder throughput of
+at least 3.3 Mbit/s coded with the daemons running (2 MHz QPSK); the
+utilisation report shows where the front end goes (today's bitstream or a
+first `dvbt2` one).
+
+Work: P1 detection; guard-interval sync that coasts through P1; a T2
+variant of the pilot equalizer; cell records over DMA; L1 decoding, frame
+de-mapping and frequency de-interleaving in the daemon (the parts the
+library lacks), then the library's de-interleavers, demapper, LDPC and
+BCH; `standard`, the `l1` status object, lock stages and counters in the
+receive daemon and page.
+
+Exit:
+
+- Simulation: gr-dtv's and our transmitter, QPSK and 16-QAM, all rates
+  and guard intervals; cells equal to the integer model; thresholds within
+  1.5 dB of the standard's figures.
+- Board steps: validation plan tests R1 to R6 (B210 as reference
+  transmitter); 2 MHz QPSK 1/2 and 3/4 between two boards for 10 minutes
+  with 0 bad packets; CPU load recorded; DVB-T reception and the repeater
+  unaffected.
+
+Risk: medium: new DSP in a design at 85 to 90 % DSP use, and CPU budget.
+
+Ships as: T2 receive at 2 MHz on the two Zynq-7020 boards.
+
+### Phase T3: hardware LDPC back end (4 to 6 weeks, only if 6 MHz receive is wanted)
+
+Entry: the user asks for 6 MHz T2 receive; a go/no-go gate passed first:
+the decoder alone synthesized out of context for the Zynq-7020 with its
+size and speed measured.
+
+Work and exit: port plan 9, phase 3. The `dvbt2` bitstream replaces the
+DVB-T hardware receive FEC with the T2 one; the image, updater and
+Dashboard learn to select a bitstream.
+
+Risk: high: fit and timing are both uncertain until built.
+
+### Phase T4: completion (2 to 3 weeks, by need)
+
+T2-Lite signalling and rates 1/3 and 2/5; standard 1.7 MHz; rotation in
+the receiver; automatic standard detection; user documentation.
+
+### Order and totals
+
+H and T0 can run in parallel: they share no files. T1, T2 and T3 are in
+series. About 5 to 8 weeks to H.265 and a shipped T2 transmitter; about
+8 to 12 weeks to T2 receive at 2 MHz; 14 to 20 weeks if the hardware
+decoder is built. These are estimates for focused work and were not
+derived from any schedule.
+
+## 6. What changes where
+
+| Area | Phase H | Phase T1 | Phase T2 | Phase T3 |
+|---|---|---|---|---|
+| `app/dvbt/src/dvbt_tx_daemon.c` | codec detection, filters | T2 chain, `standard` | - | - |
+| `app/dvbt/src/dvbt_rx_daemon.c` | codec in status | - | T2 back end, `l1` | back-end selection |
+| `app/dvbt/src/dvbt_mux.h`, tests | HEVC tests | rate function | - | - |
+| `app/dvbt/web`, `Dashboard` | codec display | standard selector | L1 panel | bitstream selector |
+| `tools/make_testcards.py`, assets | HEVC cards | - | - | - |
+| `fpga/dvbt/rtl` | none | symbol mode in the TX core | P1, sync, T2 pilots, cell output | demapper, de-interleaver, LDPC |
+| `fpga/dvbt/sim` | none | T2 benches | T2 benches | T2 benches |
+| FEC library (from `app/zynqrx`) | none | encoder side | decoder side | golden model |
+| Bitstreams | none | 3 | 2 | 2 (`dvbt2`) |
+
+The FPGA files of phases T1 to T3 are the ones the receiver pull requests
+are changing now. T1 should start from the branch after those are merged.
+
+## 7. Resource estimates in one place
+
+All [est] unless marked. LUT / DSP / BRAM tiles.
+
+| Addition | Size | Boards |
+|---|---|---|
+| H.265 | none | all |
+| T2 transmit, symbol mode | 400 to 800 / 0 / 0 | all three, including the Zynq-7010 |
+| T2 receive front end (P1, pilots, cell output) | 3 500 to 6 000 / 6 to 14 / 5 to 8 | Zynq-7020 only; tight on the LibreSDR |
+| T2 hardware back end, 15 lanes | 5 500 to 9 000 / 0 / 20 to 28 | Zynq-7020, second bitstream |
+| Freed by dropping the DVB-T hardware receive FEC | **Unknown** | phase T0 report |
+
+For scale [repo, `doc/fpga_usage.md`]: the DVB-S2 encoder in the stock
+design takes 4 888 LUT and 16 BRAM tiles, and the whole DVB-T receive core
+with its FFT about 20 400 LUT (`doc/plutoplus_dvbt.md`).
+
+## 8. Risks
+
+1. LDPC decoder fit and timing on the Zynq-7020 (phase T3). Held back
+   behind a synthesis gate; software decoding first.
+2. No per-block utilisation today; two sets of totals that differ.
+   First task of T0.
+3. Commercial receivers may reject 2K, 16k frames, short frames, no time
+   interleaving, or 6 MHz. Tested with a gr-dtv signal in T0, before any
+   firmware is written.
+4. ARM budget: transmit coding at 6 MHz, receive decoding at 2 MHz, the
+   multiplexer and ffmpeg on two cores. Measured in T0 and T2.
+5. DSP and timing margin for the receive front end on the LibreSDR.
+6. The receive reference is our own model; gr-dtv has no T2 receiver.
+   Mitigated by the FEC library as a second implementation, the DVB
+   verification streams, and commercial receivers.
+7. HEVC over RTMP depends on the ffmpeg version on the image and on the
+   sender using enhanced RTMP. HEVC over DVB-T is invisible to HiDes
+   receivers, which are the installed base.
+8. Collisions with the receiver pull requests and the multiplexer work
+   now in flight on the same files.
+9. Licences: gr-dtv and `app/zynqrx` are GPL-3.0 and `package/dvbt` is
+   GPL-3.0+ (`package/dvbt/dvbt.mk`), so linking the library into the
+   daemons is compatible. A bought IP core would not be.
+
+## 9. Open questions for the user
+
+1. Which boards must run T2, and in which direction: T2 transmit on all
+   three, T2 receive on the PlutoSky R2 and the LibreSDR? Is the Pluto+
+   in scope for T2 transmit?
+2. Which commercial T2 receivers do you own (make and model), and are you
+   willing to buy one or two reference receivers from the shortlist in the
+   validation plan?
+3. Bands and bandwidths for T2: 70 cm and 23 cm, 2 and 6 MHz as today? Is
+   standard 1.7 MHz of interest, given that it is the narrow mode
+   commercial receivers can decode?
+4. Is a second bitstream (`dvbt2`, selected at boot) acceptable on the
+   Zynq-7020 boards if 6 MHz T2 receive is wanted later?
+5. Is 256-QAM wanted on transmit?
+6. May phase T0 run CPU and DMA benchmarks on a board with RF muted, and
+   on which board?
+7. H.265 ingest: is SRT needed, or are RTMP and MPEG-TS over UDP/TCP
+   enough?
+8. May the public OnAir project (the parent of `app/zynqrx`, GPL-3.0)
+   be used as a source for the missing T2 pieces (generator, L1, pilots)
+   and as an independent decoder for captures? Do you want its author
+   asked which commit matches the copy in this tree?
+9. Where should these documents live: committed under `doc/dvbt2/` on a
+   branch, with the issue linking to them?
+
+## 10. Answers from the user (13 Dec 2026)
+
+Given in this session's window. Where they differ from the text above,
+they take precedence; sections 4 to 7 still describe the three-board
+option for reference.
+
+| Question | Answer | Effect |
+|---|---|---|
+| 1. Boards | The two Zynq-7020 boards only | No T2 work on the Pluto+: two bitstreams per phase instead of three, and the transmit chain need not fit the Zynq-7010. Phase T1's exit criteria apply to the PlutoSky R2 and the LibreSDR |
+| 2. Receivers owned | Set-top boxes (make and model not given yet) | Test S0 starts with them; the models are still needed to know chip, bandwidth menu and HEVC support |
+| 2. Purchase | A Linux USB tuner and an HEVC set-top box with manual tuning | Validation plan 9.2, ranks 1 or 2 and 4 or 5 |
+| 3. Bands and bandwidths | 70 cm and 23 cm, 2 and 6 MHz, plus standard 1.7 MHz | Standard 1.7 MHz moves from phase T4 into phase T1 for transmit (clock plan of section 4.3, to be tried on a board) and into phase T2 for receive. Test S9's 1.7 MHz part moves to T1 with it |
+| PlutoSky R2 amplifier | Under 1 W | About 80 dB of total attenuation for the cabled bench (validation plan, section 2) |
+| 23 cm downconverter | There is one (model not given) | Test S8 uses it |
+| 9. Documents | Committed under `doc/dvbt2/` on branch `doc/issue-5-dvbt2-hevc-plan` and pushed; issue 5's body replaced by the tracking text with links | Done on 13 Dec |
+
+Still open: questions 4 to 8 of section 9, the make and model of the
+set-top boxes, and the downconverter's model and local-oscillator
+frequency.
+
+## 11. Sources
+
+Read for this plan:
+
+- Issue cpicoto/tezuka_fw 5.
+- This tree at feaccde: `app/zynqrx` (README, headers under
+  `include/dect2`, `src/ldpc.cpp`, `src/t2fec.cpp`,
+  `src/t2fec_tables.cpp`, Makefile), `app/dvbt/src` (ingest and
+  multiplexer code), `configs/plutoskyr2_dvbt_defconfig`,
+  `tools/make_testcards.py`, `fpga/dvbt/README.md`, `fpga/dvbt/docs`,
+  `fpga/dvbt/sim/grdtv`, `doc/plutoskyr2_dvbt.md`, `doc/libre_dvbt.md`,
+  `doc/plutoplus_dvbt.md`.
+- `dvbt2_port_plan.md` in this folder, including its own source list
+  (ETSI EN 302 755 V1.4.1, ETSI TS 102 831 V1.2.1, GNU Radio gr-dtv,
+  drmpeg/gr-dvbt2, aicodix/ira).
+- Web sources are listed with the published figures below and in the
+  validation plan.
+
+Published figures used as a sanity check (none is for our device or for
+a decoder of the size we need; no published size was found for any
+DVB-T2 demodulator or 16k-only LDPC decoder on 7-series parts, and no
+published software LDPC speed on a Cortex-A9, A7 or A53):
+
+| What | Figure | Source | Read or secondary |
+|---|---|---|---|
+| Commercial DVB-S2/S2X LDPC + BCH decoder, all rates, both frame sizes, Xilinx 7-series and others | about 42 000 LUT, 287 RAMB18; up to 290 Mbit/s at 30 iterations | <https://sworld.com.au/products/lcd01d.html> | read |
+| Research LDPC decoder, DVB-T2 part, Virtex-6 | 33 839 LUT, 12 336 FF; 62 Mbit/s | <https://www.researchgate.net/publication/261495846_FPGA_prototyping_of_an_ASIP_LDPC_decoder_for_the_DVB-T2_standard> | secondary |
+| Layered decoder for DVB-S2/T2/C2, Virtex-5 | 90 Mbit/s at 200 MHz, 20 iterations; size not retrieved | <https://www.researchgate.net/publication/251572918_Implementation_of_an_LDPC_decoder_for_the_DVB-S2_-T2_and_-C2_standards> | secondary |
+| DVB-S2 encoder chain (phase4ground dvb_fpga), UltraScale+ | about 6 500 LUT, 20 RAMB, 64 DSP in total; LDPC encoder 1 017 LUT, BCH encoder 1 397 LUT | <https://github.com/phase4ground/dvb_fpga> | read |
+| aicodix/ira, open VHDL vector decoder, with a DVB-T2 16k table for 15 lanes | no size or speed published | <https://github.com/aicodix/ira> | read |
+| xdsopl/LDPC, open C++ decoder with all T2 tables and a NEON path | no ARM timing published | <https://github.com/xdsopl/LDPC> | read |
+| AMD LDPC Encoder/Decoder core | 7-series listed; DVB codes not listed; price on request; evaluation licence times out | <https://www.amd.com/en/products/adaptive-socs-and-fpgas/intellectual-property/ef-di-ldpc-enc-dec.html> | read (product page) |
+| DVB-T2 demodulator and LDPC/BCH decoder cores for licence | listings exist, no figures without registration | <https://design-reuse.com/sip/dvb-t2-demodulator-and-ldpc-bch-decoder-ip-52602> | read |
+
+What these say: decoders built for 60 to 290 Mbit/s and 64k frames take
+34 000 to 42 000 LUT, most of a Zynq-7020. Our need is 3 to 30 Mbit/s
+with 16k frames only, which should be several times smaller, but nobody
+has published such a design. The 4 000 to 7 000 LUT of option B stays an
+estimate until the synthesis gate of phase T3.
+
+Other sources:
+
+- OnAir (parent of `app/zynqrx`), README on a public fork:
+  <https://github.com/bellx2/OnAir>
+- HEVC over enhanced RTMP: OBS Studio 29.1
+  (<https://www.phoronix.com/news/OBS-Studio-29.1>), ffmpeg RTMP commit of
+  September 2023
+  (<https://ffmpeg.org/pipermail/ffmpeg-cvslog/2023-September/138697.html>)
+  and FLV demuxer patch of June 2023
+  (<https://lists.ffmpeg.org/pipermail/ffmpeg-devel/2023-June/310362.html>);
+  search summaries only.
+- HiDes HV-120 codecs: see the validation plan, section 13.
+
+Not verified:
+
+- Nothing here was built, synthesized, simulated or run.
+- Every size, speed and effort figure marked [est].
+- Which build the two sets of utilisation totals belong to.
+- The LDPC share of the CPU time in the `app/zynqrx` measurement.
+- The ffmpeg version on the image and its enhanced RTMP support (the
+  Buildroot tree was not read).
