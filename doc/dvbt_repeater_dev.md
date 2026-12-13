@@ -377,7 +377,8 @@ previous owner's page says who took the board. The web pages ask the user before
 
 Automatic claim: the controller that starts the transmitter holds the board while it is on the air
 (`"auto":true`, purpose `transmitting`), unless it already holds an explicit claim. It ends at TX stop
-or inhibit, and 30 s after the TX daemon dies.
+or inhibit, 30 s after the transmitter falls back to standby (armed, waiting for a stream), and 30 s
+after the TX daemon dies.
 
 Two modes. Warn-only is the default: claims are kept and shown (`"enforced":false`), another
 controller's request goes through and is logged as `CONTROL_WARN`, and the owner learns of it through

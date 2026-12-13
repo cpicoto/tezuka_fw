@@ -4274,15 +4274,18 @@ static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
 
-// The automatic control claim of whoever started the transmitter lives as long as the transmission
+// The automatic control claim of whoever started the transmitter lives as long as the transmission.
+// Armed in standby (waiting for a stream, the resting state of a station) is not a transmission:
+// the claim is not renewed there and runs out by itself, so nobody holds an idle board.
 static void* claim_auto_thread(void* arg) {
     (void)arg;
     for (;;) {
         sleep(2);
         pthread_mutex_lock(&g_tx.lock);
-        int on = g_tx.want_run;
+        int want = g_tx.want_run, on = g_tx.on_air;
         pthread_mutex_unlock(&g_tx.lock);
-        dvbt_claim_auto_tick(on);
+        if (!want) dvbt_claim_auto_tick(0);
+        else if (on) dvbt_claim_auto_tick(1);
     }
     return NULL;
 }
