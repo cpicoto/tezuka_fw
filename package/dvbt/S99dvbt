@@ -71,6 +71,8 @@ start() {
 	if core_present $TX_BASE $TX_MAGIC; then
 		TC=""
 		[ -f "$CONF/test_pattern.ts" ] && TC="-t $CONF/test_pattern.ts"
+		# With network SDR access off, maia-httpd is on 127.0.0.1:8000 (S60maia-httpd).
+		/usr/sbin/net_sdr_enabled || TC="$TC -M 8000"
 		/usr/bin/dvbt_tx_daemon -p 8089 -f $TX_BASE -H /root/dvbt-web/tx_standalone.html $TC \
 			> /tmp/dvbt_tx.log 2>&1 < /dev/null &
 		printf "tx "

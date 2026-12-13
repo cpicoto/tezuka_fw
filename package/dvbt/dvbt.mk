@@ -58,6 +58,7 @@ endef
 DVBT_BOARD_ID = $(patsubst %_defconfig,%,$(notdir $(call qstrip,$(BR2_DEFCONFIG))))
 define DVBT_INSTALL_FWUPDATE
 	$(INSTALL) -D -m 0755 $(@D)/fwupdate/dvbt_fwupdate $(TARGET_DIR)/usr/sbin/dvbt_fwupdate
+	$(INSTALL) -D -m 0755 $(@D)/rootpw/dvbt_rootpw $(TARGET_DIR)/usr/sbin/dvbt_rootpw
 	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S99zfwupdate $(TARGET_DIR)/etc/init.d/S99zfwupdate
 	$(INSTALL) -D -m 0644 $(@D)/fwupdate/fwupdate.conf.example $(TARGET_DIR)/etc/dvbt_fwupdate/fwupdate.conf.example
 	$(INSTALL) -d -m 0755 $(TARGET_DIR)/etc/dvbt_fwupdate
