@@ -1,7 +1,9 @@
 # Issue 5: proposed text and sub-issues
 
 Part A was put into issue 5 as its body on 13 Dec 2026 at the user's
-request. The sub-issues of part B have not been created.
+request. The sub-issues of part B were created the same day as issues
+33 to 54, in table order (row 1 is issue 33, row 22 is issue 54), and are
+linked from issue 5 as its sub-issues.
 
 How Markdown "attachments" work on GitHub: an issue can carry uploaded
 files, but an uploaded `.md` is a download, not a readable page, and it

@@ -11,7 +11,7 @@ in this folder:
 |---|---|
 | `dvbt2_port_plan.md` | The detailed DVB-T2 design study of 10 Dec 2026: block-by-block transmit and receive chains, bit rates, the LDPC throughput table, API fields. This plan does not repeat it; section numbers below such as "port plan 6.1" point into it. |
 | `validation_plan.md` | How each phase is proven: USRP B210 captures and replay, and commercial DVB-T2 receivers. |
-| `issue_5_update.md` | The text put into the GitHub issue, and the list of sub-issues (not created yet). |
+| `issue_5_update.md` | The text put into the GitHub issue, and the list of sub-issues (issues 33 to 54). |
 
 Every statement is one of three kinds, and the text says which:
 
