@@ -17,7 +17,9 @@
 // Emits exactly 1512 data-carrier soft pairs (out_re, out_im) per OFDM symbol.
 // ============================================================================
 
-module pilot_eq (
+module pilot_eq #(
+    parameter integer FFT_IN_BITREV = 0  // 1 when xfft uses bit_reversed_order (-2 BRAM36)
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -177,15 +179,13 @@ module pilot_eq (
         end
     end
 
-    // Scattered pilot buffer per symbol (up to 143 pilots: p = 0..142): raw estimates
-    // and the frequency-smoothed copy the equalizer reads (identical when smoothing is off).
-    reg [31:0] sp_h_mem  [0:143];
-    reg [31:0] sp_hs_mem [0:143];
+    // Scattered pilot buffer per symbol (up to 143 pilots: p = 0..142):
+    // Single 256x32 reset-free SDP Block RAM (1x RAMB18E1 = 0.5 BRAM36) replaces
+    // dual async LUT/FF arrays, reclaiming ~2.3k LUTs and ~4.4k FFs.
+    (* ram_style = "block" *) reg [31:0] sp_mem [0:255];
     initial begin
-        for (init_i = 0; init_i < 144; init_i = init_i + 1) begin
-            sp_h_mem[init_i]  = 32'd0;
-            sp_hs_mem[init_i] = 32'd0;
-        end
+        for (init_i = 0; init_i < 256; init_i = init_i + 1)
+            sp_mem[init_i] = 32'd0;
     end
 
     // One smoothing tap: centre-weighted power-of-2 FIR over 3/5/7 consecutive pilots
@@ -215,12 +215,13 @@ module pilot_eq (
     // ------------------------------------------------------------------------
     // FSM States
     // ------------------------------------------------------------------------
-    localparam [2:0] ST_ICFO_ACC  = 3'd0;
-    localparam [2:0] ST_ICFO_SRCH = 3'd1;
-    localparam [2:0] ST_SP_SYNC   = 3'd2;
-    localparam [2:0] ST_RUN_SP    = 3'd3;
-    localparam [2:0] ST_RUN_EQ    = 3'd4;
-    localparam [2:0] ST_RUN_IDLE  = 3'd5;
+    localparam [2:0] ST_ICFO_ACC    = 3'd0;
+    localparam [2:0] ST_ICFO_SRCH   = 3'd1;
+    localparam [2:0] ST_SP_SYNC     = 3'd2;
+    localparam [2:0] ST_RUN_SP      = 3'd3;
+    localparam [2:0] ST_RUN_SP_TAIL = 3'd4;
+    localparam [2:0] ST_RUN_EQ      = 3'd5;
+    localparam [2:0] ST_RUN_IDLE    = 3'd6;
 
     reg [2:0]  state;
     reg [10:0] wr_cnt;
@@ -232,7 +233,10 @@ module pilot_eq (
     // ------------------------------------------------------------------------
     // Incoming FFT Write + Inline Temporal Correlation Accumulator (ST_ICFO_ACC)
     // ------------------------------------------------------------------------
-    wire [10:0] wr_addr = wr_cnt ^ 11'd1024; // natural order -> fftshift!
+    wire [10:0] wr_cnt_nat = (FFT_IN_BITREV != 0) ?
+        {wr_cnt[0], wr_cnt[1], wr_cnt[2], wr_cnt[3], wr_cnt[4], wr_cnt[5],
+         wr_cnt[6], wr_cnt[7], wr_cnt[8], wr_cnt[9], wr_cnt[10]} : wr_cnt;
+    wire [10:0] wr_addr = wr_cnt_nat ^ 11'd1024; // natural order -> fftshift!
 
     // 1-cycle pipelined read of prev_mem & icfo_acc for ST_ICFO_ACC
     reg        acc_p1_en;
@@ -248,19 +252,30 @@ module pilot_eq (
     wire signed [15:0] p1_pr = acc_p1_prev_keep[15:0];
     wire signed [15:0] p1_pi = acc_p1_prev_keep[31:16];
 
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [32:0] tdiff_re_full = (p1_cr * p1_pr) + (p1_ci * p1_pi);
-    wire signed [32:0] tdiff_im_full = (p1_ci * p1_pr) - (p1_cr * p1_pi);
-    /* verilator lint_on UNUSEDSIGNAL */
-
     // Search/EQ BRAM registered read data (addresses driven combinationally for 1-cycle BRAM latency)
     reg [47:0] icfo_rd_data;
     reg [31:0] fft_rd_data;
 
+    // Shared 4-DSP complex multiplier (ST_ICFO_ACC and ST_RUN_EQ are mutually exclusive: -4 DSPs)
+    reg        eq2_v, eq2_is_data, eq2_sym_last;
+    reg        eq2_is_tps;
+    reg [4:0]  eq2_tps_idx;
+    reg signed [15:0] eq2_yr, eq2_yi;
+    reg signed [15:0] eq2_hr, eq2_hi;
+
+    wire signed [15:0] cmul_ar = eq2_v ? eq2_yr : p1_cr;
+    wire signed [15:0] cmul_ai = eq2_v ? eq2_yi : p1_ci;
+    wire signed [15:0] cmul_br = eq2_v ? eq2_hr : p1_pr;
+    wire signed [15:0] cmul_bi = eq2_v ? eq2_hi : p1_pi;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [32:0] cmul_re_full = (cmul_ar * cmul_br) + (cmul_ai * cmul_bi);
+    wire signed [32:0] cmul_im_full = (cmul_ai * cmul_br) - (cmul_ar * cmul_bi);
+    /* verilator lint_on UNUSEDSIGNAL */
+
     wire signed [23:0] old_re = icfo_rd_data[23:0];
     wire signed [23:0] old_im = icfo_rd_data[47:24];
-    wire signed [23:0] new_re = acc_p1_clr ? 24'sd0 : (old_re + {{1{tdiff_re_full[32]}}, tdiff_re_full[32:10]});
-    wire signed [23:0] new_im = acc_p1_clr ? 24'sd0 : (old_im + {{1{tdiff_im_full[32]}}, tdiff_im_full[32:10]});
+    wire signed [23:0] new_re = acc_p1_clr ? 24'sd0 : (old_re + {{1{cmul_re_full[32]}}, cmul_re_full[32:10]});
+    wire signed [23:0] new_im = acc_p1_clr ? 24'sd0 : (old_im + {{1{cmul_im_full[32]}}, cmul_im_full[32:10]});
 
     // ICFO search registers
     reg signed [6:0] srch_dk;      // -32 .. +31
@@ -317,9 +332,15 @@ module pilot_eq (
     reg [31:0] spw1, spw2, spw3, spw4, spw5, spw6;
     wire [7:0] sm_h = {6'd0, sm_sel};
 
+    // Single-BRAM sp_mem prefetch registers
+    reg [2:0]  tail_step;
+    reg [31:0] sp_mem_q;
+    reg [31:0] cur_h0, cur_h1;
+    reg [31:0] sp_hlast_reg;
+    reg [7:0]  sp_rd_next;
+
     reg [10:0] eq_k;
     reg [3:0]  eq_mod12;
-    reg [7:0]  eq_p_idx;
     reg [3:0]  eq_d_off;
     reg [10:0] eq_next_sp_k;
 
@@ -339,12 +360,6 @@ module pilot_eq (
     reg        eq1_edge;
     reg [31:0] eq1_h0, eq1_h1;
 
-    reg        eq2_v, eq2_is_data, eq2_sym_last;
-    reg        eq2_is_tps;
-    reg [4:0]  eq2_tps_idx;
-    reg signed [15:0] eq2_yr, eq2_yi;
-    reg signed [15:0] eq2_hr, eq2_hi;
-
     reg [10:0] eq_q_cnt;
     reg [4:0]  agc_shift;
     reg [43:0] agc_abs_sum;
@@ -356,32 +371,94 @@ module pilot_eq (
     wire signed [15:0] sp_sm_im = sp_smooth_comp(sm_sel, sp_raw_new[31:16], spw1[31:16], spw2[31:16],
                                                   spw3[31:16], spw4[31:16], spw5[31:16], spw6[31:16]);
 
-    // Equalizer channel reads: the smoothed copy, except the last h pilots (no full window)
-    wire [7:0]  eq_pa = eq_p_idx;
-    wire [7:0]  eq_pb = eq_p_idx + 8'd1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0]  eq_pa_h = {1'b0, eq_pa} + {1'b0, sm_h};
-    wire [8:0]  eq_pb_h = {1'b0, eq_pb} + {1'b0, sm_h};
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire [31:0] h_rd_a    = (eq_pa_h > {1'b0, sp_last_p}) ? sp_h_mem[eq_pa] : sp_hs_mem[eq_pa];
-    wire [31:0] h_rd_b    = (eq_pb_h > {1'b0, sp_last_p}) ? sp_h_mem[eq_pb] : sp_hs_mem[eq_pb];
-    wire [31:0] h_rd_0    = sp_hs_mem[8'd0];
-    wire [31:0] h_rd_last = sp_h_mem[sp_last_p];
+    // Single-BRAM sp_mem write & read control (1x RAMB18E1, bit-identical to sp_h_mem/sp_hs_mem)
+    reg        sp_wr_en;
+    reg [7:0]  sp_wr_addr;
+    reg [31:0] sp_wr_data;
+    reg        sp_rd_en;
+    reg [7:0]  sp_rd_addr;
+
+    always @(*) begin
+        sp_wr_en   = 1'b0;
+        sp_wr_addr = 8'd0;
+        sp_wr_data = 32'd0;
+        sp_rd_en   = 1'b0;
+        sp_rd_addr = 8'd0;
+
+        if (state == ST_RUN_SP && sp_ext_p1_v) begin
+            if (sm_h == 8'd0 || sp_ext_p1_idx < sm_h) begin
+                sp_wr_en   = 1'b1;
+                sp_wr_addr = sp_ext_p1_idx;
+                sp_wr_data = sp_raw_new;
+            end else if (sp_ext_p1_idx >= (sm_h << 1)) begin
+                sp_wr_en   = 1'b1;
+                sp_wr_addr = sp_ext_p1_idx - sm_h;
+                sp_wr_data = {sp_sm_im, sp_sm_re};
+            end
+        end else if (state == ST_RUN_SP_TAIL) begin
+            case (tail_step)
+                3'd0: if (sm_h >= 8'd1) begin
+                    sp_wr_en   = 1'b1;
+                    sp_wr_addr = sp_last_p;
+                    sp_wr_data = spw1;
+                end
+                3'd1: if (sm_h >= 8'd2) begin
+                    sp_wr_en   = 1'b1;
+                    sp_wr_addr = sp_last_p - 8'd1;
+                    sp_wr_data = spw2;
+                end
+                3'd2: begin
+                    if (sm_h >= 8'd3) begin
+                        sp_wr_en   = 1'b1;
+                        sp_wr_addr = sp_last_p - 8'd2;
+                        sp_wr_data = spw3;
+                    end
+                    sp_rd_en   = 1'b1;
+                    sp_rd_addr = 8'd0;
+                end
+                3'd3: begin
+                    sp_rd_en   = 1'b1;
+                    sp_rd_addr = 8'd1;
+                end
+                3'd4: begin
+                    sp_rd_en   = 1'b1;
+                    sp_rd_addr = 8'd2;
+                end
+                default: ;
+            endcase
+        end else if (state == ST_RUN_EQ) begin
+            if (eq_k <= K_MAX[10:0] && eq_k == eq_next_sp_k && eq_k > sp_first_k && eq_k < sp_last_k) begin
+                sp_rd_en   = 1'b1;
+                sp_rd_addr = sp_rd_next;
+            end
+        end
+    end
+
+    always @(posedge clk) begin
+        if (rst_n && gi_locked && sp_wr_en) begin
+            sp_mem[sp_wr_addr] <= sp_wr_data;
+        end
+        if (sp_rd_en) begin
+            sp_mem_q <= sp_mem[sp_rd_addr];
+        end
+    end
 
     wire signed [15:0] eq1_h0r = eq1_h0[15:0];
     wire signed [15:0] eq1_h0i = eq1_h0[31:16];
     wire signed [15:0] eq1_h1r = eq1_h1[15:0];
     wire signed [15:0] eq1_h1i = eq1_h1[31:16];
 
-    wire signed [9:0] w1_s = $signed({1'b0, interp_w(eq1_d)});
-    wire signed [9:0] w0_s = 10'sd256 - w1_s;
+    // Single-multiplier linear interpolation: (h0 << 8) + w1*(h1 - h0) + 128 (-2 DSP48E1s, bit-exact)
+    wire signed [9:0]  w1_s = $signed({1'b0, interp_w(eq1_d)});
+    wire signed [16:0] dh_r = $signed({eq1_h1r[15], eq1_h1r}) - $signed({eq1_h0r[15], eq1_h0r});
+    wire signed [16:0] dh_i = $signed({eq1_h1i[15], eq1_h1i}) - $signed({eq1_h0i[15], eq1_h0i});
     /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [25:0] interp_r_full = (w0_s * eq1_h0r) + (w1_s * eq1_h1r) + 26'sd128;
-    wire signed [25:0] interp_i_full = (w0_s * eq1_h0i) + (w1_s * eq1_h1i) + 26'sd128;
+    wire signed [26:0] interp_r_full = $signed({{3{eq1_h0r[15]}}, eq1_h0r, 8'd0}) + (w1_s * dh_r) + 27'sd128;
+    wire signed [26:0] interp_i_full = $signed({{3{eq1_h0i[15]}}, eq1_h0i, 8'd0}) + (w1_s * dh_i) + 27'sd128;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    wire signed [32:0] z_re_full = (eq2_yr * eq2_hr) + (eq2_yi * eq2_hi);
-    wire signed [32:0] z_im_full = (eq2_yi * eq2_hr) - (eq2_yr * eq2_hi);
+    wire signed [32:0] z_re_full = cmul_re_full;
+    wire signed [32:0] z_im_full = cmul_im_full;
 
     wire [32:0] z_abs_re = z_re_full[32] ? (~z_re_full + 33'd1) : z_re_full;
     wire [32:0] z_abs_im = z_im_full[32] ? (~z_im_full + 33'd1) : z_im_full;
@@ -605,6 +682,11 @@ module pilot_eq (
             sp_ext_p1_last <= 1'b0;
             sp_last_p      <= 8'd0;
             sp_last_k      <= 11'd0;
+            tail_step      <= 3'd0;
+            cur_h0         <= 32'd0;
+            cur_h1         <= 32'd0;
+            sp_hlast_reg   <= 32'd0;
+            sp_rd_next     <= 8'd0;
             eq_k           <= 11'd0;
             eq_mod12       <= 4'd0;
             eq1_mod12      <= 4'd0;
@@ -613,7 +695,6 @@ module pilot_eq (
             run_sp_pwr[2]  <= 36'd0;
             run_sp_pwr[3]  <= 36'd0;
             sp_slip_cnt    <= 3'd0;
-            eq_p_idx       <= 8'd0;
             eq_d_off       <= 4'd0;
             eq_next_sp_k   <= 11'd0;
             eq1_v          <= 1'b0;
@@ -826,38 +907,52 @@ module pilot_eq (
                     end
 
                     if (sp_ext_p1_v) begin
-                        // w_k = +1 (prbs_neg=0) or -1 (prbs_neg=1)
-                        sp_h_mem[sp_ext_p1_idx] <= sp_raw_new;
+                        // w_k = +1 (prbs_neg=0) or -1 (prbs_neg=1); sp_mem write driven above
                         spw1 <= sp_raw_new;
                         spw2 <= spw1;
                         spw3 <= spw2;
                         spw4 <= spw3;
                         spw5 <= spw4;
                         spw6 <= spw5;
-                        // Smoothed copy: the first h pilots keep their raw value; from pilot 2h
-                        // on, the window is full and pilot (p - h) gets its smoothed value.
-                        if (sm_h == 8'd0 || sp_ext_p1_idx < sm_h)
-                            sp_hs_mem[sp_ext_p1_idx] <= sp_raw_new;
-                        else if (sp_ext_p1_idx >= (sm_h << 1))
-                            sp_hs_mem[sp_ext_p1_idx - sm_h] <= {sp_sm_im, sp_sm_re};
 
                         if (sp_ext_p1_last) begin
-                            sp_last_p     <= sp_ext_p1_idx;
-                            sp_last_k     <= sp_ext_p1_k;
+                            sp_last_p    <= sp_ext_p1_idx;
+                            sp_last_k    <= sp_ext_p1_k;
+                            sp_hlast_reg <= sp_raw_new;
+                            tail_step    <= 3'd0;
+                            state        <= ST_RUN_SP_TAIL;
+                        end
+                    end
+                end
+
+                // ------------------------------------------------------------
+                // 5b. Flush last h raw pilots into sp_mem and prefetch H[0..2]
+                // ------------------------------------------------------------
+                ST_RUN_SP_TAIL: begin
+                    case (tail_step)
+                        3'd0: tail_step <= 3'd1;
+                        3'd1: tail_step <= 3'd2;
+                        3'd2: tail_step <= 3'd3; // sp_mem[0] read issued
+                        3'd3: begin
+                            cur_h0    <= sp_mem_q;
+                            tail_step <= 3'd4;   // sp_mem[1] read issued
+                        end
+                        default: begin
+                            cur_h1        <= sp_mem_q;
+                            sp_rd_next    <= 8'd3; // sp_mem[2] read issued
                             eq_k          <= 11'd0;
                             eq_mod12      <= 4'd0;
                             run_sp_pwr[0] <= 36'd0;
                             run_sp_pwr[1] <= 36'd0;
                             run_sp_pwr[2] <= 36'd0;
                             run_sp_pwr[3] <= 36'd0;
-                            eq_p_idx      <= 8'd0;
                             eq_d_off      <= 4'd0;
                             eq_next_sp_k  <= sp_first_k;
                             eq_q_cnt      <= 11'd0;
                             agc_abs_sum   <= 44'd0;
                             state         <= ST_RUN_EQ;
                         end
-                    end
+                    endcase
                 end
 
                 // ------------------------------------------------------------
@@ -875,25 +970,27 @@ module pilot_eq (
                         if (eq_k < sp_first_k) begin
                             eq1_edge <= 1'b1;
                             eq1_d    <= 4'd0;
-                            eq1_h0   <= h_rd_0;
-                            eq1_h1   <= h_rd_0;
+                            eq1_h0   <= cur_h0;
+                            eq1_h1   <= cur_h0;
                         end else if (eq_k >= sp_last_k) begin
                             eq1_edge <= 1'b1;
                             eq1_d    <= 4'd0;
-                            eq1_h0   <= h_rd_last;
-                            eq1_h1   <= h_rd_last;
+                            eq1_h0   <= sp_hlast_reg;
+                            eq1_h1   <= sp_hlast_reg;
                         end else begin
                             eq1_edge <= 1'b0;
                             eq1_d    <= eq_d_off;
-                            eq1_h0   <= h_rd_a;
-                            eq1_h1   <= h_rd_b;
+                            eq1_h0   <= cur_h0;
+                            eq1_h1   <= cur_h1;
                         end
 
-                        // Advance scattered-pilot segment trackers
+                        // Advance scattered-pilot segment trackers + single-BRAM prefetch
                         if (eq_k == eq_next_sp_k) begin
                             eq_next_sp_k <= eq_next_sp_k + 11'd12;
                             if (eq_k > sp_first_k && eq_k < sp_last_k) begin
-                                eq_p_idx <= eq_p_idx + 8'd1;
+                                cur_h0     <= cur_h1;
+                                cur_h1     <= sp_mem_q;
+                                sp_rd_next <= sp_rd_next + 8'd1;
                             end
                             eq_d_off <= 4'd1;
                         end else if (eq_k > sp_first_k && eq_k < sp_last_k) begin

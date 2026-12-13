@@ -38,6 +38,14 @@ static void fft2048(std::vector<std::complex<double>>& a) {
     }
 }
 
+static inline int bitrev11(int k) {
+    int r = 0;
+    for (int b = 0; b < 11; ++b) {
+        r = (r << 1) | ((k >> b) & 1);
+    }
+    return r;
+}
+
 static inline int16_t sat16(double x) {
     long v = std::lround(x);
     if (v > 32767) return 32767;
@@ -57,6 +65,7 @@ int main(int argc, char** argv) {
     const int fec_ratio  = (argc > 6) ? std::max(1, std::atoi(argv[6])) : 2;   // fec_clk cycles per iq_clk
     const size_t n_fec   = (argc > 7) ? std::strtoull(argv[7], nullptr, 10) : 600000ULL;  // HW FEC run samples
     const unsigned rx_const = (argc > 8) ? (unsigned)(std::atoi(argv[8]) & 3) : 0U;   // CTRL[15:14]: 0 QPSK, 1 16-QAM, 2 64-QAM
+    const int fft_bitrev    = (argc > 9) ? std::atoi(argv[9]) : 0;                    // 1 when built with -GFFT_IN_BITREV=1
 
     FILE* fin = std::fopen(in_path, "rb");
     if (!fin) { std::perror("fopen"); return 1; }
@@ -239,8 +248,9 @@ int main(int argc, char** argv) {
                         fft2048(fft_in);
                         // /64 scaling matching SCALE_SCH=12'h555 (0x0AAB)
                         for (int k = 0; k < N_FFT; ++k) {
-                            uint16_t re = static_cast<uint16_t>(sat16(fft_in[k].real() / 64.0));
-                            uint16_t im = static_cast<uint16_t>(sat16(fft_in[k].imag() / 64.0));
+                            const int idx = fft_bitrev ? bitrev11(k) : k;
+                            uint16_t re = static_cast<uint16_t>(sat16(fft_in[idx].real() / 64.0));
+                            uint16_t im = static_cast<uint16_t>(sat16(fft_in[idx].imag() / 64.0));
                             fft_q.push_back({ (static_cast<uint32_t>(im) << 16) | re, k == N_FFT - 1 });
                         }
                     }
@@ -334,8 +344,9 @@ int main(int argc, char** argv) {
                         if (fft_in.size() == N_FFT) {
                             fft2048(fft_in);
                             for (int k = 0; k < N_FFT; ++k) {
-                                uint16_t re = static_cast<uint16_t>(sat16(fft_in[k].real() / 64.0));
-                                uint16_t im = static_cast<uint16_t>(sat16(fft_in[k].imag() / 64.0));
+                                const int idx = fft_bitrev ? bitrev11(k) : k;
+                                uint16_t re = static_cast<uint16_t>(sat16(fft_in[idx].real() / 64.0));
+                                uint16_t im = static_cast<uint16_t>(sat16(fft_in[idx].imag() / 64.0));
                                 fft_q.push_back({ (static_cast<uint32_t>(im) << 16) | re, k == N_FFT - 1 });
                             }
                         }
