@@ -6,8 +6,8 @@
 // - Performs 2048-sample delay-and-correlate over the configured Guard Interval
 //   (gi_sel: 2'b00=1/32 [64], 2'b01=1/16 [128], 2'b10=1/8 [256], 2'b11=1/4 [512]).
 // - Acquires symbol timing via an 8-symbol folded IIR profile (van de Beek ML
-//   metric |P| - 0.5*E) and tracks SFO drift via a 9-tap centered tracker with
-//   glitch-free +/-1 sample adjustment inside the dropped guard interval.
+//   metric |P| - 0.25*E) and tracks SFO drift via a 9-tap centered tracker with
+//   hysteresis-gated glitch-free +/-1 sample adjustment inside the dropped guard interval.
 // - Estimates fractional CFO from complex-IIR-filtered peak correlation using a
 //   16-cycle iterative CORDIC vectoring engine (exact phase_inc = phi >>> 11).
 // - Derotates fractional CFO using a 32-bit NCO + 16-stage pipelined CORDIC
@@ -267,8 +267,8 @@ module gi_sync #(
     wire [35:0] mag_min = (abs_pre >= abs_pim) ? abs_pim : abs_pre;
     // |P| ~= max + 3/8 * min
     wire [36:0] p_mag_w = {1'b0, mag_max} + {3'b0, mag_min[35:2]} + {4'b0, mag_min[35:3]};
-    // van de Beek ML metric: |P| - 0.5 * E
-    wire signed [37:0] ml_metric_w = $signed({1'b0, p_mag_w}) - $signed({3'b0, sum_pwr[35:1]});
+    // van de Beek ML metric: |P| - 0.25 * E (acquires down to -3 dB SNR without noise false locks)
+    wire signed [37:0] ml_metric_w = $signed({1'b0, p_mag_w}) - $signed({4'b0, sum_pwr[35:2]});
     /* verilator lint_on UNUSEDSIGNAL */
 
     reg        s4_valid;
@@ -367,12 +367,17 @@ module gi_sync #(
                                (prev_max_idx + n_sym - cur_max_idx);
     wire        idx_consistent = (idx_diff_fwd <= 12'd2) || (idx_diff_rev <= 12'd2);
 
-    // Correlation quality gate: |P| > 0.375 * E and E > minimum noise floor
-    wire [35:0] thresh_search = {2'b0, cur_max_epwr[35:2]} + {3'b0, cur_max_epwr[35:3]};
+    // Correlation quality gate: |P| > 0.25 * E and E > minimum noise floor
+    wire [35:0] thresh_search = {2'b0, cur_max_epwr[35:2]};
     wire        peak_strong   = (cur_max_val > 32'sd0) && (cur_max_epwr > 36'd256) && (cur_max_pmag > thresh_search);
 
-    wire [35:0] thresh_track  = {2'b0, trk_center_epwr[35:2]} + {3'b0, trk_center_epwr[35:3]};
+    wire [35:0] thresh_track  = {2'b0, trk_center_epwr[35:2]};
     wire        track_strong  = (trk_center_epwr > 36'd256) && (trk_center_pmag > thresh_track);
+
+    // Hysteresis gate for +/-1 sample SFO tracker (prevents flat-multipath ping-pong)
+    wire signed [31:0] trk_hyst_margin = (trk_prof[4] > 32'sd0) ? (trk_prof[4] >>> 4) : 32'sd0;
+    wire               trk_slip_ok     = (trk_best_tap <= 4'd2) || (trk_best_tap >= 4'd6) ||
+                                         (trk_best_val > (trk_prof[4] + trk_hyst_margin));
 
     // Combinational argmax over the 9-tap tracking window
     reg [3:0]         trk_best_tap;
@@ -552,7 +557,7 @@ module gi_sync #(
                     // End-of-sweep evaluation
                     if (s5_idx == n_sym_m1) begin
                         prof_first_pass <= 1'b0;
-                        corr_peak_mag   <= cur_max_pmag[31:0];
+                        corr_peak_mag   <= (|cur_max_pmag[35:32]) ? 32'hFFFF_FFFF : cur_max_pmag[31:0];
                         if (peak_strong) begin
                             if (idx_consistent) begin
                                 if (confirm_cnt < 4'd15)
@@ -576,9 +581,14 @@ module gi_sync #(
                             12'd3: trk_prof[3] <= trk_prof[3] - (trk_prof[3] >>> 4) + s5_metric;
                             12'd4: begin
                                 trk_prof[4]     <= trk_prof[4] - (trk_prof[4] >>> 4) + s5_metric;
-                                trk_center_pmag <= s5_pmag;
-                                trk_center_epwr <= s5_epwr;
-                                corr_peak_mag   <= s5_pmag[31:0];
+                                if (!peak_iir_init) begin
+                                    trk_center_pmag <= s5_pmag;
+                                    trk_center_epwr <= s5_epwr;
+                                end else begin
+                                    trk_center_pmag <= trk_center_pmag - {3'b0, trk_center_pmag[35:3]} + {3'b0, s5_pmag[35:3]};
+                                    trk_center_epwr <= trk_center_epwr - {3'b0, trk_center_epwr[35:3]} + {3'b0, s5_epwr[35:3]};
+                                end
+                                corr_peak_mag   <= (|s5_pmag[35:32]) ? 32'hFFFF_FFFF : s5_pmag[31:0];
 
                                 // Update complex peak IIR & trigger CORDIC atan2
                                 if (!peak_iir_init) begin
@@ -619,13 +629,13 @@ module gi_sync #(
                             end
                         end else begin
                             miss_cnt <= 5'd0;
-                            // Schedule +/-1 sample slip if peak moved off center tap 4
-                            if (trk_best_tap > 4'd4) begin
+                            // Schedule +/-1 sample slip if peak moved clearly off center tap 4
+                            if (trk_best_tap > 4'd4 && trk_slip_ok) begin
                                 pending_slip <= 2'sd1; // peak is late -> stretch symbol
                                 for (k_i = 0; k_i < 8; k_i = k_i + 1)
                                     trk_prof[k_i] <= trk_prof[k_i + 1];
                                 trk_prof[8] <= 32'sd0;
-                            end else if (trk_best_tap < 4'd4) begin
+                            end else if (trk_best_tap < 4'd4 && trk_slip_ok) begin
                                 pending_slip <= -2'sd1; // peak is early -> shrink symbol
                                 for (k_i = 8; k_i > 0; k_i = k_i - 1)
                                     trk_prof[k_i] <= trk_prof[k_i - 1];
