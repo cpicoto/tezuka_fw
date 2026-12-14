@@ -9,8 +9,11 @@
 # What it does:
 #   1. Adds rtl/{dvbt_rx_axi.v, dvbt_rx_core.v, gi_sync.v, pilot_eq.v,
 #      sym_deinterleaver.v, dvbt_qam_demap.v, dvbt_2k_prbs_init.vh,
-#      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh}
-#      to the Vivado project sources.
+#      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh} and the DVB-T2 front end
+#      rtl/{dvbt2_p1_detect.v, dvbt2_delay.v, dvbt2_eq.v, dvbt2_pilot_init.vh,
+#      dvbt2_recip_init.vh, dvbt2_p1rot_init.vh} (CTRL[16], docs/t2_rx_front_end.md)
+#      to the Vivado project sources. DVBT_RX_ENABLE_T2=0 in the environment
+#      builds the receiver without the DVB-T2 front end (ENABLE_T2 = 0).
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
 #      Bit-Reversed Order, Scaled fixed-point 16-bit).
 #   3. Instantiates dvbt_rx_axi inline on RX Channel 0 between
@@ -28,6 +31,12 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_recip_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_p1_detect.v" \
+        "${dvbt_rtl_dir}/dvbt2_delay.v" \
+        "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
@@ -43,7 +52,8 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_qam_demap.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
-    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh"]]
+    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" "${dvbt_rtl_dir}/dvbt2_recip_init.vh" "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
     update_compile_order -fileset sources_1
 
@@ -67,6 +77,11 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     # 3. Instantiate dvbt_rx_axi module reference (FFT_IN_BITREV=1 matches bit_reversed_order -> -2 BRAM36)
     set dvbt_rx [create_bd_cell -type module -reference dvbt_rx_axi dvbt_rx_0]
     set_property CONFIG.FFT_IN_BITREV {1} $dvbt_rx
+    # DVB-T2 front end (ENABLE_T2, default 1: CTRL[16], CAP_VER bit 7). It adds multipliers and block
+    # RAM (docs/t2_rx_front_end.md, "Logic estimate"); DVBT_RX_ENABLE_T2=0 builds without it.
+    if {[info exists ::env(DVBT_RX_ENABLE_T2)] && $::env(DVBT_RX_ENABLE_T2) eq "0"} {
+        set_property CONFIG.ENABLE_T2 {0} $dvbt_rx
+    }
 
     # 4. Clocks & resets
     # AXI-Lite: 100 MHz sys_cpu_clk; IQ datapath & xfft: util_ad9361_divclk/clk_out (6.857 MHz)

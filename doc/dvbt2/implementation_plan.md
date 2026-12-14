@@ -650,7 +650,16 @@ path has never run.
   Standard control with L1 read-out on the receiver page. Tested on the
   PC only, with `-2 -i` on words recorded from the bench: output equal
   to the transmitter's input, status fields correct. Never run against
-  the FPGA: the registers are being wired into `dvbt_rx_axi.v`. Known
+  the FPGA. The registers are in `dvbt_rx_axi.v` (simulation):
+  `ENABLE_T2` parameter, CTRL bit 16, CAP_VER bit 7 (0x000700FF),
+  0x4C to 0x5C; the T2 blocks share the decimator, `gi_sync` and the FFT
+  with DVB-T, and a change of mode resets the core by itself.
+  `tb_t2_rx_axi.cpp` (section 9 of `run_checks.sh`, 130 lines in all,
+  all passing) drives the wrapper over AXI-Lite and decodes its DMA
+  words with `dvbt2_demod.h`, including DVB-T, then T2, then DVB-T in
+  one run. Not synthesized: `ENABLE_T2` defaults to 1, about 23
+  multipliers by source count, which may not fit the LibreSDR
+  (`DVBT_RX_ENABLE_T2=0` in the build environment leaves them out). Known
   limits: decoding is in the DMA thread, so a mode the processor cannot
   keep up with loses records and drops frames; the standard is not
   saved over a restart; no last-good memory of guard interval and

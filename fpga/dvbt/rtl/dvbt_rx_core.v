@@ -13,11 +13,20 @@
 //       ... -> sym_deinterleaver -> dvbt_rx_fec (Depunc + K=7 Viterbi +
 //       0x47/0xB8 Sync + Forney I=12,M=17 + RS(204,188) + PRBS) ->
 //       packed 32-bit 188-byte MPEG-TS stream (47 words/pkt, {B3,B2,B1,B0})
+//   - enable == 1, t2_mode == 1 (ENABLE_T2 != 0; docs/t2_rx_front_end.md): DVB-T2 front end.
+//       The decimator, gi_sync (in its T2 frame mode) and the external FFT are the same
+//       instances as in DVB-T; dvbt2_p1_detect and dvbt2_eq are added:
+//       decim3 -> dvbt2_p1_detect + gi_sync -> [xfft] -> dvbt2_eq -> symbol records
+//       (app/dvbt/src/dvbt2_rxword.h). pilot_eq, the de-interleaver and the HW FEC are
+//       held in reset meanwhile, and the T2 blocks are held in reset in DVB-T.
+//       Whoever changes t2_mode must reset this core (and the FFT) around the change:
+//       dvbt_rx_axi.v does.
 // ============================================================================
 
 module dvbt_rx_core #(
     parameter integer ENABLE_HW_FEC = 1,
-    parameter integer FFT_IN_BITREV = 0
+    parameter integer FFT_IN_BITREV = 0,
+    parameter integer ENABLE_T2     = 1     // 0 = build without the DVB-T2 front end (t2_mode ignored)
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -33,6 +42,9 @@ module dvbt_rx_core #(
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
     input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK); HW FEC only for QAM
+    input  wire        t2_mode,      // 1 = DVB-T2 front end (symbol records to the DMA)
+    input  wire signed [7:0] t2_icfo,   // T2: whole carriers of frequency offset to take out
+    input  wire [9:0]  t2_p1_thr,    // T2: P1 detection threshold (256)
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -80,10 +92,22 @@ module dvbt_rx_core #(
     output wire        fec_fifo_overflow,
     output wire [31:0] ts_ok_pkts,
     output wire [31:0] ts_bad_pkts,
-    output wire [31:0] ts_rs_fixes
+    output wire [31:0] ts_rs_fixes,
+
+    // DVB-T2 front end status (all 0 in DVB-T and without ENABLE_T2)
+    output wire        t2_frame_sync,   // a P1 was found while gi_locked: symbols are numbered
+    output wire [15:0] t2_p1_count,     // P1 symbols detected
+    output wire [31:0] t2_p1_peak,      // P1 correlation at the last one, in units of mean power / 256
+    output wire [31:0] t2_rec_count,    // records sent
+    output wire [15:0] t2_drop_count    // FFT frames not turned into a record
 );
 
     wire        core_rst_n = rst_n & enable;
+    // T2 selected and built. The DVB-T blocks behind the FFT run only without it and the T2
+    // blocks only with it; with ENABLE_T2 = 0 this is the constant 0 and nothing changes.
+    wire        t2_on      = (ENABLE_T2 != 0) ? t2_mode : 1'b0;
+    wire        dvbt_rst_n = core_rst_n & ~t2_on;
+    wire        t2_rst_n   = core_rst_n & t2_on;
 
     // Optional inline 41-tap symmetric 3x FIR decimator (6.857 -> 2.286 MSPS)
     wire        gi_in_valid;
@@ -102,7 +126,66 @@ module dvbt_rx_core #(
         .out_q     (gi_in_q)
     );
 
-    // Block 1: GI Sync & Fractional CFO Corrector
+    // DVB-T2: P1 symbol detector (start of a T2 frame) on the same samples as gi_sync, and the
+    // equalizer on the same FFT output as pilot_eq
+    wire        p1_hold, p1_strobe;
+    wire        gi_sym_start;
+    wire [11:0] gi_sym_tag;
+    wire        gi_t2_fsync;
+    wire        t2_eq_valid;
+    wire [31:0] t2_eq_data;
+
+    generate
+        if (ENABLE_T2 != 0) begin : gen_t2
+            dvbt2_p1_detect u_p1 (
+                .clk       (clk),
+                .rst_n     (t2_rst_n),
+                .in_valid  (gi_in_valid),
+                .in_i      (gi_in_i),
+                .in_q      (gi_in_q),
+                .thr       (t2_p1_thr),
+                .p1_hold   (p1_hold),
+                .p1_strobe (p1_strobe),
+                .p1_peak   (t2_p1_peak),
+                .p1_count  (t2_p1_count)
+            );
+
+            // Channel estimate from the P2 pilots, division by it, symbol records
+            dvbt2_eq #(
+                .FFT_IN_BITREV (FFT_IN_BITREV)
+            ) u_t2_eq (
+                .clk           (clk),
+                .rst_n         (t2_rst_n),
+                .gi_locked     (gi_locked),
+                .sym_start     (gi_sym_start),
+                .sym_tag       (gi_sym_tag),
+                .s_axis_tvalid (s_axis_fft_tvalid),
+                .s_axis_tdata  (s_axis_fft_tdata),
+                .s_axis_tlast  (s_axis_fft_tlast),
+                .out_valid     (t2_eq_valid),
+                .out_data      (t2_eq_data),
+                .rec_count     (t2_rec_count),
+                .drop_count    (t2_drop_count)
+            );
+            assign t2_frame_sync = gi_t2_fsync & t2_on;
+        end else begin : gen_no_t2
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_t2 = t2_mode ^ (^t2_icfo) ^ (^t2_p1_thr) ^ gi_sym_start ^ (^gi_sym_tag) ^
+                             gi_t2_fsync ^ t2_rst_n;
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign p1_hold       = 1'b0;
+            assign p1_strobe     = 1'b0;
+            assign t2_eq_valid   = 1'b0;
+            assign t2_eq_data    = 32'd0;
+            assign t2_frame_sync = 1'b0;
+            assign t2_p1_count   = 16'd0;
+            assign t2_p1_peak    = 32'd0;
+            assign t2_rec_count  = 32'd0;
+            assign t2_drop_count = 16'd0;
+        end
+    endgenerate
+
+    // Block 1: GI Sync & Fractional CFO Corrector (DVB-T, and DVB-T2 in its T2 frame mode)
     gi_sync #(
         .N_FFT(2048)
     ) u_gi_sync (
@@ -112,21 +195,17 @@ module dvbt_rx_core #(
         .in_valid      (gi_in_valid),
         .in_i          (gi_in_i),
         .in_q          (gi_in_q),
-        // DVB-T2 frame mode off: this core is the DVB-T receiver (the T2 front end is dvbt2_rx_core.v)
-        .t2_mode       (1'b0),
-        .t2_icfo       (8'sd0),
-        .p1_hold       (1'b0),
-        .p1_jump       (1'b0),
-        /* verilator lint_off PINCONNECTEMPTY */
-        .sym_tag       (),
-        .t2_fsync      (),
-        /* verilator lint_on PINCONNECTEMPTY */
+        // DVB-T2 frame mode: off in DVB-T, where the block is the DVB-T one bit for bit
+        .t2_mode       (t2_on),
+        .t2_icfo       (t2_icfo),
+        .p1_hold       (p1_hold),
+        .p1_jump       (p1_strobe),
+        .sym_tag       (gi_sym_tag),
+        .t2_fsync      (gi_t2_fsync),
         .m_axis_tvalid (m_axis_fft_tvalid),
         .m_axis_tdata  (m_axis_fft_tdata),
         .m_axis_tlast  (m_axis_fft_tlast),
-        /* verilator lint_off PINCONNECTEMPTY */
-        .sym_start     (),
-        /* verilator lint_on PINCONNECTEMPTY */
+        .sym_start     (gi_sym_start),
         .locked        (gi_locked),
         .cfo_phase_inc (cfo_phase_inc),
         .corr_peak_mag (corr_peak_mag),
@@ -146,7 +225,7 @@ module dvbt_rx_core #(
         .FFT_IN_BITREV (FFT_IN_BITREV)
     ) u_pilot_eq (
         .clk           (clk),
-        .rst_n         (core_rst_n),
+        .rst_n         (dvbt_rst_n),
         .gi_locked     (gi_locked),
         .sp_smooth     (sp_smooth),
         .constel       (constel),
@@ -187,7 +266,7 @@ module dvbt_rx_core #(
 
     sym_deinterleaver u_sym_deinterleaver (
         .clk         (clk),
-        .rst_n       (core_rst_n),
+        .rst_n       (dvbt_rst_n),
         .constel     (constel),
         .in_valid    (eq_valid),
         .in_llr      (eq_llr),
@@ -213,7 +292,7 @@ module dvbt_rx_core #(
             assign use_hw_fec = hw_fec_en;
             dvbt_rx_fec u_dvbt_rx_fec (
                 .clk               (clk),
-                .rst_n             (core_rst_n & hw_fec_en),
+                .rst_n             (dvbt_rst_n & hw_fec_en),
                 .fec_clk           (fec_clk),
                 .fec_clk_ok        (fec_clk_ok),
                 .fec_code_cfg      (fec_code),
@@ -255,9 +334,14 @@ module dvbt_rx_core #(
     wire [15:0] dvbt_out_i     = use_hw_fec ? fec_out_i     : soft_out_i;
     wire [15:0] dvbt_out_q     = use_hw_fec ? fec_out_q     : soft_out_q;
 
-    // Bypass mux: enable=0 -> raw IQ; enable=1 -> soft bits or HW-decoded 188B TS
-    assign out_valid = enable ? dvbt_out_valid : in_valid;
-    assign out_i     = enable ? dvbt_out_i     : in_i;
-    assign out_q     = enable ? dvbt_out_q     : in_q;
+    // DVB-T2: the symbol records take the place of the DVB-T output
+    wire        rx_out_valid = t2_on ? t2_eq_valid       : dvbt_out_valid;
+    wire [15:0] rx_out_i     = t2_on ? t2_eq_data[15:0]  : dvbt_out_i;
+    wire [15:0] rx_out_q     = t2_on ? t2_eq_data[31:16] : dvbt_out_q;
+
+    // Bypass mux: enable=0 -> raw IQ; enable=1 -> soft bits, HW-decoded 188B TS or T2 records
+    assign out_valid = enable ? rx_out_valid : in_valid;
+    assign out_i     = enable ? rx_out_i     : in_i;
+    assign out_q     = enable ? rx_out_q     : in_q;
 
 endmodule

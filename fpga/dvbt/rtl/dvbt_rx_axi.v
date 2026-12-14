@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// AXI4-Lite Wrapper for DVB-T 2K QPSK RX Core (Tezuka LibreSDR Integration)
+// AXI4-Lite Wrapper for the DVB-T / DVB-T2 2K RX Core (Tezuka LibreSDR Integration)
 // ============================================================================
 // Matches Tezuka's inline RX accelerator slot (between mux_decim_{i,q} and
 // cs12_8mux_chan0 / util_ad9361_adc_pack), with safe CDC between:
@@ -34,8 +34,17 @@
 //                             ([6] = 1); the soft-bit DMA mode is QPSK only. A change takes
 //                             effect at the next OFDM symbol and restarts the HW FEC search
 //                             (no soft reset needed). Reads 0 without the HW FEC.
+//                           [16] t2_mode (CAP_VER bit 7): 1 = DVB-T2 front end
+//                             (docs/t2_rx_front_end.md). The decimator, gi_sync and the FFT are
+//                             shared with DVB-T; the DMA carries T2 symbol records
+//                             (app/dvbt/src/dvbt2_rxword.h) and the DVB-T equalizer and FEC are
+//                             held in reset. [0], [2:1], [3], [4], [5] keep their meaning;
+//                             [15:6] are not used. A change of this bit resets the receiver
+//                             and the FFT for 16 sample clocks by itself (no soft reset
+//                             needed). Reads 0 on a core built without the T2 front end.
 //   0x04 MAGIC       (RO) : 32'h44564254 ("DVBT")
-//   0x08 STATUS      (RO) : [0] gi_locked, [1] eq_locked, [3:2] l_mod4,
+//   0x08 STATUS      (RO) : [0] gi_locked (also in T2 mode, where eq_locked and ts_locked are 0),
+//                           [1] eq_locked, [3:2] l_mod4,
 //                           [8:4] agc_shift, [15:9] icfo_shift (signed 7-bit),
 //                           [16] ts_locked, [17] active rate is 2/3,
 //                           [19:18] active_punc_phase[1:0],
@@ -47,12 +56,14 @@
 //   0x14 SYM_COUNT   (RO) : 32-bit OFDM symbols emitted by gi_sync
 //   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
 //   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
-//   0x20 CAP_VER     (RO) : 32'h0006007F (v6 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
+//   0x20 CAP_VER     (RO) : 32'h000700FF (v7 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
 //                           bit3=MER telemetry at 0x30..0x3C, bit4=TPS at 0x40..0x48,
 //                           bit5=HW FEC on its own 50 MHz clock with code rates
 //                           1/2 .. 7/8, CTRL[13:11], STATUS[26:20],
 //                           bit6=16-QAM and 64-QAM reception, CTRL[15:14], MER sums
-//                           with 16/64-QAM decisions, same MER formula)
+//                           with 16/64-QAM decisions, same MER formula,
+//                           bit7=DVB-T2 front end: CTRL[16], registers 0x4C..0x5C.
+//                           Built with ENABLE_T2 = 0: 32'h0006007F, as before)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
@@ -70,13 +81,28 @@
 //                           decoded; aligned on the sync word by pilot_eq, cleared while
 //                           EQ is unlocked). Software checks the BCH parity. Read
 //                           TPS_STAT before and after the bits and retry if it changed.
+//   DVB-T2 front end (CAP_VER bit 7; all read 0 without it):
+//   0x4C T2_CFG      (R/W): [7:0] icfo: whole carriers of frequency offset to take out,
+//                             signed (software finds them); [17:8] p1_thr: P1 detection
+//                             threshold in units of mean power, reset value 256.
+//                             Takes effect at once, without a reset.
+//   0x50 T2_STAT     (RO) : [0] frame_sync (a P1 was found while gi_locked: the symbols are
+//                             numbered), [31:16] p1_count (P1 symbols found, wraps)
+//   0x54 T2_P1_PEAK  (RO) : P1 correlation at the last P1, in units of mean power / 256
+//   0x58 T2_REC_COUNT(RO) : symbol records sent to the DMA
+//   0x5C T2_DROP     (RO) : [15:0] FFT frames not turned into a record
+//                           The four are 0 in DVB-T mode and are cleared by enable = 0, by
+//                           soft_reset and by a change of t2_mode.
 // ============================================================================
 
 module dvbt_rx_axi #(
     parameter integer C_S_AXI_ADDR_WIDTH = 7,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
     parameter integer ENABLE_HW_FEC      = 1,
-    parameter integer FFT_IN_BITREV      = 0
+    parameter integer FFT_IN_BITREV      = 0,
+    // 0 = build without the DVB-T2 front end (dvbt2_p1_detect, dvbt2_eq): CAP_VER bit 7 is 0,
+    // CTRL[16] and 0x4C..0x5C read 0 and the core is the DVB-T receiver of CAP_VER 0x0006007F
+    parameter integer ENABLE_T2          = 1
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -140,8 +166,10 @@ module dvbt_rx_axi #(
 
     localparam [31:0] CORE_MAGIC = 32'h4456_4254; // "DVBT"
     // bit 3: MER telemetry registers 0x30..0x3C, bit 4: TPS registers 0x40..0x48,
-    // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8, bit 6: 16/64-QAM (CTRL[15:14])
-    localparam [31:0] CAP_VER    = (ENABLE_HW_FEC != 0) ? 32'h0006_007F : 32'h0004_001B;
+    // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8, bit 6: 16/64-QAM (CTRL[15:14]),
+    // bit 7: DVB-T2 front end (CTRL[16], 0x4C..0x5C); the version goes up by one with it
+    localparam [31:0] CAP_VER_T  = (ENABLE_HW_FEC != 0) ? 32'h0006_007F : 32'h0004_001B;
+    localparam [31:0] CAP_VER    = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)
@@ -187,9 +215,13 @@ module dvbt_rx_axi #(
     reg [2:0]  reg_fec_code;
     reg [1:0]  reg_constel;
     reg [15:0] reg_fft_cfg;
+    reg        reg_t2_mode;
+    reg [7:0]  reg_t2_icfo;
+    reg [9:0]  reg_t2_p1_thr;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [15:0] cdc_ctrl_shadow;
+    reg [16:0] cdc_ctrl_shadow;
+    reg [17:0] cdc_t2_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
@@ -217,6 +249,11 @@ module dvbt_rx_axi #(
     reg [67:0] axi_tps_bits_snap;
     reg [6:0]  axi_tps_weak_snap;
     reg [15:0] axi_tps_cnt_snap;
+    reg        axi_t2_fsync_snap;
+    reg [15:0] axi_t2_p1cnt_snap;
+    reg [31:0] axi_t2_peak_snap;
+    reg [31:0] axi_t2_rec_snap;
+    reg [15:0] axi_t2_drop_snap;
 
     // Signals driven from iq_clk domain (declared here for forward visibility)
     reg        cdc_ctrl_ack_iq;
@@ -236,6 +273,11 @@ module dvbt_rx_axi #(
     reg [67:0] cdc_snap_tps_bits_iq;
     reg [6:0]  cdc_snap_tps_weak_iq;
     reg [15:0] cdc_snap_tps_cnt_iq;
+    reg        cdc_snap_t2_fsync_iq;
+    reg [15:0] cdc_snap_t2_p1cnt_iq;
+    reg [31:0] cdc_snap_t2_peak_iq;
+    reg [31:0] cdc_snap_t2_rec_iq;
+    reg [15:0] cdc_snap_t2_drop_iq;
 
     reg        aw_hold;
     reg [C_S_AXI_ADDR_WIDTH-1:0] aw_addr_hold;
@@ -278,8 +320,12 @@ module dvbt_rx_axi #(
             reg_fec_code         <= 3'd0;       // Default: rate from [7]
             reg_constel          <= 2'd0;       // Default QPSK
             reg_fft_cfg          <= 16'h0AAB;   // FWD=1, SCALE_SCH=12'h555 (/64)
+            reg_t2_mode          <= 1'b0;       // Default DVB-T
+            reg_t2_icfo          <= 8'd0;
+            reg_t2_p1_thr        <= (ENABLE_T2 != 0) ? 10'd256 : 10'd0;
 
-            cdc_ctrl_shadow      <= 16'd0;
+            cdc_ctrl_shadow      <= 17'd0;
+            cdc_t2_shadow        <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
             cdc_fft_shadow       <= 16'h0AAB;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
@@ -306,6 +352,11 @@ module dvbt_rx_axi #(
             axi_tps_bits_snap    <= 68'd0;
             axi_tps_weak_snap    <= 7'd0;
             axi_tps_cnt_snap     <= 16'd0;
+            axi_t2_fsync_snap    <= 1'b0;
+            axi_t2_p1cnt_snap    <= 16'd0;
+            axi_t2_peak_snap     <= 32'd0;
+            axi_t2_rec_snap      <= 32'd0;
+            axi_t2_drop_snap     <= 16'd0;
         end else begin
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
@@ -315,8 +366,9 @@ module dvbt_rx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                cdc_ctrl_shadow      <= {reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_t2_shadow        <= {reg_t2_p1_thr, reg_t2_icfo};
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
                 cdc_ctrl_req_tog     <= ~cdc_ctrl_req_tog;
@@ -341,6 +393,11 @@ module dvbt_rx_axi #(
                 axi_tps_bits_snap <= cdc_snap_tps_bits_iq;
                 axi_tps_weak_snap <= cdc_snap_tps_weak_iq;
                 axi_tps_cnt_snap  <= cdc_snap_tps_cnt_iq;
+                axi_t2_fsync_snap <= cdc_snap_t2_fsync_iq;
+                axi_t2_p1cnt_snap <= cdc_snap_t2_p1cnt_iq;
+                axi_t2_peak_snap  <= cdc_snap_t2_peak_iq;
+                axi_t2_rec_snap   <= cdc_snap_t2_rec_iq;
+                axi_t2_drop_snap  <= cdc_snap_t2_drop_iq;
                 cdc_snap_req_axi <= ~cdc_snap_req_axi;
             end
 
@@ -383,6 +440,19 @@ module dvbt_rx_axi #(
                             reg_constel     <= (ENABLE_HW_FEC != 0) ? wr_data_eff[15:14] : 2'd0;
                             cdc_ctrl_dirty  <= 1'b1;
                         end
+                        if (wr_strb_eff[2]) begin
+                            reg_t2_mode     <= (ENABLE_T2 != 0) ? wr_data_eff[16] : 1'b0;
+                            cdc_ctrl_dirty  <= 1'b1;
+                        end
+                    end
+                    5'h13: begin   // T2_CFG
+                        if (ENABLE_T2 != 0) begin
+                            if (wr_strb_eff[0]) reg_t2_icfo        <= wr_data_eff[7:0];
+                            if (wr_strb_eff[1]) reg_t2_p1_thr[7:0] <= wr_data_eff[15:8];
+                            if (wr_strb_eff[2]) reg_t2_p1_thr[9:8] <= wr_data_eff[17:16];
+                            if (wr_strb_eff[0] || wr_strb_eff[1] || wr_strb_eff[2])
+                                cdc_ctrl_dirty <= 1'b1;
+                        end
                     end
                     5'h07: begin
                         if (wr_strb_eff[0]) reg_fft_cfg[7:0]  <= wr_data_eff[7:0];
@@ -408,7 +478,7 @@ module dvbt_rx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {16'd0, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
+                    5'h00: s_axi_rdata <= {15'd0, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
                                           reg_hw_fec_en, reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                     5'h01: s_axi_rdata <= CORE_MAGIC;
                     5'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
@@ -428,6 +498,11 @@ module dvbt_rx_axi #(
                     5'h10: s_axi_rdata <= axi_tps_bits_snap[31:0];
                     5'h11: s_axi_rdata <= axi_tps_bits_snap[63:32];
                     5'h12: s_axi_rdata <= {axi_tps_cnt_snap, 5'd0, axi_tps_weak_snap, axi_tps_bits_snap[67:64]};
+                    5'h13: s_axi_rdata <= {14'd0, reg_t2_p1_thr, reg_t2_icfo};
+                    5'h14: s_axi_rdata <= {axi_t2_p1cnt_snap, 15'd0, axi_t2_fsync_snap};
+                    5'h15: s_axi_rdata <= axi_t2_peak_snap;
+                    5'h16: s_axi_rdata <= axi_t2_rec_snap;
+                    5'h17: s_axi_rdata <= {16'd0, axi_t2_drop_snap};
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -445,7 +520,8 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [15:0] iq_ctrl;
+    reg [16:0] iq_ctrl;
+    reg [17:0] iq_t2_cfg;
     reg [15:0] iq_fft_cfg;
 
     wire       iq_enable      = iq_ctrl[0];
@@ -461,7 +537,30 @@ module dvbt_rx_axi #(
     // Code rate: CTRL[13:11] when set, else CTRL[7] (older software)
     wire [2:0] iq_fec_code    = (iq_ctrl[13:11] != 3'd0) ? iq_ctrl[13:11] : {2'b00, iq_fec_rate_23};
 
-    assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst;
+    // DVB-T2 (CTRL[16], T2_CFG). A change of the mode resets the receiver core and the FFT for
+    // 16 sample clocks, so that gi_sync, the FFT and the equalizers start clean in the new
+    // mode whatever they were doing. Without a change of that bit none of this does anything,
+    // and with ENABLE_T2 = 0 it is not there.
+    wire              iq_t2_mode   = (ENABLE_T2 != 0) ? iq_ctrl[16] : 1'b0;
+    wire signed [7:0] iq_t2_icfo   = iq_t2_cfg[7:0];
+    wire [9:0]        iq_t2_p1_thr = iq_t2_cfg[17:8];
+    reg               iq_t2_mode_d;
+    reg [3:0]         iq_mode_rst_cnt;
+    wire              iq_mode_rst  = (iq_t2_mode != iq_t2_mode_d) || (iq_mode_rst_cnt != 4'd0);
+    always @(posedge iq_clk) begin
+        if (!iq_rst_n) begin
+            iq_t2_mode_d    <= 1'b0;
+            iq_mode_rst_cnt <= 4'd0;
+        end else begin
+            iq_t2_mode_d <= iq_t2_mode;
+            if (iq_t2_mode != iq_t2_mode_d)
+                iq_mode_rst_cnt <= 4'd15;
+            else if (iq_mode_rst_cnt != 4'd0)
+                iq_mode_rst_cnt <= iq_mode_rst_cnt - 4'd1;
+        end
+    end
+
+    assign fft_aresetn = iq_rst_n && iq_enable && !iq_soft_rst && !iq_mode_rst;
 
     // ------------------------------------------------------------------------
     // DVB-T 2K QPSK RX Core Instantiation (iq_clk domain)
@@ -469,7 +568,7 @@ module dvbt_rx_axi #(
     /* verilator lint_off UNUSEDSIGNAL */
     wire unused_fft_tready = m_axis_fft_tready;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign s_axis_fft_tready = 1'b1; // pilot_eq accepts FFT bins at 100% line rate
+    assign s_axis_fft_tready = 1'b1; // pilot_eq and dvbt2_eq accept FFT bins at 100% line rate
 
     wire        w_gi_locked;
     wire        w_eq_locked;
@@ -493,6 +592,11 @@ module dvbt_rx_axi #(
     wire [67:0] w_tps_bits;
     wire [6:0]  w_tps_weak;
     wire [15:0] w_tps_cnt;
+    wire        w_t2_fsync;
+    wire [15:0] w_t2_p1_count;
+    wire [31:0] w_t2_p1_peak;
+    wire [31:0] w_t2_rec_count;
+    wire [15:0] w_t2_drop_count;
 
     // RF channel select (RX1 / RX2): only the demodulator input switches; the
     // disabled bypass always forwards RX1 exactly as stock.
@@ -502,10 +606,11 @@ module dvbt_rx_axi #(
 
     dvbt_rx_core #(
         .ENABLE_HW_FEC (ENABLE_HW_FEC),
-        .FFT_IN_BITREV (FFT_IN_BITREV)
+        .FFT_IN_BITREV (FFT_IN_BITREV),
+        .ENABLE_T2     (ENABLE_T2)
     ) u_dvbt_rx_core (
         .clk               (iq_clk),
-        .rst_n             (iq_rst_n && !iq_soft_rst),
+        .rst_n             (iq_rst_n && !iq_soft_rst && !iq_mode_rst),
         .fec_clk           (fec_clk),
         .fec_clk_ok        (fec_clk_ok),
         .enable            (iq_enable),
@@ -516,6 +621,9 @@ module dvbt_rx_axi #(
         .fec_code          (iq_fec_code),
         .fec_auto          (iq_fec_auto),
         .constel           (iq_constel),
+        .t2_mode           (iq_t2_mode),
+        .t2_icfo           (iq_t2_icfo),
+        .t2_p1_thr         (iq_t2_p1_thr),
         .in_valid          (strobe_in),
         .in_i              (core_re_in),
         .in_q              (core_im_in),
@@ -549,13 +657,18 @@ module dvbt_rx_axi #(
         .fec_fifo_overflow (w_fec_overflow),
         .ts_ok_pkts        (w_ts_ok_pkts),
         .ts_bad_pkts       (w_ts_bad_pkts),
-        .ts_rs_fixes       (w_ts_rs_fixes)
+        .ts_rs_fixes       (w_ts_rs_fixes),
+        .t2_frame_sync     (w_t2_fsync),
+        .t2_p1_count       (w_t2_p1_count),
+        .t2_p1_peak        (w_t2_p1_peak),
+        .t2_rec_count      (w_t2_rec_count),
+        .t2_drop_count     (w_t2_drop_count)
     );
 
     // Count emitted DMA words (iq_clk domain)
     reg [31:0] dma_word_cnt;
     always @(posedge iq_clk) begin
-        if (!iq_rst_n || !iq_enable || iq_soft_rst)
+        if (!iq_rst_n || !iq_enable || iq_soft_rst || iq_mode_rst)
             dma_word_cnt <= 32'd0;
         else if (strobe_out)
             dma_word_cnt <= dma_word_cnt + 32'd1;
@@ -570,7 +683,8 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 16'd0;
+            iq_ctrl               <= 17'd0;
+            iq_t2_cfg             <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
             iq_fft_cfg            <= 16'h0AAB;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
             m_axis_fft_cfg_tdata  <= 16'h0AAB;
@@ -593,6 +707,11 @@ module dvbt_rx_axi #(
             cdc_snap_tps_bits_iq  <= 68'd0;
             cdc_snap_tps_weak_iq  <= 7'd0;
             cdc_snap_tps_cnt_iq   <= 16'd0;
+            cdc_snap_t2_fsync_iq  <= 1'b0;
+            cdc_snap_t2_p1cnt_iq  <= 16'd0;
+            cdc_snap_t2_peak_iq   <= 32'd0;
+            cdc_snap_t2_rec_iq    <= 32'd0;
+            cdc_snap_t2_drop_iq   <= 16'd0;
         end else begin
             // 2-FF sync request toggles from s_axi_aclk
             cdc_ctrl_req_iq1 <= cdc_ctrl_req_tog;
@@ -611,6 +730,7 @@ module dvbt_rx_axi #(
             // Atomically latch stable control shadow registers on toggle arrival
             if (cdc_ctrl_req_iq2 != cdc_ctrl_ack_iq) begin
                 iq_ctrl         <= cdc_ctrl_shadow;
+                iq_t2_cfg       <= cdc_t2_shadow;
                 iq_fft_cfg      <= cdc_fft_shadow;
                 cdc_ctrl_ack_iq <= cdc_ctrl_req_iq2;
                 if (cdc_fft_pulse_shadow) begin
@@ -636,6 +756,11 @@ module dvbt_rx_axi #(
                 cdc_snap_tps_bits_iq <= w_tps_bits;
                 cdc_snap_tps_weak_iq <= w_tps_weak;
                 cdc_snap_tps_cnt_iq  <= w_tps_cnt;
+                cdc_snap_t2_fsync_iq <= w_t2_fsync;
+                cdc_snap_t2_p1cnt_iq <= w_t2_p1_count;
+                cdc_snap_t2_peak_iq  <= w_t2_p1_peak;
+                cdc_snap_t2_rec_iq   <= w_t2_rec_count;
+                cdc_snap_t2_drop_iq  <= w_t2_drop_count;
                 cdc_snap_ack_iq    <= cdc_snap_req_iq2;
             end
         end

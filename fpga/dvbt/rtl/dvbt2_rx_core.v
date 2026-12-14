@@ -17,10 +17,11 @@
 //                     records (the per-symbol correction from the other
 //                     pilots is software: dvbt2_rxword_equalize)
 //
-// Same ports towards the sample stream, the FFT and the DMA as dvbt_rx_core.v,
-// so that it can take that core's place (or sit beside it behind a mux and
-// share the decimator, gi_sync and the FFT: see the document). Not wired into
-// dvbt_rx_axi.v yet.
+// Same ports towards the sample stream, the FFT and the DMA as dvbt_rx_core.v.
+// This module is the front end alone, for the bench sim/tb_t2_rx_core.cpp. In
+// the receiver the same blocks are inside dvbt_rx_core.v (ENABLE_T2, t2_mode;
+// registers in dvbt_rx_axi.v), where the decimator, gi_sync and the FFT are
+// shared with DVB-T: a change here must be made there too.
 // ============================================================================
 
 module dvbt2_rx_core #(

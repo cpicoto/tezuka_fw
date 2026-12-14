@@ -1,17 +1,27 @@
 # DVB-T2 receive front end
 
-`rtl/dvbt2_rx_core.v` takes baseband samples of a DVB-T2 signal and sends, per OFDM symbol of a
+The front end takes baseband samples of a DVB-T2 signal and sends, per OFDM symbol of a
 T2 frame, the 1705 carriers divided by a channel estimate, with the index of the symbol in the
 frame and a channel state figure per carrier. Software (`app/dvbt/src/dvbt2_rxword.h`, then
 `app/dvbt/src/dvbt2_rx.h`) does the rest: the last step of the equalizer, L1, de-interleaving,
 LDPC, BCH, the transport stream. 2K, one transmitter (SISO), T2-Base, 8 P2 symbols, any guard
 interval from 1/32 to 1/4, any pilot pattern.
 
-The word format lives in `app/dvbt/src/dvbt2_rxword.h`. The bench is `sim/tb_t2_rx_core.cpp`
-(section 8 of `sim/run_checks.sh`).
+The word format lives in `app/dvbt/src/dvbt2_rxword.h`.
 
-Status: simulation only. The core is not wired into `dvbt_rx_axi.v`, no bitstream was built with
-it and it has not run on a board. The receive daemon does not use it yet.
+It exists twice, with the same blocks:
+
+- inside the receiver, `rtl/dvbt_rx_axi.v` / `rtl/dvbt_rx_core.v` (parameter `ENABLE_T2`, default
+  1), selected at run time by `CTRL` bit 16. The decimator, `gi_sync` and the FFT port are the
+  ones the DVB-T receiver uses; only `dvbt2_p1_detect` and `dvbt2_eq` are added. One bitstream
+  receives DVB-T or DVB-T2. Bench: `sim/tb_t2_rx_axi.cpp` (section 9 of `sim/run_checks.sh`).
+- alone, `rtl/dvbt2_rx_core.v`, with its controls and status as ports: the bench top for the
+  impairment tests and thresholds, `sim/tb_t2_rx_core.cpp` (section 8). It is not what goes into
+  a bitstream.
+
+Status: simulation only. The front end is wired into `dvbt_rx_axi.v` and its registers are
+there, but no bitstream was built with it (no synthesis, no timing) and it has not run on a
+board.
 
 ## The split
 
@@ -86,25 +96,47 @@ codes and the thresholds below include it.
 The record of a symbol leaves about 2100 clocks after the FFT frame came in. FFT frames must be
 at least 1720 clocks apart; they are 2112 apart at one sample per clock and guard 1/32.
 
-## Ports and proposed registers
+## Registers
 
-The core has the ports of `dvbt_rx_core.v` towards the samples, the FFT and the DMA. Its controls
-and status are ports only; the table says where they would go in `dvbt_rx_axi.v` (0x43C00000).
-Nothing of this is in the register file yet.
+In `dvbt_rx_axi.v` (`0x43C30000`; the header of that file is the reference). `CAP_VER` bit 7 says
+that the core has the T2 front end: `0x000700FF`, against `0x0006007F` for a core built with
+`ENABLE_T2 = 0` (`0x0005009B` / `0x0004001B` without the HW FEC). Without the front end `CTRL`
+bit 16 and the registers `0x4C`..`0x5C` read 0 and writes to them do nothing.
 
-| Port | Proposed register | Meaning |
+| Register | Bits | Meaning |
 |---|---|---|
-| `enable` | `CTRL` bit 0 with a new `t2_mode` bit | 1 = T2 front end, 0 = raw IQ to the DMA |
-| `gi_sel[1:0]` | `CTRL` 2:1, as in DVB-T | guard interval the core locks to. Software tries the four |
-| `decim3_en` | `CTRL` 4, as in DVB-T | 2 MHz path |
-| `icfo[7:0]` | new, 8 bits signed | whole carriers of frequency offset to remove, -128..127 |
-| `p1_thr[9:0]` | new, default 256 | P1 threshold in units of mean power |
-| `gi_locked`, `cfo_phase_inc`, `corr_peak_mag`, `sym_count` | as in DVB-T | `sym_count` counts FFT windows |
-| `frame_sync` | new status bit | a P1 was found while locked: symbols are numbered |
-| `p1_count[15:0]`, `p1_peak[31:0]` | new | P1 symbols found; correlation at the last one (clean signal: about 1000) |
-| `rec_count[31:0]`, `drop_count[15:0]` | new | records sent; FFT frames not turned into a record |
+| `0x00` `CTRL` | 16 `t2_mode` (R/W, reset 0) | 1 = DVB-T2 front end: the DMA carries the symbol records below. 0 = DVB-T, exactly as before |
+| | 0 `enable`, 2:1 `gi_sel`, 3 `soft_reset`, 4 `decim3_en`, 5 `rx_chan2` | as in DVB-T. `gi_sel` is the guard interval the core locks to; software tries the four. Bits 15:6 (FEC, pilot smoothing, constellation) are not used in T2 mode |
+| `0x4C` `T2_CFG` (R/W) | 7:0 `icfo` | whole carriers of frequency offset to remove, signed, -128..127. Reset 0 |
+| | 17:8 `p1_thr` | P1 threshold in units of mean power. Reset 256 |
+| `0x50` `T2_STAT` (RO) | 0 `frame_sync` | a P1 was found while `gi_locked`: the symbols are numbered |
+| | 31:16 `p1_count` | P1 symbols found (wraps) |
+| `0x54` `T2_P1_PEAK` (RO) | 31:0 | P1 correlation at the last P1, in units of mean power / 256 (as a multiple of the mean power: about 1000 on a clean signal) |
+| `0x58` `T2_REC_COUNT` (RO) | 31:0 | records sent |
+| `0x5C` `T2_DROP` (RO) | 15:0 | FFT frames not turned into a record |
+| `0x08` `STATUS` | 0 `gi_locked` | as in DVB-T. `eq_locked` and `ts_locked` are 0 in T2 mode |
+| `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`); `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
+| `0x1C` `FFT_CFG` | | as in DVB-T. The reset value (FFT output divided by 64) is what the checks of section 9 use; divided by 32 (`0x0AA9`) is checked too |
 
-A capability bit in `CAP_VER` should say that the core has the T2 front end.
+How the wrapper handles the mode:
+
+- `t2_mode` crosses to the sample clock with the rest of `CTRL` (the same shadow register and
+  handshake), `T2_CFG` in a shadow of its own in the same handshake, and the four status values
+  in the same snapshot as the DVB-T status.
+- A change of `t2_mode` resets the receiver core and the FFT (`fft_aresetn`) for 16 sample
+  clocks and sends the FFT its configuration word again. No `soft_reset` is needed around the
+  change, in either direction. `T2_REC_COUNT`, `T2_DROP`, `p1_count`, `SYM_COUNT` and `DMA_WORDS`
+  start from 0 after it.
+- In T2 mode `pilot_eq`, the de-interleaver and the HW FEC are held in reset; in DVB-T mode
+  `dvbt2_p1_detect` and `dvbt2_eq` are, and `gi_sync` has its `t2_mode` input at 0. The T2
+  status registers read 0 in DVB-T mode.
+- `T2_CFG` takes effect at once. A change of `icfo` inside a frame spoils that frame.
+- `ENABLE_T2 = 0` leaves out `dvbt2_p1_detect`, `dvbt2_eq`, the mode reset and the registers;
+  `vivado/integrate_dvbt_rx.tcl` sets it when `DVBT_RX_ENABLE_T2=0` is in the environment.
+
+The ports of `dvbt2_rx_core.v` (the bench top) are the same values: `enable`, `gi_sel`,
+`decim3_en`, `icfo`, `p1_thr`; `gi_locked`, `frame_sync`, `cfo_phase_inc`, `corr_peak_mag`,
+`sym_count`, `p1_count`, `p1_peak`, `rec_count`, `drop_count`.
 
 ## Records
 
@@ -161,7 +193,7 @@ signal is spent on the guard interval lock.
   clock off by +20 and -20 ppm; the x3 decimator; one sample every third clock; an FFT with 3000
   clocks of latency; input levels of 100 and 700 LSB RMS (nominal 400); a combination.
 - Noise alone gives no P1 and no record.
-- Lint with `-Wall`, also with `FFT_IN_BITREV=1` (that setting is linted only, not simulated).
+- Lint with `-Wall`, also with `FFT_IN_BITREV=1` (simulated in section 9, not here).
 - The three table files in `rtl/` equal what `sim/gen_t2_rx_tables.cpp` makes from
   `dvbt2_frame.h`.
 
@@ -181,8 +213,36 @@ SNR, so each figure is good to about a quarter of a dB.
 Both receivers use the same channel estimate in principle (P2 pilots, linear interpolation), so
 the loss is the fixed point arithmetic, the 12-bit cells and the synchronisation.
 
-DVB-T is unchanged: sections 1 to 7 of `run_checks.sh` print the same result lines with the
-modified `gi_sync.v` and `dvbt_rx_core.v` as before the change.
+Section 9, the front end inside `dvbt_rx_axi.v` (`sim/tb_t2_rx_axi.cpp`). The bench writes and
+reads the registers over AXI-Lite on a clock of its own (2.2 AXI clocks per sample clock, not
+locked to it), gives the DMA words to `app/dvbt/src/dvbt2_demod.h` (`dvbt2_demod_push`) in
+pieces, and reads the status registers while the samples run. The FFT model takes its scaling
+from the configuration word the wrapper sends and is reset by `fft_aresetn`. A check passes when
+4 frames decode with every FEC block good, the transport stream equals the transmitter's input,
+no word is outside a record, and the registers agree with what went over the ports
+(`T2_REC_COUNT` x 1706 = `DMA_WORDS` = words seen, `T2_DROP` 0, `gi_locked`, `frame_sync`,
+`p1_count`, the P1 peak between 256 and 2000 times the mean power, `CFO_INC` within 0.05 carriers
+of the offset left after `icfo`, counters that never go back):
+
+- Clean: QPSK 1/2 GI 1/32 and 256-QAM 3/4 GI 1/32. 64-QAM 3/4 at 17 dB SNR.
+- 3.3 carriers of offset with 3 in `T2_CFG`; -2.4 carriers with -2 in `T2_CFG`, 15 dB SNR, the
+  signal on RX2 (`CTRL` bit 5) with junk on RX1. With `T2_CFG` left at 0 the first one gives
+  records but no L1, as it must.
+- The 2 MHz path (`CTRL` bit 4) at 24 dB SNR; `FFT_CFG` `0x0AA9` with an FFT latency of 3000
+  clocks; a core built with `FFT_IN_BITREV=1` (the setting of the bitstreams) with the FFT model
+  in bit-reversed order.
+- DVB-T, DVB-T2, DVB-T in one run, writing `CTRL` only (no soft reset): the transmit core's QPSK
+  2/3 signal at 20 dB SNR through the HW FEC, then 16-QAM 2/3 GI 1/4 T2 (with `p1_thr` 300), then
+  the DVB-T signal again. Both DVB-T passes lock with 0 bad packets and give the same DMA words,
+  bit for bit; the T2 status registers read 0 in the DVB-T passes. Also with `FFT_IN_BITREV=1`.
+- A core built with `ENABLE_T2=0`: `CAP_VER` `0x0006007F`, `CTRL` bit 16 and `0x4C`..`0x5C` read
+  0, and the DVB-T signal, received with `CTRL` bit 16 written as 1, gives the same DMA words as
+  the core with the front end.
+- Lint of `dvbt_rx_axi` with `-Wall`, with and without the T2 front end, with and without the HW
+  FEC, and with `FFT_IN_BITREV=1` (section 1).
+
+DVB-T is unchanged: sections 1 to 7 of `run_checks.sh` print the same result lines with the T2
+front end built into the receiver as before it.
 
 ## Limits
 
@@ -212,6 +272,14 @@ modified `gi_sync.v` and `dvbt_rx_core.v` as before the change.
   40 LSB the guard interval lock was unstable in an earlier build; not looked into.
 - **First frames.** The frame in which `gi_sync` locks is lost, and the frame from which software
   takes L1 for the first time is decoded only if it keeps the P2 cells (the bench does).
+- **Change of mode.** Software must set `gi_sel` and `T2_CFG` for the new signal itself; the
+  wrapper only resets the receiver. A change of `gi_sel`, `decim3_en` or `rx_chan2` alone does
+  not reset anything (as in DVB-T): `gi_sync` loses lock and finds the new signal by itself,
+  which was not tried in T2 mode.
+- **FFT scaling.** T2 mode uses the FFT as DVB-T does (`FFT_CFG`, divided by 64 by default).
+  The bench of section 8 divides by 32; for `dvbt2_eq`, 400 LSB RMS divided by 64 is what 200 LSB
+  divided by 32 is, inside the 100 to 700 LSB tested there, and section 9 runs at 64. With the
+  Xilinx xfft itself (rounding, latency, back-pressure) nothing was run.
 - **Not handled:** 8K and other FFT sizes, extended carrier mode, MISO, PAPR tone reservation
   beyond what `dvbt2_frame.h` knows, FEF parts, T2-Lite, S1/S2 of the P1.
 
@@ -237,17 +305,23 @@ multipliers are close on the LibreSDR. If they do not fit, the 4 multipliers of 
 shift can be a CORDIC or LUT logic, and the P1 detector can run its correlators at 9 bits instead
 of 16. When the T2 front end shares `gi_sync`, the decimator and the FFT with the DVB-T receiver,
 only the two new blocks are added; `pilot_eq` and the rest of the DVB-T chain stay as they are.
+That is how `dvbt_rx_axi.v` is built now (`ENABLE_T2 = 1`), so the table above is what the T2
+mode adds to the receiver; the wrapper itself adds about 260 flip-flops (register, shadow and
+snapshot bits; counted from the source). `ENABLE_T2 = 0` builds the receiver without any of
+it, for a board where the multipliers do not fit.
 
 ## What remains
 
 For hardware:
 
-- Wiring into `dvbt_rx_axi.v`: the registers above, a mode bit, the mux between the DVB-T chain
-  and `dvbt2_eq` behind the shared `gi_sync` and FFT, the capability bit. Then synthesis, timing
-  (the reciprocal multiplication and the 36-bit priority encoder are the long paths as written)
-  and a bitstream.
-- The receive daemon: record framing on the DMA stream (resynchronise on the header), the steps
-  of "Software side", the search over `gi_sel` and `icfo`.
+- Synthesis, timing (the reciprocal multiplication and the 36-bit priority encoder are the long
+  paths as written; the new blocks are inside `u_dvbt_rx_core`, so `vivado/dvbt_timing.xdc`
+  gives them the same 4-cycle check as the DVB-T blocks) and a bitstream. The new CDC registers
+  follow the names `vivado/dvbt_cdc.xdc` matches (`cdc_*_shadow`, `iq_*`, `cdc_snap_*_iq`,
+  `axi_*_snap`); that they are in fact covered has to be checked with `report_exceptions` /
+  `report_cdc` in the first build. Whether the multipliers fit on each board is open (see above).
+- The receive daemon: `CTRL` bit 16 and the registers above, `dvbt2_demod.h` on the DMA stream,
+  the search over `gi_sel` and `icfo`.
 - A test on air or over a cable against a real T2 modulator, including the sample clock offset
   between two boards and real frame lengths.
 

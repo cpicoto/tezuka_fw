@@ -17,7 +17,7 @@ Since the copy, this tree adds the RX MER telemetry (see below).
 | `scripts/build_bitstream.sh` | Builds the bitstream with Vivado 2023.2 on a maia-sdr checkout |
 | `scripts/fpga_util_json.py`, `fpga_util_hier.tcl` | Utilisation report to `/boot/dvbt/fpga_util.json` (the daemon's `/api/perf`) |
 | `sim/` | Verilator benches; `run_checks.sh` runs the self-contained ones |
-| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `tezuka_hdl_map.md` |
+| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `t2_rx_front_end.md` (DVB-T2 mode of the RX core and its registers), `tezuka_hdl_map.md` |
 
 ## Checks (no Vivado needed)
 
@@ -64,6 +64,22 @@ and the P1, the FPGA does the IFFT, guard interval, window, gain and interpolati
 `docs/t2_symbol_mode.md` has the record format, the levels and the bench results. With the symbol
 mode the TX `CAP_VER` is `0x0006007F` (`0x0005006F` without the HW TX FEC); before it,
 `0x0006003F` / `0x0005002F`. Simulation only so far: no bitstream has been built with it.
+
+## RX DVB-T2 front end
+
+From `CAP_VER` bit 7 (RX `CAP_VER` `0x000700FF`) the receiver has a DVB-T2 mode, `CTRL[16]`: the
+decimator, `gi_sync` and the FFT are shared with DVB-T, `dvbt2_p1_detect.v` and `dvbt2_eq.v` are
+added, and the DMA carries one record of equalized carriers per OFDM symbol
+(`app/dvbt/src/dvbt2_rxword.h`) for the software back end (`app/dvbt/src/dvbt2_demod.h`). New
+registers: `T2_CFG` `0x4C` (`[7:0]` whole carriers of frequency offset, signed; `[17:8]` P1
+threshold, reset 256), `T2_STAT` `0x50` (`[0]` frame_sync, `[31:16]` P1 count), `T2_P1_PEAK`
+`0x54`, `T2_REC_COUNT` `0x58`, `T2_DROP` `0x5C` (`[15:0]`). `STATUS[0]`, `CFO_INC`, `CORR_PEAK`,
+`SYM_COUNT` and `DMA_WORDS` work in both modes. With `CTRL[16]` = 0 the receiver is the DVB-T one,
+unchanged; a change of the bit resets the receiver and the FFT by itself. The module parameter
+`ENABLE_T2 = 0` (`DVBT_RX_ENABLE_T2=0` for `vivado/integrate_dvbt_rx.tcl`) builds without it:
+`CAP_VER` `0x0006007F`, `CTRL[16]` reads 0. `docs/t2_rx_front_end.md` has the split between FPGA
+and software, the registers, the bench results and the limits. Simulation only so far: no
+bitstream has been built with it.
 
 ## RX MER telemetry
 
