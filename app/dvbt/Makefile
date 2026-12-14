@@ -37,8 +37,11 @@ dvbt2_demod_check: test/dvbt2_demod_check.c src/dvbt2_demod.h src/dvbt2_rxword.h
 dvbt2_bench: test/dvbt2_bench.cpp $(T2_HDRS) src/dvbt2_rx.h $(T2_OBJS) dvbt2_rx.o
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
 
-dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h
-	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+# DVB-T2 reception (dvbt2_demod.h) is C++ behind a C interface, as the transmit side
+T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
+dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
+	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
+	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
 dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o

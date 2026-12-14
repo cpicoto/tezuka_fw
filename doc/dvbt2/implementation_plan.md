@@ -640,10 +640,21 @@ path has never run.
   status counters. `test/dvbt2_demod_check.c` runs it on words recorded
   by the bench (`tb_t2_rx_core --rec`); in `run_checks.sh`: three modes
   back to back with junk between, 16 frames, 3 mode changes, output
-  equal to the transmitter's input. Not done: the receive daemon does
-  not use it yet, because the T2 core has no AXI registers and no DMA
-  path; the search over guard interval and whole-carrier offset is not
-  written.
+  equal to the transmitter's input. The receive daemon has a DVB-T2
+  mode (`rx_t2_run` in `dvbt_rx_daemon.c`): `standard` in
+  `POST /api/config` (or `-2`), CTRL bit 16 and registers 0x4C to 0x5C
+  when CAP_VER bit 7 is set, its own DMA block size, the search (next
+  guard interval while the correlator does not lock, then whole carriers
+  of offset 0, +1, -1 ... 3 either way while L1 does not decode), loss
+  of signal, `standard` and a `t2` object in `/api/status`, and a
+  Standard control with L1 read-out on the receiver page. Tested on the
+  PC only, with `-2 -i` on words recorded from the bench: output equal
+  to the transmitter's input, status fields correct. Never run against
+  the FPGA: the registers are being wired into `dvbt_rx_axi.v`. Known
+  limits: decoding is in the DMA thread, so a mode the processor cannot
+  keep up with loses records and drops frames; the standard is not
+  saved over a restart; no last-good memory of guard interval and
+  offset.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

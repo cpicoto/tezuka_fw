@@ -52,6 +52,7 @@
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
 #include "dvbt_codec.h"
+#include "dvbt2_demod.h"
 #include <netdb.h>
 
 #ifdef __ARM_NEON
@@ -89,6 +90,7 @@ typedef struct {
     int fec_rate_23;  // CTRL[7]: 0 = Rate 1/2, 1 = Rate 2/3
     int fec_auto;     // CTRL[8]: 1 = HW auto-search of the code rate (1/2 <-> 2/3; all five with CAP_VER[5])
     int fec_auto_default; // fec_auto as configured; TPS turns the search off while it knows the rate
+    int t2_ok;        // CAP_VER[7]: DVB-T2 front end (CTRL[16], registers 0x4C..0x5C)
 } FpgaCtrl;
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
@@ -163,6 +165,18 @@ static volatile int g_fec_qam = 0;
 // Constellation the receiver demaps (CTRL[15:14]): 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM; set from
 // TPS (or the saved lock), back to QPSK on a new channel
 static volatile int g_constel = 0;
+// DVB-T2 (CAP_VER bit 7; fpga/dvbt/docs/t2_rx_front_end.md, dvbt2_demod.h): the FPGA sends equalized
+// symbols, everything after that is software in this daemon (rx_t2_run)
+static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard")
+static volatile int g_t2_icfo_max = 3;      // whole carriers of frequency offset searched either way
+typedef struct {
+    int active;                 // rx_t2_run is running
+    dvbt2_demod_status_t st;
+    int icfo, frame_sync;
+    uint32_t p1_count, fpga_records, fpga_dropped;
+} RxT2Snap;
+static RxT2Snap g_t2_snap;
+static pthread_mutex_t g_t2_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 // Code rate for /api/status and the logs
 static const char* fec_rate_text(void) {
@@ -190,12 +204,18 @@ static const char* fec_rate_text(void) {
 #define REG_TPS_LO      (0x40 / 4)
 #define REG_TPS_MID     (0x44 / 4)
 #define REG_TPS_STAT    (0x48 / 4)
+#define REG_T2_CFG      (0x4C / 4)   // [7:0] whole carriers of offset (signed), [17:8] P1 threshold
+#define REG_T2_STAT     (0x50 / 4)   // [0] frame_sync, [31:16] P1 symbols found
+#define REG_T2_P1_PEAK  (0x54 / 4)
+#define REG_T2_REC      (0x58 / 4)   // symbol records sent
+#define REG_T2_DROP     (0x5C / 4)   // [15:0] FFT frames not turned into a record
 #define DVBT_MAGIC      0x44564254U
 #define CAP_HW_FEC_BIT  (1U << 2)
 #define CAP_MER_BIT     (1U << 3)
 #define CAP_TPS_BIT     (1U << 4)
 #define CAP_ALL_RATES_BIT (1U << 5)
 #define CAP_QAM_BIT       (1U << 6)
+#define CAP_T2_BIT        (1U << 7)   // DVB-T2 front end: CTRL[16], registers 0x4C..0x5C
 
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
@@ -213,6 +233,10 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
                     ((uint32_t)(f->hw_fec_en && f->hw_fec_ok) << 6) |
                     ((uint32_t)(f->chan2 && f->chan_sel_ok) << 5) |
                     ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U;
+    // DVB-T2: CTRL[16]; the DVB-T equalizer and FEC are not used, their bits stay 0
+    if (g_rx_standard == 1 && f->t2_ok)
+        ctrl = (1U << 16) | ((uint32_t)(f->chan2 && f->chan_sel_ok) << 5) |
+               ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U;
     // IMPORTANT: Never pulse soft_reset (bit 3) while running! Xilinx xfft_dvbt_2k
     // is wired to iq_rst_n (not soft_reset), so an async mid-symbol soft_reset would
     // truncate a 2048-sample FFT frame and permanently misalign xfft.
@@ -224,7 +248,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // those changes the core is disabled for 2 ms first: enable = 0 holds the core and
     // the xfft (fft_aresetn) in reset together, and both restart cleanly.
     uint32_t cur = f->regs[REG_CTRL];
-    if ((cur & 1U) && ((cur ^ ctrl) & 0x16U)) {      // [2:1] gi_sel, [4] decim3
+    if ((cur & 1U) && ((cur ^ ctrl) & 0x10016U)) {   // [2:1] gi_sel, [4] decim3, [16] DVB-T2
         f->regs[REG_CTRL] = ctrl & ~1U;
         struct timespec ts_off = {0, 2000000L};
         nanosleep(&ts_off, NULL);
@@ -543,6 +567,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->tps_ok    = (cap & CAP_TPS_BIT) ? 1 : 0;
     f->all_rates_ok = (cap & CAP_ALL_RATES_BIT) ? 1 : 0;
     f->qam_ok    = (cap & CAP_QAM_BIT) ? 1 : 0;
+    f->t2_ok     = (cap & CAP_T2_BIT) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     g_fec_all_rates = (f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
     g_fec_qam = (f->qam_ok && f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
@@ -1110,6 +1135,36 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
     pthread_mutex_unlock(&w->sysfs_lock);
 }
 
+// The end of /api/status: ,"standard":..,"t2":{..}} written over the closing brace
+static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
+    static const char* mods[4] = {"QPSK", "16QAM", "64QAM", "256QAM"};
+    static const char* rates[6] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6"};
+    RxT2Snap s;
+    pthread_mutex_lock(&g_t2_mtx);
+    s = g_t2_snap;
+    pthread_mutex_unlock(&g_t2_mtx);
+    const dvbt2_demod_status_t* d = &s.st;
+    int lk = s.active && d->locked;
+    snprintf(out, sz,
+             ",\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"active\":%s,\"locked\":%s,"
+             "\"modulation\":\"%s\",\"rate\":\"%s\",\"gi\":\"1/%d\",\"pp\":%d,\"rotated\":%s,"
+             "\"data_symbols\":%d,\"fec_blocks\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
+             "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
+             "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
+             "\"l1_ok\":%u,\"l1_fail\":%u,\"mode_changes\":%u,\"blocks\":%llu,\"bad_blocks\":%llu,"
+             "\"ldpc_iterations\":%.2f,\"bch_corrected\":%llu,\"stray_words\":%llu}}",
+             g_rx_standard == 1 ? "dvbt2" : "dvbt", (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
+             lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[(unsigned)d->cfg.plp_cod % 6] : "",
+             lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
+             lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->l1.frame_idx : 0,
+             lk ? d->cfg.cell_id : 0, lk ? d->cfg.network_id : 0, lk ? d->cfg.t2_system_id : 0,
+             (lk && d->frames) ? (double)d->mer_db : -99.0, s.icfo, s.frame_sync ? "true" : "false", s.p1_count,
+             s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken, d->l1_ok, d->l1_fail,
+             d->mode_changes, (unsigned long long)d->blocks, (unsigned long long)d->bad_blocks,
+             d->blocks ? (double)d->ldpc_iterations / (double)d->blocks : 0.0,
+             (unsigned long long)d->bch_corrected, (unsigned long long)d->stray_words);
+}
+
 static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_flag, const char* err_msg) {
     long long freq_hz = g_cached_freq_hz;
     long bw_hz = g_cached_bw_hz, fs_hz = g_cached_fs_hz;
@@ -1334,6 +1389,10 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              decim3 ? "true" : "false",
              icfo, fcfo, agc, dma_w, mer_ok ? "true" : "false",
              (w->fpga && w->fpga->tps_ok) ? "true" : "false");
+    {   // DVB-T2 fields, in place of the closing brace
+        size_t len = strlen(out);
+        if (len > 0 && out[len - 1] == '}' && len + 900 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
+    }
 }
 
 static void build_metrics_json(WebServer* w, char* out, size_t out_sz) {
@@ -1947,6 +2006,17 @@ static void* http_worker_fn(void* arg) {
                     } else {
                         if (parse_json_str(body, "fec_rate", fec_str, sizeof(fec_str)) == 0) {
                             g_fec_rate_23 = (strcmp(fec_str, "2/3") == 0) ? 1 : 0;
+                        }
+                        // "standard": "dvbt" or "dvbt2". DVB-T2 needs the T2 front end in the bitstream
+                        // (CAP_VER bit 7); without it the receiver stays in DVB-T (status: t2.supported).
+                        char std_str[16] = "";
+                        if (parse_json_str(body, "standard", std_str, sizeof(std_str)) == 0) {
+                            int want = (strcmp(std_str, "dvbt2") == 0 && w->fpga && w->fpga->t2_ok) ? 1 : 0;
+                            if (want != g_rx_standard) {
+                                g_rx_standard = want;
+                                dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD",
+                                                want ? "DVB-T2" : "DVB-T");
+                            }
                         }
                         double port_d = 0.0;
                         if (parse_json_double(body, "rf_port", &port_d) == 0 && (port_d == 1.0 || port_d == 2.0)) {
@@ -3865,6 +3935,230 @@ static size_t read_soft_pairs(RxInput* in, int8_t* dst_xy, size_t max_pairs, int
     return got * 2;
 }
 
+// ============================================================================
+// DVB-T2 reception (g_rx_standard == 1)
+// ============================================================================
+// The FPGA (CTRL[16]) sends one record of 1706 words per OFDM symbol; dvbt2_demod.h turns them into
+// transport stream packets (pilot fit, L1, LDPC, BCH), all in this thread. When the decoder is slower
+// than the signal the DMA ring overflows, records are lost and the frames they belong to are dropped.
+// The FPGA does not decode P1, so this loop searches: the guard interval while the guard interval
+// correlator does not lock, then the whole carriers of frequency offset (T2_CFG) while L1 does not
+// decode. Runs until the standard is set back to DVB-T (or the input file ends) and returns with the
+// DMA and the core as they were.
+#define T2_DMA_BLK    ((uint32_t)DVBT2_RXWORD_RECORD * 4U * 48U)   // 48 symbols a block: 327 kB, 15 ms at 6 MHz
+#define T2_DMA_BLOCKS 8
+#define T2_GI_TRY_S   0.6     // guard interval correlator not locked this long: next guard interval
+#define T2_L1_TRY_S   1.2     // locked but no L1 this long: next frequency offset
+#define T2_LOSS_S     1.5     // no L1 this long while decoding: the signal is gone
+
+static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t restore_blk) {
+    static uint8_t tsbuf[188 * 256];
+    static uint32_t filebuf[8192];
+    dvbt2_demod_t* d = dvbt2_demod_open();
+    if (!d) {
+        fprintf(stderr, "[t2] out of memory\n");
+        g_rx_standard = 0;
+        return -1;
+    }
+    const dvbt2_demod_status_t* s = dvbt2_demod_status(d);
+    int have_fpga = (fpga && fpga->regs) ? 1 : 0;
+    int icfo = 0, icfo_step = 0, was_locked = 0, eof = 0;
+    if (in->use_dma) {
+        iio_dma_close(&in->dma);
+        if (iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, T2_DMA_BLK, T2_DMA_BLOCKS) != 0) {
+            fprintf(stderr, "[t2] ERROR: cannot open the RX DMA with %u-byte blocks (errno=%d)\n", T2_DMA_BLK, errno);
+            in->use_dma = 0;
+            g_rx_standard = 0;
+            dvbt2_demod_close(d);
+            if (restore_blk && iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, restore_blk, 6) == 0) in->use_dma = 1;
+            return -1;
+        }
+        g_rx_dma_ring_bytes = in->dma.num_blocks * in->dma.block_size;
+    }
+    if (have_fpga) {
+        fpga->regs[REG_T2_CFG] = 256U << 8;
+        fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
+    }
+    fprintf(stderr, "[t2] DVB-T2 reception on (%s)\n", in->use_dma ? "FPGA front end" : "recorded words");
+    double now = now_sec(), t_stat = now, t_acq = now, t_try = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
+    uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
+    uint64_t last_pkts = ts->ok_pkts;
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    double last_ru = (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6 + (double)ru.ru_stime.tv_sec +
+                     (double)ru.ru_stime.tv_usec * 1e-6;
+    pthread_mutex_lock(&g_t2_mtx);
+    memset(&g_t2_snap, 0, sizeof(g_t2_snap));
+    g_t2_snap.active = 1;
+    pthread_mutex_unlock(&g_t2_mtx);
+
+    while (!g_stop && g_rx_standard == 1 && !eof) {
+        const uint32_t* w = NULL;
+        size_t cnt = 0, n;
+        uint32_t bid = 0, blen = 0;
+        int have_blk = 0;
+        if (in->use_dma) {
+            const void* ptr = NULL;
+            int rc = iio_dma_rx_acquire(&in->dma, &bid, &ptr, &blen, 40);
+            if (rc == 0 && ptr && blen > 0) {
+                w = (const uint32_t*)ptr;
+                cnt = blen / 4;
+                have_blk = 1;
+            } else if (rc < 0 && !g_stop) {
+                struct timespec sl = {0, 20000000L};
+                nanosleep(&sl, NULL);
+            }
+        } else {
+            cnt = fread(filebuf, 4, sizeof(filebuf) / 4, in->fin);
+            w = filebuf;
+            if (cnt == 0) eof = 1;
+        }
+        do {
+            n = dvbt2_demod_push(d, w, cnt, tsbuf, sizeof(tsbuf));
+            cnt = 0;
+            for (size_t o = 0; o < n; o += 188) {
+                ts->ok_pkts++;
+                ts_emit_packet(ts, tsbuf + o);
+            }
+        } while (n == sizeof(tsbuf));
+        if (have_blk) (void)iio_dma_rx_release(&in->dma, bid);
+
+        now = now_sec();
+        if (s->l1_ok != prev_l1_ok) { prev_l1_ok = s->l1_ok; t_l1 = now; }
+        if (s->frames != prev_frames) {
+            if (s->frames_bad == prev_bad) t_frame = now;   // a frame with every block decoded
+            prev_frames = s->frames;
+            prev_bad = s->frames_bad;
+        }
+        if (s->locked && !was_locked)
+            fprintf(stderr, "[t2] L1 decoded at t=%.3f: guard 1/%d, PP%d, %d data symbols, PLP mod %d rate %d, %d FEC blocks, offset %d carriers\n",
+                    now, 32 >> (s->cfg.gi & 3), s->cfg.pp, s->cfg.data_symbols, s->cfg.plp_mod, s->cfg.plp_cod,
+                    s->cfg.fec_blocks, icfo);
+        was_locked = s->locked;
+        double slow = (have_fpga && fpga->decim3) ? 3.0 : 1.0;
+        if (s->locked && have_fpga && now - t_l1 >= T2_LOSS_S * slow) {
+            fprintf(stderr, "[t2] no L1 for %.1f s: signal lost\n", now - t_l1);
+            dvbt2_demod_unlock(d);
+            was_locked = 0;
+            t_try = now;
+        }
+        // search, every 50 ms
+        if (have_fpga && now - t_acq >= 0.05) {
+            t_acq = now;
+            int gi_l = (int)(fpga->regs[REG_STATUS] & 1U);
+            int next_gi = 0;
+            if (s->locked) {
+                t_try = now;
+            } else if (g_gi_search_restart) {       // retuned: start over on this guard interval
+                g_gi_search_restart = 0;
+                icfo = 0;
+                icfo_step = 0;
+                fpga->regs[REG_T2_CFG] = 256U << 8;
+                dvbt2_demod_reset(d);
+                prev_l1_ok = 0; prev_frames = 0; prev_bad = 0;
+                t_try = now;
+            } else if (!gi_l && now - t_try >= T2_GI_TRY_S * slow) {
+                next_gi = 1;
+            } else if (gi_l && now - t_try >= T2_L1_TRY_S * slow) {
+                // the offsets in the order 0, +1, -1, +2, -2, ...; all tried: next guard interval
+                int max = g_t2_icfo_max;
+                if (++icfo_step > 2 * max) {
+                    icfo_step = 0;
+                    next_gi = 1;
+                }
+                icfo = (icfo_step & 1) ? (icfo_step + 1) / 2 : -(icfo_step / 2);
+                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)icfo & 0xffU);
+                t_try = now;
+            }
+            if (next_gi) {
+                int ng = (fpga->gi_sel + 1) & 3;
+                fpga_apply_gi(fpga, ng);
+                pthread_mutex_lock(&g_web.stats_lock);
+                g_web.gi_sel = ng;
+                pthread_mutex_unlock(&g_web.stats_lock);
+                t_try = now;
+            }
+        }
+        if (now - t_stat >= 0.5 || eof) {
+            double dt = now - t_stat;
+            t_stat = now;
+            uint64_t pk = ts->ok_pkts - last_pkts;
+            last_pkts = ts->ok_pkts;
+            int eff_locked = s->locked && t_frame > 0.0 && (now - t_frame) <= T2_LOSS_S * slow;
+            double ts_mbps = (eff_locked && dt > 1e-6) ? (double)pk * 188.0 * 8.0 / dt / 1e6 : 0.0;
+            if (eff_locked) g_rx_last_stats = now;
+            getrusage(RUSAGE_SELF, &ru);
+            double ru_sec = (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6 + (double)ru.ru_stime.tv_sec +
+                            (double)ru.ru_stime.tv_usec * 1e-6;
+            double cpu = (dt > 1e-6) ? (ru_sec - last_ru) / dt * 100.0 : 0.0;
+            last_ru = ru_sec;
+            uint64_t okp = s->packets - s->crc_errors;
+            if (now - t_perf >= 0.95) {
+                t_perf = now;
+                rx_write_perf_file(eff_locked, okp, s->crc_errors, s->bch_corrected, ts_mbps, ts_mbps, 0.0, 0.0, 0, 0, 0,
+                                   cpu, ru.ru_maxrss);
+            }
+            pthread_mutex_lock(&g_web.stats_lock);
+            g_web.ts_locked        = eff_locked;
+            g_web.ok_pkts          = okp;
+            g_web.bad_pkts         = s->crc_errors;
+            g_web.rs_fixes         = s->bch_corrected;
+            g_web.ts_mbps          = ts_mbps;
+            g_web.fec_mbps         = ts_mbps;
+            g_web.pipe_slots_used  = 0;
+            g_web.pipe_slots_max   = 0;
+            g_web.pipe_slots_cap   = 0;
+            g_web.pipe_full_stalls = 0;
+            g_web.vit_mbps         = 0.0;
+            g_web.stage2_mbps      = 0.0;
+            g_web.proc_cpu_pct     = cpu;
+            g_web.rss_kb           = ru.ru_maxrss;
+            pthread_mutex_unlock(&g_web.stats_lock);
+            pthread_mutex_lock(&g_t2_mtx);
+            g_t2_snap.st = *s;
+            g_t2_snap.icfo = icfo;
+            if (have_fpga) {
+                uint32_t t2s = fpga->regs[REG_T2_STAT];
+                g_t2_snap.frame_sync = (int)(t2s & 1U);
+                g_t2_snap.p1_count = t2s >> 16;
+                g_t2_snap.fpga_records = fpga->regs[REG_T2_REC];
+                g_t2_snap.fpga_dropped = fpga->regs[REG_T2_DROP] & 0xffffU;
+            }
+            pthread_mutex_unlock(&g_t2_mtx);
+        }
+    }
+
+    fprintf(stderr, "[t2] DVB-T2 reception off: %u frames (%u with bad blocks, %u broken), L1 ok %u failed %u, "
+                    "%llu packets, %llu CRC errors\n",
+            s->frames, s->frames_bad, s->frames_broken, s->l1_ok, s->l1_fail, (unsigned long long)s->packets,
+            (unsigned long long)s->crc_errors);
+    int ok = (s->frames > 0 && s->frames_bad == 0) ? 0 : 1;
+    pthread_mutex_lock(&g_t2_mtx);
+    g_t2_snap.st = *s;
+    g_t2_snap.active = 0;
+    pthread_mutex_unlock(&g_t2_mtx);
+    dvbt2_demod_close(d);
+    pthread_mutex_lock(&g_web.stats_lock);
+    g_web.ts_locked = 0;
+    g_web.ts_mbps = 0.0;
+    pthread_mutex_unlock(&g_web.stats_lock);
+    if (g_stop) return ok;
+    if (in->use_dma) {
+        iio_dma_close(&in->dma);
+        in->use_dma = 0;
+        if (restore_blk && iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, restore_blk, 6) == 0) {
+            in->use_dma = 1;
+            g_rx_dma_ring_bytes = in->dma.num_blocks * in->dma.block_size;
+        } else {
+            fprintf(stderr, "[t2] ERROR: cannot reopen the RX DMA for DVB-T (errno=%d)\n", errno);
+            g_stop = 1;
+        }
+    }
+    if (have_fpga) fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);   // g_rx_standard is 0 now: DVB-T
+    g_gi_search_restart = 1;
+    return ok;
+}
+
 static void usage(const char* prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
@@ -3873,6 +4167,8 @@ static void usage(const char* prog) {
             "  -N               Force software ARM NEON FEC even if FPGA HW FEC (CAP_VER[2]) is present\n"
             "  -o <out.ts|->    Write decoded 188B MPEG-TS to file or stdout (-)\n"
             "  -T               MPEG-TS passthrough relay mode (read 188B TS on -i, serve Web UI/UDP)\n"
+            "  -2               DVB-T2. With -f: start in DVB-T2 (needs the T2 front end in the bitstream).\n"
+            "                   Without -f: -i is a recording of the front end's 32-bit words\n"
             "  -u <ip:port>     Stream raw UDP MPEG-TS (7x188=1316B/pkt)\n"
             "  -w <port>        Start built-in HTTP Web UI + live /stream.ts (e.g. 8088)\n"
             "  -W <dir>         Web assets directory (default: /root/dvbt-web)\n"
@@ -3905,7 +4201,7 @@ int main(int argc, char** argv) {
     int force_sw_fec     = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:u:w:W:f:g:r:c:P:A:V:S:F:B:b:E:TDNh")) != -1) {
+    while ((opt = getopt(argc, argv, "i:o:u:w:W:f:g:r:c:P:A:V:S:F:B:b:E:TDN2h")) != -1) {
         switch (opt) {
             case 'i': in_path = optarg; break;
             case 'D': direct_dma = 1; break;
@@ -3942,6 +4238,7 @@ int main(int argc, char** argv) {
             }
             case 'b': bench_iters = atoi(optarg); break;
             case 'T': ts_relay_mode = 1; break;
+            case '2': g_rx_standard = 1; break;
             default: usage(argv[0]); return 1;
         }
     }
@@ -4035,6 +4332,30 @@ int main(int argc, char** argv) {
             return 1;
         }
         fprintf(stderr, "[udp] Streaming raw MPEG-TS to udp://%s:%d\n", host, port);
+    }
+
+    if (g_rx_standard == 1 && fpga_base != 0 && !fpga.t2_ok) {
+        fprintf(stderr, "[t2] this FPGA bitstream has no DVB-T2 front end: receiving DVB-T\n");
+        g_rx_standard = 0;
+    }
+    if (g_rx_standard == 1 && fpga_base == 0) {
+        // DVB-T2 from a recording of the front end's words (-i), no FPGA: the software path alone
+        RxInput rx_in;
+        memset(&rx_in, 0, sizeof(rx_in));
+        rx_in.dma.fd = -1;
+        rx_in.fin = (strcmp(in_path, "-") == 0) ? stdin : fopen(in_path, "rb");
+        if (!rx_in.fin) {
+            perror("fopen input");
+            RX_CLEANUP_THREADS();
+            return 1;
+        }
+        int rc = rx_t2_run(&fpga, &rx_in, &ts, 0);
+        if (rx_in.fin != stdin) fclose(rx_in.fin);
+        ts_flush_tx(&ts);
+        if (ts.out_file && ts.out_file != stdout) fclose(ts.out_file);
+        if (ts.udp_sock >= 0) close(ts.udp_sock);
+        RX_CLEANUP_THREADS();
+        return rc ? 1 : 0;
     }
 
     if (ts_relay_mode) {
@@ -4140,6 +4461,16 @@ int main(int argc, char** argv) {
                            + (double)ru_prev.ru_stime.tv_sec + (double)ru_prev.ru_stime.tv_usec * 1e-6;
 
         while (!g_stop) {
+            if (g_rx_standard == 1 && fpga.t2_ok) {
+                // DVB-T2: its own loop, until the standard is set back to DVB-T
+                (void)rx_t2_run(&fpga, &rx_in, &ts, direct_dma ? 32U * 188U : 0U);
+                acc_len = 0;
+                t_gi_search = 0.0;
+                prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
+                prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
+                prev_hw_fix = fpga.regs[REG_TS_RS_FIXES];
+                continue;
+            }
             if (rx_in.use_dma) {
                 const void* ptr = NULL;
                 uint32_t bid = 0, blen = 0;

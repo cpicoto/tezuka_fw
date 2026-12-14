@@ -406,6 +406,14 @@
     </div>
 
     <div class="form-row">
+      <label for="f-std"><span>Standard</span></label>
+      <select id="f-std" title="DVB-T2 needs a bitstream with the DVB-T2 front end">
+        <option value="dvbt" selected>DVB-T</option>
+        <option value="dvbt2" disabled>DVB-T2 (not in this bitstream)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
       <label for="f-rx-port"><span>RX RF Port</span></label>
       <select id="f-rx-port" title="AD9363 RX RF port (RX2 unlocks when FPGA supports port select)">
         <option value="1" selected>RX1</option>
@@ -939,6 +947,7 @@ async function applyConfig() {
     freq_mhz: freqVal,
     bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
+    standard: document.getElementById('f-std').value,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -1014,10 +1023,46 @@ setInterval(pollFwd, 2000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.
+let stdInit = false;
+function updateStandard(s) {
+  const sel = document.getElementById('f-std'), t2 = s.t2 || {};
+  const opt = sel.querySelector('option[value="dvbt2"]');
+  opt.disabled = !t2.supported;
+  opt.textContent = t2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+  // the daemon's standard once, then the form is the user's
+  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; }
+}
+
 function updateDetected(s) {
   const t = s.tps || {}, d = s.decoder || {};
   const set = (id, v) => { document.getElementById(id).textContent = v; };
   const note = document.getElementById('d-note');
+  updateStandard(s);
+  if (s.standard === 'dvbt2') {
+    // DVB-T2: everything comes from the L1 signalling of the signal
+    const t2 = s.t2 || {};
+    if (t2.locked) {
+      set('d-mod', (t2.modulation || '--') + (t2.rotated ? ' rotated' : ''));
+      set('d-rate', t2.rate || '--');
+      set('d-gi', t2.gi || '--');
+      set('d-mode', `2K / PP${t2.pp}`);
+      set('tps-src', 'from L1');
+      const it = Number(t2.ldpc_iterations);
+      note.textContent = s.ts_locked
+        ? `DVB-T2 locked: ${t2.data_symbols} data symbols and ${t2.fec_blocks} FEC blocks per frame` +
+          (isFinite(it) ? `, ${it.toFixed(1)} LDPC iterations per block` : '') +
+          (t2.frames_broken ? `, ${t2.frames_broken} frames dropped (the decoder may be slower than the signal)` : '') + '.'
+        : 'DVB-T2: L1 read; the frames do not decode cleanly yet.';
+    } else {
+      set('d-mod', '--'); set('d-rate', '--'); set('d-mode', '2K');
+      set('d-gi', (d.guard_interval || '--') + ' (searching)');
+      set('tps-src', 'searching');
+      note.textContent = t2.frame_sync
+        ? `DVB-T2: frames found, reading L1 (trying a frequency offset of ${t2.icfo || 0} carriers).`
+        : 'DVB-T2: searching for a signal (guard interval, then frequency offset).';
+    }
+    return;
+  }
   if (t.valid) {
     set('d-mod', t.constellation || '--');
     set('d-rate', t.code_rate || '--');
@@ -1042,7 +1087,7 @@ function updateDetected(s) {
 // they only ever count up (and start from an arbitrary value), so only their change over a window means anything.
 const qualHist = [];
 function updateQuality(s) {
-  const mer = Number(s.mer_db), snr = Number(s.snr_est_db);
+  const mer = (s.standard === 'dvbt2' && s.t2) ? Number(s.t2.mer_db) : Number(s.mer_db), snr = Number(s.snr_est_db);
   const merEl = document.getElementById('s-mer');
   if (isFinite(mer) && mer > 0) merEl.textContent = `${mer.toFixed(1)} dB`;
   else if (isFinite(snr) && snr > 0) merEl.textContent = `~${snr.toFixed(1)} dB`;
