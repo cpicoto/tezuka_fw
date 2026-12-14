@@ -41,6 +41,12 @@ WW7ATS DVB-T project, maintained by Wade, W7ITL (`ne0phaze`), at
   verify the cores.
 - **FFmpeg** developers: the RTMP and MPEG-TS remuxer (`ffmpeg_remux`).
 - **mpegts.js** contributors: in-browser MPEG-TS playback (tezuka's copy).
-- **minih264e** contributors: the H.264 encoder core in `wasm_h264/`.
+- **minih264e** contributors: the H.264 encoder core in `wasm_h264/`, also
+  used by the idle slate renderer (`src/dvbt_slate.c`).
+- **DejaVu fonts** (Bitstream Vera derivative): `src/dvbt_slate_font.h` is a
+  distance field rendering of DejaVu Sans Bold. Bitstream Vera fonts are
+  (c) Bitstream, Inc., under the Bitstream Vera license, which allows
+  embedding and redistribution; the DejaVu changes are in the public domain.
 
-All of it is GPL-3.0-or-later, like tezuka_fw.
+All of it is GPL-3.0-or-later, like tezuka_fw (the DejaVu glyphs keep their
+own license, above).

@@ -316,6 +316,19 @@
       </div>
       <div class="pair row">
         <div>
+          <label><span>Idle slate in netmode</span></label>
+          <select id="f-slate">
+            <option value="1">On</option>
+            <option value="0">Off</option>
+          </select>
+        </div>
+        <div>
+          <label><span>Idle slate</span></label>
+          <div id="lbl-slate" class="mono" style="line-height:1.5;">--</div>
+        </div>
+      </div>
+      <div class="pair row">
+        <div>
           <label><span>Aux UDP/RTP listen port</span></label>
           <input type="number" id="f-aux-port" min="0" max="65535" step="1" placeholder="5010 (0 = none)">
         </div>
@@ -832,6 +845,7 @@ async function loadRepCfg() {
     $('f-svc-prov').value = c.provider_name || '';
     $('f-aux-en').value = c.aux_enabled ? '1' : '0';
     $('f-aux-card').value = c.aux_testcard ? '1' : '0';
+    $('f-slate').value = c.aux_slate === false ? '0' : '1';
     $('f-aux-port').value = String(c.aux_port || 0);
     $('f-aux-group').value = c.aux_group || '';
     $('f-aux-label').value = c.aux_label || '';
@@ -857,6 +871,7 @@ $('btn-svc-save').addEventListener('click', async () => {
     provider_name: $('f-svc-prov').value.trim(),
     aux_enabled: $('f-aux-en').value === '1',
     aux_testcard: $('f-aux-card').value === '1',
+    aux_slate: $('f-slate').value === '1',
     aux_port: isFinite(port) ? port : 0,
     aux_group: $('f-aux-group').value.trim(),
     aux_label: $('f-aux-label').value.trim(),
@@ -889,6 +904,12 @@ function renderRep() {
     if (a.testcard && !a.testcard_ok && a.testcard_path) auxTxt += ', test card missing';
   }
   $('lbl-aux').textContent = auxTxt;
+  const sl = r.slate || {};
+  const slTxt = { off: 'off', waiting: 'name changed, rendering soon', rendering: 'rendering (low priority)...',
+                  ready: 'ready', failed: 'render failed' }[sl.state] || (sl.state || '--');
+  $('lbl-slate').textContent = !sl.enabled ? 'off' :
+    sl.playing ? `on air: "${sl.provider} - waiting for signal lock", about ${Math.round(sl.kbps || 0)} kbps` :
+    (sl.state === 'ready' ? `ready ("${sl.provider}"); plays in netmode while no input is active` : slTxt);
   $('lbl-aux-hint').textContent = (r.mux_enabled ? '' : 'The multiplexer is off: start the repeater to use these. ') +
     'Aux video goes on PID 0x641 while the received signal has no video there, else on 0x644; aux audio on 0x645.' +
     (a.testcard_kbps > 0 ? ` The test card uses about ${Math.round(a.testcard_kbps)} kbps.` : '');

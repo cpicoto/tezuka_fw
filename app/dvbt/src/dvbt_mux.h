@@ -33,6 +33,8 @@
 //            has one PCR. A clock-owner change sets discontinuity_indicator on the next PCR.
 //   - with the aux input on, the input's own audio PIDs are 0x642, 0x646, 0x647, 0x648 (0x644 / 0x645 are
 //     reserved for the aux streams).
+// The idle slate (netmode with no input activity) plays through the aux input too: it turns the aux
+// input on by itself (aux.slate_on) while it plays, even when the aux input is configured off.
 // Every layout change re-sends PAT / PMT before any media of the new layout; the PMT version is bumped
 // by the content signature like any other table change.
 #ifndef DVBT_MUX_H
@@ -157,7 +159,9 @@ typedef struct {
     int       port;                           // UDP listen port of the endpoint (0 = no endpoint)
     char      group[16];                      // optional IPv4 multicast group to join ("" = unicast)
     int       testcard;                       // play the test card while the endpoint sends nothing
-    char      origin[12];                     // "endpoint", "testcard" or "" (ingest thread, under s.lock)
+    int       slate;                          // idle slate in netmode (doc/dvbt_repeater.md, "Idle slate")
+    int       slate_on;                       // the slate plays now: the aux input is on even if !enabled
+    char      origin[12];                     // "endpoint", "testcard", "slate" or "" (ingest thread, under s.lock)
     MuxSource s;                              // queue, PSI parser and clock recovery of the aux TS
     uint64_t  pts_mapped, unmapped_drops, pcr_stripped;
     // test card status (ingest thread, under Mux.lock)
@@ -165,9 +169,15 @@ typedef struct {
     char      card_path[64];
     double    card_kbps, card_loop_s;
     uint64_t  ep_datagrams, ep_rtp;           // endpoint datagrams received, of which RTP
+    // idle slate status (render thread / ingest thread, under Mux.lock)
+    char      slate_state[12];                // off | waiting | rendering | ready | failed
+    char      slate_path[64];
+    char      slate_for[33];                  // the provider name the current file shows
+    double    slate_kbps, slate_loop_s, slate_render_s;
+    int       slate_gen;                      // bumps when a new slate file is ready (the ingest thread reloads)
 } MuxAux;
 
-typedef struct {
+typedef struct MuxTag {
     pthread_mutex_t lock;
     int        enabled;
     int        n_src;
@@ -206,6 +216,9 @@ typedef struct {
     int        data_trk_sess;               // source 1's session the open section belongs to
 } Mux;
 
+// The aux input is on: configured on, or forced on while the idle slate plays (caller holds m->lock)
+static inline int mux_aux_on(const struct MuxTag* m) { return m->aux.enabled || m->aux.slate_on; }
+
 #define MUX_DATA_SEC_STALE_NS 500000000LL   // an unfinished 0x643 section older than this is abandoned
 
 // ------------------------------------------------------------------------------------------------
@@ -243,6 +256,8 @@ static inline void mux_init(Mux* m) {
         snprintf(m->aux.label, sizeof(m->aux.label), "AllStar");
         m->aux.port = 5010;
         m->aux.testcard = 1;
+        m->aux.slate = 1;
+        snprintf(m->aux.slate_state, sizeof(m->aux.slate_state), "off");
     }
     m->ver_pat = 1; m->ver_sdt = 1; m->ver_nit = 1; m->ver_dir = 1;
 }
@@ -1025,7 +1040,7 @@ static inline int mux_aux_map_pes(uint8_t* p, const MuxClk* aux, const MuxClk* m
 // Service 1 layout with the aux input (caller holds m->lock). Returns 1 when it changed: the PMT must go
 // out again before any media of the new layout. See the header comment for the policy.
 static inline int mux_aux_layout(Mux* m, int64_t now) {
-    int on = m->enabled && m->aux.enabled && m->n_src > 0;
+    int on = m->enabled && mux_aux_on(m) && m->n_src > 0;
     int lm = 0, lv = 0, la = 0;
     MuxSource* s0 = &m->src[0];
     MuxSource* a = &m->aux.s;
@@ -1040,7 +1055,7 @@ static inline int mux_aux_layout(Mux* m, int64_t now) {
         pthread_mutex_unlock(&a->lock);
     } else {
         pthread_mutex_lock(&a->lock);
-        a->enabled = m->aux.enabled;
+        a->enabled = mux_aux_on(m);
         pthread_mutex_unlock(&a->lock);
     }
     int owner = !lm && la;
@@ -1084,7 +1099,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
     {                                                    // the aux input's ES map and the service 1 layout
         MuxSource* a = &m->aux.s;
         pthread_mutex_lock(&a->lock);
-        if (m->aux.enabled && a->map_gen != m->aux_map_gen_sent) { m->aux_map_gen_sent = a->map_gen; remap = 1; }
+        if (mux_aux_on(m) && a->map_gen != m->aux_map_gen_sent) { m->aux_map_gen_sent = a->map_gen; remap = 1; }
         pthread_mutex_unlock(&a->lock);
         if (mux_aux_layout(m, t_slot_ns)) remap = 1;
     }

@@ -22,6 +22,7 @@
 #define AUX_CARD_USER   "/boot/dvbt/aux_testcard.ts"       // an operator's own card, if present
 #define AUX_CARD_SYSTEM "/usr/share/dvbt/aux_testcard.ts"  // installed by package/dvbt
 #define AUX_EP_IDLE_NS  1000000000LL                       // endpoint silent this long: test card
+#define AUX_CARD_OVERLAP27 (27000LL * 100)                 // last packets past the loop length kept as overlap
 
 typedef struct {
     uint8_t* pkts;          // the file's packets without null packets
@@ -126,7 +127,10 @@ static inline int aux_card_load(AuxCard* c, const char* path) {
     int64_t period = (have_pts && fd > 0 && pmax > pmin) ? (int64_t)((pmax - pmin + fd) * 300) : span_pcr;
     int64_t last = c->n ? c->t27[c->n - 1] : 0;
     int64_t min_period = last + (int64_t)llround(tick_per_pkt);
-    if (period < min_period) period = min_period;
+    // A constant-rate mux sends the last frame's packets a little after the loop length (the idle slate:
+    // ~10 ms). Up to AUX_CARD_OVERLAP27 they overlap the next loop's first packets instead of stretching
+    // the loop, so the loop stays its exact PTS length (a stretched loop leaves an audio gap).
+    if (period < min_period && !(have_pts && fd > 0 && min_period - period <= AUX_CARD_OVERLAP27)) period = min_period;
     period = ((period + 299) / 300) * 300;                               // whole 90 kHz ticks
     c->period27 = period;
     c->kbps = (double)c->n * 1504.0 / ((double)period / 27e6) / 1000.0;

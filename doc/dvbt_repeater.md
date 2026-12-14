@@ -63,8 +63,9 @@ card, or with `POST /api/repeater/mode`.
 Netmode, exactly:
 
 - Entering netmode keys the transmitter at once, even with no received signal.
-  While nothing is received it sends the tables plus the auxiliary stream or
-  the test card (below), so receivers stay locked on the service.
+  While no input has any activity it sends the tables plus the idle slate
+  (below; or the auxiliary stream or the test card when the slate is off), so
+  receivers stay locked on the service and show what is going on.
 - Every netmode request (pressing **Renew netmode**, or another
   `{"mode":"net"}` call) restarts the 1 h 10 min.
 - When 1 h 10 min have passed since the last netmode request with no new one,
@@ -93,6 +94,46 @@ card are what receivers show for the transmitted service (DVB SDT, and the
 WW7T directory). Empty service name: the station callsign. Up to 32 printable
 ASCII characters. Saved on the SD card (`/boot/dvbt/mux.json`) with the other
 multiplexer settings, so it survives a reboot.
+
+## Idle slate
+
+In netmode the transmitter stays keyed. When no input has any activity it
+sends the **idle slate** instead of an empty multiplex: a full-screen
+animated nature scene (sky, sun, drifting clouds, hills, a few birds) with
+the provider name and "waiting for signal lock" in big letters, for example
+**WW7ATS** / **waiting for signal lock...**, with wind and birdsong.
+
+- **When**: netmode, and nothing on any input: no stream on UDP or TCP :5000
+  or RTMP :1935 (UDP :5000 is also where the received signal arrives) for
+  the unkey idle time (2 s, the same timeout that unkeys the transmitter in
+  repeater mode), no remote receiver feed or other multiplex service running,
+  and nothing on the aux UDP/RTP endpoint.
+- **Back to the input**: as soon as any input sends a packet the slate stops
+  (within 50 ms) and the input takes the service over.
+- **Back to the slate**: when every input has been silent again for the idle
+  time.
+- **On air**: service 1 as usual (same service id, PMT PID 0x640 and SI as the
+  repeated program): video on 0x641, audio on 0x645. Receivers stay tuned
+  when the real program comes back on 0x641/0x642; every change is announced
+  with a new PMT version.
+- **Size**: a 32 s seamless loop, 720x480 15 fps H.264 (about 300 kbps) plus
+  AAC mono audio (64 kbps); about 430 kbps on air, paced at 520 kbps at most.
+  That is about a quarter of the slowest mode (2 MHz QPSK 1/2, about
+  1.66 Mbps), and the slate only plays when nothing else needs the channel.
+- **Provider name**: the slate shows the **Provider name** of the Service &
+  Auxiliary Stream card (`s0_provider` in `/boot/dvbt/mux.json`; empty =
+  TEZUKA). The board renders it once, 3 s after the name changes, at the
+  lowest CPU priority (`dvbt_slate`; a few seconds of one core on a PC,
+  longer on the board), and keeps it on the SD card as
+  `/boot/dvbt/idle_slate.ts` (without an SD card in `/tmp`, rendered again
+  after a reboot). While the new one is rendered the previous slate keeps
+  playing.
+- **Setting**: **Idle slate in netmode** On / Off in the Service & Auxiliary
+  Stream card (on by default). The line next to it shows its state: rendering,
+  ready, or on air.
+
+With the slate off, netmode with no input sends the auxiliary stream or the
+test card if they are on (below), else only the tables.
 
 ## Auxiliary stream and test card
 

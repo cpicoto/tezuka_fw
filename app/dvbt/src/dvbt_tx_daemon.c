@@ -3069,8 +3069,8 @@ static int json_get_str_dec(const char* b, const char* k, char* out, size_t len)
 //   enabled, default_service (0..3), default_audio, network_name,
 //   s<i>_enabled, s<i>_port (UDP, sources 1..3), s<i>_name, s<i>_provider, s<i>_lcn, s<i>_cap_kbps,
 //   s<i>_lang, s<i>_label (first audio), s<i>_event, s<i>_event_text,
-//   aux_enabled, aux_port, aux_group, aux_testcard, aux_lang, aux_label, aux_cap_kbps, default_audio_pid
-//   (repeater aux input and default audio; also set by POST /api/repeater/config, see doc/dvbt_repeater_dev.md)
+//   aux_enabled, aux_port, aux_group, aux_testcard, aux_lang, aux_label, aux_cap_kbps, default_audio_pid,
+//   aux_slate (repeater aux input and default audio; also set by POST /api/repeater/config, see doc/dvbt_repeater_dev.md)
 static void mux_defaults(Mux* m) {
     m->n_src = MUX_MAX_SRC;
     m->enabled = 0;
@@ -3102,7 +3102,7 @@ static int json_get_pid(const char* b, const char* key) {
 }
 
 // Repeater keys (also accepted by POST /api/mux/config): aux_enabled, aux_port, aux_group, aux_testcard,
-// aux_lang, aux_label, aux_cap_kbps, default_audio_pid. Caller holds m->lock.
+// aux_lang, aux_label, aux_cap_kbps, default_audio_pid, aux_slate. Caller holds m->lock.
 static void mux_aux_config_apply_locked(Mux* m, const char* b) {
     int iv;
     double dv;
@@ -3116,6 +3116,7 @@ static void mux_aux_config_apply_locked(Mux* m, const char* b) {
             snprintf(m->aux.group, sizeof(m->aux.group), "%.15s", sv);
     }
     if (json_get_bool(b, "aux_testcard", &iv) == 0) m->aux.testcard = iv;
+    if (json_get_bool(b, "aux_slate", &iv) == 0) m->aux.slate = iv;
     if (json_get_str_dec(b, "aux_lang", sv, sizeof(sv)) == 0) snprintf(m->aux.lang, sizeof(m->aux.lang), "%.3s", sv);
     if (json_get_str_dec(b, "aux_label", sv, sizeof(sv)) == 0) snprintf(m->aux.label, sizeof(m->aux.label), "%.12s", sv);
     if (json_get_double(b, "aux_cap_kbps", &dv) == 0 && dv >= 0 && dv <= 20000) m->aux.cap_kbps = (int)dv;
@@ -3195,10 +3196,11 @@ static int mux_config_json(Mux* m, char* out, size_t sz) {
         pthread_mutex_unlock(&s->lock);
     }
     MJ(",\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
-       "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u",
+       "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u,\"aux_slate\":%s",
        m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e1, sizeof(e1)),
        m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e3, sizeof(e3)),
-       mux_json_esc(m->aux.label, e4, sizeof(e4)), m->aux.cap_kbps, m->default_audio_pid);
+       mux_json_esc(m->aux.label, e4, sizeof(e4)), m->aux.cap_kbps, m->default_audio_pid,
+       m->aux.slate ? "true" : "false");
     MJ("}");
     pthread_mutex_unlock(&m->lock);
 #undef MJ
@@ -3265,13 +3267,13 @@ static int repeater_config_json(Mux* m, char* out, size_t sz) {
     int n = snprintf(out, sz,
         "{\"ok\":true,\"service_name\":\"%s\",\"provider_name\":\"%s\",\"service_name_on_air\":\"%s\","
         "\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
-        "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u,\"mux_enabled\":%s}",
+        "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u,\"aux_slate\":%s,\"mux_enabled\":%s}",
         mux_json_esc(s0->name, e1, sizeof(e1)), mux_json_esc(s0->provider, e2, sizeof(e2)),
         mux_json_esc(nm, e6, sizeof(e6)),
         m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e3, sizeof(e3)),
         m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e4, sizeof(e4)),
         mux_json_esc(m->aux.label, e5, sizeof(e5)), m->aux.cap_kbps, m->default_audio_pid,
-        m->enabled ? "true" : "false");
+        m->aux.slate ? "true" : "false", m->enabled ? "true" : "false");
     pthread_mutex_unlock(&s0->lock);
     pthread_mutex_unlock(&m->lock);
     return n;
@@ -3308,9 +3310,11 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     pthread_mutex_unlock(&s0->lock);
     MuxSource* a = &m->aux.s;
     pthread_mutex_lock(&a->lock);
-    char org[32], cp[160];
+    char org[32], cp[160], slp[160], slf[80];
     mux_json_esc(m->aux.origin, org, sizeof(org));
     mux_json_esc(m->aux.card_path, cp, sizeof(cp));
+    mux_json_esc(m->aux.slate_path, slp, sizeof(slp));
+    mux_json_esc(m->aux.slate_for, slf, sizeof(slf));
     uint16_t av = 0, aa = 0;
     for (int k = 0; k < a->n_es; ++k) {
         if (a->es[k].is_video) av = a->es[k].out_pid;
@@ -3328,6 +3332,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         "\"aux\":{\"enabled\":%s,\"origin\":\"%s\",\"running\":%s,\"on_air\":%s,\"port\":%d,\"endpoint_datagrams\":%llu,"
         "\"endpoint_rtp\":%llu,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,"
         "\"testcard\":%s,\"testcard_ok\":%s,\"testcard_path\":\"%s\",\"testcard_kbps\":%.0f,\"testcard_loop_s\":%.3f},"
+        "\"slate\":{\"enabled\":%s,\"state\":\"%s\",\"playing\":%s,\"path\":\"%s\",\"provider\":\"%s\","
+        "\"kbps\":%.0f,\"loop_s\":%.3f,\"render_s\":%.1f},"
         "\"input\":{\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"overflow_drops\":%llu,"
         "\"overflow_episodes\":%llu,\"overload\":%s,\"overload_s\":%.1f}}",
         netmode ? "net" : "repeater", armed ? "true" : "false", on_air ? "true" : "false", m->enabled ? "true" : "false",
@@ -3339,6 +3345,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
         (unsigned long long)a->in_pkts, (unsigned long long)a->out_pkts, (unsigned long long)a->drop_pkts,
         m->aux.testcard ? "true" : "false", m->aux.card_ok ? "true" : "false", cp, m->aux.card_kbps, m->aux.card_loop_s,
+        m->aux.slate ? "true" : "false", m->aux.slate_state, m->aux.slate_on ? "true" : "false", slp, slf,
+        m->aux.slate_kbps, m->aux.slate_loop_s, m->aux.slate_render_s,
         (unsigned long long)in_in, (unsigned long long)in_out, (unsigned long long)in_drop, (unsigned long long)in_ovf,
         (unsigned long long)in_ovf_ep, (m->enabled && in_ovl) ? "true" : "false", in_ovl_s);
     pthread_mutex_unlock(&a->lock);
@@ -3392,26 +3400,201 @@ static void* mux_udp_ingest_thread(void* arg) {
     return NULL;
 }
 
+// ---- Idle slate (doc/dvbt_repeater.md, "Idle slate") ------------------------------------------------
+// In netmode with no input activity the transmitter would send an empty multiplex; instead the aux input
+// plays the slate: a pre-rendered seamless loop (dvbt_slate: nature scene, "<provider> - waiting for
+// signal lock", wind and birds). It is rendered at low priority whenever the provider name changes and
+// kept on the SD card with the name it shows, so a reboot does not render it again.
+#define SLATE_VERSION   1                                 // bump when dvbt_slate's output changes
+#define SLATE_SETTLE_S  3.0                               // provider unchanged this long before rendering
+#define SLATE_RETRY_S   120.0                             // a failed render is retried after this long
+
+static const char* slate_dir(void) {
+    return (dvbt_boot_sd_mounted() && access("/boot/dvbt", W_OK) == 0) ? "/boot/dvbt" : "/tmp";
+}
+
+static const char* slate_tool(void) {
+    if (access("/usr/bin/dvbt_slate", X_OK) == 0) return "/usr/bin/dvbt_slate";
+    if (access("/boot/dvbt/dvbt_slate", X_OK) == 0) return "/boot/dvbt/dvbt_slate";
+    static char here[256];                                  // next to this daemon (a development build)
+    ssize_t n = readlink("/proc/self/exe", here, sizeof(here) - 16);
+    if (n > 0) {
+        here[n] = '\0';
+        char* sl = strrchr(here, '/');
+        if (sl) {
+            snprintf(sl + 1, 16, "dvbt_slate");
+            if (access(here, X_OK) == 0) return here;
+        }
+    }
+    return NULL;
+}
+
+static void slate_set_state(const char* st) {
+    pthread_mutex_lock(&g_mux.lock);
+    snprintf(g_mux.aux.slate_state, sizeof(g_mux.aux.slate_state), "%s", st);
+    pthread_mutex_unlock(&g_mux.lock);
+}
+
+// Run dvbt_slate at the lowest CPU priority; returns its exit status (or -1)
+static int slate_render(const char* tool, const char* provider, const char* out) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        if (nice(19) == -1) { /* best effort */ }
+        execl(tool, "dvbt_slate", "-q", "-p", provider, "-o", out, "-T", "/tmp", (char*)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// Keeps <dir>/idle_slate.ts showing the current provider name. The key file next to it holds what it was
+// rendered for ("v<SLATE_VERSION> <provider>"); the ingest thread reloads the file when slate_gen bumps.
+static void* slate_render_thread(void* arg) {
+    (void)arg;
+    char pending[33] = "", tried[48] = "";
+    double pending_t = 0.0, tried_t = 0.0;
+    int announced = 0;
+    while (!g_stop) {
+        struct timespec sl = {1, 0};
+        nanosleep(&sl, NULL);
+        pthread_mutex_lock(&g_mux.lock);
+        int want = g_mux.enabled && g_mux.aux.slate;
+        char prov[33];
+        snprintf(prov, sizeof(prov), "%s", g_mux.src[0].provider[0] ? g_mux.src[0].provider : "TEZUKA");
+        pthread_mutex_unlock(&g_mux.lock);
+        if (!want) {
+            pthread_mutex_lock(&g_mux.lock);
+            if (strcmp(g_mux.aux.slate_state, "ready") != 0) snprintf(g_mux.aux.slate_state, sizeof(g_mux.aux.slate_state), "off");
+            pthread_mutex_unlock(&g_mux.lock);
+            continue;
+        }
+        char path[64], keyp[64], key[48], have[64] = "";
+        snprintf(path, sizeof(path), "%s/idle_slate.ts", slate_dir());
+        snprintf(keyp, sizeof(keyp), "%s/idle_slate.key", slate_dir());
+        snprintf(key, sizeof(key), "v%d %s", SLATE_VERSION, prov);
+        FILE* kf = fopen(keyp, "r");
+        if (kf) {
+            if (!fgets(have, sizeof(have), kf)) have[0] = '\0';
+            fclose(kf);
+            have[strcspn(have, "\r\n")] = '\0';
+        }
+        if (strcmp(have, key) == 0 && access(path, R_OK) == 0) {
+            if (!announced) {                              // a file from an earlier run (or just rendered)
+                pthread_mutex_lock(&g_mux.lock);
+                snprintf(g_mux.aux.slate_path, sizeof(g_mux.aux.slate_path), "%s", path);
+                snprintf(g_mux.aux.slate_for, sizeof(g_mux.aux.slate_for), "%s", prov);
+                snprintf(g_mux.aux.slate_state, sizeof(g_mux.aux.slate_state), "ready");
+                g_mux.aux.slate_gen++;
+                pthread_mutex_unlock(&g_mux.lock);
+                announced = 1;
+            }
+            continue;
+        }
+        announced = 0;
+        // the name is typed in a page: wait until it has settled, and do not retry a failed render at once
+        if (strcmp(prov, pending) != 0) { snprintf(pending, sizeof(pending), "%s", prov); pending_t = now_sec(); }
+        if (now_sec() - pending_t < SLATE_SETTLE_S) { slate_set_state("waiting"); continue; }
+        if (strcmp(tried, key) == 0 && now_sec() - tried_t < SLATE_RETRY_S) continue;
+        const char* tool = slate_tool();
+        if (!tool) { slate_set_state("failed"); snprintf(tried, sizeof(tried), "%s", key); tried_t = now_sec(); continue; }
+        slate_set_state("rendering");
+        double t0 = now_sec();
+        unlink(keyp);
+        int rc = slate_render(tool, prov, path);
+        double dt = now_sec() - t0;
+        snprintf(tried, sizeof(tried), "%s", key);
+        tried_t = now_sec();
+        if (rc == 0 && (kf = fopen(keyp, "w")) != NULL) {
+            fprintf(kf, "%s\n", key);
+            fclose(kf);
+            fprintf(stderr, "[slate] rendered %s for \"%s\" in %.1f s\n", path, prov, dt);
+            pthread_mutex_lock(&g_mux.lock);
+            g_mux.aux.slate_render_s = dt;
+            pthread_mutex_unlock(&g_mux.lock);
+        } else {
+            fprintf(stderr, "[slate] render for \"%s\" failed (%d) after %.1f s\n", prov, rc, dt);
+            slate_set_state("failed");
+        }
+    }
+    return NULL;
+}
+
+// No input has any activity: the network input (UDP / TCP / RTMP, into the ring) silent for the unkey
+// idle time, no multiplex source (remote receivers included) running, and the aux endpoint silent.
+static int slate_inputs_idle(int64_t now_ns, int64_t last_ep_ns) {
+    pthread_mutex_lock(&g_tx.lock);
+    double idle_s = (g_tx.unkey_idle_ms > 0 ? g_tx.unkey_idle_ms : 2000) / 1000.0;
+    pthread_mutex_unlock(&g_tx.lock);
+    pthread_mutex_lock(&g_tx.ring.mtx);
+    double last = g_tx.ring.last_rx_time;
+    pthread_mutex_unlock(&g_tx.ring.mtx);
+    if (last > 0.0 && now_sec() - last < idle_s) return 0;
+    if (last_ep_ns && now_ns - last_ep_ns < (int64_t)(idle_s * 1e9)) return 0;
+    for (int i = 0; i < MUX_MAX_SRC; ++i)
+        if (mux_src_running_lk(&g_mux.src[i], now_ns)) return 0;
+    return 1;
+}
+
 // Aux input (repeater, dvbt_aux.h): the UDP / RTP endpoint on aux_port (optionally a multicast group), and
 // the looping test card whenever the endpoint has sent nothing for AUX_EP_IDLE_NS (if aux_testcard is on).
 // Runs only while mux mode and the aux input are both on; a switch between the two restarts the aux input
-// in the multiplexer (new PSI, clock and queue).
+// in the multiplexer (new PSI, clock and queue). In netmode with no input activity at all the idle slate
+// takes the aux input instead (turning it on by itself if needed), until any input is active again.
 static void* mux_aux_ingest_thread(void* arg) {
     (void)arg;
     int fd = -1, bound_port = 0;
     char bound_group[16] = "";
     static uint8_t buf[65536];
-    static AuxCard card;
+    static AuxCard card, slate;
     char card_path[64] = "";
     int64_t last_ep_ns = 0;
     char origin[12] = "";
+    int slate_gen = 0, slate_idle = 0;
+    int64_t slate_chk_ns = 0;
     while (!g_stop) {
         pthread_mutex_lock(&g_mux.lock);
-        int on = g_mux.enabled && g_mux.aux.enabled;
-        int port = on ? g_mux.aux.port : 0;
-        int use_card = on && g_mux.aux.testcard;
-        char group[16];
+        int aux_cfg = g_mux.enabled && g_mux.aux.enabled;
+        int port = aux_cfg ? g_mux.aux.port : 0;
+        int use_card = aux_cfg && g_mux.aux.testcard;
+        int slate_cfg = g_mux.enabled && g_mux.aux.slate;
+        int gen = g_mux.aux.slate_gen;
+        char group[16], spath[64];
         snprintf(group, sizeof(group), "%s", g_mux.aux.group);
+        snprintf(spath, sizeof(spath), "%s", g_mux.aux.slate_path);
+        pthread_mutex_unlock(&g_mux.lock);
+        // idle slate: (re)load a newly rendered file; in netmode, play it while no input has any activity
+        if (gen != slate_gen) {
+            slate_gen = gen;
+            int rc = aux_card_load(&slate, spath);
+            if (rc == 0) fprintf(stderr, "[slate] %s: %d pkts, loop %.3f s, %.0f kbps\n", spath, slate.n,
+                                 slate.period27 / 27e6, slate.kbps);
+            else fprintf(stderr, "[slate] %s: cannot load (%d)\n", spath, rc);
+            pthread_mutex_lock(&g_mux.lock);
+            g_mux.aux.slate_kbps = rc == 0 ? slate.kbps : 0.0;
+            g_mux.aux.slate_loop_s = rc == 0 ? slate.period27 / 27e6 : 0.0;
+            if (rc != 0) snprintf(g_mux.aux.slate_state, sizeof(g_mux.aux.slate_state), "failed");
+            pthread_mutex_unlock(&g_mux.lock);
+            if (strcmp(origin, "slate") == 0) origin[0] = '\0';   // restart it with the new file
+        }
+        int64_t tnow = mux_now_ns();
+        if (tnow - slate_chk_ns >= 50000000LL || slate_chk_ns == 0) {   // every 50 ms
+            slate_chk_ns = tnow;
+            pthread_mutex_lock(&g_tx.lock);
+            int netmode = g_tx.netmode;
+            pthread_mutex_unlock(&g_tx.lock);
+            slate_idle = netmode && slate_cfg && slate.n > 0 && slate_inputs_idle(tnow, last_ep_ns);
+        }
+        int use_slate = slate_idle;
+        int on = aux_cfg || use_slate;
+        pthread_mutex_lock(&g_mux.lock);
+        if (g_mux.aux.slate_on != use_slate) {
+            g_mux.aux.slate_on = use_slate;
+            fprintf(stderr, "[slate] %s\n", use_slate ? "no input activity in netmode: playing the idle slate"
+                                                       : "input active (or netmode off): idle slate stopped");
+        }
         pthread_mutex_unlock(&g_mux.lock);
         if (port != bound_port || strcmp(group, bound_group) != 0) {
             if (fd >= 0) { close(fd); fd = -1; }
@@ -3477,7 +3660,14 @@ static void* mux_aux_ingest_thread(void* arg) {
         int64_t now = mux_now_ns();
         int ep_live = strcmp(origin, "endpoint") == 0 && now - last_ep_ns < AUX_EP_IDLE_NS;
         if (ep_live) continue;
-        if (use_card) {
+        if (use_slate) {
+            if (strcmp(origin, "slate") != 0) {
+                mux_aux_restart(&g_mux, "slate");
+                snprintf(origin, sizeof(origin), "slate");
+                aux_card_rewind(&slate);
+            }
+            aux_card_pump(&slate, &g_mux, now);
+        } else if (use_card) {
             if (strcmp(origin, "testcard") != 0) {
                 const char* want = access(AUX_CARD_USER, R_OK) == 0 ? AUX_CARD_USER : AUX_CARD_SYSTEM;
                 int ok = card.n > 0 && strcmp(card_path, want) == 0;
@@ -5360,6 +5550,8 @@ int main(int argc, char** argv) {
     {
         pthread_t at;
         if (pthread_create(&at, NULL, mux_aux_ingest_thread, NULL) == 0) pthread_detach(at);
+        pthread_t st;
+        if (pthread_create(&st, NULL, slate_render_thread, NULL) == 0) pthread_detach(st);
     }
     pthread_t net_tid, mod_tid, rtmp_tid, ntp_tid;
     pthread_create(&net_tid, NULL, net_ingest_thread, &g_tx);
