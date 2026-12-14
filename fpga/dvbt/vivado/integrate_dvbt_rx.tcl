@@ -12,7 +12,7 @@
 #      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh}
 #      to the Vivado project sources.
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
-#      Natural Order, Scaled fixed-point 16-bit).
+#      Bit-Reversed Order, Scaled fixed-point 16-bit).
 #   3. Instantiates dvbt_rx_axi inline on RX Channel 0 between
 #      dvbs2_symfront (or mux_decim_{i,q}) and cs12_8mux_chan0.
 #      - Boots in bypass mode (CTRL=0) -> stock Tezuka/iio_readdev unchanged!
@@ -57,15 +57,16 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         CONFIG.phase_factor_width {16} \
         CONFIG.scaling_options {scaled} \
         CONFIG.rounding_modes {convergent_rounding} \
-        CONFIG.output_ordering {natural_order} \
+        CONFIG.output_ordering {bit_reversed_order} \
         CONFIG.cyclic_prefix_insertion {false} \
         CONFIG.aresetn {true} \
         CONFIG.throttle_scheme {nonrealtime} \
         CONFIG.number_of_stages_using_block_ram_for_data_and_phase_factors {3} \
     ] $xfft_dvbt
 
-    # 3. Instantiate dvbt_rx_axi module reference
+    # 3. Instantiate dvbt_rx_axi module reference (FFT_IN_BITREV=1 matches bit_reversed_order -> -2 BRAM36)
     set dvbt_rx [create_bd_cell -type module -reference dvbt_rx_axi dvbt_rx_0]
+    set_property CONFIG.FFT_IN_BITREV {1} $dvbt_rx
 
     # 4. Clocks & resets
     # AXI-Lite: 100 MHz sys_cpu_clk; IQ datapath & xfft: util_ad9361_divclk/clk_out (6.857 MHz)
