@@ -13,7 +13,7 @@
 //
 //   tb IQ.cf32 --ref IN.ts [--gi 0..3] [--snr dB] [--cfo carriers] [--icfo N] [--lead N]
 //      [--echo delay,dB,degrees] [--level rms] [--clip N] [--frames N] [--dump OUT.cf32]
-//      [--lat clocks] [--sfo ppm] [--decim3] [--gap N] [--quiet]
+//      [--lat clocks] [--sfo ppm] [--decim3] [--gap N] [--rec OUT.u32] [--quiet]
 //
 //   --gi      guard interval the core is set to (it does not search; the daemon will, as for DVB-T)
 //   --snr     white noise, dB relative to the mean power of the signal after --echo
@@ -27,6 +27,8 @@
 //   --lat     latency of the FFT model in clocks (default 0)
 //   --sfo     sample clock offset in ppm: the signal is resampled (windowed sinc) before the noise
 //   --decim3  the 2 MHz path: the samples are interpolated by 3 and the core's decimator is on
+//   --rec     every word the core sends, 32 bits each, as the DMA would carry them: input of
+//             app/dvbt/test/dvbt2_demod_check (dvbt2_demod.h)
 //   --gap     N clocks without a sample after each sample (default 0: a sample every clock)
 //
 // Exit code 0 and "VERDICT: PASS" when at least --frames consecutive frames decoded with every
@@ -126,6 +128,8 @@ int main(int argc, char** argv) {
     int gi = 0, icfo = 0, lead = 0, needFrames = 2, lat = 0, echoDelay = 0;
     double snr = 1e9, cfo = 0, level = 400, clip = 2047, echoDb = 0, echoDeg = 0;
     bool quiet = false, echo = false, decim3 = false;
+    std::string recPath;
+    std::vector<uint32_t> recWords;
     int idle = 0;
     double sfo = 0;
     for (int i = 2; i < argc; i++) {
@@ -149,6 +153,8 @@ int main(int argc, char** argv) {
             std::string s = val();
             if (sscanf(s.c_str(), "%d,%lf,%lf", &echoDelay, &echoDb, &echoDeg) < 2) { fprintf(stderr, "--echo delay,dB[,degrees]\n"); return 2; }
             echo = true;
+        } else if (a == "--rec" && i + 1 < argc) {
+            recPath = argv[++i];
         } else if (a == "--quiet") quiet = true;
         else if (a[0] == '+') continue;
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -345,6 +351,7 @@ int main(int argc, char** argv) {
         }
         if (dut->out_valid) {
             uint32_t w = ((uint32_t)dut->out_q << 16) | dut->out_i;
+            if (!recPath.empty()) recWords.push_back(w);
             if (rec.empty() && !dvbt2_rxword_is_header(w)) stray++;
             else {
                 rec.push_back(w);
@@ -355,6 +362,11 @@ int main(int argc, char** argv) {
         clk++;
     }
 
+    if (!recPath.empty()) {
+        FILE* fp = fopen(recPath.c_str(), "wb");
+        if (fp) { fwrite(recWords.data(), 4, recWords.size(), fp); fclose(fp); }
+        else { printf("FAIL  cannot write %s\n", recPath.c_str()); fail++; }
+    }
     // ---- verdict ----
     double cfoEst = (double)(int32_t)dut->cfo_phase_inc / 4294967296.0 * DVBT2_FFT;
     printf("core: gi_locked %d, frame_sync %d, %d P1 symbols (last peak %.0f x mean power), %ld FFT windows, %u records, "

@@ -301,6 +301,19 @@ if [ $t2rx_ready = 1 ]; then
     else bad "T2 RX, ${T2TXT[$n]}, $what (t2rx_$t2rn.log)"; grep -E 'FAIL|core:' "$T/t2rx_$t2rn.log" | head -6; fi
   }
   for n in q12 q16 q64 q256 q256g q16b q64b q12b; do t2rx_check $n "clean"; done
+  # the receive daemon's software (app/dvbt/src/dvbt2_demod.h) on the words of three of those runs, played
+  # one after the other with junk in between: word stream cut anywhere, mode changes, packet alignment
+  for n in q16 q64 q12b; do
+    "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "${T2GI[$n]}" --frames 4 --snr 25 --rec "$T/t2rx_$n.u32" >"$T/t2rx_rec_$n.log" 2>&1
+  done
+  if gcc -O2 -Wall -Wextra -I "$TOP/app/dvbt/src" -c "$TOP/app/dvbt/test/dvbt2_demod_check.c" -o "$T/dvbt2_demod_check.o" >"$T/t2rx_demod.log" 2>&1 \
+     && g++ -std=c++20 -O3 -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/src" "$T/dvbt2_demod_check.o" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS \
+          -lpthread -o "$T/dvbt2_demod_check" >>"$T/t2rx_demod.log" 2>&1 \
+     && "$T/dvbt2_demod_check" "$T/t2rx_q16.u32" "$T/t2rx_q64.u32" "$T/t2rx_q12b.u32" "$T/t2rx_q16.u32" --ref "$T/t2rx_in.ts" \
+          --frames 16 --junk 5000 --changes 3 >>"$T/t2rx_demod.log" 2>&1; then
+    ok "T2 RX, dvbt2_demod.h on recorded words: $(grep -o '[0-9]* frames (0 bad, [0-9]* broken)' "$T/t2rx_demod.log"), $(grep -o '[0-9]* mode changes' "$T/t2rx_demod.log")"
+  else bad "T2 RX, dvbt2_demod.h on recorded words (t2rx_demod.log)"; grep FAIL "$T/t2rx_demod.log" | head -5; fi
+  rm -f "$T"/t2rx_*.u32
   t2rx_check q12   "white noise, 2 dB SNR" --snr 2
   t2rx_check q64   "white noise, 17 dB SNR" --snr 17
   t2rx_check q256g "white noise, 22 dB SNR" --snr 22

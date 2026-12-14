@@ -632,6 +632,18 @@ path has never run.
   for a frame; only 32-symbol frames were tested; not wired into
   `dvbt_rx_axi.v`, not synthesized (about 23 multipliers by source count,
   tight on LibreSDR), not on a board.
+- Receive software, sub-issue 48, host part (14 Dec 2026):
+  `app/dvbt/src/dvbt2_demod.h` takes the front end's word stream in
+  pieces of any size and gives out whole 188-byte packets: record
+  search, pilot fit, L1 on the P2 symbols of every frame, change of
+  mode, loss of the mode after 8 frames without L1, packet alignment,
+  status counters. `test/dvbt2_demod_check.c` runs it on words recorded
+  by the bench (`tb_t2_rx_core --rec`); in `run_checks.sh`: three modes
+  back to back with junk between, 16 frames, 3 mode changes, output
+  equal to the transmitter's input. Not done: the receive daemon does
+  not use it yet, because the T2 core has no AXI registers and no DMA
+  path; the search over guard interval and whole-carrier offset is not
+  written.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

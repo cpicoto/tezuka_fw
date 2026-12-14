@@ -28,6 +28,11 @@ t2fec.o t2fec_tables.o ldpc.o: %.o: $(ZYNQRX)/src/%.cpp
 dvbt2_rx.o: src/dvbt2_rx.cpp src/dvbt2_rx.h src/dvbt2_frame.h
 	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
 
+# dvbt2_demod.h on a recording of the FPGA receive word stream (made by fpga/dvbt/sim/run_checks.sh)
+dvbt2_demod_check: test/dvbt2_demod_check.c src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h dvbt2_rx.o $(T2_OBJS)
+	$(CC) $(CFLAGS) -Isrc -c $< -o dvbt2_demod_check.o
+	$(CXX) $(LDFLAGS) dvbt2_demod_check.o dvbt2_rx.o $(T2_OBJS) $(LDLIBS) -o $@
+
 # DVB-T2 throughput of this processor, transmit chain and receive back end (no FPGA, no RF)
 dvbt2_bench: test/dvbt2_bench.cpp $(T2_HDRS) src/dvbt2_rx.h $(T2_OBJS) dvbt2_rx.o
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
@@ -80,6 +85,6 @@ test: $(TESTS)
 	./tb_si_t2
 
 clean:
-	rm -f $(BINS) $(TESTS) *.o
+	rm -f $(BINS) $(TESTS) dvbt2_demod_check *.o
 
 .PHONY: all clean test
