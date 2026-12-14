@@ -157,7 +157,7 @@
       </div>
       <div class="stats">
         <div class="stat"><div class="k">Detected video</div><div class="v" id="s-video">--</div></div>
-        <div class="stat" title="The receive side is DVB-T: there is no DVB-T2 receiver"><div class="k">Received mode (DVB-T)</div><div class="v" id="s-mode">--</div></div>
+        <div class="stat" title="What the receiver found in the signal"><div class="k" id="k-mode">Received mode (DVB-T)</div><div class="v" id="s-mode">--</div></div>
         <div class="stat" title="Modulation error ratio of the received signal"><div class="k">RX MER</div><div class="v" id="s-mer">--</div></div>
         <div class="stat" title="Standard, mode and transport stream rate the transmitter is set to"><div class="k">Output mode</div><div class="v" id="s-out">--</div></div>
         <div class="stat"><div class="k">RX TS rate / TX capacity</div><div class="v" id="s-rate">--</div></div>
@@ -171,6 +171,13 @@
   <div class="bottom">
     <div class="card">
       <h2><span>Receive</span><span class="mono">dvbt_rx_daemon</span></h2>
+      <div class="row">
+        <label><span>Input standard</span></label>
+        <select id="f-rx-std" title="DVB-T2 input needs an FPGA image with the DVB-T2 receive front end">
+          <option value="dvbt">DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (not in this bitstream)</option>
+        </select>
+      </div>
       <div class="row">
         <label><span>RX RF Port</span></label>
         <select id="f-rx-port">
@@ -189,7 +196,7 @@
           <option value="6">6 MHz</option>
         </select>
       </div>
-      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting. The input is DVB-T only: this firmware has no DVB-T2 receiver, so a DVB-T2 signal cannot be repeated.</div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting. A DVB-T2 input needs an FPGA image with the DVB-T2 receive front end, and is decoded in software: the modes this processor keeps up with are limited.</div>
     </div>
 
     <div class="card">
@@ -495,7 +502,7 @@ async function api(base, path, body) {
 // ---- Form state (remembered in this browser) --------------------------------------------------
 const PREFS_KEY = 'dvbt_repeater_prefs_v1';
 const MUX_SNAPSHOT_KEY = 'dvbt_repeater_mux_snapshot_v1';
-const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg',
+const FIELDS = ['f-rx-std', 'f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg',
                 'f-std', 'f-t2-mod', 'f-t2-rate'];
 // The repeater defaults to RX1 and TX1. Ports saved before that default (no ports_v) are ignored once,
 // so an older RX2/TX2 choice does not come back; a port picked from now on is remembered.
@@ -524,7 +531,7 @@ FIELDS.forEach((id) => $(id).addEventListener('change', () => { syncStd(); saveP
 
 // ---- Output standard --------------------------------------------------------------------------
 // The transmitter can send DVB-T or, on an FPGA image that has it, DVB-T2 (one PLP, 2K). The receive
-// side is DVB-T only. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
+// side has its own standard (Input standard), also DVB-T2 only on an image that has that front end. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
 // bandwidth and guard interval are shared.
 let t2Supported = false;
 function isT2() { return $('f-std').value === 'dvbt2'; }
@@ -716,9 +723,10 @@ $('btn-start').addEventListener('click', async () => {
     const st = await api(RX_BASE, '/api/status');
     const curPort = st.rf_port === 2 ? 2 : 1;
     const curBw = (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
-    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort) {
+    const rxStd = ($('f-rx-std').value === 'dvbt2' && st.t2 && st.t2.supported) ? 'dvbt2' : 'dvbt';
+    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort || (st.standard || 'dvbt') !== rxStd) {
       setMsg('Tuning the receiver...');
-      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort });
+      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort, standard: rxStd });
     }
     // 2. Multiplexer: on, with the received program as its only service. Keep the previous
     //    settings so Stop can put them back.
@@ -1015,11 +1023,17 @@ function render() {
     o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
     if (!s.rf_port_select) $('f-rx-port').value = '1';
 
-    const tps = s.tps || {}, d = s.decoder || {};
-    $('s-mode').textContent = tps.valid
+    const tps = s.tps || {}, d = s.decoder || {}, rt2 = s.t2 || {}, rxT2 = s.standard === 'dvbt2';
+    const o2s = $('f-rx-std').querySelector('option[value="dvbt2"]');
+    o2s.disabled = !rt2.supported; o2s.textContent = rt2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+    if (!rt2.supported) $('f-rx-std').value = 'dvbt';
+    $('k-mode').textContent = rxT2 ? 'Received mode (DVB-T2)' : 'Received mode (DVB-T)';
+    $('s-mode').textContent = rxT2
+      ? (rt2.locked ? `${rt2.modulation || '?'} ${rt2.rate || '?'} GI ${rt2.gi || '?'} PP${rt2.pp}` : 'searching...')
+      : tps.valid
       ? `${tps.constellation || '?'} ${tps.code_rate || '?'} GI ${tps.guard_interval || '?'}`
       : (tsLocked ? `${d.modulation || '?'} ${d.code_rate || '?'} GI ${d.guard_interval || '?'}` : 'searching...');
-    const mer = Number(s.mer_db);
+    const mer = rxT2 ? Number(rt2.mer_db) : Number(s.mer_db);
     $('s-mer').textContent = tsLocked && isFinite(mer) && mer > 0 ? `${mer.toFixed(1)} dB` : '--';
     rxTsMbps = tsLocked ? Number(s.ts_mbps) || 0 : 0;
     // codec from the receiver daemon (the program's PMT); picture details from the player once it decodes
