@@ -2,7 +2,7 @@
 // receive back end, one thread each, no FPGA and no RF involved. Meant to be run on the board
 // (issue 5, phase T0: does the Zynq keep up?), but it runs anywhere.
 //
-//   dvbt2_bench [--bw MHz] [--gi 0..3] [--frame-ms N] [--frames N] [--margin dB] [--mode M R]
+//   dvbt2_bench [--bw MHz] [--gi 0..3] [--frame-ms N] [--frames N] [--margin dB] [--mode M R] [--threads N]
 //
 // For each mode (all 24 constellation and code rate pairs, or the one given with --mode, M 0..3
 // = QPSK..256-QAM, R 0..5 = 1/2..5/6) at the bandwidth given (default 6 MHz):
@@ -27,7 +27,7 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 
 int main(int argc, char** argv) {
     double bw = 6.0, frame_ms = 0.0, margin = 2.0;
-    int gi = 0, frames = 4, one_mod = -1, one_cod = -1;
+    int gi = 0, frames = 4, one_mod = -1, one_cod = -1, threads = 1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(2); } return atof(argv[++i]); };
@@ -35,9 +35,10 @@ int main(int argc, char** argv) {
         else if (a == "--gi") gi = (int)val();
         else if (a == "--frame-ms") frame_ms = val();
         else if (a == "--frames") frames = (int)val();
+        else if (a == "--threads") threads = (int)val();
         else if (a == "--margin") margin = val();
         else if (a == "--mode") { one_mod = (int)val(); one_cod = (int)val(); }
-        else { fprintf(stderr, "usage: dvbt2_bench [--bw MHz] [--gi 0..3] [--frame-ms N] [--frames N] [--margin dB] [--mode M R]\n"); return 2; }
+        else { fprintf(stderr, "usage: dvbt2_bench [--bw MHz] [--gi 0..3] [--frame-ms N] [--frames N] [--margin dB] [--mode M R] [--threads N]\n"); return 2; }
     }
     // SNR in dB at which each mode decodes on a flat channel (EN 302 755 table, 16200-bit frames, rounded up)
     static const double thr[4][6] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3},
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
             if (dvbt2_mod_open(&m, &c)) { printf("%s %s: modulator did not open\n", mods[mod], rates[cod]); continue; }
             dvbt2_tx_t* tx = dvbt2_tx_open(&c, &err);
             dvbt2_rx_t* rx = dvbt2_rx_open(&c, &err);
+            if (rx && threads > 1) dvbt2_rx_set_threads(rx, threads);
             if (!tx || !rx) { printf("%s %s: chain did not open (%d)\n", mods[mod], rates[cod], err); return 1; }
             const double frame_s = (double)dvbt2_mod_cfg_frame_samples(&c) / dvbt2_mod_fs_hz(bw);
             const int fb = m.frame_bytes, fc = m.f->frame_cells;

@@ -59,6 +59,9 @@ typedef struct {
 
 dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err); // errors as dvbt2_tx_open
 void dvbt2_rx_close(dvbt2_rx_t* rx);
+// Threads that share the FEC blocks of a frame (demapper, LDPC, BCH), 1 to 8, the caller's
+// included. Default 1. The output does not depend on it.
+void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads);
 int dvbt2_rx_frame_bytes(const dvbt2_rx_t* rx);
 const dvbt2_frame_t* dvbt2_rx_layout(const dvbt2_rx_t* rx);
 

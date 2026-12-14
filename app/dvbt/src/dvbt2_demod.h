@@ -79,6 +79,7 @@ typedef struct {
     uint8_t* fifo;              // transport stream not yet given out
     size_t fifo_n, fifo_cap;
     int ts_sync;                // 1 = fifo starts on a packet boundary
+    int threads;                // for the decoder (dvbt2_rx_set_threads), 0 = its default
 } dvbt2_demod_t;
 
 static inline void dvbt2_demod_unlock(dvbt2_demod_t* d) {
@@ -111,6 +112,12 @@ static inline dvbt2_demod_t* dvbt2_demod_open(void) {
         return 0;
     }
     return d;
+}
+
+// Threads the decoder may use for the FEC blocks of a frame (the caller's included)
+static inline void dvbt2_demod_set_threads(dvbt2_demod_t* d, int threads) {
+    d->threads = threads;
+    if (d->rx && threads > 0) dvbt2_rx_set_threads(d->rx, threads);
 }
 
 // Forget the signal and the counters (after a retune)
@@ -199,6 +206,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
                 if (!d->f) {
                     d->rx = dvbt2_rx_open(&cfg, &err);
                     if (!d->rx) { d->frame_ok = 0; return 0; }
+                    if (d->threads > 0) dvbt2_rx_set_threads(d->rx, d->threads);
                     d->f = dvbt2_rx_layout(d->rx);
                     d->cells = (dvbt2_cf*)malloc(sizeof(dvbt2_cf) * (size_t)d->f->frame_cells);
                     if (!d->cells) { dvbt2_demod_unlock(d); d->frame_ok = 0; return 0; }

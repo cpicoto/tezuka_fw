@@ -6,11 +6,14 @@
 #include "dvbt2_rx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <complex>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #include "dect2/t2fec.h"
@@ -251,9 +254,26 @@ struct dvbt2_rx {
     uint8_t crc_tab[256];
     std::vector<dvbt2_cf> de;
     std::vector<cf32> plp, plp_de;
-    std::vector<float> n0, llr_lab, llr;
-    std::vector<uint8_t> hard;
+    std::vector<float> n0;
+    int threads = 1;
+    struct Scratch { std::vector<float> llr_lab, llr; std::vector<uint8_t> hard; };
+    std::vector<Scratch> scratch;       // one per thread
+    std::vector<uint8_t> cw;            // blocks x kLdpc bits after LDPC and BCH
+    std::vector<int> it, fixed;         // per block: LDPC iterations, BCH result
 };
+
+static void dvbt2_rx_scratch(dvbt2_rx* rx) {
+    rx->scratch.resize((size_t)rx->threads);
+    for (auto& s : rx->scratch) {
+        s.llr_lab.resize((size_t)rx->dims.nLdpc);
+        s.llr.resize((size_t)rx->dims.nLdpc);
+    }
+}
+
+extern "C" void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads) {
+    rx->threads = threads < 1 ? 1 : threads > 8 ? 8 : threads;
+    dvbt2_rx_scratch(rx);
+}
 
 extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) {
     dvbt2_rx* rx = new (std::nothrow) dvbt2_rx;
@@ -276,8 +296,10 @@ extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) {
     rx->plp.resize((size_t)rx->frame.plp_cells);
     rx->plp_de.resize((size_t)rx->frame.plp_cells);
     rx->n0.resize((size_t)rx->dims.cellsPerBlock);
-    rx->llr_lab.resize((size_t)rx->dims.nLdpc);
-    rx->llr.resize((size_t)rx->dims.nLdpc);
+    dvbt2_rx_scratch(rx);
+    rx->cw.resize((size_t)cfg->fec_blocks * (size_t)rx->dims.kLdpc);
+    rx->it.resize((size_t)cfg->fec_blocks);
+    rx->fixed.resize((size_t)cfg->fec_blocks);
     if (err) *err = 0;
     return rx;
 }
@@ -302,29 +324,51 @@ extern "C" int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, u
     dvbt2_freq_deinterleave(&rx->frame, cells, rx->de.data());
     dvbt2_frame_demap(&rx->frame, rx->de.data(), reinterpret_cast<dvbt2_cf*>(rx->plp.data()));
     cellDeinterleave(rx->fec, blocks, rx->frame.cfg.ti_blocks, rx->plp.data(), rx->plp_de.data());
+    // the FEC blocks of a frame do not depend on each other: demapper, LDPC and BCH per block,
+    // shared out over the threads; what follows (headers, packets) runs on in order
+    std::atomic<int> next(0);
+    auto work = [&](int t) {
+        dvbt2_rx::Scratch& s = rx->scratch[(size_t)t];
+        std::vector<uint8_t> cw((size_t)nbch);
+        for (;;) {
+            int b = next.fetch_add(1);
+            if (b >= blocks) break;
+            qamDemapBlock(rx->fec, &rx->plp_de[(size_t)b * (size_t)cpb], rx->n0.data(), cpb, s.llr_lab.data());
+            for (int p = 0; p < n; p++) s.llr[(size_t)map[(size_t)p]] = s.llr_lab[(size_t)p];
+            int it = 0;
+            // the 8-bit layered decoder first, as on the Zynq; the float one when that does not converge
+            bool ok = ldpc.decodeFast8(s.llr, 30, s.hard, &it);
+            if (!ok) ok = ldpc.decodeFast(s.llr, 30, s.hard, &it);
+            rx->it[(size_t)b] = it;
+            cw.assign(s.hard.begin(), s.hard.begin() + nbch);
+            rx->fixed[(size_t)b] = bch.decode(cw);
+            memcpy(&rx->cw[(size_t)b * (size_t)nbch], cw.data(), (size_t)nbch);
+        }
+    };
+    {
+        std::vector<std::thread> pool;
+        int nt = rx->threads < blocks ? rx->threads : blocks;
+        for (int t = 1; t < nt; t++) pool.emplace_back(work, t);
+        work(0);
+        for (auto& th : pool) th.join();
+    }
     for (int b = 0; b < blocks; b++) {
-        qamDemapBlock(rx->fec, &rx->plp_de[(size_t)b * (size_t)cpb], rx->n0.data(), cpb, rx->llr_lab.data());
-        for (int p = 0; p < n; p++) rx->llr[(size_t)map[(size_t)p]] = rx->llr_lab[(size_t)p];
-        int it = 0;
-        // the 8-bit layered decoder first, as on the Zynq; the float one when that does not converge
-        bool ok = ldpc.decodeFast8(rx->llr, 30, rx->hard, &it);
-        if (!ok) ok = ldpc.decodeFast(rx->llr, 30, rx->hard, &it);
-        st.ldpc_iterations += it;
-        std::vector<uint8_t> cw(rx->hard.begin(), rx->hard.begin() + nbch);
-        int fixed = bch.decode(cw);
+        st.ldpc_iterations += rx->it[(size_t)b];
+        uint8_t* cw = &rx->cw[(size_t)b * (size_t)nbch];
+        int fixed = rx->fixed[(size_t)b];
         if (fixed > 0) st.bch_corrected += fixed;
         bool good = fixed >= 0;
         if (!good) st.bad_blocks++;
         for (int i = 0; i < kbch; i++) cw[(size_t)i] ^= prbs[i];
         BbHeader h;
-        bool hdr = parseBbHeader(cw.data(), h) && !h.hem && h.dfl == rx->dfl && h.syncd % 8 == 0 && h.syncd < 1504;
+        bool hdr = parseBbHeader(cw, h) && !h.hem && h.dfl == rx->dfl && h.syncd % 8 == 0 && h.syncd < 1504;
         if (good && !hdr) st.bad_headers++;
         // SYNCD is the distance to the first packet start; between headers the position just runs on
         if (good && hdr) {
             int want = h.syncd ? 188 - h.syncd / 8 : 0;
             if (want != rx->pkt_pos) { rx->pkt_pos = want; rx->have_crc = false; rx->crc = 0; }
         }
-        const uint8_t* bits = cw.data() + 80;
+        const uint8_t* bits = cw + 80;
         for (int i = 0; i < dfl_bytes; i++) {
             unsigned byte = 0;
             for (int k = 0; k < 8; k++) byte = (byte << 1) | bits[i * 8 + k];

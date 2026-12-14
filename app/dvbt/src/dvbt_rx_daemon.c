@@ -3961,6 +3961,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         return -1;
     }
     const dvbt2_demod_status_t* s = dvbt2_demod_status(d);
+    {   // the FEC blocks of a frame over the processors there are (two on the Zynq)
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        dvbt2_demod_set_threads(d, ncpu >= 4 ? 4 : ncpu >= 2 ? 2 : 1);
+    }
     int have_fpga = (fpga && fpga->regs) ? 1 : 0;
     int icfo = 0, icfo_step = 0, was_locked = 0, eof = 0;
     if (in->use_dma) {

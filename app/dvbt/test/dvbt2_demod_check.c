@@ -3,7 +3,7 @@
 // pieces of random size, as the receive daemon will get it from the DMA.
 //
 //   dvbt2_demod_check REC.u32 [REC2.u32 ...] --ref IN.ts [--frames N] [--junk N] [--changes N]
-//                     [--out OUT.ts]
+//                     [--threads N] [--out OUT.ts]
 //
 // Several record files are played one after the other (a change of mode on the air). Checks:
 //   - every byte given out is in whole packets that start with 0x47
@@ -52,7 +52,7 @@ static long find(const uint8_t* hay, size_t hn, const uint8_t* needle, size_t nn
 
 int main(int argc, char** argv) {
     const char *files[8], *ref_path = 0, *out_path = 0;
-    int nfiles = 0, want_frames = 1, junk = 0, want_changes = -1, fail = 0, i;
+    int nfiles = 0, want_frames = 1, junk = 0, want_changes = -1, fail = 0, threads = 0, i;
     uint8_t *ref, *out;
     size_t ref_n = 0, out_n = 0, out_cap = 1 << 20;
     dvbt2_demod_t* d;
@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) want_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--junk") && i + 1 < argc) junk = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--changes") && i + 1 < argc) want_changes = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (nfiles < 8) files[nfiles++] = argv[i];
     }
     if (!nfiles || !ref_path) {
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
     d = dvbt2_demod_open();
     if (!d || !out) { fprintf(stderr, "out of memory\n"); return 2; }
     s = dvbt2_demod_status(d);
+    if (threads > 0) dvbt2_demod_set_threads(d, threads);
     for (i = 0; i < nfiles; i++) {
         size_t bytes = 0, n, pos = 0, start = out_n, got;
         uint32_t* w = (uint32_t*)load(files[i], &bytes);

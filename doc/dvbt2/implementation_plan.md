@@ -660,6 +660,12 @@ path has never run.
   131/71 MHz (the AD9363 at 3 x that, 5.535211 MS/s, with the x3
   filter); DVB-T at 1.7 MHz keeps 8/7 x 1.7. One matrix case. Not tried
   on a board; the receive side at 1.7 MHz is not done.
+- Receive back end on two cores (14 Dec 2026): `dvbt2_rx_set_threads`
+  shares the FEC blocks of a frame (demapper, LDPC, BCH) over threads;
+  the receive daemon uses the processors there are (two on the Zynq),
+  `dvbt2_bench --threads N` times it. Output identical with 1, 2 and 4
+  threads. On the PC two threads take 25 % of real time where one takes
+  45 % (16-QAM 2/3, 6 MHz).
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC
