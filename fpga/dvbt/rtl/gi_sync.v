@@ -552,7 +552,7 @@ module gi_sync #(
                     // End-of-sweep evaluation
                     if (s5_idx == n_sym_m1) begin
                         prof_first_pass <= 1'b0;
-                        corr_peak_mag   <= cur_max_pmag[31:0];
+                        corr_peak_mag   <= (|cur_max_pmag[35:32]) ? 32'hFFFF_FFFF : cur_max_pmag[31:0];
                         if (peak_strong) begin
                             if (idx_consistent) begin
                                 if (confirm_cnt < 4'd15)
@@ -578,7 +578,7 @@ module gi_sync #(
                                 trk_prof[4]     <= trk_prof[4] - (trk_prof[4] >>> 4) + s5_metric;
                                 trk_center_pmag <= s5_pmag;
                                 trk_center_epwr <= s5_epwr;
-                                corr_peak_mag   <= s5_pmag[31:0];
+                                corr_peak_mag   <= (|s5_pmag[35:32]) ? 32'hFFFF_FFFF : s5_pmag[31:0];
 
                                 // Update complex peak IIR & trigger CORDIC atan2
                                 if (!peak_iir_init) begin
