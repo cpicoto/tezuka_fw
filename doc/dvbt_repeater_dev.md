@@ -187,8 +187,9 @@ it costs what playing the test card costs: a file in RAM, paced by its PCRs.
   19.8 s, remux 1.0 s; output 2.08 MB, 296 kbps video. It runs once per
   provider name and is single-threaded, so the other core stays free; at nice
   19 it yields to the TX daemon. Live encoding of the same scene would need
-  about 1 s of CPU per second of video (draw + encode at 15 fps) on top of
-  the FEC and multiplexer, which is why the slate is pre-rendered. Host
+  about 1.5 s of CPU per second of video (draw + encode at 15 fps: 48 s for
+  the 32 s loop), more than one core, on top of the FEC and multiplexer:
+  that is why the slate is pre-rendered. Host
   (x86-64): about 3.5 s.
 
 **Daemon** (`dvbt_tx_daemon.c`):
