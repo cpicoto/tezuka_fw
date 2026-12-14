@@ -218,6 +218,23 @@ it costs what playing the test card costs: a file in RAM, paced by its PCRs.
   (`AUX_CARD_OVERLAP27`) of such a tail now overlaps the next loop's first
   packets instead of stretching the loop (a stretched loop would leave an
   audio gap every loop).
+- Continuous program clock (`dvbt_mux.h`, `MuxSource.anchor`): the slate
+  and the input each bring their own PCR / PTS time base, often tens of
+  seconds apart. Switching the PMT alone made the clock on air jump at every
+  hand-over; players such as mpegts.js (the RX page) then put the input's
+  pictures at a time already played and froze on the last slate picture until
+  their stall timer reconnected (measured on the host: no switch at all in
+  30 s). Source 0 and the aux input therefore carry `out_off27`, added to
+  their output PCR, PTS and DTS. When the clock owner changes
+  (`mux_aux_layout()`) or a source's own clock restarts (a new encoder
+  session, `mux_cs_sample()`; `mux_aux_restart()`), the new clock is anchored
+  so that it continues the clock on air (`mux_anchor_to()`; applied at the
+  next clock lock if the source has none yet). These sources then set no
+  discontinuity_indicator, since nothing jumps; a hand-over from a source that
+  never had a clock still sets it. The aux input merged into the input's
+  program follows the input's offset. Result in `tb_slate`: no PCR jump at
+  either switch, video PTS 0.24-0.70 s ahead of the PCR throughout, and the
+  live player shows the input within 0.5 s of its first packet.
 
 ## Operating mode and timers
 

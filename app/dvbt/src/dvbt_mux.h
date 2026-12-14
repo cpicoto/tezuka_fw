@@ -144,6 +144,16 @@ typedef struct {
     double   pcr_last_raw;
     int64_t  last_pcr_slot_ns;                // output slot time of the last PCR we emitted
     double   pcr_err_max_ns;                  // |restamped - model| seen at lock time (diagnostic)
+    // continuous program clock (service 1: source 0 and the aux input). Output PCR / PTS / DTS = the
+    // source's own + out_off27, chosen so the clock on air runs on without a jump when the clock owner
+    // changes (input <-> idle slate or test card) or the source's clock restarts. A jump makes players
+    // (mpegts.js, MSE) put the new pictures at the wrong time: the picture freezes until they reconnect.
+    int      anchor;                          // keep this source's output clock continuous
+    double   out_off27;                       // added to its output time stamps (27 MHz)
+    int      anchor_pending;                  // set out_off27 at the next clock lock from anchor_pcr27
+    double   anchor_pcr27;                    // output PCR due at anchor_t_ns
+    int64_t  anchor_t_ns;
+    uint64_t anchors;                         // re-anchors (diagnostic)
     // aux input support
     int      is_aux;                          // this is Mux.aux.s (merged into service 1)
     int      reserve_aux;                     // source 0 with the aux input on: audio avoids 0x644 / 0x645
@@ -242,6 +252,7 @@ static inline void mux_init(Mux* m) {
         s->lcn = (uint16_t)(1 + i);
         s->pid_base = (uint16_t)(0x640 + 0x10 * i);
         s->priority = (i == 0);
+        s->anchor = (i == 0);
         snprintf(s->provider, sizeof(s->provider), "TEZUKA");
     }
     {
@@ -250,6 +261,7 @@ static inline void mux_init(Mux* m) {
         a->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         a->in_pmt_ver = -1;
         a->is_aux = 1;
+        a->anchor = 1;
         a->aux_vpid = MUX_MAIN_VPID;
         a->pid_base = 0x640;
         snprintf(m->aux.lang, sizeof(m->aux.lang), "eng");
@@ -388,7 +400,7 @@ static inline void mux_parse_section(MuxSource* s, const uint8_t* sec, int len, 
         if (old_n > 0 && changed && s->q_count > 0) {
             s->drop_pkts += (uint64_t)s->q_count;
             s->q_head = 0; s->q_count = 0;
-            s->disc_pending = 1;
+            if (!s->anchor) s->disc_pending = 1;
         }
         mux_map_es(s, first_service);
     }
@@ -471,6 +483,10 @@ static inline void mux_trk_packet(MuxSecTrk* t, const uint8_t* p) {
 static inline int mux_trk_open(const MuxSecTrk* t) { return t->rem > 0 || t->hn > 0; }
 
 // ---- clock recovery ---------------------------------------------------------------------------
+static inline double mux_wrap27(double v) {
+    v = fmod(v, MUX_PCR_WRAP);
+    return v < 0 ? v + MUX_PCR_WRAP : v;
+}
 static inline int mux_pcr_get(const uint8_t* p, uint64_t* pcr);
 
 // add one (input PCR, arrival) sample (under s->lock). Model: t_arrival = cs_off + cs_k * pcr_ns.
@@ -487,8 +503,14 @@ static inline void mux_cs_sample(MuxSource* s, uint64_t pcr27, int64_t t_ns) {
     double x = (raw + s->pcr_wraps * MUX_PCR_WRAP) / 0.027;                       // ns on the source clock
     double y = (double)t_ns;
     if (s->cs_locked && fabs(y - (s->cs_off + s->cs_k * x)) > 5e8) {             // jump: restart
+        if (s->anchor) {                         // the clock on air runs on from where it is now
+            s->anchor_pcr27 = mux_wrap27((y - s->cs_off) / s->cs_k * 0.027 + s->out_off27);
+            s->anchor_t_ns = t_ns; s->anchor_pending = 1;
+        } else {
+            s->disc_pending = 1;
+        }
         s->cs_n = 0; s->cs_head = 0; s->bn = 0; s->bhead = 0; s->blk_n = 0;   // the rings refill from 0
-        s->cs_locked = 0; s->disc_pending = 1; s->cs_resets++;
+        s->cs_locked = 0; s->cs_resets++;
     }
     s->cs_x[s->cs_head] = x; s->cs_y[s->cs_head] = y;
     s->cs_head = (s->cs_head + 1) % MUX_CS_N;
@@ -516,6 +538,10 @@ static inline void mux_cs_sample(MuxSource* s, uint64_t pcr27, int64_t t_ns) {
     if (!s->cs_locked) {
         s->cs_k = 1.0; s->cs_kest = 1.0;
         s->cs_off = y - x; s->cs_locked = 1; s->cs_upd_ns = t_ns;
+        if (s->anchor_pending) {                 // output clock at y = anchor + elapsed; source clock = x
+            s->out_off27 = mux_wrap27(s->anchor_pcr27 + (y - (double)s->anchor_t_ns) * 0.027 - x * 0.027);
+            s->anchor_pending = 0; s->anchors++;
+        }
         return;
     }
     double env = 1e300;
@@ -543,6 +569,24 @@ static inline uint64_t mux_cs_pcr(const MuxSource* s, int64_t t_slot_ns) {
     if (p < 0) p += MUX_PCR_WRAP;
     return (uint64_t)llround(p) % (uint64_t)MUX_PCR_WRAP;
 }
+
+// output PCR on air: the source clock plus its continuity offset (under s->lock; s locked)
+static inline uint64_t mux_out_pcr(const MuxSource* s, int64_t t_slot_ns) {
+    return (uint64_t)llround(mux_wrap27((double)mux_cs_pcr(s, t_slot_ns) + s->out_off27)) % (uint64_t)MUX_PCR_WRAP;
+}
+
+// Continue the clock on air: source s takes over at t from a clock that reads pcr27 then (under s->lock)
+static inline void mux_anchor_to(MuxSource* s, double pcr27, int64_t t) {
+    if (s->cs_locked) {
+        s->out_off27 = mux_wrap27(pcr27 - (double)mux_cs_pcr(s, t));
+        s->anchor_pending = 0; s->anchors++;
+    } else {
+        s->anchor_pcr27 = pcr27; s->anchor_t_ns = t; s->anchor_pending = 1;
+    }
+}
+
+// Shift the PTS / DTS of a packet starting a PES by off27 (27 MHz units)
+static inline void mux_pes_shift(uint8_t* p, double off27);
 
 // ---- overload accounting ------------------------------------------------------------------------
 // One queued packet is dropped because the output cannot carry it (caller holds s->lock; p is the packet,
@@ -585,7 +629,7 @@ static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* 
     int si = first_service ? 0 : 1;
     pthread_mutex_lock(&s->lock);
     if (s->last_rx_ns && t_ns - s->last_rx_ns > 1000000000LL) {    // source restarted: a new session
-        s->disc_pending = 1;
+        if (!s->anchor) s->disc_pending = 1;        // else its clock re-anchors (mux_cs_sample)
         s->sess_gen++;
         s->in_pmt_crc = 0;                           // re-read its PMT even if PID and version are the same
         s->psi_asm[0].need = s->psi_asm[1].need = 0;
@@ -641,9 +685,12 @@ static inline void mux_aux_restart(Mux* m, const char* origin) {
     a->n_es = 0;
     a->map_gen++;
     a->sess_gen++;
+    if (a->cs_locked && a->last_pcr_slot_ns) {     // its new clock continues the old one on air
+        int64_t t = a->last_pcr_slot_ns;            // (mux slot time base)
+        a->anchor_pcr27 = (double)mux_out_pcr(a, t); a->anchor_t_ns = t; a->anchor_pending = 1;
+    }
     a->cs_n = 0; a->cs_head = 0; a->bn = 0; a->bhead = 0; a->blk_n = 0; a->cs_locked = 0;
     a->pcr_wraps = 0; a->pcr_last_raw = 0; a->last_pcr_slot_ns = 0;
-    a->disc_pending = 1;
     a->last_rx_ns = 0;
     snprintf(m->aux.origin, sizeof(m->aux.origin), "%s", origin ? origin : "");
     pthread_mutex_unlock(&a->lock);
@@ -975,10 +1022,10 @@ static inline int mux_pcr_strip(uint8_t* p) {
 
 // ---- aux input: clock mapping -----------------------------------------------------------------------
 // A source clock model (copied out of a MuxSource under its lock)
-typedef struct { double off, k, last_raw, wraps; int locked; } MuxClk;
+typedef struct { double off, k, last_raw, wraps; int locked; double out_off27; } MuxClk;
 
 static inline MuxClk mux_clk_of(const MuxSource* s) {
-    MuxClk c = { s->cs_off, s->cs_k, s->pcr_last_raw, s->pcr_wraps, s->cs_locked };
+    MuxClk c = { s->cs_off, s->cs_k, s->pcr_last_raw, s->pcr_wraps, s->cs_locked, s->out_off27 };
     return c;
 }
 
@@ -1037,6 +1084,19 @@ static inline int mux_aux_map_pes(uint8_t* p, const MuxClk* aux, const MuxClk* m
     return 1;
 }
 
+static inline void mux_pes_shift(uint8_t* p, double off27) {
+    int dts_off;
+    int pts_off = mux_pes_ts_offsets(p, &dts_off);
+    if (!pts_off) return;
+    double o = off27 / 300.0;
+    double v = fmod((double)mux_pes_ts_get(&p[pts_off]) + o, MUX_PTS_WRAP); if (v < 0) v += MUX_PTS_WRAP;
+    mux_pes_ts_set(&p[pts_off], (uint64_t)llround(v) % (uint64_t)MUX_PTS_WRAP);
+    if (dts_off > 0) {
+        v = fmod((double)mux_pes_ts_get(&p[dts_off]) + o, MUX_PTS_WRAP); if (v < 0) v += MUX_PTS_WRAP;
+        mux_pes_ts_set(&p[dts_off], (uint64_t)llround(v) % (uint64_t)MUX_PTS_WRAP);
+    }
+}
+
 // Service 1 layout with the aux input (caller holds m->lock). Returns 1 when it changed: the PMT must go
 // out again before any media of the new layout. See the header comment for the policy.
 static inline int mux_aux_layout(Mux* m, int64_t now) {
@@ -1070,12 +1130,20 @@ static inline int mux_aux_layout(Mux* m, int64_t now) {
         }
         a->aux_vpid = vpid;
     }
-    if (owner && !m->lay_owner_aux) a->disc_pending = 1; // the program clock jumps to the aux input's
     pthread_mutex_unlock(&a->lock);
-    if (!owner && m->lay_owner_aux) {                    // ... and back to the input's
-        pthread_mutex_lock(&s0->lock);
-        s0->disc_pending = 1;
-        pthread_mutex_unlock(&s0->lock);
+    if (owner != m->lay_owner_aux) {                     // the program clock moves to the other source:
+        MuxSource* from = owner ? s0 : a;                // it runs on from the clock on air now, so
+        MuxSource* to = owner ? a : s0;                  // players see no jump (mux_anchor_to)
+        double pcr27 = 0;
+        pthread_mutex_lock(&from->lock);
+        int have = from->cs_locked || from->anchor_pending;   // just restarted: where its clock was
+        if (from->cs_locked) pcr27 = (double)mux_out_pcr(from, now);
+        else if (have) pcr27 = mux_wrap27(from->anchor_pcr27 + (double)(now - from->anchor_t_ns) * 0.027);
+        pthread_mutex_unlock(&from->lock);
+        pthread_mutex_lock(&to->lock);
+        if (have) mux_anchor_to(to, pcr27, now);
+        else if (!to->cs_locked && !to->anchor_pending) to->disc_pending = 1;
+        pthread_mutex_unlock(&to->lock);
     }
     m->lay_main = lm; m->lay_main_video = lv; m->lay_aux = la; m->lay_owner_aux = owner;
     return 1;
@@ -1132,7 +1200,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
                 out[3] = (uint8_t)(0x20 | ((m->cc[opid] - 1) & 0x0F));   // adaptation only: CC of the last packet
                 out[4] = 183; out[5] = 0x10;                             // PCR_flag
                 if (s->disc_pending) { out[5] |= 0x80; s->disc_pending = 0; }
-                mux_pcr_set(out, mux_cs_pcr(s, t_slot_ns));
+                mux_pcr_set(out, mux_out_pcr(s, t_slot_ns));
                 s->last_pcr_slot_ns = t_slot_ns;
                 s->pcr_count++;
                 s->pcr_inserted++;
@@ -1213,7 +1281,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
         }
     }
     // aux packets while the input owns the clock: its clock model, read before the aux lock (no nesting)
-    MuxClk main_clk = {0, 1.0, 0, 0, 0};
+    MuxClk main_clk = {0, 1.0, 0, 0, 0, 0};
     int best_aux = (best == m->n_src);
     if (best_aux && !m->lay_owner_aux && m->n_src > 0) {
         pthread_mutex_lock(&m->src[0].lock);
@@ -1253,13 +1321,15 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
                 pthread_mutex_unlock(&s->lock);
                 continue;
             }
-            if (has_pes_ts && mux_aux_map_pes(out, &ac, &main_clk)) m->aux.pts_mapped++;
+            if (has_pes_ts && mux_aux_map_pes(out, &ac, &main_clk)) {
+                m->aux.pts_mapped++;
+                if (main_clk.out_off27 != 0) mux_pes_shift(out, main_clk.out_off27);   // the input's clock on air
+            }
             uint64_t apcr;
             if (mux_pcr_get(out, &apcr)) {
                 if (main_clk.locked) {
                     double x = ((double)t_slot_ns - main_clk.off) / main_clk.k;   // as mux_cs_pcr()
-                    double pp = fmod(x * 0.027, MUX_PCR_WRAP);
-                    if (pp < 0) pp += MUX_PCR_WRAP;
+                    double pp = mux_wrap27(x * 0.027 + main_clk.out_off27);
                     mux_pcr_set(out, (uint64_t)llround(pp) % (uint64_t)MUX_PCR_WRAP);
                 } else if (mux_pcr_strip(out)) {
                     m->aux.pcr_stripped++;
@@ -1275,11 +1345,12 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             mux_trk_packet(&m->data_trk, out);
             m->data_trk_ns = t_slot_ns;
         }
+        if (s->out_off27 != 0 && !(best_aux && !m->lay_owner_aux)) mux_pes_shift(out, s->out_off27);   // clock on air
         uint64_t pcr;
         if (pid == s->in_pcr_pid && !(best_aux && !m->lay_owner_aux) && mux_pcr_get(out, &pcr)) {
             int64_t d = t_slot_ns - q->t_ns;                 // queue delay (stats)
             if (d < 0) d = 0;
-            if (s->cs_locked) mux_pcr_set(out, mux_cs_pcr(s, t_slot_ns));
+            if (s->cs_locked) mux_pcr_set(out, mux_out_pcr(s, t_slot_ns));
             else mux_pcr_set(out, pcr + (uint64_t)((d * 27) / 1000));   // before lock: queue-delay re-stamp
             if (s->disc_pending) { out[5] |= 0x80; s->disc_pending = 0; }   // discontinuity_indicator
             s->last_pcr_slot_ns = t_slot_ns;

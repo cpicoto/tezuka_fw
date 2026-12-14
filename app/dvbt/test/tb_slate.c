@@ -6,6 +6,8 @@
 //                                           aux input loses nothing, the PCR runs on without a jump;
 //   B. 10 s of a real input on source 0  -> the slate stops at once; the input takes 0x641 / 0x642;
 //   C. the input stops                   -> after the unkey idle time (2 s) the slate is back on 0x641.
+// Through all three the program clock on air runs on: no PCR jump, and every video PTS stays just ahead
+// of the PCR. A jump at a switch freezes players such as mpegts.js on the old picture until they reconnect.
 // The output TS is written for a decoder check (doc/dvbt_repeater_dev.md, "Host checks"):
 //   tb_slate idle_slate.ts input.ts out.ts && ffmpeg -v error -i out.ts -f null -
 // Without arguments it looks for idle_slate.ts and tb_input.ts in the current directory, and is skipped
@@ -21,8 +23,9 @@ typedef struct {
     int last_cc[8192];
     uint64_t pkts[8192], cc_err;
     char pmt[96];                                        // the last PMT of service 1: "1b:641 0f:645 ..."
-    uint64_t pcr_jumps;
+    uint64_t pcr_jumps, pts_bad, pts_n;
     double last_pcr_s, last_pcr_t;
+    double pts_lead_min, pts_lead_max;                   // video PTS - PCR (s)
 } Tally;
 
 static void tally(Tally* ty, const uint8_t* p, double t) {
@@ -42,6 +45,18 @@ static void tally(Tally* ty, const uint8_t* p, double t) {
             if (fabs(d) > 0.010) ty->pcr_jumps++;
         }
         ty->last_pcr_s = s; ty->last_pcr_t = t;
+    }
+    int dts_off, pts_off;
+    if (pid == MUX_MAIN_VPID && ty->last_pcr_t > 0 && (pts_off = mux_pes_ts_offsets(p, &dts_off)) != 0) {
+        double pcr_now = ty->last_pcr_s + (t - ty->last_pcr_t);
+        double lead = fmod((double)mux_pes_ts_get(p + pts_off) / 90000.0 - fmod(pcr_now, MUX_PTS_WRAP / 90000.0),
+                           MUX_PTS_WRAP / 90000.0);
+        if (lead > MUX_PTS_WRAP / 180000.0) lead -= MUX_PTS_WRAP / 90000.0;
+        if (lead < -MUX_PTS_WRAP / 180000.0) lead += MUX_PTS_WRAP / 90000.0;
+        if (!ty->pts_n || lead < ty->pts_lead_min) ty->pts_lead_min = lead;
+        if (!ty->pts_n || lead > ty->pts_lead_max) ty->pts_lead_max = lead;
+        ty->pts_n++;
+        if (lead < -0.1 || lead > 3.0) ty->pts_bad++;
     }
     if (pid == MUX_MAIN_VPID - 1 && (p[1] & 0x40)) {     // PMT of service 1 (0x640)
         int o = 4 + ((p[3] & 0x20) ? 1 + p[4] : 0);
@@ -133,6 +148,8 @@ int main(int argc, char** argv) {
            (unsigned long long)m.src[0].ovf_pkts);
     CHECK(strncmp(ty.pmt, "1b:641 0f:642", 13) == 0 && !strstr(ty.pmt, "645"), "B: PMT of service 1 is [%s]", ty.pmt);
     CHECK(m.src[0].ovf_pkts == 0, "B: the input lost %llu packets", (unsigned long long)m.src[0].ovf_pkts);
+    CHECK(ty.pcr_jumps == 0, "B: %llu PCR jumps at the switch to the input", (unsigned long long)ty.pcr_jumps);
+    CHECK(ty.pts_bad == 0, "B: %llu video PTS off the clock on air", (unsigned long long)ty.pts_bad);
     uint64_t b_a = ty.pkts[0x645];
 
     // C: the input stops; the slate comes back after the unkey idle time
@@ -144,6 +161,11 @@ int main(int argc, char** argv) {
     printf("C slate:  PMT [%s], audio %llu pkts\n", ty.pmt, (unsigned long long)(ty.pkts[0x645] - b_a));
     CHECK(strcmp(ty.pmt, "1b:641 0f:645 05:643") == 0, "C: PMT of service 1 is [%s]", ty.pmt);
     CHECK(ty.pkts[0x645] - b_a > 300, "C: the slate audio did not come back");
+    printf("clock:    PCR jumps %llu, video PTS - PCR %.2f .. %.2f s over %llu PES, %llu off\n",
+           (unsigned long long)ty.pcr_jumps, ty.pts_lead_min, ty.pts_lead_max, (unsigned long long)ty.pts_n,
+           (unsigned long long)ty.pts_bad);
+    CHECK(ty.pcr_jumps == 0, "C: %llu PCR jumps at the switch back to the slate", (unsigned long long)ty.pcr_jumps);
+    CHECK(ty.pts_bad == 0, "C: %llu video PTS off the clock on air", (unsigned long long)ty.pts_bad);
     if (out) fclose(out);
     printf(g_fail ? "tb_slate: %d FAILED\n" : "tb_slate: all checks passed\n", g_fail);
     return g_fail ? 1 : 0;

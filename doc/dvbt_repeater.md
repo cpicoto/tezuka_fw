@@ -115,7 +115,9 @@ the provider name and "waiting for signal lock" in big letters, for example
 - **On air**: service 1 as usual (same service id, PMT PID 0x640 and SI as the
   repeated program): video on 0x641, audio on 0x645. Receivers stay tuned
   when the real program comes back on 0x641/0x642; every change is announced
-  with a new PMT version.
+  with a new PMT version. The program clock runs on without a jump at each
+  switch, so players change picture at once (the input's picture shows as
+  soon as its first key frame arrives) instead of freezing on the slate.
 - **Size**: a 32 s seamless loop, 720x480 15 fps H.264 (about 300 kbps) plus
   AAC mono audio (64 kbps); about 430 kbps on air, paced at 520 kbps at most.
   That is about a quarter of the slowest mode (2 MHz QPSK 1/2, about
