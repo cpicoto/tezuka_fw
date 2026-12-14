@@ -790,6 +790,23 @@ falling back to software otherwise. The daemon's register definitions
 were compared with the wrapper's table but the two have never run
 together. The tcl and xdc changes have not been read by Vivado.
 
+First bitstreams with DVB-T2 (14 Dec 2026, Vivado 2023.2, sources dd622f1,
+`ENABLE_T2=1`, `ENABLE_T2_BE=0`, hardware DVB-T FEC on; not committed as
+`dvbt.xsa`, not run on a board):
+
+| Board | LUT | Block RAM tiles | DSP | WNS | WHS |
+|---|---|---|---|---|---|
+| LibreSDR | 44484 (83.6 %) | 102 (72.9 %) | 200 (90.9 %) | +0.152 ns | +0.036 ns |
+| PlutoSky R2 | 41266 (77.6 %) | 102 (72.9 %) | 188 (85.5 %) | +0.100 ns | +0.029 ns |
+
+Both meet timing, so the T2 receive front end fits on the LibreSDR too.
+The hardware back end does not fit beside the DVB-T receiver (it needs
+20 DSP and 41 tiles; the LibreSDR has 20 and 38 left): it stays for a
+separate `dvbt2` bitstream. On the LibreSDR design `report_exceptions`
+shows the transport stream FIFO rule of `dvbt_cdc.xdc` applied, and the
+`dclk` connection of `integrate_dvbt_rx.tcl` ran. The path with
+`DVBT_RX_ENABLE_T2_BE=1` is still unread by Vivado.
+
 ### Phase T4: completion (2 to 3 weeks, by need)
 
 T2-Lite signalling and rates 1/3 and 2/5; standard 1.7 MHz; rotation in
