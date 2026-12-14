@@ -363,6 +363,41 @@ short frames is known. Nothing ships.
 
 Risk: low.
 
+#### Phase T0 status (13 Dec 2026, branch `feat/dvbt2`)
+
+Done on the PC (WSL, GNU Radio 3.10.9.2), nothing on a board:
+
+- `fpga/dvbt/sim/grdtv/grdtv_t2_tx.py`: the gr-dtv T2 transmitter for the
+  first-version mode (2K, 16k frames, one PLP, the six code rates, four
+  constellations, the 2K guard interval and pilot pairs, rotation and time
+  interleaver optional). It writes every stage of the chain to files.
+- `fpga/dvbt/sim/grdtv/t2_fec_check.cpp`: `app/zynqrx`'s T2 library, built
+  on the host, against those files. Mode adaptation, BB scrambler, BCH,
+  LDPC, bit interleaver, mapper and cell/time interleaver equal gr-dtv's
+  output bit for bit. With noise added about 2 dB above threshold, the
+  library's receive direction (cell de-interleaver, demapper, 8-bit LDPC
+  decoder, BCH) returns every BB frame.
+- `fpga/dvbt/sim/grdtv/run_t2_phase0.sh` runs both over 39 cases: 24
+  constellation and rate pairs, rotation for each constellation, time
+  interleaver with 1 and 3 blocks, the 200-symbol frame of the plan, and
+  the six 2K guard interval and pilot pairs. Result: 39 passed, 0 failed.
+  The check does fail when it should (one bit changed in a dump; noise
+  3 dB below threshold).
+
+What this settles: the library is usable as the coding half of the
+transmit daemon and as the software back end, for every 16k mode of the
+plan. What it does not: the frame mapper, L1 signalling, frequency
+interleaver, pilots and P1 have no code of ours yet (their stage files
+exist as the reference); no speed figure for the Zynq (the PC does about
+40 Mbit/s of coded bits per thread in QPSK 1/2 at 3 dB, which says
+nothing about a Cortex-A9); the OnAir decoder, the utilisation split, the
+board benchmarks and test S0 are not started.
+
+Frame figures of the first-version mode at 6 MHz, GI 1/32, PP4, from the
+reference transmitter: a frame of 8 P2 and 200 data symbols lasts 64.4 ms
+and carries 40 FEC blocks in QPSK (4.32 Mbit/s at rate 1/2) or 80 in
+16-QAM (13.1 Mbit/s at rate 2/3).
+
 ### Phase T1: T2 transmit (2 to 3 weeks)
 
 Entry: T0 exit; symbol-mode word format chosen; the ARM transmit chain
