@@ -703,6 +703,29 @@ static void rx_last_load(void) {
             (int)code, dvbt_tps_const_str((int)con));
 }
 
+// The input standard chosen on the page is kept over a restart of the daemon: one word, dvbt or
+// dvbt2, in RX_STD_FILE (DVBT_RX_STD_FILE in the environment names another file). Written only
+// when the standard changes. -2 on the command line wins over the file.
+#define RX_STD_FILE "/boot/dvbt/rx_standard"
+static const char* rx_std_path(void) {
+    const char* e = getenv("DVBT_RX_STD_FILE");
+    return (e && *e) ? e : RX_STD_FILE;
+}
+static int rx_std_load(void) {
+    char buf[16] = "";
+    FILE* f = fopen(rx_std_path(), "r");
+    if (!f) return 0;
+    if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
+    fclose(f);
+    return strncmp(buf, "dvbt2", 5) == 0 ? 1 : 0;
+}
+static void rx_std_save(int t2) {
+    FILE* f = fopen(rx_std_path(), "w");
+    if (!f) { fprintf(stderr, "[t2] cannot save the input standard to %s\n", rx_std_path()); return; }
+    fputs(t2 ? "dvbt2\n" : "dvbt\n", f);
+    fclose(f);
+}
+
 // Record a good lock; writes the file only when something changed
 static void rx_last_record(long long freq_hz, int bw_mhz, int gi, int code, int constel) {
     RxLastLock nl = {1, freq_hz, bw_mhz, gi & 3, code, (constel >= 0 && constel <= 2) ? constel : 0};
@@ -2014,6 +2037,7 @@ static void* http_worker_fn(void* arg) {
                             int want = (strcmp(std_str, "dvbt2") == 0 && w->fpga && w->fpga->t2_ok) ? 1 : 0;
                             if (want != g_rx_standard) {
                                 g_rx_standard = want;
+                                rx_std_save(want);
                                 dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD",
                                                 want ? "DVB-T2" : "DVB-T");
                             }
@@ -4338,6 +4362,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[udp] Streaming raw MPEG-TS to udp://%s:%d\n", host, port);
     }
 
+    if (g_rx_standard == 0 && fpga_base != 0 && fpga.t2_ok && rx_std_load()) {
+        fprintf(stderr, "[t2] input standard DVB-T2 (saved)\n");
+        g_rx_standard = 1;
+    }
     if (g_rx_standard == 1 && fpga_base != 0 && !fpga.t2_ok) {
         fprintf(stderr, "[t2] this FPGA bitstream has no DVB-T2 front end: receiving DVB-T\n");
         g_rx_standard = 0;
