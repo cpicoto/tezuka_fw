@@ -458,7 +458,7 @@ Sizes are for the block added to, or changed in, a Z7020 bitstream [est].
 | 12 | Time deinterleaver | - | A: software, any length. B: none (TI off) or within one FEC block, folded into block 14 | - |
 | 13 | Demapper | `dvbt_qam_demap.v` (per-axis max-log, shift-add thresholds) | 256-QAM (one more fold); rotated: software only at first | 300 LUT |
 | 14 | Cell deinterleaver + bit deinterleaver + demux | the write-side-permutation scheme of `sym_deinterleaver.v` | one address generator that writes each LLR straight to its LDPC input position; 16 200 LLRs x 6 bits, two banks | 800 to 1 200 LUT, 6 BRAM |
-| 15 | LDPC decoder | `dvbt_async_fifo.v`, the 50 MHz FEC clock MMCM | section 6 | 4 000 to 7 000 LUT, 12 to 20 BRAM |
+| 15 | LDPC decoder | `dvbt_async_fifo.v`, the 50 MHz FEC clock MMCM | section 6 | measured out of context (xc7z020-1, 40 lanes, `fpga/dvbt/docs/t2_ldpc_decoder.md`): 6 201 LUT, 27.5 BRAM tiles, 0 DSP, 124 MHz; the estimate was 4 000 to 7 000 LUT, 12 to 20 BRAM |
 | 16 | BCH | - | software (3.2); parity bits ride along in the BBFRAME record | daemon |
 | 17 | BB descrambler, BBHEADER, CRC-8, TS sync re-insertion | - | software | daemon |
 | 18 | BBFRAME output (back end B) | RX DMA path | record header: frame number, LDPC iterations, parity-check flag | 200 LUT |

@@ -723,6 +723,31 @@ Dashboard learn to select a bitstream.
 
 Risk: high: fit and timing are both uncertain until built.
 
+#### Phase T3 status (14 Dec 2026, branch `feat/dvbt2`)
+
+The gate of sub-issue 51 is passed for the decoder alone.
+`fpga/dvbt/rtl/dvbt2_ldpc_dec.v` (layered normalised min-sum, 40 of the
+360 checks of a layer in parallel, six 16k rates selectable at run time,
+6-bit LLRs in, bytes out) was placed and routed out of context for
+xc7z020clg400-1 with Vivado 2023.2 at an 8.5 ns clock: 6201 LUT, 5635
+flip-flops, 27.5 block RAM tiles, no DSP, timing met with 0.454 ns to
+spare (about 124 MHz). At 100 MHz it does 22 or more iterations on every
+frame of 256-QAM at 6 MHz (about 42 Mbit/s coded); at the existing
+50 MHz FEC clock it does not (10 to 13). Loss against the software float
+decoder at 20 iterations: at most 0.15 dB at a frame error rate of 1e-2
+(integer model, bit-exact with the RTL; BPSK with white noise).
+`sim/run_t2_ldpc.sh` checks the tables, lint, and the RTL against the
+model bit for bit; `run_checks.sh` section 10 runs it without the frame
+error rate step. Details: `fpga/dvbt/docs/t2_ldpc_decoder.md`.
+
+What it means: next to the whole DVB-T design the LUTs are too tight
+(LibreSDR about 94 %, PlutoSky R2 about 89 % before the demapper and
+de-interleavers), so the decoder belongs in the separate `dvbt2`
+bitstream, as planned. Not done: integration (a clock of about 100 MHz,
+two FIFO crossings, the demapper and de-interleaver in front), a
+bitstream, a board. The -1 speed grade was used; out-of-context timing
+has no neighbours.
+
 ### Phase T4: completion (2 to 3 weeks, by need)
 
 T2-Lite signalling and rates 1/3 and 2/5; standard 1.7 MHz; rotation in

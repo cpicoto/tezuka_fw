@@ -457,5 +457,13 @@ if [ $t2rx_ready = 1 ]; then
   rm -f "$T"/t2rx_q*.cf32
 fi
 
+# ---- 10. DVB-T2 hardware LDPC decoder (rtl/dvbt2_ldpc_dec.v, docs/t2_ldpc_decoder.md) ----
+# Its own script: tables, lint, RTL against the integer model. The frame error rate step is
+# left out here (about 5 minutes); run sim/run_t2_ldpc.sh by itself for it.
+TMPDIR="$T" FER_FRAMES=0 bash "$D/sim/run_t2_ldpc.sh" >"$T/t2_ldpc.log" 2>&1
+grep -E '^(PASS|FAIL)' "$T/t2_ldpc.log" | sed 's/^PASS  /PASS  T2 LDPC: /; s/^FAIL  /FAIL  T2 LDPC: /'
+grep -q '^FAIL' "$T/t2_ldpc.log" && fail=1
+grep -q '^PASS' "$T/t2_ldpc.log" || { bad "T2 LDPC checks did not run (t2_ldpc.log)"; }
+
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail
