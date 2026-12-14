@@ -19,8 +19,8 @@
 //   - Zero-stall pipelined traceback, blocks of BLK = 2^TBL steps (128): a
 //     BLK-step warmup from state 0 over the newest block, then BLK decoded
 //     steps over the block before it, so every bit is decided 128..255 steps
-//     back. Two survivor RAMs (warmup and decode read in parallel), 1024 x 64
-//     each (2 x RAMB36E1 each), + 2 x BLK-bit ping-pong output LIFOs.
+//     back. Two survivor RAMs (warmup and decode read in parallel), 512 x 64
+//     each (1 x RAMB36E1 each in SDP mode), + 2 x BLK-bit ping-pong output LIFOs.
 //     (The first version used 64-step blocks: at code rate 7/8 a 64-step
 //     traceback from state 0 cost more than 1 dB, see qam_rx_dev_notes.md.)
 //   - Zero DSP48 slices, ~1,600 LUTs total
@@ -123,13 +123,14 @@ module dvbt_rx_viterbi #(
     endgenerate
 
     // ------------------------------------------------------------------------
-    // 3. Dual Survivor BRAMs (1024 x 64 each) for Concurrent TB & Decode
+    // 3. Dual Survivor BRAMs (512 x 64 each, 2x RAMB36E1 total) for TB & Decode
     // ------------------------------------------------------------------------
-    // Live blocks at 100% duty: the one being written, the one in warmup and
-    // the one being decoded, plus the decode's lag of a few clocks into the
-    // fourth: 8 slots of BLK leave room for that.
+    // Live blocks at 100% duty: 4 slots of BLK (512 x 64 for TBL=7, exact fit
+    // in 1x RAMB36E1 SDP per RAM). Tracing worst-case 100% continuous in_valid:
+    // Block 0 (0..127) finishes decode on cycle 511 (dec_rd_addr=0 while
+    // wr_ptr=511), strictly before wr_ptr wraps to 0 on cycle 512.
     localparam BLK = 1 << TBL;
-    localparam AW  = TBL + 3;
+    localparam AW  = TBL + 2;
     localparam [TBL-1:0] CNT_LAST = {TBL{1'b1}};
     localparam [AW-1:0]  BLK_A    = BLK;
 

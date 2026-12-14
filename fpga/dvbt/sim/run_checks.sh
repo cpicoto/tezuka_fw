@@ -34,6 +34,8 @@ for g in 1 0; do
   verilator --lint-only -Wall -Irtl -GENABLE_HW_FEC=$g $TX --top-module dvbt_tx_axi >"$T/lint_tx$g.log" 2>&1 \
     && ok "lint TX (HW FEC $g)" || { bad "lint TX (HW FEC $g)"; head -20 "$T/lint_tx$g.log"; }
 done
+verilator --lint-only -Wall -Irtl -GENABLE_HW_FEC=1 -GFFT_IN_BITREV=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_bitrev.log" 2>&1 \
+  && ok "lint RX (HW FEC 1, FFT_IN_BITREV=1)" || { bad "lint RX (FFT_IN_BITREV=1)"; head -20 "$T/lint_rx_bitrev.log"; }
 
 # 2. FEC benches
 vb --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \
@@ -72,6 +74,16 @@ if echo "$fec_line" | grep -q 'ts_locked=1 .* bad_pkts=0 ' && echo "$mer_line" |
   ok "tb_dvbt_rx_axi HW FEC lock, 0 bad packets, MER ${ma} dB through the AXI registers"
 else
   bad "tb_dvbt_rx_axi HW FEC / MER"; echo "  $fec_line"; echo "  $mer_line"
+fi
+
+# 3b. Bit-reversed FFT input path (FFT_IN_BITREV=1, matching Vivado xfft bit_reversed_order)
+vb --Mdir "$T/rxaxi_br" --top-module dvbt_rx_axi -GFFT_IN_BITREV=1 $RX "$D/sim/tb_dvbt_rx_axi.cpp" -o tb >"$T/rxaxi_br_build.log" 2>&1 \
+  || bad "build tb_dvbt_rx_axi (FFT_IN_BITREV=1)"
+"$T/rxaxi_br/tb" "$NOISY" 0 0 -1 0 2 600000 0 1 >"$T/rxaxi_br.log" 2>&1
+if diff -u "$T/rxaxi.log" "$T/rxaxi_br.log" >"$T/rxaxi_br.diff" 2>&1; then
+  ok "tb_dvbt_rx_axi FFT_IN_BITREV=1 bit-identical to FFT_IN_BITREV=0"
+else
+  bad "tb_dvbt_rx_axi FFT_IN_BITREV=1 mismatch"; head -20 "$T/rxaxi_br.diff"
 fi
 
 # TPS (CAP_VER bit 4) and every code rate (CAP_VER bit 5): the receiver reads the transmitter's

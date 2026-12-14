@@ -75,7 +75,8 @@
 module dvbt_rx_axi #(
     parameter integer C_S_AXI_ADDR_WIDTH = 7,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
-    parameter integer ENABLE_HW_FEC      = 1
+    parameter integer ENABLE_HW_FEC      = 1,
+    parameter integer FFT_IN_BITREV      = 0
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -500,7 +501,8 @@ module dvbt_rx_axi #(
     wire signed [15:0] core_im_in = sel2 ? im2_in : im_in;
 
     dvbt_rx_core #(
-        .ENABLE_HW_FEC(ENABLE_HW_FEC)
+        .ENABLE_HW_FEC (ENABLE_HW_FEC),
+        .FFT_IN_BITREV (FFT_IN_BITREV)
     ) u_dvbt_rx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst),
