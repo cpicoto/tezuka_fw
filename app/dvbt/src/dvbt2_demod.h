@@ -20,6 +20,9 @@
 //
 // Not here: the guard interval and whole-carrier frequency offset the FPGA
 // must be set to (the daemon tries them and watches `locked`).
+//
+// With the hardware back end in the FPGA (fpga/dvbt/docs/t2_rx_back_end.md) the
+// stream is another one and so is the work: dvbt2_demod_be.h, on the same object.
 // ============================================================================
 
 #ifndef DVBT2_DEMOD_H
@@ -58,7 +61,37 @@ typedef struct {
     uint64_t packets, crc_errors;
     uint64_t ts_bytes;      // given out by dvbt2_demod_push
     uint64_t ts_dropped;    // bytes dropped while looking for packet sync or for lack of room
+    // ---- hardware back end (dvbt2_demod_be.h); all 0 on the all-software path ----
+    int be_active;          // 1 = the stream is taken as the back end's (dvbt2_demod_be_push)
+    int be_supported;       // 1 = the mode L1 gave last is one the hardware back end handles
+    uint32_t be_cfg_changes;// times the configuration for the hardware changed (first one included)
+    uint64_t be_ldpc_fail;  // FEC blocks the hardware gave with parity checks failing (BCH tried all the same)
+    uint64_t be_overrun;    // FEC blocks flagged "cells may have been overwritten"
+    uint64_t be_seq_errors; // FEC blocks not following the one before (blocks lost)
+    uint64_t be_dropped;    // FEC block records not used: no mode, another mode's, or before a new configuration took
+    uint64_t be_p2_records, be_frame_records;
 } dvbt2_demod_status_t;
+
+// What the hardware back end must be set to for the signal (the inputs of rtl/dvbt2_rx_be.v,
+// section 3 of t2_rx_back_end.md). Filled by dvbt2_be_cfg_from() in dvbt2_demod_be.h.
+typedef struct {
+    int valid;              // 0 = no mode known yet, nothing below means anything
+    int supported;          // 1 = the hardware handles this mode: write the values and set enable.
+                            // 0 = it does not (keep enable 0, decode in software); see `reason`
+    const char* reason;     // why not, a constant string ("" when supported)
+    uint32_t ppi;           // cfg_ppi           3 bits   0..4 = PP1..PP5, 5 = PP7
+    uint32_t data_symbols;  // cfg_data_symbols  12 bits
+    uint32_t fc;            // cfg_fc            1 = the last symbol is a frame closing symbol
+    uint32_t l1post_cells;  // cfg_l1post_cells  11 bits  L1_POST_SIZE
+    uint32_t mod;           // cfg_mod           2 bits   PLP_MOD
+    uint32_t cod;           // cfg_cod           3 bits   PLP_COD
+    uint32_t plp_cells;     // cfg_plp_cells     21 bits
+    uint32_t ti;            // cfg_ti            1 = one FEC block per TI block, 0 = time interleaving off
+    uint32_t max_iter;      // cfg_max_iter      6 bits   the caller's choice (dvbt2_demod_be_set_max_iter)
+} dvbt2_be_cfg_t;
+
+// Called from inside dvbt2_demod_be_push when the configuration for the hardware changed
+typedef void (*dvbt2_be_cfg_fn)(void* user, const dvbt2_be_cfg_t* cfg);
 
 typedef struct {
     dvbt2_demod_status_t st;
@@ -80,6 +113,15 @@ typedef struct {
     size_t fifo_n, fifo_cap;
     int ts_sync;                // 1 = fifo starts on a packet boundary
     int threads;                // for the decoder (dvbt2_rx_set_threads), 0 = its default
+    // ---- hardware back end (dvbt2_demod_be.h) ----
+    int be_mode;                // 1 = dvbt2_demod_be_push is in use
+    int be_len;                 // words of the record being collected, -1 = not known yet
+    int be_gate;                // > 0: block records are not used yet (a new configuration)
+    int be_last_frame, be_last_blk, be_frame_bad;
+    int be_max_iter;
+    dvbt2_be_cfg_t be_cfg;      // the configuration given out last (valid = 0: none)
+    dvbt2_be_cfg_fn be_fn;
+    void* be_user;
 } dvbt2_demod_t;
 
 static inline void dvbt2_demod_unlock(dvbt2_demod_t* d) {
@@ -127,6 +169,12 @@ static inline void dvbt2_demod_reset(dvbt2_demod_t* d) {
     d->rec_n = 0;
     d->frame_ok = 0;
     d->expect_sym = 0;
+    // hardware back end: the configuration is given out again with the next L1
+    d->st.be_active = d->be_mode;
+    d->be_cfg.valid = 0;
+    d->be_gate = 0;
+    d->be_last_frame = -1;
+    d->be_frame_bad = 0;
 }
 
 static inline const dvbt2_demod_status_t* dvbt2_demod_status(const dvbt2_demod_t* d) { return &d->st; }

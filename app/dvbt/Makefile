@@ -33,12 +33,18 @@ dvbt2_demod_check: test/dvbt2_demod_check.c src/dvbt2_demod.h src/dvbt2_rxword.h
 	$(CC) $(CFLAGS) -Isrc -c $< -o dvbt2_demod_check.o
 	$(CXX) $(LDFLAGS) dvbt2_demod_check.o dvbt2_rx.o $(T2_OBJS) $(LDLIBS) -o $@
 
+# dvbt2_demod_be.h on a recording of the word stream behind the hardware back end (made by
+# test/dvbt2_demod_be_rec.sh, which also runs this check)
+dvbt2_demod_be_check: test/dvbt2_demod_be_check.c src/dvbt2_demod_be.h src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h dvbt2_rx.o $(T2_OBJS)
+	$(CC) $(CFLAGS) -Isrc -c $< -o dvbt2_demod_be_check.o
+	$(CXX) $(LDFLAGS) dvbt2_demod_be_check.o dvbt2_rx.o $(T2_OBJS) $(LDLIBS) -o $@
+
 # DVB-T2 throughput of this processor, transmit chain and receive back end (no FPGA, no RF)
 dvbt2_bench: test/dvbt2_bench.cpp $(T2_HDRS) src/dvbt2_rx.h $(T2_OBJS) dvbt2_rx.o
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
 
 # DVB-T2 reception (dvbt2_demod.h) is C++ behind a C interface, as the transmit side
-T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
+T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_demod_be.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
 dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
@@ -88,6 +94,6 @@ test: $(TESTS)
 	./tb_si_t2
 
 clean:
-	rm -f $(BINS) $(TESTS) dvbt2_demod_check *.o
+	rm -f $(BINS) $(TESTS) dvbt2_demod_check dvbt2_demod_be_check *.o
 
 .PHONY: all clean test

@@ -260,6 +260,7 @@ struct dvbt2_rx {
     std::vector<Scratch> scratch;       // one per thread
     std::vector<uint8_t> cw;            // blocks x kLdpc bits after LDPC and BCH
     std::vector<int> it, fixed;         // per block: LDPC iterations, BCH result
+    bool blocks_only = false;           // opened with dvbt2_rx_open_blocks: no cell buffers
 };
 
 static void dvbt2_rx_scratch(dvbt2_rx* rx) {
@@ -272,10 +273,10 @@ static void dvbt2_rx_scratch(dvbt2_rx* rx) {
 
 extern "C" void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads) {
     rx->threads = threads < 1 ? 1 : threads > 8 ? 8 : threads;
-    dvbt2_rx_scratch(rx);
+    if (!rx->blocks_only) dvbt2_rx_scratch(rx);
 }
 
-extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) {
+static dvbt2_rx* dvbt2_rx_new(const dvbt2_cfg_t* cfg, int* err, bool blocks_only) {
     dvbt2_rx* rx = new (std::nothrow) dvbt2_rx;
     if (!rx) { if (err) *err = -4; return nullptr; }
     int rc = dvbt2_frame_init(&rx->frame, cfg);
@@ -292,6 +293,9 @@ extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) {
         for (int k = 0; k < 8; k++) c = (c & 0x80) ? ((c << 1) ^ 0xD5) : (c << 1);
         rx->crc_tab[v] = (uint8_t)c;
     }
+    rx->blocks_only = blocks_only;
+    if (err) *err = 0;
+    if (blocks_only) return rx; // what follows is for the cells of whole frames
     rx->de.resize((size_t)rx->frame.frame_cells);
     rx->plp.resize((size_t)rx->frame.plp_cells);
     rx->plp_de.resize((size_t)rx->frame.plp_cells);
@@ -300,24 +304,95 @@ extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) {
     rx->cw.resize((size_t)cfg->fec_blocks * (size_t)rx->dims.kLdpc);
     rx->it.resize((size_t)cfg->fec_blocks);
     rx->fixed.resize((size_t)cfg->fec_blocks);
-    if (err) *err = 0;
     return rx;
 }
+
+extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) { return dvbt2_rx_new(cfg, err, false); }
+extern "C" dvbt2_rx_t* dvbt2_rx_open_blocks(const dvbt2_cfg_t* cfg, int* err) { return dvbt2_rx_new(cfg, err, true); }
 
 extern "C" void dvbt2_rx_close(dvbt2_rx_t* rx) { delete rx; }
 extern "C" int dvbt2_rx_frame_bytes(const dvbt2_rx_t* rx) { return rx->frame.cfg.fec_blocks * rx->dfl / 8; }
 extern "C" const dvbt2_frame_t* dvbt2_rx_layout(const dvbt2_rx_t* rx) { return &rx->frame; }
 
-extern "C" int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats) {
-    const int kbch = rx->dims.kBch, nbch = rx->dims.kLdpc, n = rx->dims.nLdpc, cpb = rx->dims.cellsPerBlock;
-    const int blocks = rx->frame.cfg.fec_blocks, dfl_bytes = rx->dfl / 8;
+extern "C" int dvbt2_rx_block_bits(const dvbt2_rx_t* rx) { return rx->dims.kLdpc; }
+extern "C" int dvbt2_rx_block_bytes(const dvbt2_rx_t* rx) { return rx->dfl / 8; }
+
+// The end of the chain for one FEC block, after LDPC and BCH: BB de-scrambler, BBHEADER, the
+// data field back to transport stream bytes (CRC-8 checked, sync bytes restored). `cw` holds
+// the kBch bits of the BB frame, one per byte, and is de-scrambled in place; `fixed` is what
+// BchCode::decode returned. Writes dfl / 8 bytes to *ts and moves it on; adds to `st`.
+// dvbt2_rx_frame and dvbt2_rx_block both end here.
+static void dvbt2_rx_bbframe(dvbt2_rx* rx, uint8_t* cw, int fixed, uint8_t*& ts, dvbt2_rx_stats_t& st) {
+    const int kbch = rx->dims.kBch, dfl_bytes = rx->dfl / 8;
     const uint8_t* prbs = bbRandomiser();
+    if (fixed > 0) st.bch_corrected += fixed;
+    bool good = fixed >= 0;
+    if (!good) st.bad_blocks++;
+    for (int i = 0; i < kbch; i++) cw[(size_t)i] ^= prbs[i];
+    BbHeader h;
+    bool hdr = parseBbHeader(cw, h) && !h.hem && h.dfl == rx->dfl && h.syncd % 8 == 0 && h.syncd < 1504;
+    if (good && !hdr) st.bad_headers++;
+    // SYNCD is the distance to the first packet start; between headers the position just runs on
+    if (good && hdr) {
+        int want = h.syncd ? 188 - h.syncd / 8 : 0;
+        if (want != rx->pkt_pos) { rx->pkt_pos = want; rx->have_crc = false; rx->crc = 0; }
+    }
+    const uint8_t* bits = cw + 80;
+    for (int i = 0; i < dfl_bytes; i++) {
+        unsigned byte = 0;
+        for (int k = 0; k < 8; k++) byte = (byte << 1) | bits[i * 8 + k];
+        if (rx->pkt_pos == 0) {
+            // the sync byte position carries the CRC-8 of the packet before
+            if (rx->have_crc) {
+                st.packets++;
+                if (byte != rx->crc) st.crc_errors++;
+            }
+            byte = 0x47;
+            rx->crc = 0;
+            rx->have_crc = true;
+        } else if (rx->pkt_pos > 0) {
+            rx->crc = rx->crc_tab[rx->crc ^ byte];
+        }
+        if (rx->pkt_pos >= 0 && ++rx->pkt_pos == 188) rx->pkt_pos = 0;
+        *ts++ = (uint8_t)byte;
+    }
+}
+
+extern "C" int dvbt2_rx_block(dvbt2_rx_t* rx, const uint32_t* words, uint8_t* ts, dvbt2_rx_stats_t* stats) {
+    const int nbch = rx->dims.kLdpc;
+    dvbt2_rx_stats_t st;
+    memset(&st, 0, sizeof st);
+    st.blocks = 1;
+    // bytes in the order of the bits, first bit in bit 7 of a byte, first byte in bits 7:0 of a word
+    std::vector<uint8_t> cw((size_t)nbch);
+    for (int i = 0; i < nbch; i++) cw[(size_t)i] = (uint8_t)((words[i / 32] >> (8 * ((i / 8) % 4) + 7 - (i % 8))) & 1u);
+    int fixed = bchFor(rx->fec).decode(cw);
+    dvbt2_rx_bbframe(rx, cw.data(), fixed, ts, st);
+    if (stats) {
+        stats->blocks += st.blocks;
+        stats->bad_blocks += st.bad_blocks;
+        stats->bch_corrected += st.bch_corrected;
+        stats->bad_headers += st.bad_headers;
+        stats->packets += st.packets;
+        stats->crc_errors += st.crc_errors;
+    }
+    return st.bad_blocks;
+}
+
+extern "C" int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats) {
+    const int nbch = rx->dims.kLdpc, n = rx->dims.nLdpc, cpb = rx->dims.cellsPerBlock;
+    const int blocks = rx->frame.cfg.fec_blocks;
     const BchCode& bch = bchFor(rx->fec);
     const LdpcCode& ldpc = ldpcFor(rx->fec);
     const std::vector<int>& map = bitInterleaverMap(rx->fec);
     dvbt2_rx_stats_t st;
     memset(&st, 0, sizeof st);
     st.blocks = blocks;
+    if (rx->blocks_only) { // no cell buffers: this handle only takes dvbt2_rx_block
+        st.bad_blocks = blocks;
+        if (stats) *stats = st;
+        return blocks;
+    }
     if (n0 < 1e-4f) n0 = 1e-4f;
     std::fill(rx->n0.begin(), rx->n0.end(), n0);
 
@@ -354,39 +429,7 @@ extern "C" int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, u
     }
     for (int b = 0; b < blocks; b++) {
         st.ldpc_iterations += rx->it[(size_t)b];
-        uint8_t* cw = &rx->cw[(size_t)b * (size_t)nbch];
-        int fixed = rx->fixed[(size_t)b];
-        if (fixed > 0) st.bch_corrected += fixed;
-        bool good = fixed >= 0;
-        if (!good) st.bad_blocks++;
-        for (int i = 0; i < kbch; i++) cw[(size_t)i] ^= prbs[i];
-        BbHeader h;
-        bool hdr = parseBbHeader(cw, h) && !h.hem && h.dfl == rx->dfl && h.syncd % 8 == 0 && h.syncd < 1504;
-        if (good && !hdr) st.bad_headers++;
-        // SYNCD is the distance to the first packet start; between headers the position just runs on
-        if (good && hdr) {
-            int want = h.syncd ? 188 - h.syncd / 8 : 0;
-            if (want != rx->pkt_pos) { rx->pkt_pos = want; rx->have_crc = false; rx->crc = 0; }
-        }
-        const uint8_t* bits = cw + 80;
-        for (int i = 0; i < dfl_bytes; i++) {
-            unsigned byte = 0;
-            for (int k = 0; k < 8; k++) byte = (byte << 1) | bits[i * 8 + k];
-            if (rx->pkt_pos == 0) {
-                // the sync byte position carries the CRC-8 of the packet before
-                if (rx->have_crc) {
-                    st.packets++;
-                    if (byte != rx->crc) st.crc_errors++;
-                }
-                byte = 0x47;
-                rx->crc = 0;
-                rx->have_crc = true;
-            } else if (rx->pkt_pos > 0) {
-                rx->crc = rx->crc_tab[rx->crc ^ byte];
-            }
-            if (rx->pkt_pos >= 0 && ++rx->pkt_pos == 188) rx->pkt_pos = 0;
-            *ts++ = (uint8_t)byte;
-        }
+        dvbt2_rx_bbframe(rx, &rx->cw[(size_t)b * (size_t)nbch], rx->fixed[(size_t)b], ts, st);
     }
     if (stats) *stats = st;
     return st.bad_blocks;

@@ -53,6 +53,7 @@
 #include "dvbt_feed.h"
 #include "dvbt_codec.h"
 #include "dvbt2_demod.h"
+#include "dvbt2_demod_be.h"
 #include <netdb.h>
 
 #ifdef __ARM_NEON
@@ -91,6 +92,7 @@ typedef struct {
     int fec_auto;     // CTRL[8]: 1 = HW auto-search of the code rate (1/2 <-> 2/3; all five with CAP_VER[5])
     int fec_auto_default; // fec_auto as configured; TPS turns the search off while it knows the rate
     int t2_ok;        // CAP_VER[7]: DVB-T2 front end (CTRL[16], registers 0x4C..0x5C)
+    int t2be_ok;      // CAP_T2BE_BIT: DVB-T2 hardware back end (REG_T2BE_*, placeholders for now)
 } FpgaCtrl;
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
@@ -169,11 +171,16 @@ static volatile int g_constel = 0;
 // symbols, everything after that is software in this daemon (rx_t2_run)
 static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard")
 static volatile int g_t2_icfo_max = 3;      // whole carriers of frequency offset searched either way
+// -H: the file of -2 -i is a recording of the stream behind the hardware back end (dvbt2_demod_be.h)
+static int g_t2_be_file = 0;
 typedef struct {
     int active;                 // rx_t2_run is running
     dvbt2_demod_status_t st;
     int icfo, frame_sync;
     uint32_t p1_count, fpga_records, fpga_dropped;
+    int be_file;                // the input is a recording of the back end's stream (-H)
+    int be_on;                  // the stream in use is the hardware back end's
+    uint32_t be_hw_broken, be_hw_p2_dropped, be_hw_flags;   // the back end's own status (t2be_read_status)
 } RxT2Snap;
 static RxT2Snap g_t2_snap;
 static pthread_mutex_t g_t2_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -217,6 +224,38 @@ static const char* fec_rate_text(void) {
 #define CAP_QAM_BIT       (1U << 6)
 #define CAP_T2_BIT        (1U << 7)   // DVB-T2 front end: CTRL[16], registers 0x4C..0x5C
 
+// ---------------------------------------------------------------------------------------------
+// DVB-T2 hardware back end (rtl/dvbt2_rx_be.v behind the T2 front end).
+//
+// PLACEHOLDERS: the registers are being added to dvbt_rx_axi.v and are not final. The capability
+// bit, the offsets and the bit fields below are TO BE SET FROM fpga/dvbt/docs/t2_rx_back_end.md
+// when its register table is written (they follow the register header of dvbt_rx_axi.v as it
+// stood while this was written, and were never run against it). Until then CAP_T2BE_BIT is 0, so
+// t2be_ok is never set, none of the four functions below touches a register and the receiver is
+// exactly the one without the back end. Everything that touches these registers is in
+// t2be_enable(), t2be_disable(), t2be_is_on() and t2be_read_status(); nothing else in this file
+// does.
+//
+// What the daemon expects of the register set:
+//   - a capability bit in CAP_VER
+//   - enable = 0: the DMA carries the front end's records of every symbol, as without the back
+//     end; enable = 1: it carries the back end's stream (P2 records, FEC block records, frame
+//     records), the change made between two records while the core runs
+//   - the cfg_* inputs of dvbt2_rx_be (note, section 3); writing them and then enable = 1 is all
+//     software does, also when the back end is already on (a change of mode)
+//   - enable reads back 0 when the core dropped it (a write to CTRL that stops the receiver)
+//   - status: frames broken, P2 records dropped, the two overflow flags
+// ---------------------------------------------------------------------------------------------
+#define CAP_T2BE_BIT       0U           // PLACEHOLDER: the CAP_VER bit (dvbt_rx_axi.v in progress: 1U << 8)
+#define REG_T2BE_CTRL      (0x60 / 4)   // PLACEHOLDER: [0] enable, [1] cfg_p2_fwd, [13:8] cfg_max_iter
+#define REG_T2BE_FRAME     (0x64 / 4)   // PLACEHOLDER: [2:0] cfg_ppi, [3] cfg_fc, [5:4] cfg_mod, [8:6] cfg_cod,
+                                        //              [9] cfg_ti, [27:16] cfg_data_symbols
+#define REG_T2BE_CELLS     (0x68 / 4)   // PLACEHOLDER: [20:0] cfg_plp_cells, [31:21] cfg_l1post_cells
+#define REG_T2BE_STAT      (0x6C / 4)   // PLACEHOLDER: [2] st_map_overflow, [3] st_overrun, [31:16] frames broken
+#define REG_T2BE_GAIN      (0x74 / 4)   // PLACEHOLDER: [31:16] P2 records dropped
+#define T2BE_CTRL_EN       (1U << 0)
+#define T2BE_CTRL_P2FWD    (1U << 1)
+
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
     f->decim3 = decim3 ? 1 : 0;
@@ -254,6 +293,43 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
         nanosleep(&ts_off, NULL);
     }
     f->regs[REG_CTRL] = ctrl;
+}
+
+// DVB-T2 hardware back end, register access 1 of 4 (see the PLACEHOLDERS above): the
+// configuration software read from L1 (dvbt2_demod_be.h), then enable. From here the DMA carries
+// the back end's stream; the back end starts with the next symbol 0, its frame counter at 0.
+// Also used while it is on, for a change of mode.
+static void t2be_enable(FpgaCtrl* f, const dvbt2_be_cfg_t* c) {
+    if (!f || !f->regs || !f->t2be_ok || !c->valid || !c->supported) return;
+    f->regs[REG_T2BE_FRAME] = (c->ppi & 7U) | ((c->fc & 1U) << 3) | ((c->mod & 3U) << 4) | ((c->cod & 7U) << 6) |
+                              ((c->ti & 1U) << 9) | ((c->data_symbols & 0xfffU) << 16);
+    f->regs[REG_T2BE_CELLS] = (c->plp_cells & 0x1fffffU) | ((c->l1post_cells & 0x7ffU) << 21);
+    f->regs[REG_T2BE_CTRL]  = ((c->max_iter & 0x3fU) << 8) | T2BE_CTRL_P2FWD | T2BE_CTRL_EN;
+}
+
+// Register access 2 of 4: back end off and empty, the front end's records of every symbol on
+// the DMA again (the all-software path).
+static void t2be_disable(FpgaCtrl* f) {
+    if (!f || !f->regs || !f->t2be_ok) return;
+    f->regs[REG_T2BE_CTRL] = ((uint32_t)DVBT2_BE_MAX_ITER << 8) | T2BE_CTRL_P2FWD;
+}
+
+// Register access 3 of 4: 1 = enable is still set (the core clears it when the receiver is
+// stopped or restarted through CTRL, e.g. for another guard interval).
+static int t2be_is_on(const FpgaCtrl* f) {
+    if (!f || !f->regs || !f->t2be_ok) return 0;
+    return (f->regs[REG_T2BE_CTRL] & T2BE_CTRL_EN) ? 1 : 0;
+}
+
+// Register access 4 of 4: the back end's status. flags: bit 0 = map overflow (the decoder
+// clock stopped), bit 1 = cell memory overrun (the decoder is too slow for the signal).
+static void t2be_read_status(const FpgaCtrl* f, uint32_t* broken, uint32_t* p2_dropped, uint32_t* flags) {
+    *broken = *p2_dropped = *flags = 0;
+    if (!f || !f->regs || !f->t2be_ok) return;
+    uint32_t st = f->regs[REG_T2BE_STAT];
+    *broken = st >> 16;
+    *flags = (st >> 2) & 3U;
+    *p2_dropped = f->regs[REG_T2BE_GAIN] >> 16;
 }
 
 // Fresh start of the HW FEC alone (CTRL[6] low for 2 ms holds depuncturer, Viterbi, sync
@@ -568,6 +644,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->all_rates_ok = (cap & CAP_ALL_RATES_BIT) ? 1 : 0;
     f->qam_ok    = (cap & CAP_QAM_BIT) ? 1 : 0;
     f->t2_ok     = (cap & CAP_T2_BIT) ? 1 : 0;
+    f->t2be_ok   = (f->t2_ok && (cap & CAP_T2BE_BIT)) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     g_fec_all_rates = (f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
     g_fec_qam = (f->qam_ok && f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
@@ -1175,7 +1252,10 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
              "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
              "\"l1_ok\":%u,\"l1_fail\":%u,\"mode_changes\":%u,\"blocks\":%llu,\"bad_blocks\":%llu,"
-             "\"ldpc_iterations\":%.2f,\"bch_corrected\":%llu,\"stray_words\":%llu}}",
+             "\"ldpc_iterations\":%.2f,\"bch_corrected\":%llu,\"stray_words\":%llu,"
+             "\"hw_backend\":{\"supported\":%s,\"active\":%s,\"mode_ok\":%s,\"ldpc_fail\":%llu,"
+             "\"overrun_blocks\":%llu,\"seq_errors\":%llu,\"blocks_dropped\":%llu,\"configurations\":%u,"
+             "\"hw_frames_broken\":%u,\"hw_p2_dropped\":%u,\"hw_map_overflow\":%s,\"hw_overrun\":%s}}}",
              g_rx_standard == 1 ? "dvbt2" : "dvbt", (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
              lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[(unsigned)d->cfg.plp_cod % 6] : "",
              lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
@@ -1185,7 +1265,14 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken, d->l1_ok, d->l1_fail,
              d->mode_changes, (unsigned long long)d->blocks, (unsigned long long)d->bad_blocks,
              d->blocks ? (double)d->ldpc_iterations / (double)d->blocks : 0.0,
-             (unsigned long long)d->bch_corrected, (unsigned long long)d->stray_words);
+             (unsigned long long)d->bch_corrected, (unsigned long long)d->stray_words,
+             // hw_backend: supported = the bitstream has it (or -H); active = FEC blocks are coming
+             // from the hardware; mode_ok = the signal's mode is one the hardware handles
+             ((f && f->t2be_ok) || s.be_file) ? "true" : "false", (s.active && s.be_on && d->locked) ? "true" : "false",
+             (s.active && d->be_supported) ? "true" : "false", (unsigned long long)d->be_ldpc_fail,
+             (unsigned long long)d->be_overrun, (unsigned long long)d->be_seq_errors, (unsigned long long)d->be_dropped,
+             d->be_cfg_changes, s.be_hw_broken, s.be_hw_p2_dropped, (s.be_hw_flags & 1U) ? "true" : "false",
+             (s.be_hw_flags & 2U) ? "true" : "false");
 }
 
 static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_flag, const char* err_msg) {
@@ -1414,7 +1501,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              (w->fpga && w->fpga->tps_ok) ? "true" : "false");
     {   // DVB-T2 fields, in place of the closing brace
         size_t len = strlen(out);
-        if (len > 0 && out[len - 1] == '}' && len + 900 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
+        if (len > 0 && out[len - 1] == '}' && len + 1300 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
     }
 }
 
@@ -3974,6 +4061,37 @@ static size_t read_soft_pairs(RxInput* in, int8_t* dst_xy, size_t max_pairs, int
 #define T2_GI_TRY_S   0.6     // guard interval correlator not locked this long: next guard interval
 #define T2_L1_TRY_S   1.2     // locked but no L1 this long: next frequency offset
 #define T2_LOSS_S     1.5     // no L1 this long while decoding: the signal is gone
+// With the hardware back end the stream is thinner (8 P2 records and the FEC blocks per frame, not
+// every symbol): smaller blocks, so that a block does not wait for several frames
+#define T2BE_DMA_BLK    ((uint32_t)DVBT2_RXWORD_RECORD * 4U * 8U)
+#define T2BE_DMA_BLOCKS 32
+
+// Hardware back end (CAP_T2BE_BIT, or a recording of its stream with -H). Reception starts on the
+// all-software path: the front end's records, L1 and everything else in software. When that is
+// locked to a mode the hardware handles, the back end is configured and enabled and the stream
+// becomes its own (dvbt2_demod_be.h: L1 from the P2 records, BCH and BB framing per FEC block).
+// It goes back to the all-software path when L1 describes a mode that is not for the hardware,
+// when the signal is lost (the search for guard interval and offset runs on the front end's
+// records) and when the core dropped the back end's enable.
+// dvbt2_demod_be.h calls this when L1 asks for another configuration than the one written:
+typedef struct {
+    FpgaCtrl* fpga;
+    int hw;             // 1 = there is a back end to write to (0: a recording)
+    int fallback;       // set here: the mode is not one for the hardware
+} T2BeCtx;
+
+static void t2be_on_config(void* user, const dvbt2_be_cfg_t* c) {
+    T2BeCtx* x = (T2BeCtx*)user;
+    if (!c->supported) {
+        fprintf(stderr, "[t2] hardware back end: this mode is not for it (%s)\n", c->reason);
+        x->fallback = 1;
+        return;
+    }
+    fprintf(stderr, "[t2] hardware back end: cfg_ppi %u, cfg_data_symbols %u, cfg_fc %u, cfg_l1post_cells %u, cfg_mod %u, cfg_cod %u, "
+                    "cfg_plp_cells %u, cfg_ti %u, cfg_max_iter %u\n",
+            c->ppi, c->data_symbols, c->fc, c->l1post_cells, c->mod, c->cod, c->plp_cells, c->ti, c->max_iter);
+    if (x->hw) t2be_enable(x->fpga, c);
+}
 
 static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t restore_blk) {
     static uint8_t tsbuf[188 * 256];
@@ -3991,10 +4109,19 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     }
     int have_fpga = (fpga && fpga->regs) ? 1 : 0;
     int icfo = 0, icfo_step = 0, was_locked = 0, eof = 0;
+    // Hardware back end: be_hw = the bitstream has it, be_file = the input file is a recording of
+    // its stream; be_on = the stream is the back end's now. Without either, nothing here differs
+    // from before.
+    int be_hw = (have_fpga && fpga->t2be_ok && in->use_dma) ? 1 : 0;
+    int be_file = (!have_fpga && !in->use_dma && g_t2_be_file) ? 1 : 0;
+    int be_on = 0;
+    T2BeCtx be_ctx = {fpga, be_hw, 0};
+    double t_be_on = 0.0;
+    uint32_t dma_blk = be_hw ? T2BE_DMA_BLK : T2_DMA_BLK, dma_blocks = be_hw ? T2BE_DMA_BLOCKS : T2_DMA_BLOCKS;
     if (in->use_dma) {
         iio_dma_close(&in->dma);
-        if (iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, T2_DMA_BLK, T2_DMA_BLOCKS) != 0) {
-            fprintf(stderr, "[t2] ERROR: cannot open the RX DMA with %u-byte blocks (errno=%d)\n", T2_DMA_BLK, errno);
+        if (iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, dma_blk, dma_blocks) != 0) {
+            fprintf(stderr, "[t2] ERROR: cannot open the RX DMA with %u-byte blocks (errno=%d)\n", dma_blk, errno);
             in->use_dma = 0;
             g_rx_standard = 0;
             dvbt2_demod_close(d);
@@ -4003,11 +4130,17 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         }
         g_rx_dma_ring_bytes = in->dma.num_blocks * in->dma.block_size;
     }
+    if (be_hw) t2be_disable(fpga);  // the front end's records until L1 is known
+    if (be_file) {
+        dvbt2_demod_be_enter(d, t2be_on_config, &be_ctx);
+        be_on = 1;
+    }
     if (have_fpga) {
         fpga->regs[REG_T2_CFG] = 256U << 8;
         fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
     }
-    fprintf(stderr, "[t2] DVB-T2 reception on (%s)\n", in->use_dma ? "FPGA front end" : "recorded words");
+    fprintf(stderr, "[t2] DVB-T2 reception on (%s%s)\n", in->use_dma ? "FPGA front end" : "recorded words",
+            be_on ? ", hardware back end" : "");
     double now = now_sec(), t_stat = now, t_acq = now, t_try = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
     uint64_t last_pkts = ts->ok_pkts;
@@ -4018,6 +4151,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     pthread_mutex_lock(&g_t2_mtx);
     memset(&g_t2_snap, 0, sizeof(g_t2_snap));
     g_t2_snap.active = 1;
+    g_t2_snap.be_file = be_file;
+    g_t2_snap.be_on = be_on;
     pthread_mutex_unlock(&g_t2_mtx);
 
     while (!g_stop && g_rx_standard == 1 && !eof) {
@@ -4042,7 +4177,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             if (cnt == 0) eof = 1;
         }
         do {
-            n = dvbt2_demod_push(d, w, cnt, tsbuf, sizeof(tsbuf));
+            n = be_on ? dvbt2_demod_be_push(d, w, cnt, tsbuf, sizeof(tsbuf)) : dvbt2_demod_push(d, w, cnt, tsbuf, sizeof(tsbuf));
             cnt = 0;
             for (size_t o = 0; o < n; o += 188) {
                 ts->ok_pkts++;
@@ -4052,6 +4187,44 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         if (have_blk) (void)iio_dma_rx_release(&in->dma, bid);
 
         now = now_sec();
+        if (be_file) {
+            if (be_ctx.fallback) {
+                be_ctx.fallback = 0;
+                fprintf(stderr, "[t2] this recording holds no FEC blocks for that mode: nothing to decode\n");
+            }
+        } else if (be_on) {
+            // back to the all-software path?
+            const char* why = NULL;
+            if (be_ctx.fallback) why = "the mode is not for it";
+            else if (!t2be_is_on(fpga)) why = "the receiver was restarted";
+            else if (!s->locked && now - t_be_on >= T2_LOSS_S * ((fpga->decim3) ? 3.0 : 1.0)) why = "no L1 from its stream";
+            if (why) {
+                fprintf(stderr, "[t2] hardware back end off (%s): all-software path\n", why);
+                be_ctx.fallback = 0;
+                t2be_disable(fpga);
+                dvbt2_demod_be_leave(d);
+                be_on = 0;
+                was_locked = 0;
+                t_try = now;
+                t_l1 = now;
+            }
+        } else if (be_hw && s->locked) {
+            // locked on the all-software path: to the hardware when the mode is one for it
+            dvbt2_be_cfg_t hw;
+            if (dvbt2_demod_be_possible(d, &hw)) {
+                fprintf(stderr, "[t2] hardware back end on: cfg_ppi %u, cfg_data_symbols %u, cfg_fc %u, cfg_l1post_cells %u, cfg_mod %u, "
+                                "cfg_cod %u, cfg_plp_cells %u, cfg_ti %u, cfg_max_iter %u\n",
+                        hw.ppi, hw.data_symbols, hw.fc, hw.l1post_cells, hw.mod, hw.cod, hw.plp_cells, hw.ti, hw.max_iter);
+                t2be_enable(fpga, &hw);
+                dvbt2_demod_be_enter(d, t2be_on_config, &be_ctx);
+                dvbt2_demod_be_prime(d, &hw);   // written already: no second configuration for the same values
+                be_ctx.fallback = 0;
+                be_on = 1;
+                t_be_on = now;
+                t_try = now;
+                t_l1 = now;
+            }
+        }
         if (s->l1_ok != prev_l1_ok) { prev_l1_ok = s->l1_ok; t_l1 = now; }
         if (s->frames != prev_frames) {
             if (s->frames_bad == prev_bad) t_frame = now;   // a frame with every block decoded
@@ -4066,6 +4239,11 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         double slow = (have_fpga && fpga->decim3) ? 3.0 : 1.0;
         if (s->locked && have_fpga && now - t_l1 >= T2_LOSS_S * slow) {
             fprintf(stderr, "[t2] no L1 for %.1f s: signal lost\n", now - t_l1);
+            if (be_on) {    // the search runs on the front end's records
+                t2be_disable(fpga);
+                dvbt2_demod_be_leave(d);
+                be_on = 0;
+            }
             dvbt2_demod_unlock(d);
             was_locked = 0;
             t_try = now;
@@ -4075,7 +4253,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             t_acq = now;
             int gi_l = (int)(fpga->regs[REG_STATUS] & 1U);
             int next_gi = 0;
-            if (s->locked) {
+            if (s->locked || be_on) {   // be_on: on its way to lock on the back end's stream, or back out of it above
                 t_try = now;
             } else if (g_gi_search_restart) {       // retuned: start over on this guard interval
                 g_gi_search_restart = 0;
@@ -4145,6 +4323,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             pthread_mutex_lock(&g_t2_mtx);
             g_t2_snap.st = *s;
             g_t2_snap.icfo = icfo;
+            g_t2_snap.be_on = be_on;
+            if (be_hw) t2be_read_status(fpga, &g_t2_snap.be_hw_broken, &g_t2_snap.be_hw_p2_dropped, &g_t2_snap.be_hw_flags);
             if (have_fpga) {
                 uint32_t t2s = fpga->regs[REG_T2_STAT];
                 g_t2_snap.frame_sync = (int)(t2s & 1U);
@@ -4160,10 +4340,17 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     "%llu packets, %llu CRC errors\n",
             s->frames, s->frames_bad, s->frames_broken, s->l1_ok, s->l1_fail, (unsigned long long)s->packets,
             (unsigned long long)s->crc_errors);
+    if (be_hw || be_file)
+        fprintf(stderr, "[t2] hardware back end: %llu FEC blocks (%llu not decoded, %llu with LDPC parity checks failing, "
+                        "%llu dropped), %u configurations\n",
+                (unsigned long long)s->blocks, (unsigned long long)s->bad_blocks, (unsigned long long)s->be_ldpc_fail,
+                (unsigned long long)s->be_dropped, s->be_cfg_changes);
+    if (be_hw) t2be_disable(fpga);      // the back end off, the front end's records on the DMA
     int ok = (s->frames > 0 && s->frames_bad == 0) ? 0 : 1;
     pthread_mutex_lock(&g_t2_mtx);
     g_t2_snap.st = *s;
     g_t2_snap.active = 0;
+    g_t2_snap.be_on = 0;
     pthread_mutex_unlock(&g_t2_mtx);
     dvbt2_demod_close(d);
     pthread_mutex_lock(&g_web.stats_lock);
@@ -4197,6 +4384,8 @@ static void usage(const char* prog) {
             "  -T               MPEG-TS passthrough relay mode (read 188B TS on -i, serve Web UI/UDP)\n"
             "  -2               DVB-T2. With -f: start in DVB-T2 (needs the T2 front end in the bitstream).\n"
             "                   Without -f: -i is a recording of the front end's 32-bit words\n"
+            "  -H               With -2 -i and no -f: the recording is of the stream behind the hardware\n"
+            "                   DVB-T2 back end (P2 records, FEC block records, frame records)\n"
             "  -u <ip:port>     Stream raw UDP MPEG-TS (7x188=1316B/pkt)\n"
             "  -w <port>        Start built-in HTTP Web UI + live /stream.ts (e.g. 8088)\n"
             "  -W <dir>         Web assets directory (default: /root/dvbt-web)\n"
@@ -4229,7 +4418,7 @@ int main(int argc, char** argv) {
     int force_sw_fec     = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:u:w:W:f:g:r:c:P:A:V:S:F:B:b:E:TDN2h")) != -1) {
+    while ((opt = getopt(argc, argv, "i:o:u:w:W:f:g:r:c:P:A:V:S:F:B:b:E:TDN2Hh")) != -1) {
         switch (opt) {
             case 'i': in_path = optarg; break;
             case 'D': direct_dma = 1; break;
@@ -4267,6 +4456,7 @@ int main(int argc, char** argv) {
             case 'b': bench_iters = atoi(optarg); break;
             case 'T': ts_relay_mode = 1; break;
             case '2': g_rx_standard = 1; break;
+            case 'H': g_t2_be_file = 1; break;
             default: usage(argv[0]); return 1;
         }
     }

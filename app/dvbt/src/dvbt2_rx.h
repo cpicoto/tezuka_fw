@@ -71,6 +71,25 @@ const dvbt2_frame_t* dvbt2_rx_layout(const dvbt2_rx_t* rx);
 // start on a packet boundary in general. Returns the number of FEC blocks not decoded.
 int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats);
 
+// ---- The end of the chain alone, for FEC blocks decoded elsewhere (the hardware back end of
+// fpga/dvbt/docs/t2_rx_back_end.md: everything up to and including LDPC is in the FPGA) ----
+//
+// A handle for dvbt2_rx_block only: as dvbt2_rx_open, without the buffers for the cells of a
+// frame (dvbt2_rx_frame on it decodes nothing). dvbt2_rx_layout works on it.
+dvbt2_rx_t* dvbt2_rx_open_blocks(const dvbt2_cfg_t* cfg, int* err);
+int dvbt2_rx_block_bits(const dvbt2_rx_t* rx);  // kLdpc: bits of one FEC block after LDPC
+int dvbt2_rx_block_bytes(const dvbt2_rx_t* rx); // transport stream bytes one FEC block gives
+
+// One FEC block after LDPC: the kLdpc hard bits (the BCH codeword) packed as in the FEC block
+// record of the FPGA, words[0 .. ceil(kLdpc / 32)): bytes in the order of the bits, first bit
+// in bit 7 of a byte, first byte in bits 7:0 of a word. BCH, BB de-scrambler, BBHEADER, CRC-8,
+// sync bytes: the same code as the end of dvbt2_rx_frame, and the same continuing stream
+// (blocks must be given in order). `ts` receives dvbt2_rx_block_bytes() bytes. The figures of
+// this block are added to *stats (the caller clears it; ldpc_iterations is not touched).
+// Returns 0, or 1 when BCH could not correct the block (its bytes are given out all the same,
+// as dvbt2_rx_frame does). Works on a handle of either open function.
+int dvbt2_rx_block(dvbt2_rx_t* rx, const uint32_t* words, uint8_t* ts, dvbt2_rx_stats_t* stats);
+
 #ifdef __cplusplus
 }
 #endif
