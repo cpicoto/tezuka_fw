@@ -279,6 +279,7 @@
       <div class="stat"><div class="k">FIFO / Underruns</div><div class="v" id="s-fifo">0 / 0</div></div>
       <div class="stat"><div class="k">Live TS In Pkts</div><div class="v" id="s-in">0</div></div>
       <div class="stat"><div class="k">Null Stuff Pkts</div><div class="v" id="s-null">0</div></div>
+      <div class="stat" style="grid-column: 1 / -1;" title="Video codec of the program on air, from its PMT. The board passes H.264 and H.265 through; it does not transcode."><div class="k">Video On Air</div><div class="v" id="s-vcodec">--</div></div>
     </div>
 
     <hr style="border:0;border-top:1px solid var(--border);margin:16px 0;">
@@ -886,6 +887,18 @@ async function poll() {
     fifoEl.style.color = (fp.underruns > 0) ? 'var(--red)' : ((fp.clip_count > 0) ? 'var(--accent)' : '');
     document.getElementById('s-in').textContent = Number(s.in_pkts || 0).toLocaleString();
     document.getElementById('s-null').textContent = Number(s.null_pkts || 0).toLocaleString();
+    {
+      // codec of the transmitted program; an H.265 program gives no picture on H.264-only receivers
+      const lbl = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+      const vc = document.getElementById('s-vcodec');
+      if (vc) {
+        let txt = s.on_air ? (lbl[s.video_codec] || 'not known yet') : '--';
+        if (s.on_air && lbl[s.video_codec] && s.video_pid) txt += ` on PID 0x${Number(s.video_pid).toString(16)}`;
+        if (s.hevc_on_air) txt += ' - receivers with only an H.264 / MPEG-2 decoder (HiDes HV-120) show no picture';
+        vc.textContent = txt;
+        vc.style.color = s.hevc_on_air ? 'var(--yellow, #e0b000)' : '';
+      }
+    }
   } catch (e) {
     if (IS_HTTPS) {
       const banner = document.getElementById('status-banner');

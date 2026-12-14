@@ -54,10 +54,15 @@
 #include "dvbt_aux.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
+#include "dvbt_codec.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
 static Mux g_mux;
+// Video codec (H.264 / HEVC pass-through, dvbt_codec.h): of the stream as transmitted, read from the PAT /
+// PMT of every packet handed to the modulator; and the codec the RTMP remuxer's bitstream filters are for.
+static CodecSniff g_tx_codec;
+static int g_rtmp_codec = VC_H264;               // atomic; follows the publisher (rtmp_remux_thread)
 #define MUX_CFG_FILE "/boot/dvbt/mux.json"
 
 static volatile sig_atomic_t g_stop = 0;
@@ -2006,6 +2011,7 @@ static void* tx_mod_thread(void* arg) {
                 }
             }
             tap_push(pkt);                          // GET /stream.ts: the output as transmitted
+            codec_sniff_pkt(&g_tx_codec, pkt);      // status: video codec of the program(s) on air
             int use_hw_tx_fec = tx_fpga_has_hw_fec(d->fpga);
             int push_ready = 0;
             uint32_t push_bytes = 0;
@@ -2917,6 +2923,16 @@ static void* rtmp_remux_thread(void* arg) {
         int cur_mux_mode = g_mux.enabled;
         char mux_str[32];
         snprintf(mux_str, sizeof(mux_str), "%d", cur_mux);
+        // Bitstream filters are per codec and ffmpeg wants them before it has seen the publisher: start
+        // with the codec of the last publisher (H.264 at boot), read ffmpeg's log through a pipe, and when
+        // it names another codec start again with that codec's filters (the publisher reconnects once).
+        int cur_codec = __atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED);
+        const char* bsf_v = codec_rtmp_bsf(cur_codec);
+        CodecLogScan log_scan;
+        codec_log_reset(&log_scan);
+        int log_fd[2] = {-1, -1};
+        if (pipe2(log_fd, O_CLOEXEC) != 0) { log_fd[0] = log_fd[1] = -1; }
+        else (void)fcntl(log_fd[0], F_SETFL, fcntl(log_fd[0], F_GETFL) | O_NONBLOCK);
 
         pid_t pid = fork();
         if (pid == 0) {
@@ -2924,6 +2940,7 @@ static void* rtmp_remux_thread(void* arg) {
             if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
             int dnw = open("/dev/null", O_WRONLY);
             if (dnw >= 0) { dup2(dnw, STDOUT_FILENO); close(dnw); }
+            if (log_fd[1] >= 0) { dup2(log_fd[1], STDERR_FILENO); close(log_fd[1]); close(log_fd[0]); }
             execl(bin, "ffmpeg_remux",
                   "-hide_banner", "-nostats", "-loglevel", "info",
                   "-listen", "1", "-fflags", "+nobuffer+genpts+discardcorrupt", "-flags", "low_delay",
@@ -2931,7 +2948,7 @@ static void* rtmp_remux_thread(void* arg) {
                   "-i", rtmp_url,
                   "-map", "0:v:0", "-map", "0:a:0?",
                   "-c:v", "copy", "-c:a", "copy",
-                  "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert:tick_rate=60000/1001:fixed_frame_rate_flag=1",
+                  "-bsf:v", bsf_v,
                   "-flush_packets", "1", "-muxdelay", "0.35", "-muxpreload", "0.35", "-max_interleave_delta", "200000",
                   "-f", "mpegts", "-mpegts_flags", "+resend_headers",
                   "-mpegts_transport_stream_id", "435",
@@ -2945,12 +2962,22 @@ static void* rtmp_remux_thread(void* arg) {
                   tcp_url, (char*)NULL);
             _exit(127);
         }
+        if (log_fd[1] >= 0) { close(log_fd[1]); log_fd[1] = -1; }
         if (pid > 0) {
             pthread_mutex_lock(&d->lock);
             d->rtmp_pid = pid;
             pthread_mutex_unlock(&d->lock);
             int st = 0;
             while (!g_stop) {
+                int seen = codec_log_pump(log_fd[0], &log_scan);
+                if (codec_rtmp_supported(seen) && seen != cur_codec) {
+                    fprintf(stderr, "[rtmp] publisher sends %s, remuxer was started for %s: restarting with %s filters\n",
+                            codec_name(seen), codec_name(cur_codec), codec_name(seen));
+                    __atomic_store_n(&g_rtmp_codec, seen, __ATOMIC_RELAXED);
+                    kill(pid, SIGTERM);
+                    waitpid(pid, &st, 0);
+                    break;
+                }
                 pid_t r = waitpid(pid, &st, WNOHANG);
                 if (r == pid || r < 0) break;
                 pthread_mutex_lock(&d->lock);
@@ -2973,7 +3000,15 @@ static void* rtmp_remux_thread(void* arg) {
             pthread_mutex_lock(&d->lock);
             d->rtmp_pid = -1;
             pthread_mutex_unlock(&d->lock);
+            // what ffmpeg wrote before it exited (a wrong-codec start fails as soon as the output is set up)
+            int seen = codec_log_pump(log_fd[0], &log_scan);
+            if (codec_rtmp_supported(seen) && seen != cur_codec) {
+                fprintf(stderr, "[rtmp] publisher sent %s, remuxer was started for %s: next start uses %s filters\n",
+                        codec_name(seen), codec_name(cur_codec), codec_name(seen));
+                __atomic_store_n(&g_rtmp_codec, seen, __ATOMIC_RELAXED);
+            }
         }
+        if (log_fd[0] >= 0) close(log_fd[0]);
         if (!g_stop) {
             struct timespec slp = {0, 200000000L}; // 200 ms before re-arming RTMP listener
             nanosleep(&slp, NULL);
@@ -3305,6 +3340,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     int in_ovl = mux_src_overload(s0, mux_now_ns(), &in_ovl_s);
     uint64_t in_in = s0->in_pkts, in_out = s0->out_pkts, in_drop = s0->drop_pkts, in_ovf = s0->ovf_pkts;
     uint64_t in_ovf_ep = s0->ovf_episodes;
+    unsigned in_vtype = 0, aux_vtype = 0;            // stream_type of the input's and the aux input's video
+    for (int k = 0; k < s0->n_es; ++k) if (s0->es[k].is_video) in_vtype = s0->es[k].type;
     pthread_mutex_unlock(&s0->lock);
     MuxSource* a = &m->aux.s;
     pthread_mutex_lock(&a->lock);
@@ -3313,7 +3350,7 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     mux_json_esc(m->aux.card_path, cp, sizeof(cp));
     uint16_t av = 0, aa = 0;
     for (int k = 0; k < a->n_es; ++k) {
-        if (a->es[k].is_video) av = a->es[k].out_pid;
+        if (a->es[k].is_video) { av = a->es[k].out_pid; aux_vtype = a->es[k].type; }
         if (a->es[k].is_audio) aa = a->es[k].out_pid;
     }
     int aux_run = mux_src_running(a, mux_now_ns());
@@ -3324,7 +3361,7 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         "\"safety\":{\"deadman_sec\":%d,\"max_tx_sec\":%d,\"eff_deadman_sec\":%d,\"eff_max_tx_sec\":%d,"
         "\"netmode_min_sec\":%d,\"tot_rem_s\":%.0f,\"rx_input_age_s\":%.1f,\"hb_age_s\":%.1f},"
         "\"pids\":{\"video\":%u,\"aux_video\":%u,\"aux_audio\":%u,\"default_audio_pid\":%u,\"clock\":\"%s\","
-        "\"input_present\":%s,\"input_video\":%s},"
+        "\"input_present\":%s,\"input_video\":%s,\"video_codec\":\"%s\",\"aux_video_codec\":\"%s\"},"
         "\"aux\":{\"enabled\":%s,\"origin\":\"%s\",\"running\":%s,\"on_air\":%s,\"port\":%d,\"endpoint_datagrams\":%llu,"
         "\"endpoint_rtp\":%llu,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,"
         "\"testcard\":%s,\"testcard_ok\":%s,\"testcard_path\":\"%s\",\"testcard_kbps\":%.0f,\"testcard_loop_s\":%.3f},"
@@ -3335,6 +3372,7 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
         MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_aux ? aa : 0, m->default_audio_pid,
         (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
+        m->lay_main_video ? codec_stream_type_name(in_vtype) : "", m->lay_aux ? codec_stream_type_name(aux_vtype) : "",
         m->aux.enabled ? "true" : "false", org, aux_run ? "true" : "false", m->lay_aux ? "true" : "false", m->aux.port,
         (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
         (unsigned long long)a->in_pkts, (unsigned long long)a->out_pkts, (unsigned long long)a->drop_pkts,
@@ -3594,6 +3632,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     dvbt_stream_key_assess(d->rtmp_key, d->callsign, &rtmp_ka);
     char dev_name[DVBT_DEVNAME_MAX + 1];
     dvbt_device_name(dev_name, sizeof(dev_name));
+    // video codec of the program on air (service 1 in mux mode); "unknown" while nothing is transmitted
+    int vid_pid = 0, vid_st = 0;
+    int vid_codec = d->on_air ? codec_sniff_primary(&g_tx_codec, &vid_pid, &vid_st) : VC_UNKNOWN;
     snprintf(out, sz,
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,"
@@ -3611,7 +3652,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
              "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
-             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu}",
+             "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
+             "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\"}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -3650,7 +3692,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
              sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
-             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf);
+             (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf,
+             codec_name(vid_codec), vid_st, vid_pid, (d->on_air && codec_sniff_any_hevc(&g_tx_codec)) ? "true" : "false",
+             codec_name(__atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED)));
     pthread_mutex_unlock(&d->lock);
 }
 

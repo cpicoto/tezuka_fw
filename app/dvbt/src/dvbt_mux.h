@@ -46,6 +46,7 @@
 #include <time.h>
 #include <math.h>
 #include "dvbt_si.h"
+#include "dvbt_codec.h"
 
 #define MUX_MAX_SRC     4
 #define MUX_MAX_ES      8
@@ -1374,8 +1375,8 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
              ovl ? "true" : "false", ovl_s, (unsigned long long)s->ovf_pkts, (unsigned long long)s->ovf_other_pkts,
              (unsigned long long)s->ovf_episodes);
         for (int k = 0; k < s->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
-                 s->es[k].type, s->es[k].in_pid, s->es[k].out_pid,
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 s->es[k].type, codec_stream_type_name(s->es[k].type), s->es[k].in_pid, s->es[k].out_pid,
                  s->es[k].is_video ? "video" : s->es[k].is_audio ? "audio" : s->es[k].is_data ? "data" : "other",
                  (unsigned long long)s->es[k].out_pkts, (unsigned long long)s->es[k].drop_pkts);
         MUXJ("]}");
@@ -1407,8 +1408,8 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
              (unsigned long long)m->aux.pts_mapped, (unsigned long long)m->aux.unmapped_drops, a->cap_kbps,
              (unsigned long long)a->ovf_pkts);
         for (int k = 0; k < a->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
-                 a->es[k].type, a->es[k].in_pid, a->es[k].out_pid,
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 a->es[k].type, codec_stream_type_name(a->es[k].type), a->es[k].in_pid, a->es[k].out_pid,
                  a->es[k].is_video ? "video" : a->es[k].is_audio ? "audio" : "dropped", (unsigned long long)a->es[k].out_pkts,
                  (unsigned long long)a->es[k].drop_pkts);
         MUXJ("]}}");

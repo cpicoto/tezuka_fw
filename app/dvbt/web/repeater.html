@@ -82,7 +82,7 @@
   /* Quarter-size monitor: half the width of the page, 16:9 */
   .video-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border-soft); }
   .video-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
-  .video-wrap .nosig { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 0.9rem; pointer-events: none; }
+  .video-wrap .nosig { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 0.9rem; pointer-events: none; text-align: center; padding: 0 16px; }
   .onair-tag { position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 6px; font-weight: 800; font-size: 0.8rem; letter-spacing: 0.1em; background: #c93b2b; color: #fff; display: none; box-shadow: 0 0 14px rgba(201,59,43,0.7); animation: pulse 1.2s ease-in-out infinite; }
   .video-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 
@@ -697,6 +697,19 @@ $('btn-stop').addEventListener('click', async () => {
 const video = $('video');
 let player = null, reconnectTimer = null, lastVideoTime = -1, stallTicks = 0;
 let mediaInfo = '';
+// H.265 (HEVC) programs: the repeater only passes the stream on; this monitor decodes it in the browser
+// through Media Source Extensions (mpegts.js), so that is what must know the codec.
+const HEVC_MSE_OK = (() => {
+  const types = ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+  try {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    if (MS && MS.isTypeSupported && types.some(t => MS.isTypeSupported(t))) return true;
+  } catch (e) {}
+  return false;
+})();
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+let hevcBlocked = false;   // the received program is H.265 and this browser cannot decode it
+
 function destroyPlayer() {
   if (!player) return;
   try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
@@ -709,6 +722,7 @@ function scheduleReconnect(reason) {
 }
 function startPlayer() {
   destroyPlayer();
+  if (hevcBlocked) return;
   if (!window.mpegts || !window.mpegts.isSupported()) { $('player-info').textContent = 'This browser cannot play MPEG-TS (no MSE)'; return; }
   const tok = getAuthToken();
   const url = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
@@ -884,7 +898,7 @@ function renderRep() {
   let auxTxt = 'aux off';
   if (a.enabled) {
     auxTxt = a.origin === 'endpoint' ? `aux stream on :${a.port}` : a.origin === 'testcard' ? 'test card' : 'no aux stream';
-    if (a.on_air && p.aux_video) auxTxt += `, video 0x${p.aux_video.toString(16)}`;
+    if (a.on_air && p.aux_video) auxTxt += `, video 0x${p.aux_video.toString(16)}` + (CODEC_LABEL[p.aux_video_codec] ? ` ${CODEC_LABEL[p.aux_video_codec]}` : '');
     if (a.on_air && p.aux_audio) auxTxt += `, audio 0x${p.aux_audio.toString(16)}`;
     if (a.testcard && !a.testcard_ok && a.testcard_path) auxTxt += ', test card missing';
   }
@@ -918,9 +932,19 @@ function render() {
     const mer = Number(s.mer_db);
     $('s-mer').textContent = tsLocked && isFinite(mer) && mer > 0 ? `${mer.toFixed(1)} dB` : '--';
     rxTsMbps = tsLocked ? Number(s.ts_mbps) || 0 : 0;
-    $('s-video').textContent = tsLocked ? (mediaInfo || 'waiting for video...') : 'no signal';
-    $('nosig').style.display = tsLocked && video.videoWidth ? 'none' : '';
-    $('nosig').textContent = tsLocked ? 'Locked, waiting for video...' : 'No signal';
+    // codec from the receiver daemon (the program's PMT); picture details from the player once it decodes
+    const rxCodec = tsLocked ? (s.video_codec || 'unknown') : 'unknown';
+    const rxCodecLbl = CODEC_LABEL[rxCodec] || '';
+    hevcBlocked = rxCodec === 'hevc' && !HEVC_MSE_OK;
+    $('s-video').textContent = !tsLocked ? 'no signal'
+      : hevcBlocked ? 'H.265 (HEVC), not decodable in this browser'
+      : (mediaInfo || (rxCodecLbl ? `${rxCodecLbl}, waiting for video...` : 'waiting for video...'));
+    $('nosig').style.display = tsLocked && video.videoWidth && !hevcBlocked ? 'none' : '';
+    $('nosig').textContent = !tsLocked ? 'No signal'
+      : hevcBlocked ? `H.265 (HEVC) program: this browser cannot decode it, so there is no picture here. ` +
+                      `Received at ${(Number(s.ts_mbps) || 0).toFixed(2)} Mbps, ${Number(s.ok_pkts || 0).toLocaleString()} packets ok, ` +
+                      `${Number(s.bad_pkts || 0).toLocaleString()} bad.`
+      : 'Locked, waiting for video...';
     $('s-rep').textContent = s.repeat_out ? Number(s.repeat_pkts || 0).toLocaleString() : 'feed off';
   } else {
     setBadge('b-rx', 'RX: OFFLINE', 'err');
@@ -960,7 +984,11 @@ function render() {
     const tot = sf.max_tx_sec > 0 ? (t.on_air && sf.tot_rem_s >= 0 ? `TOT ${fmtT(sf.tot_rem_s)} left` : `TOT ${fmtT(sf.max_tx_sec)}`) : 'TOT off';
     $('s-safety').textContent = (sf.tripped === 1 ? 'TRIPPED (session lost) · ' : sf.tripped === 2 ? 'TRIPPED (max TX time) · ' : '') + `${dm} · ${tot}`;
     $('s-safety').style.color = sf.tripped ? 'var(--red)' : '';
-    $('lbl-session').textContent = t.on_air && ss.active ? `on air ${fmtT(ss.duration_s)}` : '';
+    $('lbl-session').textContent = (t.on_air && ss.active ? `on air ${fmtT(ss.duration_s)}` : '') +
+      (t.on_air && CODEC_LABEL[t.video_codec] ? ` · ${CODEC_LABEL[t.video_codec]}` : '');
+    // an H.265 program on air: receivers that only decode H.264 / MPEG-2 (HiDes HV-120) show no picture
+    $('lbl-session').title = t.hevc_on_air ? 'An H.265 (HEVC) program is on air. Receivers with only an H.264 / MPEG-2 decoder, such as the HiDes HV-120, show no picture for it.' : '';
+    $('lbl-session').style.color = t.hevc_on_air ? 'var(--accent)' : '';
   } else {
     setBadge('b-tx', 'TX: OFFLINE', 'err');
   }
@@ -1153,6 +1181,13 @@ setInterval(() => {
   if (!tsLocked) {
     stallTicks = 0;
     if (player) { destroyPlayer(); mediaInfo = ''; $('player-info').textContent = 'Player: waiting for lock'; }
+    return;
+  }
+  if (hevcBlocked) {       // no decoder for it here: the status shows the stream statistics instead
+    stallTicks = 0;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (player) { destroyPlayer(); mediaInfo = ''; }
+    $('player-info').textContent = 'H.265: no decoder in this browser (stream statistics only)';
     return;
   }
   if (!player && !reconnectTimer) { startPlayer(); return; }

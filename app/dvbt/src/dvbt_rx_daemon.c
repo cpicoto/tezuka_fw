@@ -51,6 +51,7 @@
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
+#include "dvbt_codec.h"
 #include <netdb.h>
 
 #ifdef __ARM_NEON
@@ -129,6 +130,9 @@ static int pilot_sel_to_taps(int sel) {
 
 // RF input port for the DVB-T demodulator: 1 = RX1, 2 = RX2 (needs chan_sel_ok)
 static volatile int g_rf_port = 1;
+// Video codec of the received program (dvbt_codec.h): fed by ts_emit_packet, read by the status JSON
+static CodecSniff g_rx_codec;
+
 // Repeater feed to the TX daemon on this board (POST /api/repeat; see ts_emit_packet)
 #define REPEAT_UDP_PORT 5000
 static volatile int g_repeat_out = 0;
@@ -1284,6 +1288,10 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     const char* arch = hw_fec ? "FPGA-HW-FEC" : "Scalar-DualCore";
 #endif
 
+    // video codec of the received program, from its PAT / PMT; "unknown" without TS lock
+    int vid_pid = 0, vid_st = 0;
+    int vid_codec = ts_l ? codec_sniff_primary(&g_rx_codec, &vid_pid, &vid_st) : VC_UNKNOWN;
+
     snprintf(out, out_sz,
              "{\"ok\":%s,\"error\":\"%s\",\"device_name\":\"%s\",\"arch\":\"%s\",\"dma_mode\":\"%s\",\"net_lock\":%s,"
              "\"repeat_out\":%s,\"repeat_pkts\":%llu,"
@@ -1298,6 +1306,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"input_strong\":%s,\"input_note\":\"%s\",\"input_strong_gain_db\":%.0f,"
              "\"decoder\":%s,\"capabilities\":%s,\"locks\":%s,\"cfo_hz\":%.1f,\"ts_bitrate_bps\":%lld,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
+             "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,"
              "\"fpga\":{\"present\":%s,\"hw_fec\":%s,\"gi_locked\":%s,\"eq_locked\":%s,\"decim3\":%s,"
              "\"icfo_bins\":%d,\"fcfo_hz\":%.2f,\"agc_shift\":%d,\"dma_words\":%u,\"mer\":%s,\"tps\":%s}}",
              ok_flag ? "true" : "false", err_msg ? err_msg : "", dev_name, arch,
@@ -1317,6 +1326,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              input_strong ? "true" : "false", input_note, rx_strong_gain_db(freq_hz),
              decoder_json, caps_json, locks_json, cfo_hz, ts_bps,
              cpu_tot, cpu_main, cpu_acs, cpu_ber, cpu_st2, g_pv_every,
+             codec_name(vid_codec), vid_st, vid_pid,
              fpga_present ? "true" : "false",
              hw_fec ? "true" : "false",
              gi_l ? "true" : "false",
@@ -3032,6 +3042,7 @@ static void repeat_send(TsPipeline* ts) {
 
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     pts_probe_pkt(pkt);
+    codec_sniff_pkt(&g_rx_codec, pkt);              // status: video codec of the received program
     if (g_repeat_out && g_web.ts_locked) {
         memcpy(&ts->rep_buf[ts->rep_fill], pkt, 188);
         ts->rep_fill += 188;

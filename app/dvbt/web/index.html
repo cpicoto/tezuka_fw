@@ -290,6 +290,7 @@
     <span id="b-gi" class="badge">GI SYNC: --</span>
     <span id="b-eq" class="badge">EQ LOCK: --</span>
     <span id="b-ts" class="badge">TS LOCK: --</span>
+    <span id="b-codec" class="badge" style="display:none;" title="Video codec of the received program, from its PMT"></span>
     <span id="b-arch" class="badge">ARM-NEON</span>
     <a id="lnk-tx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">TX Control &nearr;</span></a>
   </div>
@@ -301,6 +302,7 @@
     <h2>Live Monitor</h2>
     <div class="video-wrap">
       <video id="video" controls autoplay muted playsinline></video>
+      <div id="codec-note" style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;flex-direction:column;gap:8px;padding:16px;text-align:center;background:#000;color:#ddd;font-size:0.9rem;line-height:1.4;"></div>
     </div>
     <div class="video-bar">
       <div class="btn-group">
@@ -767,6 +769,57 @@ gRange.addEventListener('input', updateGainUI);
 gMode.addEventListener('change', updateGainUI);
 updateGainUI();
 
+// H.265 (HEVC) programs: the board only passes the stream on, the picture is decoded in this browser.
+// mpegts.js plays through Media Source Extensions, so that is what must know the codec.
+const HEVC_MSE_OK = (() => {
+  const types = ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+  try {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    if (MS && MS.isTypeSupported && types.some(t => MS.isTypeSupported(t))) return true;
+  } catch (e) {}
+  return false;
+})();
+const HEVC_FILE_OK = (() => {      // a decoder is there, but not for live streams
+  try { return !!document.createElement('video').canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'); } catch (e) { return false; }
+})();
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+let hevcBlocked = false;           // an HEVC program is being received and this browser cannot decode it
+
+function updateCodec(s) {
+  const codec = s.ts_locked ? (s.video_codec || 'unknown') : 'unknown';
+  const badge = document.getElementById('b-codec');
+  const note = document.getElementById('codec-note');
+  if (badge) {
+    badge.style.display = CODEC_LABEL[codec] ? 'inline-block' : 'none';
+    badge.textContent = CODEC_LABEL[codec] || '';
+    badge.className = 'badge' + ((codec === 'hevc' && !HEVC_MSE_OK) ? ' warn' : '');
+  }
+  const blocked = (codec === 'hevc' && !HEVC_MSE_OK);
+  if (blocked !== hevcBlocked) {
+    hevcBlocked = blocked;
+    if (blocked) {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      destroyPlayerOnly();
+    } else if (wantPlay) {
+      startPlayerInternal();
+    }
+  }
+  if (!note) return;
+  if (!blocked) { note.style.display = 'none'; return; }
+  // no picture here: say why, and show that the stream itself is arriving
+  const pid = s.video_pid ? ('0x' + Number(s.video_pid).toString(16)) : '--';
+  const line = (k, v) => `<div><span style="color:#888">${k}</span> ${v}</div>`;
+  note.style.display = 'flex';
+  note.innerHTML =
+    '<div style="font-weight:600;color:#fff">H.265 (HEVC) program</div>' +
+    '<div>This browser cannot decode H.265' + (HEVC_FILE_OK ? ' in a live stream' : '') +
+    ', so there is no picture here. The signal is received and can be watched in a player that has an H.265 decoder (the stream is at /stream.ts).</div>' +
+    '<div class="mono" style="font-size:0.8rem;color:#bbb">' +
+    line('video PID', pid) + line('TS rate', (s.ts_mbps || 0).toFixed(2) + ' Mbps') +
+    line('packets', (s.ok_pkts || 0) + ' ok / ' + (s.bad_pkts || 0) + ' bad') + '</div>';
+  playerInfo.textContent = 'H.265: no decoder in this browser (stream statistics only)';
+}
+
 function destroyPlayerOnly() {
   if (player) {
     try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
@@ -785,6 +838,7 @@ function scheduleReconnect(reason) {
 
 function startPlayerInternal() {
   destroyPlayerOnly();
+  if (hevcBlocked) return;         // updateCodec() starts the player again when the program changes
   if (!window.mpegts || !window.mpegts.isSupported()) {
     playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
     return;
@@ -816,7 +870,7 @@ function startPlayerInternal() {
     if (player !== p) return;
     const res = info.width ? `${info.width}x${info.height}` : '';
     const fps = info.fps ? `${info.fps.toFixed(2)}fps` : '';
-    playerInfo.textContent = `Locked: ${info.videoCodec || 'H.264'} ${res} ${fps}`;
+    playerInfo.textContent = `Locked: ${info.videoCodec || 'video'} ${res} ${fps}`;
   });
   p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
     if (player !== p) return;
@@ -1207,6 +1261,7 @@ async function pollStatus() {
     }
     setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
     updateDetected(s);
+    updateCodec(s);
     document.getElementById('b-arch').textContent = s.arch || 'FEC';
 
     if (s.fpga && s.fpga.present) {
