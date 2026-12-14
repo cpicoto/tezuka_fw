@@ -189,7 +189,45 @@ typedef struct {
     int      mod_code;     // 0 QPSK, 1 16-QAM, 2 64-QAM
     int      fec_code;     // 0 1/2, 1 2/3, 2 3/4, 3 5/6, 4 7/8
     int      gi_sel;       // 0 1/32, 1 1/16, 2 1/8, 3 1/4
+    // DVB-T2 (t2 != 0): the NIT carries a T2_delivery_system_descriptor instead of the terrestrial one, and
+    // mod_code / fec_code are not used (the PLP constellation and code rate are in the L1 signalling only).
+    // The ids are those of the L1 signalling (dvbt2_cfg_t: plp_id, t2_system_id, cell_id, network_id); the
+    // multiplexer uses t2_network_id as the NIT's network_id, so that it equals the L1 NETWORK_ID.
+    int      t2;
+    uint8_t  t2_plp_id;
+    uint16_t t2_system_id;
+    uint16_t t2_cell_id;
+    uint16_t t2_network_id;
 } SiDelivery;
+
+// T2_delivery_system_descriptor (EN 300 468 clause 6.4.6.3): extension descriptor 0x7F with
+// descriptor_tag_extension 0x04. Long form with one cell and its centre frequency, no TFS, no subcells:
+//   plp_id(8) T2_system_id(16) SISO/MISO(2) bandwidth(4) reserved(2) guard_interval(3) transmission_mode(3)
+//   other_frequency_flag(1) tfs_flag(1) cell_id(16) centre_frequency(32, 10 Hz units) subcell_info_loop_length(8)
+// SISO, 2K, and the guard interval code of the L1 (0..3 = 1/32, 1/16, 1/8, 1/4 in both). bandwidth has
+// 0=8, 1=7, 2=6, 3=5, 4=10, 5=1.712 MHz; other amateur bandwidths get the closest of these.
+// Writes 15 bytes at d and returns 15.
+static inline void si_delivery_set_t2(SiDelivery* dv, uint32_t freq_hz, double bw_mhz, int gi, int plp_id,
+                                      int t2_system_id, int cell_id, int network_id) {
+    dv->t2 = 1;
+    dv->freq_hz = freq_hz; dv->bw_mhz = bw_mhz; dv->gi_sel = gi & 3;
+    dv->t2_plp_id = (uint8_t)plp_id; dv->t2_system_id = (uint16_t)t2_system_id;
+    dv->t2_cell_id = (uint16_t)cell_id; dv->t2_network_id = (uint16_t)network_id;
+}
+
+static inline size_t si_desc_t2_delivery(uint8_t* d, const SiDelivery* dv) {
+    unsigned bwc = (dv->bw_mhz >= 7.5) ? 0 : (dv->bw_mhz >= 6.5) ? 1 : (dv->bw_mhz >= 5.5) ? 2 : (dv->bw_mhz >= 3.356) ? 3 : 5;
+    uint32_t f10 = dv->freq_hz / 10U;
+    d[0] = 0x7F; d[1] = 13; d[2] = 0x04;
+    d[3] = dv->t2_plp_id;
+    si_put16(&d[4], dv->t2_system_id);
+    d[6] = (uint8_t)((0 << 6) | (bwc << 2) | 0x03);                          // SISO, bandwidth, reserved
+    d[7] = (uint8_t)(((unsigned)(dv->gi_sel & 3) << 5) | (0 << 2) | (0 << 1) | 0);   // guard, 2k, other_frequency 0, tfs 0
+    si_put16(&d[8], dv->t2_cell_id);
+    d[10] = (uint8_t)(f10 >> 24); d[11] = (uint8_t)(f10 >> 16); d[12] = (uint8_t)(f10 >> 8); d[13] = (uint8_t)f10;
+    d[14] = 0;                                                               // subcell_info_loop_length
+    return 15;
+}
 
 static inline size_t si_build_nit(uint8_t* out, size_t cap, unsigned network_id, unsigned version,
                                   const char* network_name, unsigned tsid, unsigned onid, const SiDelivery* dv,
@@ -205,6 +243,11 @@ static inline size_t si_build_nit(uint8_t* out, size_t cap, unsigned network_id,
     si_put16(&out[pos], tsid); si_put16(&out[pos + 2], onid); pos += 4;
     size_t td_len_at = pos; pos += 2;
     size_t td_start = pos;
+    if (dv && dv->t2) {
+        // DVB-T2: T2_delivery_system_descriptor (0x7F / 0x04)
+        if (pos + 15 > cap) return 0;
+        pos += si_desc_t2_delivery(&out[pos], dv);
+    } else {
     // terrestrial_delivery_system_descriptor (0x5A)
     if (pos + 13 > cap) return 0;
     out[pos++] = 0x5A; out[pos++] = 11;
@@ -220,6 +263,7 @@ static inline size_t si_build_nit(uint8_t* out, size_t cap, unsigned network_id,
     unsigned gi = dv ? (unsigned)(dv->gi_sel & 3) : 0;
     out[pos++] = (uint8_t)((0 << 5) | (gi << 3) | (0 << 1) | 0);   // LP rate, guard, 2k, other_frequency 0
     out[pos++] = 0xFF; out[pos++] = 0xFF; out[pos++] = 0xFF; out[pos++] = 0xFF;
+    }
     // service_list_descriptor (0x41)
     if (pos + 2 + 3 * (size_t)n > cap) return 0;
     out[pos++] = 0x41; out[pos++] = (uint8_t)(3 * n);

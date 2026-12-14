@@ -575,10 +575,24 @@ function sanitizeTxPresets(arr) {
     const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
     const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
     const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
-    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    const o = { label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod };
+    // DVB-T2 presets come from the Transmitter page: their fields are kept as they are, so that saving
+    // the list from this page does not turn them into DVB-T presets (no "standard" = DVB-T)
+    if (p.standard === 'dvbt2') {
+      o.standard = 'dvbt2';
+      o.t2_modulation = ['QPSK', '16QAM', '64QAM', '256QAM'].includes(p.t2_modulation) ? p.t2_modulation : '16QAM';
+      o.t2_rate = ['1/2', '3/5', '2/3', '3/4', '4/5', '5/6'].includes(p.t2_rate) ? p.t2_rate : '2/3';
+    } else {
+      o.standard = 'dvbt';
+    }
+    out.push(o);
     if (out.length >= 24) break;
   }
   return out;
+}
+function presetModeText(p) {
+  return p.standard === 'dvbt2' ? `DVB-T2 ${p.t2_modulation} · LDPC ${p.t2_rate} (set DVB-T2 on the Transmitter page)`
+                                : `${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
 }
 function loadTxPresets() {
   try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
@@ -645,7 +659,7 @@ function renderTxPresets() {
     chip.dataset.freq = String(p.freq_mhz);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${presetModeText(p)}`;
     btn.textContent = p.label;
     btn.addEventListener('click', () => {
       if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz))) $('f-bw').value = String(p.bw_mhz);
@@ -679,13 +693,35 @@ function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   const fs = Number(bw || 2) * (8e6 / 7);
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[fec] || 2/3) * (188 / 204));
 }
+// Transmission standard of the SDR. This page has no DVB-T2 controls and never sends "standard" with
+// /api/tx/start, so the daemon keeps the standard set on the Transmitter page. While that is DVB-T2 the
+// Modulation and FEC fields here are not what goes on air: the page shows the T2 mode and takes the
+// transport stream rate from the daemon (it depends on the T2 frame layout, which the daemon works out).
+let sdrStd = { standard: 'dvbt', mod: '', rate: '', bps: 0, bw: 0, gi: 0 };
+function noteSdrStandard(t) {
+  if (!t || !t.standard) return;
+  const was = sdrStd.standard + '|' + sdrStd.bps + '|' + sdrStd.mod + '|' + sdrStd.rate;
+  const t2 = t.standard === 'dvbt2';
+  sdrStd = { standard: t2 ? 'dvbt2' : 'dvbt', mod: (t.t2 && t.t2.modulation) || '', rate: (t.t2 && t.t2.rate) || '',
+             bps: t2 ? Number(t.muxrate_bps) || 0 : 0, bw: Number(t.bw_mhz) || 0, gi: (parseInt(t.gi_sel, 10) || 0) & 3 };
+  if (was !== sdrStd.standard + '|' + sdrStd.bps + '|' + sdrStd.mod + '|' + sdrStd.rate) updateBitrateBounds(false);
+}
+// DVB-T2 rate for the bandwidth and guard interval in the form: the daemon's figure when it is for these
+// settings, otherwise that figure scaled by bandwidth and symbol length (an estimate until the next start)
+function t2MuxBps(bw, gi) {
+  if (sdrStd.standard !== 'dvbt2' || !(sdrStd.bps > 0) || !(sdrStd.bw > 0)) return 0;
+  const gl = [64, 128, 256, 512];
+  if (Math.abs(sdrStd.bw - bw) < 0.01 && sdrStd.gi === (gi & 3)) return sdrStd.bps;
+  return Math.round(sdrStd.bps * (bw / sdrStd.bw) * ((2048 + gl[sdrStd.gi]) / (2048 + gl[gi & 3])));
+}
 function curDvbtParams() {
   const bw = parseFloat($('f-bw').value) || 2;
   const fec = $('f-fec').value || '2/3';
   const gi = parseInt($('f-gi').value, 10) || 0;
   const mod = $('f-mod').value || 'QPSK';
-  const mux = calcDvbtMuxBps(bw, fec, gi, mod);
-  return { bw, fec, gi, mod, mux };
+  const t2 = t2MuxBps(bw, gi);
+  const mux = t2 || calcDvbtMuxBps(bw, fec, gi, mod);
+  return { bw, fec, gi, mod, mux, t2: t2 > 0 };
 }
 let fpgaHasV5 = false, savedModApplied = false;
 function syncFpgaModSupport(hasV5) {
@@ -711,9 +747,9 @@ function syncFpgaModSupport(hasV5) {
   }
 }
 function updateBitrateBounds(autoRecommend = false) {
-  const { bw, fec, gi, mod, mux } = curDvbtParams();
+  const { bw, fec, gi, mod, mux, t2 } = curDvbtParams();
   const duplex = (Math.abs(bw - 2) < 0.05 || Math.abs(bw - 6) < 0.05);
-  $('lbl-mux').textContent = `${(mux / 1e6).toFixed(3)}M ${mod}${duplex ? '' : ' (simplex)'}`;
+  $('lbl-mux').textContent = `${(mux / 1e6).toFixed(3)}M ${t2 ? 'DVB-T2 ' + sdrStd.mod + ' ' + sdrStd.rate : mod}${duplex ? '' : ' (simplex)'}`;
   const abK = parseInt($('f-ab').value, 10) || 128;
   const maxVb = Math.max(350, Math.min(16000, Math.floor(((mux / 1000) * 0.84 - abK) / 50) * 50));
   const sl = $('f-vb');
@@ -729,7 +765,10 @@ function updateBitrateBounds(autoRecommend = false) {
   $('lbl-vb').textContent = sl.value;
   const hint = $('lbl-mod-hint');
   if (hint) {
-    if (mod === '16QAM') {
+    if (t2) {
+      hint.textContent = `SDR is set to DVB-T2 ${sdrStd.mod} ${sdrStd.rate}: Modulation and FEC here are not used. The standard and the T2 mode are set on the Transmitter page.`;
+      hint.style.color = 'var(--accent)';
+    } else if (mod === '16QAM') {
       hint.textContent = '16-QAM: 2× bitrate · needs ~15–18 dB MER & linear PA (watch clip_count / IQ gain)';
       hint.style.color = 'var(--accent)';
     } else if (mod === '64QAM') {
@@ -1565,7 +1604,7 @@ async function startStreaming(modeOverride = '') {
   if (myGen !== streamGen) return;
 
   const dp = curDvbtParams();
-  const muxBps = calcDvbtMuxBps(dp.bw, dp.fec, dp.gi, dp.mod);
+  let muxBps = dp.mux;   // DVB-T: from the form; DVB-T2: the daemon's rate (exact after the start reply below)
   const vb = (Number($('f-vb').value) || 1100) * 1000;
   const ab = (Number($('f-ab').value) || 128) * 1000;
   const vt = mediaStream.getVideoTracks()[0];
@@ -1606,6 +1645,15 @@ async function startStreaming(modeOverride = '') {
       const ej = await ar.json().catch(() => ({}));
       showErr(ej.error || `SDR TX start rejected (HTTP ${ar.status})`);
       return;
+    }
+    if (ar) {
+      // the reply is the status after the settings were taken: in DVB-T2 it has the rate for them
+      const aj = await ar.json().catch(() => null);
+      if (myGen !== streamGen) return;
+      if (aj && aj.ok) {
+        noteSdrStandard(aj);
+        if (aj.standard === 'dvbt2' && aj.muxrate_bps > 0) muxBps = aj.muxrate_bps;
+      }
     }
   }
 
@@ -2609,7 +2657,10 @@ $('btn-add-preset')?.addEventListener('click', () => {
   const nameInput = $('f-preset-name');
   const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
   const cur = loadTxPresets();
-  cur.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod });
+  const np = { label, freq_mhz: Number(f.toFixed(3)), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod };
+  // the SDR is in DVB-T2: the preset records that, with the T2 mode in use
+  if (sdrStd.standard === 'dvbt2' && sdrStd.mod && sdrStd.rate) { np.standard = 'dvbt2'; np.t2_modulation = sdrStd.mod; np.t2_rate = sdrStd.rate; }
+  cur.push(np);
   saveTxPresets(cur);
   if (nameInput) nameInput.value = '';
   renderTxPresets();
@@ -2902,7 +2953,10 @@ async function pollSdr() {
         stopStreaming(false);
       }
       const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
-      $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
+      noteSdrStandard(t);
+      $('st-rf').textContent = (t.standard === 'dvbt2' && t.t2)
+        ? `${rfFreqTxt} (${t.bw_mhz}M DVB-T2 ${t.t2.modulation} ${t.t2.rate} ${t.gi_str || '1/32'})`
+        : `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
       const undEl = $('st-und');
       const clips = Number((t.fpga && t.fpga.clip_count) || 0);
       const unds = Number((t.fpga && t.fpga.underruns) || 0);

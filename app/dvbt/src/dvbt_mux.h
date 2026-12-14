@@ -846,7 +846,9 @@ static inline void mux_emit_sdt_nit_eit(Mux* m, int64_t now_ns, time_t now) {
     size_t l = si_build_sdt(sec, sizeof(sec), m->tsid, m->onid, 0, sv, n);
     mux_version(sec, l, &m->ver_sdt, &m->sig_sdt, 1);
     if (l) { mux_rebuild(sec, l, m->ver_sdt); mux_pend_section(m, sec, l, SI_PID_SDT); }
-    l = si_build_nit(sec, sizeof(sec), m->network_id, 0, m->network_name, m->tsid, m->onid, &m->dv, sv, n);
+    // DVB-T2: the T2 delivery descriptor, under the network_id the L1 signalling carries
+    l = si_build_nit(sec, sizeof(sec), m->dv.t2 ? m->dv.t2_network_id : m->network_id, 0, m->network_name,
+                     m->tsid, m->onid, &m->dv, sv, n);
     mux_version(sec, l, &m->ver_nit, &m->sig_nit, 1);
     if (l) { mux_rebuild(sec, l, m->ver_nit); mux_pend_section(m, sec, l, SI_PID_NIT); }
     if (!eit_ok) return;

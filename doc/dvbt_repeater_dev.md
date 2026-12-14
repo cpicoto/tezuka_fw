@@ -27,6 +27,70 @@ Everything here needs mux mode (`/api/mux/config` `enabled`), which the
 repeater page turns on at Start. The aux input is ignored while mux mode is
 off.
 
+## Output standard: DVB-T or DVB-T2
+
+The receive side is DVB-T only (there is no DVB-T2 receiver). The transmit
+side sends DVB-T or, on an FPGA image whose TX core has the symbol mode
+(`CAP_VER` bit 6, `fpga/dvbt/docs/t2_symbol_mode.md`), DVB-T2: one PLP, 2K,
+16200-bit FEC frames. Status: the DVB-T2 path has run on a PC without an FPGA
+and in simulation only, not on a board.
+
+The repeater page keys the transmitter with `POST /api/tx/start`, as the
+Transmitter page does. The DVB-T2 fields of that request:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `standard` | `"dvbt"`, `"dvbt2"` | transmission standard. Absent: unchanged (the camera page never sends it) |
+| `t2_modulation` | `"QPSK"`, `"16QAM"`, `"64QAM"`, `"256QAM"` | PLP constellation |
+| `t2_rate` | `"1/2"`, `"3/5"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"` | LDPC code rate |
+| `t2_pp` | 0..5, 7 | pilot pattern; 0 = by guard interval (PP4, PP4, PP2, PP1) |
+| `t2_frame_ms` | 10..250 | T2 frame duration aimed at (default 64) |
+
+Bandwidth (`bw_mhz`) and guard interval (`gi_sel`) are shared with DVB-T;
+`modulation` and `fec_rate` are the DVB-T settings and are kept but not used
+while the standard is DVB-T2. A value that is absent or not valid leaves the
+setting as it was. The settings are saved with the RF preferences
+(`tx_rf.json`). Without the FPGA mode the settings are taken, but the key-up
+is refused with a status message.
+
+`GET /api/tx/status` has `standard` and a `t2` object (`supported`,
+`modulation`, `rate`, `pp`, `frame_ms`, `data_symbols`, `fec_blocks`);
+`muxrate_bps` is the rate of the standard in use; `session.standard` says
+which standard a transmission used, and its `modulation` / `fec_rate` are then
+the T2 constellation and LDPC rate. The access log entry `TX_START` names
+"DVB-T2" with the T2 mode. TX presets (`/api/presets`) carry `standard` and,
+for DVB-T2, `t2_modulation` and `t2_rate`; a stored preset without `standard`
+is a DVB-T preset.
+
+`GET /api/tx/modes?standard=dvbt2&bw_mhz=6&gi_sel=0` (any paired device) lists
+the modes of a standard at a bandwidth and guard interval with their
+transport stream rates; parameters left out take the current settings:
+
+```json
+{"ok":true,"standard":"dvbt2","bw_mhz":6,"gi_sel":0,"gi_str":"1/32","supported":false,
+ "pp_setting":0,"frame_ms":64,
+ "modes":[{"modulation":"QPSK","rate":"1/2","muxrate_bps":4253211,"pp":4,"data_symbols":198,"fec_blocks":39},
+          {"modulation":"64QAM","rate":"3/4","muxrate_bps":21714202,"pp":4,"data_symbols":198,"fec_blocks":119}]}
+```
+
+(24 modes in DVB-T2; in DVB-T 15 modes, each `{"modulation","rate",
+"muxrate_bps","available"}`.) `supported` is whether this FPGA image can
+transmit the standard. The DVB-T2 rate depends on the frame layout, so the
+repeater and Transmitter pages take it from here instead of computing it.
+
+Rate adaptation between a DVB-T input and a DVB-T2 output is the
+multiplexer's, unchanged: the received program is queued per source, and
+`mux_next()` fills one output packet per slot of a constant-rate slot clock
+running at `muxrate_bps`, which in DVB-T2 is exactly what one T2 frame
+carries over what it lasts. Slots the program does not use are null packets;
+the PCRs are restamped on the output clock; an input larger than the output
+is cut and counted as described under "Output overload". In DVB-T2 the NIT
+carries the T2_delivery_system_descriptor (EN 300 468 clause 6.4.6.3: SISO,
+2K, bandwidth, guard interval, plp_id, T2_system_id, one cell with the
+centre frequency) instead of the terrestrial one, with the values of the L1
+signalling, and the NIT's network_id is the L1 NETWORK_ID. Without mux mode
+the daemon makes no NIT in either standard (it only rewrites the SDT).
+
 ## PID policy and PSI
 
 Service 1 (SID 435, PMT 0x640) is built from source 0 (the received program)
@@ -271,6 +335,9 @@ Any paired device.
 
 ```json
 {"ok":true,"mode":"net","armed":true,"on_air":true,"mux_enabled":true,
+ "input_standard":"dvbt",
+ "output":{"standard":"dvbt2","modulation":"64QAM","rate":"3/4","gi":"1/32","bw_mhz":6,
+           "muxrate_bps":21714202,"t2_supported":true},
  "netmode":{"active":true,"hold_s":4200,"remaining_s":4130,"since_s":70,"since_last_call_s":70,
             "entered_by":"Chrome on Windows","last_end":""},
  "safety":{"deadman_sec":15,"max_tx_sec":180,"eff_deadman_sec":5400,"eff_max_tx_sec":5400,
@@ -289,7 +356,11 @@ Any paired device.
 `last_end` is why the last netmode ended (`expired`, `api`, `stop`,
 `inhibit`, `safety`). `tot_rem_s` is -1 when not on air. `pids` and
 `aux.on_air` describe the multiplex as last built (they update while the
-transmitter is keyed).
+transmitter is keyed). `output` is what the transmitter is set to: the
+standard, its modulation and code rate (the T2 constellation and LDPC rate
+in DVB-T2), guard interval, bandwidth, the transport stream rate, and
+whether the FPGA image has the DVB-T2 mode. `input_standard` is always
+`"dvbt"`.
 
 ### Changes to existing endpoints
 
@@ -465,7 +536,10 @@ Bench frequency 1265 MHz, never 1255 MHz; on the PlutoSky R2 (.158) only TX2. Ch
 sources with the same input PIDs on their own clocks: three services in the PAT, per-service PID
 blocks, no continuity errors; under overload the local program loses nothing and the feeds are cut;
 a feed alone is still carried) and `tb_feed` (HMAC-SHA256 against RFC 4231, key / verifier / proof,
-the limiter, the handshake over a socket pair with good key, wrong key, wrong slot, no feed).
+the limiter, the handshake over a socket pair with good key, wrong key, wrong slot, no feed),
+`tb_codec`, `tb_mux_hevc` and `tb_si_t2` (the NIT in DVB-T, byte for byte as before DVB-T2, and in
+DVB-T2 with the T2 delivery descriptor parsed against the L1 configuration; a program at a DVB-T
+rate through the multiplexer at DVB-T2 output rates above and below it).
 
 For the aux input change (no hardware):
 

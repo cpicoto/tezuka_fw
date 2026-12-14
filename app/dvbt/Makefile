@@ -9,7 +9,7 @@ CXXFLAGS ?= $(CFLAGS)
 override CFLAGS += -Wall -Wextra
 LDLIBS := -lm -pthread
 
-BINS := dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd
+BINS := dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt2_bench
 
 all: $(BINS)
 
@@ -25,6 +25,12 @@ dvbt2_tx.o: src/dvbt2_tx.cpp src/dvbt2_tx.h src/dvbt2_frame.h
 	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
 t2fec.o t2fec_tables.o ldpc.o: %.o: $(ZYNQRX)/src/%.cpp
 	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
+dvbt2_rx.o: src/dvbt2_rx.cpp src/dvbt2_rx.h src/dvbt2_frame.h
+	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
+
+# DVB-T2 throughput of this processor, transmit chain and receive back end (no FPGA, no RF)
+dvbt2_bench: test/dvbt2_bench.cpp $(T2_HDRS) src/dvbt2_rx.h $(T2_OBJS) dvbt2_rx.o
+	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
 
 dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -37,7 +43,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc
+TESTS := tb_mux_overload tb_gi_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -58,6 +64,12 @@ tb_codec: test/tb_codec.c src/dvbt_codec.h src/dvbt_si.h
 tb_mux_hevc: test/tb_mux_hevc.c src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h src/dvbt_aux.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+# NIT in DVB-T and DVB-T2 (T2 delivery descriptor against the L1 configuration), and the multiplexer at
+# a DVB-T2 output rate. Uses dvbt2_mod_default_cfg(), so it links the T2 chain as the transmit daemon does.
+tb_si_t2: test/tb_si_t2.c src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h $(T2_HDRS) $(T2_OBJS)
+	$(CC) $(CFLAGS) -c $< -o tb_si_t2.o
+	$(CXX) $(LDFLAGS) tb_si_t2.o $(T2_OBJS) $(LDLIBS) -o $@
+
 test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
@@ -65,6 +77,7 @@ test: $(TESTS)
 	./tb_feed
 	./tb_codec
 	./tb_mux_hevc
+	./tb_si_t2
 
 clean:
 	rm -f $(BINS) $(TESTS) *.o

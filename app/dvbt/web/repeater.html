@@ -157,8 +157,9 @@
       </div>
       <div class="stats">
         <div class="stat"><div class="k">Detected video</div><div class="v" id="s-video">--</div></div>
-        <div class="stat"><div class="k">Received mode</div><div class="v" id="s-mode">--</div></div>
+        <div class="stat" title="The receive side is DVB-T: there is no DVB-T2 receiver"><div class="k">Received mode (DVB-T)</div><div class="v" id="s-mode">--</div></div>
         <div class="stat" title="Modulation error ratio of the received signal"><div class="k">RX MER</div><div class="v" id="s-mer">--</div></div>
+        <div class="stat" title="Standard, mode and transport stream rate the transmitter is set to"><div class="k">Output mode</div><div class="v" id="s-out">--</div></div>
         <div class="stat"><div class="k">RX TS rate / TX capacity</div><div class="v" id="s-rate">--</div></div>
         <div class="stat"><div class="k">Packets repeated</div><div class="v" id="s-rep">--</div></div>
         <div class="stat"><div class="k">TX FIFO / clips</div><div class="v" id="s-fifo">--</div></div>
@@ -188,7 +189,7 @@
           <option value="6">6 MHz</option>
         </select>
       </div>
-      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting.</div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting. The input is DVB-T only: this firmware has no DVB-T2 receiver, so a DVB-T2 signal cannot be repeated.</div>
     </div>
 
     <div class="card">
@@ -206,6 +207,13 @@
           <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
         </div>
       </div>
+      <div class="row">
+        <label><span>Output standard</span><span class="mono" id="lbl-std-note"></span></label>
+        <select id="f-std" title="Standard of the transmitted signal (the received signal is always DVB-T)">
+          <option value="dvbt">DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (needs a newer FPGA image)</option>
+        </select>
+      </div>
       <div class="pair row">
         <div>
           <label><span>TX Bandwidth</span></label>
@@ -215,23 +223,37 @@
           </select>
         </div>
         <div>
-          <label><span>Modulation</span></label>
+          <label><span id="lbl-mod-k">Modulation</span></label>
           <select id="f-mod">
             <option value="QPSK">QPSK</option>
             <option value="16QAM" disabled>16-QAM (FPGA v5)</option>
             <option value="64QAM" disabled>64-QAM (FPGA v5)</option>
           </select>
+          <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
+            <option value="QPSK">QPSK</option>
+            <option value="16QAM" selected>16-QAM</option>
+            <option value="64QAM">64-QAM</option>
+            <option value="256QAM">256-QAM</option>
+          </select>
         </div>
       </div>
       <div class="pair row">
         <div>
-          <label><span>FEC</span></label>
+          <label><span id="lbl-fec-k">FEC</span></label>
           <select id="f-fec">
             <option value="1/2">1/2</option>
             <option value="2/3">2/3</option>
             <option value="3/4">3/4</option>
             <option value="5/6">5/6</option>
             <option value="7/8">7/8</option>
+          </select>
+          <select id="f-t2-rate" title="DVB-T2 LDPC code rate" style="display:none">
+            <option value="1/2">1/2</option>
+            <option value="3/5">3/5</option>
+            <option value="2/3" selected>2/3</option>
+            <option value="3/4">3/4</option>
+            <option value="4/5">4/5</option>
+            <option value="5/6">5/6</option>
           </select>
         </div>
         <div>
@@ -473,7 +495,8 @@ async function api(base, path, body) {
 // ---- Form state (remembered in this browser) --------------------------------------------------
 const PREFS_KEY = 'dvbt_repeater_prefs_v1';
 const MUX_SNAPSHOT_KEY = 'dvbt_repeater_mux_snapshot_v1';
-const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg'];
+const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg',
+                'f-std', 'f-t2-mod', 'f-t2-rate'];
 // The repeater defaults to RX1 and TX1. Ports saved before that default (no ports_v) are ignored once,
 // so an older RX2/TX2 choice does not come back; a port picked from now on is remembered.
 const PORT_FIELDS = ['f-rx-port', 'f-tx-port'];
@@ -497,7 +520,52 @@ let havePrefs = false;
     el.value = String(v);
   });
 })();
-FIELDS.forEach((id) => $(id).addEventListener('change', () => { savePrefs(); updateRateLabels(); }));
+FIELDS.forEach((id) => $(id).addEventListener('change', () => { syncStd(); savePrefs(); updateRateLabels(); }));
+
+// ---- Output standard --------------------------------------------------------------------------
+// The transmitter can send DVB-T or, on an FPGA image that has it, DVB-T2 (one PLP, 2K). The receive
+// side is DVB-T only. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
+// bandwidth and guard interval are shared.
+let t2Supported = false;
+function isT2() { return $('f-std').value === 'dvbt2'; }
+function syncStd() {
+  const t2 = isT2();
+  $('f-mod').style.display = t2 ? 'none' : '';
+  $('f-fec').style.display = t2 ? 'none' : '';
+  $('f-t2-mod').style.display = t2 ? '' : 'none';
+  $('f-t2-rate').style.display = t2 ? '' : 'none';
+  $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
+  $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'FEC';
+  $('lbl-std-note').textContent = t2 ? 'DVB-T in, DVB-T2 out' : '';
+}
+// DVB-T2 rates come from the transmitter daemon (GET /api/tx/modes): they depend on the T2 frame layout,
+// which the daemon works out. Kept per bandwidth and guard interval; 0 while not known.
+let t2Modes = { key: '', list: [], pending: '' };
+const T2_MOD_TXT = { QPSK: 'QPSK', '16QAM': '16-QAM', '64QAM': '64-QAM', '256QAM': '256-QAM' };
+function t2ModesKey() { return `${Number($('f-tx-bw').value)}|${parseInt($('f-gi').value, 10) & 3}`; }
+async function loadT2Modes() {
+  const key = t2ModesKey();
+  if (!isT2() || t2Modes.key === key || t2Modes.pending === key) return;
+  t2Modes.pending = key;
+  try {
+    const [bw, gi] = key.split('|');
+    const j = await api(TX_BASE, `/api/tx/modes?standard=dvbt2&bw_mhz=${bw}&gi_sel=${gi}`);
+    if (Array.isArray(j.modes)) t2Modes = { key, list: j.modes, pending: '' };
+  } catch (e) {}                       // a daemon without /api/tx/modes: the rate comes from its status once started
+  if (t2Modes.pending === key) t2Modes.pending = '';
+  updateRateLabels();
+}
+function t2MuxBps() {
+  const m = $('f-t2-mod').value, r = $('f-t2-rate').value;
+  if (t2Modes.key === t2ModesKey()) {
+    const o = t2Modes.list.find((x) => x.modulation === m && x.rate === r);
+    if (o) return Number(o.muxrate_bps) || 0;
+  }
+  // the daemon's own figure (from its status, see render), when it is set to exactly what the form shows
+  return t2StatusRate.key === `${t2ModesKey()}|${m}|${r}` ? t2StatusRate.bps : 0;
+}
+let t2StatusRate = { key: '', bps: 0 };
+syncStd();
 
 const fmtDb = (v, sign) => (sign && v >= 0 ? '+' : '') + Number(v).toFixed(1) + ' dB';
 function updateSliderLabels(clips) {
@@ -509,6 +577,7 @@ updateSliderLabels(0);
 
 // ---- DVB-T capacity of the TX settings ------------------------------------------------------
 function txMuxBps() {
+  if (isT2()) return t2MuxBps();                    // 0 while the daemon has not given the rate
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
   const mBits = { QPSK: 2, '16QAM': 4, '64QAM': 6 }[$('f-mod').value] || 2;
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
@@ -532,6 +601,12 @@ function rxPayloadMbps() {
 // one and carries need_bps with ~5 % room for the tables, '' when even 64-QAM 7/8 does not
 function txModeFor(needBps) {
   const capBps = txMuxBps();
+  if (isT2()) {
+    if (t2Modes.key !== t2ModesKey()) return '';
+    const t2o = t2Modes.list.map((x) => ({ bps: Number(x.muxrate_bps) || 0, txt: `DVB-T2 ${T2_MOD_TXT[x.modulation] || x.modulation} ${x.rate}` }))
+      .sort((x, y) => x.bps - y.bps).find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
+    return t2o ? `${t2o.txt} (${(t2o.bps / 1e6).toFixed(2)} Mbps)` : '';
+  }
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
   const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
   const opts = [];
@@ -545,10 +620,20 @@ function txModeFor(needBps) {
   const o = opts.find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
   return o ? `${o.txt} (${(o.bps / 1e6).toFixed(2)} Mbps)` : '';
 }
+// the fastest mode of the output standard, for the "even ... is too slow" messages
+function fastestModeTxt() { return isT2() ? 'DVB-T2 256-QAM 5/6' : '64-QAM 7/8'; }
 function updateRateLabels() {
   const cap = txMuxBps() / 1e6;
-  $('lbl-mux-info').textContent = `${cap.toFixed(3)} Mbps`;
   const hint = $('lbl-rate-hint');
+  if (isT2()) loadT2Modes();
+  if (isT2() && !(cap > 0)) {
+    // no capacity figure: nothing below can be judged
+    $('lbl-mux-info').textContent = 'DVB-T2 rate: --';
+    hint.textContent = 'DVB-T2 output: the transmitter daemon gives the rate of this mode (it depends on the T2 frame). Not known yet, so whether the received program fits cannot be said here.';
+    hint.style.color = '';
+    return;
+  }
+  $('lbl-mux-info').textContent = `${isT2() ? 'DVB-T2 ' : ''}${cap.toFixed(3)} Mbps`;
   const pay = rxPayloadMbps();
   const auxOn = auxMbps > 0;
   const need = pay + auxMbps;
@@ -565,7 +650,7 @@ function updateRateLabels() {
     hint.textContent = `No room for the aux stream: the received program (${pay.toFixed(2)} Mbps without null packets) ` +
       `plus the aux stream (${auxMbps.toFixed(2)} Mbps) need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps, so the mux ` +
       `${auxDropping ? 'is dropping' : 'will drop'} aux packets (the received program keeps priority). ` +
-      (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even 64-QAM 7/8 is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
+      (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even ${fastestModeTxt()} is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
     hint.style.color = 'var(--accent)';
   } else if (pay > 0) {
     hint.textContent = `The received program (${pay.toFixed(2)} Mbps without null packets)` +
@@ -614,6 +699,7 @@ function validate() {
   if (Math.abs(txF - rxF) < (rxBw + txBw) / 2) {
     return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${((rxBw + txBw) / 2).toFixed(1)} MHz apart.`;
   }
+  if (isT2() && !t2Supported) return 'DVB-T2 output needs an FPGA image with the DVB-T2 mode: choose DVB-T, or update the image.';
   return '';
 }
 
@@ -655,6 +741,10 @@ $('btn-start').addEventListener('click', async () => {
       modulation: $('f-mod').value,
       fec_rate: $('f-fec').value,
       gi_sel: parseInt($('f-gi').value, 10) & 3,
+      // output standard: always sent, so the repeater transmits what this form shows
+      standard: $('f-std').value,
+      t2_modulation: $('f-t2-mod').value,
+      t2_rate: $('f-t2-rate').value,
       rf_port: Number($('f-tx-port').value),
       atten_db: parseFloat($('f-att').value),
       iq_gain_db: parseFloat($('f-iqg').value),
@@ -961,6 +1051,30 @@ function render() {
       if (t.fec_rate) $('f-fec').value = t.fec_rate;
       if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
       if (t.modulation) $('f-mod').value = t.modulation;
+      if (t.standard === 'dvbt2' || t.standard === 'dvbt') $('f-std').value = t.standard;
+      if (t.t2 && [...$('f-t2-mod').options].some((o) => o.value === t.t2.modulation)) $('f-t2-mod').value = t.t2.modulation;
+      if (t.t2 && [...$('f-t2-rate').options].some((o) => o.value === t.t2.rate)) $('f-t2-rate').value = t.t2.rate;
+    }
+    // DVB-T2 output needs the FPGA image that has it (status t2.supported)
+    t2Supported = !!(t.t2 && t.t2.supported);
+    t2StatusRate = (t.standard === 'dvbt2' && t.t2)
+      ? { key: `${Number(t.bw_mhz)}|${t.gi_sel & 3}|${t.t2.modulation}|${t.t2.rate}`, bps: Number(t.muxrate_bps) || 0 }
+      : { key: '', bps: 0 };
+    {
+      const o = $('f-std').querySelector('option[value="dvbt2"]');
+      o.disabled = !t2Supported;
+      o.textContent = t2Supported ? 'DVB-T2' : 'DVB-T2 (needs a newer FPGA image)';
+      if (!t2Supported && isT2()) $('f-std').value = 'dvbt';
+      syncStd();
+    }
+    // what the transmitter is set to (not the form): standard, mode, rate
+    {
+      const o = (repS && repS.output) || null;
+      const t2o = o ? o.standard === 'dvbt2' : t.standard === 'dvbt2';
+      const om = o ? o.modulation : (t2o && t.t2 ? t.t2.modulation : t.modulation);
+      const or = o ? o.rate : (t2o && t.t2 ? t.t2.rate : t.fec_rate);
+      const ob = Number(o ? o.muxrate_bps : t.muxrate_bps) || 0;
+      $('s-out').textContent = `${t2o ? 'DVB-T2' : 'DVB-T'} ${om || '?'} ${or || '?'} GI ${(o && o.gi) || t.gi_str || '?'}` + (ob > 0 ? ` · ${(ob / 1e6).toFixed(2)} Mbps` : '');
     }
     ['16QAM', '64QAM'].forEach((m) => {
       const o = $('f-mod').querySelector(`option[value="${m}"]`);
@@ -991,6 +1105,7 @@ function render() {
     $('lbl-session').style.color = t.hevc_on_air ? 'var(--accent)' : '';
   } else {
     setBadge('b-tx', 'TX: OFFLINE', 'err');
+    $('s-out').textContent = '--';
   }
   if (s && t) formInit = true;
   const cap = txMuxBps() / 1e6;
@@ -1006,7 +1121,11 @@ function render() {
   let cls = 'idle', head = 'OFF', sub = 'The repeater is stopped.';
   if (t && t.inhibit) { cls = 'armed'; head = 'INHIBITED'; sub = 'TX inhibit is set: clear it on the Transmitter page.'; }
   else if (feedOn && onAir && repS && repS.mode === 'net') { cls = 'live'; head = 'ON AIR - NETMODE'; sub = `${tsLocked ? 'Repeating' : 'No received signal, carrier held'}, netmode ends in ${fmtT((repS.netmode || {}).remaining_s)}`; }
-  else if (feedOn && onAir) { cls = 'live'; head = 'ON AIR'; sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t.modulation || ''} ${t.fec_rate || ''} GI ${t.gi_str || ''}`; }
+  else if (feedOn && onAir) {
+    const t2a = t.standard === 'dvbt2' && t.t2;
+    cls = 'live'; head = 'ON AIR';
+    sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t2a ? 'DVB-T2 ' + t.t2.modulation : (t.modulation || '')} ${t2a ? t.t2.rate : (t.fec_rate || '')} GI ${t.gi_str || ''}`;
+  }
   else if (feedOn && txUp) { cls = 'armed'; head = 'ARMED'; sub = tsLocked ? 'Locked: keying up...' : 'Waiting for the receiver to lock.'; }
   else if (feedOn) { cls = 'armed'; head = 'TX STOPPED'; sub = 'The feed is on but the transmitter is not armed (deadman or TOT?). Start again.'; }
   else if (onAir) { cls = 'live'; head = 'TX ON AIR'; sub = 'The transmitter is on air from another source, not repeating.'; }
@@ -1151,7 +1270,7 @@ function renderFeeds() {
     const sug = txModeFor(need * 1e6);
     hint.textContent = `The local program, the aux stream and the remote receivers need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps: ` +
       `the mux ${cut > 0 ? 'is cutting' : 'will cut'} the remote receivers (the local program keeps priority). ` +
-      (sug ? `To carry them all, use at least ${sug} at this bandwidth and guard interval.` : 'Even 64-QAM 7/8 is too slow here: use a wider channel, a shorter guard interval or lower input rates.');
+      (sug ? `To carry them all, use at least ${sug} at this bandwidth and guard interval.` : `Even ${fastestModeTxt()} is too slow here: use a wider channel, a shorter guard interval or lower input rates.`);
     hint.style.color = cut > 0 ? 'var(--red)' : 'var(--accent)';
   } else {
     hint.textContent = (total > 0 ? `Remote receivers: ${total.toFixed(2)} Mbps; with the local program ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps. ` : '') +

@@ -17,7 +17,7 @@ Since the copy, this tree adds the RX MER telemetry (see below).
 | `scripts/build_bitstream.sh` | Builds the bitstream with Vivado 2023.2 on a maia-sdr checkout |
 | `scripts/fpga_util_json.py`, `fpga_util_hier.tcl` | Utilisation report to `/boot/dvbt/fpga_util.json` (the daemon's `/api/perf`) |
 | `sim/` | Verilator benches; `run_checks.sh` runs the self-contained ones |
-| `docs/` | `vivado_integration.md` (register maps, block-design changes), `tezuka_hdl_map.md` |
+| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `tezuka_hdl_map.md` |
 
 ## Checks (no Vivado needed)
 
@@ -51,6 +51,19 @@ The script also writes `fpga/dvbt/build/bitstream-plutoskyr2/system_top.bin` (fo
 as `/boot/system_top.bin`) and `timing_impl.log`; check that timing is met before using it. The
 current dvbt.xsa (with MER and TPS, 5 Dec 2026) met it with WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %
 (187 of 220), BRAM 62 %. With MER only: WHS +0.033 ns, LUT 74.3 %; before MER: WHS +0.022 ns, DSP 82.3 %. The LibreSDR dvbt.xsa with MER and TPS: WNS +0.173 ns, WHS +0.039 ns; LUT 80.7 %, DSP 90.5 %.
+
+## TX register map and the DVB-T2 symbol mode
+
+The TX core's registers (`dvbt_tx_axi.v`, `0x43C40000`) are listed in
+`docs/vivado_integration.md`, section 4; the header of `rtl/dvbt_tx_axi.v` is the reference.
+
+The TX core has three input formats, chosen in `CTRL`: packed DVB-T symbol words (the default),
+188-byte TS packets with the FEC in the FPGA (`CTRL[13]`, `CAP_VER` bit 4), and the DVB-T2 symbol
+mode (`CTRL[14]`, announced by `CAP_VER` bit 6): software builds every OFDM symbol of a T2 frame
+and the P1, the FPGA does the IFFT, guard interval, window, gain and interpolation.
+`docs/t2_symbol_mode.md` has the record format, the levels and the bench results. With the symbol
+mode the TX `CAP_VER` is `0x0006007F` (`0x0005006F` without the HW TX FEC); before it,
+`0x0006003F` / `0x0005002F`. Simulation only so far: no bitstream has been built with it.
 
 ## RX MER telemetry
 

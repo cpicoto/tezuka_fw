@@ -605,6 +605,16 @@ path has never run.
   transmit chain needs at most 14 % of one core at 6 MHz and the receive
   back end 20 to 80 % for most modes (more for 256-QAM at low rates,
   where its noise margin is too small).
+- Leftovers of sub-issues 45 and 50 (14 Dec 2026): in T2 the NIT of the
+  multiplexer carries a T2_delivery_system_descriptor (long form, one
+  cell, centre frequency) under the L1 NETWORK_ID; session record, access
+  log and presets carry the standard; `GET /api/tx/modes` lists the modes
+  and rates of a standard; the repeater page has an output standard
+  control (input stays DVB-T, the multiplexer adapts the rate); the
+  webcam page shows the standard and never changes it; a frequency
+  change in T2 forces a new key-up. New host test `tb_si_t2`. Checked on
+  the PC only: host tests, daemon without FPGA, pages in a browser with
+  T2 support faked. No receiver has read this NIT.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

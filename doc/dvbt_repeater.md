@@ -13,6 +13,10 @@ Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
 
 1. Set the receive frequency and bandwidth (Receive card), and the transmit
    frequency, bandwidth, modulation, FEC and guard interval (Transmit card).
+   The output standard is DVB-T, or DVB-T2 when the FPGA image has it (the
+   choice is greyed out otherwise); in DVB-T2 the constellation and the LDPC
+   code rate take the place of modulation and FEC. The received signal is
+   always DVB-T: there is no DVB-T2 receiver.
    The two channels must not overlap. The RF ports default to RX1 and TX1;
    a port you change is remembered in that browser.
 2. Press **Start Repeater**. The page turns the multiplexer on, arms the
