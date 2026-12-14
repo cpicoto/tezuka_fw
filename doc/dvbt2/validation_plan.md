@@ -318,6 +318,31 @@ different chips matter more than two receivers: a signal that both a
 Silicon Labs and a Sony or Chinese demodulator accept is far more likely
 to be standard-conformant.
 
+#### 9.2a A receiver the user owns: TBS5530 USB box
+
+Reported by the user on 13 Dec 2026. What the vendor page and the TBS
+Linux driver say (both read):
+
+| Item | Finding |
+|---|---|
+| Chips | Sony CXD2878 demodulator with a Sony ASCOT3-family tuner for the terrestrial input (driver file `tbs5530.c` attaches `cxd2878` and configures an ASCOT3 crystal); a Montage M88RS6060 for satellite. Not the Silicon Labs chips of the TBS5520SE |
+| DVB-T2 | "DVB-T2 and T2-Lite"; bandwidths 1.7, 5, 6, 7, 8 MHz; FFT 1K to 32K, so 2K is listed; all seven guard intervals; code rates 1/2 to 5/6 |
+| DVB-T | 6, 7, 8 MHz only: it is not a receiver for the 2 MHz DVB-T mode either |
+| Frequency range | "VHF band, UHF band"; no figures. 435 MHz should be inside; 23 cm is not, so the downconverter or B210 replay is needed |
+| Input level, antenna power | not stated. Use the DC block anyway |
+| Software | Windows BDA driver and Linux driver (TBS's own tree, firmware `dvb-usb-id5530.fw`); no application named. Video is decoded on the PC, so HEVC depends on the player, not on the box |
+| Not stated or not checked | QPSK is missing from the page's T2 constellation list (probably an omission, to be tested first); multiple PLPs; which T2 profile the `cxd2878` driver selects; which statistics it reports |
+
+What this changes:
+
+- The TBS5530 is the reference receiver for test S0 and for S1 to S9,
+  including standard 1.7 MHz and T2-Lite, without waiting for a purchase.
+- It is a Sony design. The USB tuner to buy should therefore be a
+  Silicon Labs one (rank 1 or 2), so that two different demodulator
+  families check the transmitter. Rank 3 (TBS5520SE) adds little now.
+- An HEVC set-top box with manual tuning is still wanted for the
+  stand-alone picture test.
+
 **Decided** (user, 11 Dec): the user already has commercial T2 receivers.
 **Unknown**: their make and model (question 1 of section 11). They come
 first; the list above fills gaps.
@@ -426,8 +451,9 @@ Criteria used throughout, in one place:
 
 ## 12. Answers from the user (13 Dec 2026)
 
-- Receivers owned: set-top boxes; make and model still to be given
-  (question 1 stays open for the models).
+- Receivers owned: a TBS5530 USB box (section 9.2a), and set-top boxes
+  whose make and model are still to be given (question 1 stays open for
+  those).
 - Purchase: yes, a Linux USB tuner and an HEVC set-top box with manual
   tuning (question 2).
 - PlutoSky R2 amplifier: under 1 W, so at most +30 dBm and about 80 dB of
@@ -516,6 +542,9 @@ Products:
   <https://linuxtv.org/wiki/index.php/Geniatech_T230C2>,
   <https://www.linuxtv.org/wiki/index.php/Hauppauge_WinTV-dualHD>,
   <https://linuxtv.org/wiki/index.php/DVB-T2_USB_Devices>
+- TBS5530 product page and Linux driver (read):
+  <https://www.tbsdtv.com/products/tbs5530-multi-standard-universal-tv-tuner-usb-card.html>,
+  <https://raw.githubusercontent.com/tbsdtv/linux_media/latest/drivers/media/usb/dvb-usb/tbs5530.c>
 - TBS5520SE and TBS PCIe cards (read, vendor pages):
   <https://www.tbsdtv.com/products/tbs5520se_multi-standard_tv_tuner_usb_box.html>,
   <https://shop.tbsdtv.com/dvbt2-tv-tuner-pcie_c12>

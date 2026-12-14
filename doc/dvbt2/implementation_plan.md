@@ -534,7 +534,7 @@ option for reference.
 | Question | Answer | Effect |
 |---|---|---|
 | 1. Boards | The two Zynq-7020 boards only | No T2 work on the Pluto+: two bitstreams per phase instead of three, and the transmit chain need not fit the Zynq-7010. Phase T1's exit criteria apply to the PlutoSky R2 and the LibreSDR |
-| 2. Receivers owned | Set-top boxes (make and model not given yet) | Test S0 starts with them; the models are still needed to know chip, bandwidth menu and HEVC support |
+| 2. Receivers owned | A TBS5530 USB box (Sony CXD2878; the vendor lists T2 and T2-Lite, 1.7 to 8 MHz, FFT 1K to 32K) and set-top boxes (make and model not given yet) | Test S0 starts with the TBS5530 (validation plan 9.2a); the set-top box models are still needed to know chip, bandwidth menu and HEVC support |
 | 2. Purchase | A Linux USB tuner and an HEVC set-top box with manual tuning | Validation plan 9.2, ranks 1 or 2 and 4 or 5 |
 | 3. Bands and bandwidths | 70 cm and 23 cm, 2 and 6 MHz, plus standard 1.7 MHz | Standard 1.7 MHz moves from phase T4 into phase T1 for transmit (clock plan of section 4.3, to be tried on a board) and into phase T2 for receive. Test S9's 1.7 MHz part moves to T1 with it |
 | PlutoSky R2 amplifier | Under 1 W | About 80 dB of total attenuation for the cabled bench (validation plan, section 2) |
