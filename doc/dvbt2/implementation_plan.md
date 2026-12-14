@@ -331,6 +331,39 @@ Exit:
 Risk: low. The open points are the RTMP variant and receivers that take
 DVB-T but have only an H.264 decoder.
 
+#### Phase H status (13 Dec 2026, branch `feat/dvbt2`)
+
+Host side written and tested; nothing loaded on a board.
+
+- Only the RTMP input needed a codec decision: every other input (TS on
+  port 5000, test card files, aux input, feeds, repeater) never passes
+  through ffmpeg, and the multiplexer already carried stream type 0x24
+  and copies the descriptors.
+- RTMP: ffmpeg needs its bitstream filter before it has seen the
+  publisher, and the wrong one makes it exit. The daemon starts with the
+  last publisher's codec (H.264 at boot), reads the codec from ffmpeg's
+  log and restarts once with the other chain
+  (`hevc_mp4toannexb,hevc_metadata=aud=insert`). A publisher that changes
+  codec has to connect twice. The H.264 chain is unchanged.
+- `app/dvbt/src/dvbt_codec.h` reads the codec from the PAT and PMT of the
+  transmitted (and received) stream. New status fields: `video_codec`,
+  `video_stream_type`, `video_pid`, `hevc_on_air`, `rtmp_codec` on the
+  transmitter, the first three on the receiver, `es[].codec` in the mux
+  status, `pids.video_codec` and `pids.aux_video_codec` on the repeater.
+- Pages: codec display, a statistics fallback when the browser cannot
+  decode HEVC, a warning that the HiDes HV-120 is H.264 only.
+- `tools/make_testcards.py --codec hevc` (also `--aux`, `--muxrate`);
+  HEVC cards get their own file names and are not in the repository.
+- Checks: `make test` in `app/dvbt` passes, with two new tests
+  (`tb_codec` 41 checks, `tb_mux_hevc` 257 checks: PMT, PCR and PTS of
+  HEVC programs, aux hand-over between codecs, mixed services, overload,
+  codec change). On the PC, ffmpeg 6.1.1 took HEVC over RTMP on its
+  listening port with the daemon's argument list, and libx265 cards went
+  through the mux code with no continuity or decode error.
+- Not checked: the daemon's own RTMP thread (the restart was exercised in
+  a copy of its loop), the ffmpeg of the image, the daemons on ARM, OBS
+  as publisher, any real receiver. Validation tests H1 to H3 are open.
+
 ### Phase T0: T2 reference chain, measurements, decisions (1.5 to 2.5 weeks)
 
 Entry: none for the PC work; the per-block utilisation report needs the
@@ -488,6 +521,39 @@ Risk: low to medium: ARM throughput at 6 MHz, and commercial receivers'
 tolerance for 2K, short frames and no time interleaving.
 
 Ships as: T2 transmit on all three boards.
+
+#### Phase T1 status (13 Dec 2026, branch `feat/dvbt2`)
+
+The FPGA part is written and passes in simulation; the daemon part is
+not started.
+
+- `fpga/dvbt/rtl/dvbt_tx_core.v`, `dvbt_tx_axi.v`: symbol mode behind
+  `CTRL[14]`, announced by `CAP_VER` bit 6. Word format and levels are in
+  `fpga/dvbt/docs/t2_symbol_mode.md`; the packing functions are in
+  `app/dvbt/src/dvbt2_symword.h`.
+- Change from the port plan: P1 is not a raw time-domain record. The
+  record carries the P1 spectrum at half scale and the core runs it
+  through the IFFT as one more symbol, without guard interval, doubled at
+  the read-out. A raw path would have needed a second read port on a
+  block RAM or would depend on the unknown latency of the Xilinx IFFT.
+  The cost is a P1 exact to about 1 LSB (-67.8 dB) instead of bit exact.
+  `FFT_CFG` stays at its DVB-T value.
+- `fpga/dvbt/sim/run_checks.sh`: ALL PASS, including 24 new symbol mode
+  cases (four guard intervals at 1x and x3, windows, gaps and
+  back-pressure, a DMA stop in mid frame, stray and missing records,
+  through the AXI registers, against gr-dtv's samples). Error vector
+  -73.4 dB at 1x and -70.8 dB at x3. The DVB-T results are unchanged.
+- The exit criterion in simulation is met for one mode: the core's
+  output samples (16-QAM 2/3, GI 1/32, 1x and x3), given to
+  `t2_rx_model` with only a P1 search, return gr-dtv's transport stream
+  byte for byte, clean and with noise 12 dB down.
+- Not done: synthesis, utilisation and timing (the logic is counted from
+  the source at about 23 flip-flops and 130 to 200 LUT, no DSP, no block
+  RAM); the real Xilinx IFFT (rounding, overflow on the P1 spectrum,
+  latency: the bench model is exact); anything on a board. The DMA must
+  carry 22 MB/s at 6 MHz, and the core buffers only about 2 ms.
+- Stale since this change: the transmit register map in
+  `fpga/dvbt/docs/vivado_integration.md` and `fpga/dvbt/README.md`.
 
 ### Phase T2: T2 receive, front end with software LDPC (3 to 4 weeks)
 

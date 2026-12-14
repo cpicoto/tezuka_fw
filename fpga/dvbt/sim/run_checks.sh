@@ -9,9 +9,13 @@
 #   5. QAM golden vectors (grdtv/make_qam_vectors.py on the TX core's 16/64-QAM output with noise):
 #      dvbt_qam_demap.v and sym_deinterleaver.v bit-exact against dvbt_qam_softbits_ref.py
 #   6. gi_sync locks on the matching guard interval and never on a wrong one (all 16 pairs, 6 dB SNR)
+#   7. DVB-T2 symbol mode of the TX core (docs/t2_symbol_mode.md): T2 frames from
+#      app/dvbt/src/dvbt2_frame.h, packed by dvbt2_symword.h, against the expected samples (EVM),
+#      every guard interval, 1x and x3; with GNU Radio installed also against gr-dtv's samples
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1                  # no __pycache__ in the source tree
 D="$(cd "$(dirname "$0")/.." && pwd)"            # fpga/dvbt
 TOP="$(cd "$D/../.." && pwd)"                     # repository root
 T="${TMPDIR:-/tmp}/dvbt_rtl_checks"; mkdir -p "$T"; cd "$D"
@@ -190,6 +194,53 @@ for g in 0 1 2 3; do
 done
 [ $gi_match = 4 ] && ok "gi_sync locks on the matching GI (4 of 4, 6 dB SNR)" || { bad "gi_sync matching GI ($gi_match of 4)"; cat "$T/gisync.log"; }
 [ $gi_wrong = 12 ] && ok "gi_sync stays unlocked on a wrong GI (12 of 12, 6 dB SNR)" || { bad "gi_sync wrong GI ($gi_wrong of 12 unlocked)"; cat "$T/gisync.log"; }
+
+# 7. DVB-T2 symbol mode (TX CTRL[14], CAP_VER bit 6). tb_t2_tx_core builds T2 frames (256-QAM cells
+#    unless said otherwise), drives the core and prints the error vector magnitude of the output
+#    against the expected signal after removing one gain and the delay; it fails above -60 dB, on
+#    any underrun inside the stream, on a wrong P1 level, on a clip or a wrong counter.
+gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_symword.h" >"$T/t2_c99.log" 2>&1 \
+  && ok "dvbt2_symword.h is valid C99" || { bad "dvbt2_symword.h as C99"; head -5 "$T/t2_c99.log"; }
+vb --Mdir "$T/t2core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+  "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2core_build.log" 2>&1 || bad "build tb_t2_tx_core"
+vb --Mdir "$T/t2axi" --top-module dvbt_tx_axi -CFLAGS -DT2_TB_AXI $TX "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2axi_build.log" 2>&1 \
+  || bad "build tb_t2_tx_core (dvbt_tx_axi)"
+t2n=0
+t2_check() {   # <label> <t2core|t2axi> <bench options...>
+  local label=$1 tb=$2 v; shift 2; t2n=$((t2n + 1))
+  "$T/$tb/tb" "$@" >"$T/t2_$t2n.log" 2>&1
+  v=$(grep 'VERDICT' "$T/t2_$t2n.log")
+  if echo "$v" | grep -q 'VERDICT: PASS'; then ok "T2 symbol mode, $label: ${v#*PASS  }"
+  else bad "T2 symbol mode, $label (t2_$t2n.log)"; grep -E 'FAIL|core:' "$T/t2_$t2n.log" | head -6; fi
+}
+for g in 0 1 2 3; do
+  gtxt=$(echo "1/32 1/16 1/8 1/4" | cut -d' ' -f$(( g + 1 )))
+  t2_check "GI $gtxt 1x, 3 frames" t2core --gi $g
+  t2_check "GI $gtxt x3, 3 frames" t2core --gi $g --interp3
+done
+t2_check "GI 1/4 PP1 16-QAM 1x" t2core --gi 3 --pp 1 --mod 1 --symbols 12
+t2_check "GI 1/32 PP7 QPSK 1x, 5 short frames" t2core --gi 0 --pp 7 --mod 0 --symbols 7 --frames 5
+t2_check "GI 1/32 1x, 16-sample window" t2core --gi 0 --win 2
+t2_check "GI 1/16 x3, 8-sample window" t2core --gi 1 --win 1 --interp3
+t2_check "GI 1/32 1x, gaps in the DAC requests and IFFT back-pressure" t2core --gi 0 --stress
+t2_check "GI 1/8 x3, gaps in the DAC requests and IFFT back-pressure" t2core --gi 2 --stress --interp3
+t2_check "GI 1/32 1x, IFFT latency of 2000 clocks" t2core --gi 0 --lat 2000
+t2_check "GI 1/32 1x, DMA underrun in the second frame" t2core --gi 0 --test underrun
+t2_check "GI 1/4 1x, DMA underrun in the second frame" t2core --gi 3 --test underrun
+t2_check "GI 1/32 1x, stray words and a missing record" t2core --gi 0 --test errors
+t2_check "GI 1/32 1x through the AXI registers" t2axi --gi 0
+t2_check "GI 1/16 x3 with window through the AXI registers" t2axi --gi 1 --interp3 --win 2
+# against gr-dtv's own transmitted samples, when GNU Radio is there
+if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then
+  PYTHONWARNINGS=ignore python3 "$D/sim/grdtv/grdtv_t2_tx.py" "$T/t2_gr.cf32" --mod 16qam --rate 2/3 --gi 1/32 --pp 4 \
+    --symbols 20 --frames 3 --dump "$T/t2_gr" >"$T/t2_gr.log" 2>&1 || bad "grdtv_t2_tx.py"
+  fb=$(python3 -c "import json; print(json.load(open('$T/t2_gr/t2_dims.json'))['fecblocks'])" 2>/dev/null)
+  t2_check "gr-dtv samples, 16-QAM 2/3 GI 1/32 1x" t2core --gi 0 --pp 4 --mod 1 --rate 2 --blocks "${fb:-9}" --symbols 20 --grdtv "$T/t2_gr"
+  t2_check "gr-dtv samples, 16-QAM 2/3 GI 1/32 x3" t2core --gi 0 --pp 4 --mod 1 --rate 2 --blocks "${fb:-9}" --symbols 20 --grdtv "$T/t2_gr" --interp3
+  rm -rf "$T/t2_gr" "$T/t2_gr.cf32"
+else
+  echo "SKIP  T2 symbol mode against gr-dtv samples (GNU Radio gr-dtv not installed)"
+fi
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail

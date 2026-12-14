@@ -314,7 +314,9 @@ does the whole DVB-T FEC in software. So:
   1 705 words that go straight to the existing IFFT, guard interval,
   window, gain and x3 filter;
 - P1 (2 048 time-domain samples, fixed for a given configuration) goes
-  through as a raw time-domain record in the same stream.
+  through as a raw time-domain record in the same stream. (As built:
+  the record carries the P1 spectrum and the core runs it through the
+  IFFT; see `fpga/dvbt/docs/t2_symbol_mode.md`.)
 
 The FPGA change is small (section 4) and uses no DSP and no block RAM, so
 it fits the current bitstream on all three boards, the Pluto+ included.
