@@ -112,6 +112,15 @@ module dvbt_rx_core #(
         .in_valid      (gi_in_valid),
         .in_i          (gi_in_i),
         .in_q          (gi_in_q),
+        // DVB-T2 frame mode off: this core is the DVB-T receiver (the T2 front end is dvbt2_rx_core.v)
+        .t2_mode       (1'b0),
+        .t2_icfo       (8'sd0),
+        .p1_hold       (1'b0),
+        .p1_jump       (1'b0),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .sym_tag       (),
+        .t2_fsync      (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .m_axis_tvalid (m_axis_fft_tvalid),
         .m_axis_tdata  (m_axis_fft_tdata),
         .m_axis_tlast  (m_axis_fft_tlast),

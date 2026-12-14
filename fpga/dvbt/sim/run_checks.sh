@@ -12,6 +12,10 @@
 #   7. DVB-T2 symbol mode of the TX core (docs/t2_symbol_mode.md): T2 frames from
 #      app/dvbt/src/dvbt2_frame.h, packed by dvbt2_symword.h, against the expected samples (EVM),
 #      every guard interval, 1x and x3; with GNU Radio installed also against gr-dtv's samples
+#   8. DVB-T2 receive front end (docs/t2_rx_front_end.md): rtl/dvbt2_rx_core.v with T2 samples (clean,
+#      noise, frequency, timing and sample clock offsets, echo, 2 MHz path), its DMA words through
+#      dvbt2_rxword.h and the software back end to the transport stream; decoding thresholds next to
+#      the reference receiver's
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -240,6 +244,139 @@ if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then
   rm -rf "$T/t2_gr" "$T/t2_gr.cf32"
 else
   echo "SKIP  T2 symbol mode against gr-dtv samples (GNU Radio gr-dtv not installed)"
+fi
+
+# 8. DVB-T2 receive front end (docs/t2_rx_front_end.md): rtl/dvbt2_rx_core.v = decimator, P1 detector,
+#    gi_sync in its T2 frame mode, channel estimate from the P2 pilots. tb_t2_rx_core feeds it T2
+#    samples from our own transmitter model (grdtv/t2_tx_model.cpp), impaired, takes the DMA words,
+#    unpacks them with app/dvbt/src/dvbt2_rxword.h, runs the software back end (dvbt2_rx_l1,
+#    dvbt2_rx_frame) and passes only when the transport stream equals the transmitter's input.
+#    Then the lowest SNR at which each mode decodes, next to what the floating point reference
+#    receiver (grdtv/t2_rx_model.cpp) needs on the same samples: the implementation loss.
+Z="$TOP/app/zynqrx"; ZS="$Z/src/t2fec.cpp $Z/src/t2fec_tables.cpp $Z/src/ldpc.cpp"
+T2RX="rtl/dvbt2_rx_core.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v rtl/gi_sync.v rtl/decim3_fir.v"
+gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_rxword.h" >"$T/t2rx_c99.log" 2>&1 \
+  && ok "dvbt2_rxword.h is valid C99" || { bad "dvbt2_rxword.h as C99"; head -5 "$T/t2rx_c99.log"; }
+mkdir -p "$T/t2rx_tab"
+if g++ -std=c++17 -O1 -I "$TOP/app/dvbt/src" "$D/sim/gen_t2_rx_tables.cpp" -o "$T/gen_t2_rx_tables" >"$T/t2rx_gen.log" 2>&1 \
+   && "$T/gen_t2_rx_tables" "$T/t2rx_tab" >>"$T/t2rx_gen.log" 2>&1 \
+   && ( for v in dvbt2_pilot_init dvbt2_recip_init dvbt2_p1rot_init; do diff -q "$T/t2rx_tab/$v.vh" "rtl/$v.vh" >>"$T/t2rx_gen.log" 2>&1 || exit 1; done ); then
+  ok "T2 RX tables in rtl/ equal the ones generated from dvbt2_frame.h"
+else bad "T2 RX tables (gen_t2_rx_tables.cpp against rtl/dvbt2_*_init.vh)"; tail -3 "$T/t2rx_gen.log"; fi
+verilator --lint-only -Wall -Irtl $T2RX --top-module dvbt2_rx_core >"$T/lint_t2rx.log" 2>&1 \
+  && ok "lint T2 RX (dvbt2_rx_core)" || { bad "lint T2 RX"; head -20 "$T/lint_t2rx.log"; }
+verilator --lint-only -Wall -Irtl -GFFT_IN_BITREV=1 $T2RX --top-module dvbt2_rx_core >"$T/lint_t2rx_br.log" 2>&1 \
+  && ok "lint T2 RX (FFT_IN_BITREV=1)" || { bad "lint T2 RX (FFT_IN_BITREV=1)"; head -20 "$T/lint_t2rx_br.log"; }
+t2rx_ready=1
+for m in tx rx; do
+  g++ -std=c++20 -O3 -march=native -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/src" "$D/sim/grdtv/t2_${m}_model.cpp" \
+    "$TOP/app/dvbt/src/dvbt2_$m.cpp" $ZS -o "$T/t2_${m}_model" -lpthread >"$T/t2_${m}_model_build.log" 2>&1 \
+    || { bad "build t2_${m}_model"; t2rx_ready=0; }
+done
+vb --Mdir "$T/t2rx" --top-module dvbt2_rx_core -CFLAGS "-std=c++20 -I$Z/include -I$Z/src" -LDFLAGS -lpthread $T2RX \
+  "$D/sim/tb_t2_rx_core.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/t2rx_build.log" 2>&1 \
+  || { bad "build tb_t2_rx_core"; t2rx_ready=0; }
+python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from grdtv_common import test_ts; test_ts(30000).tofile(sys.argv[2])" \
+  "$D/sim/grdtv" "$T/t2rx_in.ts" || { bad "test transport stream"; t2rx_ready=0; }
+if [ $t2rx_ready = 1 ]; then
+  # signals: 5 T2 frames of 8 + 24 symbols each (the first frame is spent on the guard interval lock)
+  #          name       mod rate gi pp   text
+  T2SIG=("q12   0 0 0 4 QPSK 1/2 GI 1/32 PP4"            "q16   1 2 3 1 16-QAM 2/3 GI 1/4 PP1 (frame closing symbol)" \
+         "q64   2 3 0 7 64-QAM 3/4 GI 1/32 PP7 (frame closing symbol)" "q256  3 3 0 4 256-QAM 3/4 GI 1/32 PP4" \
+         "q256g 3 3 3 1 256-QAM 3/4 GI 1/4 PP1 (frame closing symbol)" "q16b  1 1 1 2 16-QAM 3/5 GI 1/16 PP2" \
+         "q64b  2 2 2 3 64-QAM 2/3 GI 1/8 PP3 (frame closing symbol)"  "q12b  0 3 1 5 QPSK 3/4 GI 1/16 PP5 (frame closing symbol)")
+  declare -A T2GI T2TXT
+  for s in "${T2SIG[@]}"; do
+    set -- $s; n=$1; T2GI[$n]=$4; T2TXT[$n]="${*:6}"
+    "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2rx_$n.cf32" --mod "$2" --rate "$3" --gi "$4" --pp "$5" --symbols 24 --frames 5 \
+      >"$T/t2rx_sig_$n.log" 2>&1 || bad "t2_tx_model $n"
+  done
+  t2rn=0
+  t2rx_check() {   # <signal> <what> <bench options...>
+    local n=$1 what=$2 v; shift 2; t2rn=$((t2rn + 1))
+    "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "${T2GI[$n]}" --frames 4 "$@" >"$T/t2rx_$t2rn.log" 2>&1
+    v=$(grep 'VERDICT' "$T/t2rx_$t2rn.log")
+    if echo "$v" | grep -q 'VERDICT: PASS'; then
+      ok "T2 RX, ${T2TXT[$n]}, $what: $(echo "$v" | sed 's/.*PASS  \(.*\) all decoded.*, \(noise [0-9.-]* dB\) below.*/\1, \2 below the cells/')"
+    else bad "T2 RX, ${T2TXT[$n]}, $what (t2rx_$t2rn.log)"; grep -E 'FAIL|core:' "$T/t2rx_$t2rn.log" | head -6; fi
+  }
+  for n in q12 q16 q64 q256 q256g q16b q64b q12b; do t2rx_check $n "clean"; done
+  t2rx_check q12   "white noise, 2 dB SNR" --snr 2
+  t2rx_check q64   "white noise, 17 dB SNR" --snr 17
+  t2rx_check q256g "white noise, 22 dB SNR" --snr 22
+  t2rx_check q12   "frequency offset 0.37 carriers" --cfo 0.37
+  t2rx_check q256  "frequency offset -0.45 carriers, 26 dB SNR" --cfo -0.45 --snr 26
+  t2rx_check q16   "frequency offset 3.3 carriers, 3 of them set in the core (ICFO)" --cfo 3.3 --icfo 3
+  t2rx_check q64   "timing offset 1234 samples" --lead 1234
+  t2rx_check q256g "timing offset 2999 samples, 26 dB SNR" --lead 2999 --snr 26
+  t2rx_check q12   "echo -6 dB at 40 samples" --echo 40,-6,70
+  t2rx_check q256  "echo -10 dB at 24 samples, 30 dB SNR" --echo 24,-10,120 --snr 30
+  t2rx_check q16   "echo -6 dB at 120 samples, 25 dB SNR" --echo 120,-6,70 --snr 25
+  t2rx_check q64   "18 dB SNR, 0.45 carriers, 777 samples late, echo -9 dB at 30 samples" --snr 18 --cfo 0.45 --lead 777 --echo 30,-9,200
+  t2rx_check q256  "sample clock +20 ppm" --sfo 20
+  t2rx_check q12   "sample clock -20 ppm, 3 dB SNR" --sfo -20 --snr 3
+  t2rx_check q256  "2 MHz path (x3 decimator), 24 dB SNR" --decim3 --snr 24
+  t2rx_check q12b  "2 MHz path (x3 decimator), 6 dB SNR" --decim3 --snr 6
+  t2rx_check q16   "a sample every third clock, 12 dB SNR" --gap 2 --snr 12
+  t2rx_check q256  "FFT latency 3000 clocks" --lat 3000
+  t2rx_check q256  "input 12 dB lower (100 LSB RMS)" --level 100
+  t2rx_check q64   "input 5 dB higher (700 LSB RMS, clipping at 2047)" --level 700
+
+  # no signal: noise alone must give no P1 and no record
+  python3 -c "import sys, numpy as np; r = np.random.default_rng(7); (r.standard_normal(600000) * 0.7).astype(np.float32).tofile(sys.argv[1])" "$T/t2rx_noise.cf32"
+  for g in 0 3; do
+    c=$("$T/t2rx/tb" "$T/t2rx_noise.cf32" --gi $g 2>&1 | grep '^core:')
+    echo "$c" | grep -q ' 0 P1 symbols .* 0 records' && ok "T2 RX, noise only, GI setting $g: no P1 found, no record sent" \
+      || { bad "T2 RX, noise only, GI setting $g"; echo "  $c"; }
+  done
+  rm -f "$T/t2rx_noise.cf32"
+
+  # Thresholds: white noise in steps of 0.25 dB downwards from <start>, on frames 1..4 of the signal,
+  # the same noisy samples for the RTL (with gi_sync, P1 detection and all) and for t2_rx_model
+  # (told where frame 1 starts). "Decodes" = every FEC block of the 4 frames, stream equal.
+  t2rx_thr() {   # <signal> <start SNR>
+    local n=$1 gi=${T2GI[$1]} s d i rtl=none mdl=none rdone=0 mdone=0
+    local off=$(( 2048 + 32 * (2048 + (2048 >> (5 - gi))) ))
+    for i in $(seq 0 31); do
+      s=$(awk -v a="$2" -v i="$i" 'BEGIN { printf "%.2f", a - 0.25 * i }'); d="$T/t2rx_thr_${n}_$s.cf32"
+      if "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "$gi" --frames 4 --snr "$s" --dump "$d" --quiet >/dev/null 2>&1; then
+        [ $rdone = 0 ] && rtl=$s
+      else rdone=1; fi
+      if [ $mdone = 0 ]; then
+        if "$T/t2_rx_model" "$d" --ref "$T/t2rx_in.ts" --offset "$off" --expect-frames 4 --quiet >/dev/null 2>&1; then mdl=$s; else mdone=1; fi
+      fi
+      rm -f "$d"
+      [ $rdone = 1 ] && [ $mdone = 1 ] && break
+    done
+    echo "$rtl $mdl" >"$T/t2rx_thr_$n.txt"
+  }
+  for c in "q12 3" "q16 11" "q64 17.5" "q256 22.5" "q256g 22.5"; do t2rx_thr $c & done; wait
+  for n in q12 q16 q64 q256 q256g; do
+    read -r rtl mdl <"$T/t2rx_thr_$n.txt"
+    if [ "$rtl" != none ] && [ "$mdl" != none ] && awk -v r="$rtl" -v m="$mdl" 'BEGIN { exit !(r - m <= 1.0) }'; then
+      ok "T2 RX threshold, ${T2TXT[$n]}: RTL decodes down to $rtl dB SNR, t2_rx_model down to $mdl dB (loss $(awk -v r="$rtl" -v m="$mdl" 'BEGIN { printf "%.2f", r - m }') dB)"
+    else bad "T2 RX threshold, ${T2TXT[$n]}: RTL $rtl dB, t2_rx_model $mdl dB (loss above 1 dB, or no decode at the start SNR)"; fi
+  done
+
+  # gr-dtv's transmitter, when GNU Radio is there
+  if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then
+    for c in "16qam 2/3 1/32 4 0 12" "64qam 3/5 1/4 1 3 19"; do
+      set -- $c
+      rm -rf "$T/t2rx_gr"
+      PYTHONWARNINGS=ignore python3 "$D/sim/grdtv/grdtv_t2_tx.py" "$T/t2rx_gr.cf32" --mod "$1" --rate "$2" --gi "$3" --pp "$4" \
+        --symbols 24 --frames 5 --dump "$T/t2rx_gr" >"$T/t2rx_gr.log" 2>&1 || bad "grdtv_t2_tx.py $1 $2"
+      t2rn=$((t2rn + 1))
+      "$T/t2rx/tb" "$T/t2rx_gr.cf32" --ref "$T/t2rx_gr/00_ts.u8" --gi "$5" --frames 4 --snr "$6" >"$T/t2rx_$t2rn.log" 2>&1
+      v=$(grep 'VERDICT' "$T/t2rx_$t2rn.log")
+      if echo "$v" | grep -q 'VERDICT: PASS'; then
+        ok "T2 RX, gr-dtv samples $1 $2 GI $3 PP$4, $6 dB SNR: $(echo "$v" | sed 's/.*PASS  \(.*\) all decoded.*, \(noise [0-9.-]* dB\) below.*/\1, \2 below the cells/')"
+      else bad "T2 RX, gr-dtv samples $1 $2 GI $3 PP$4 (t2rx_$t2rn.log)"; grep -E 'FAIL|core:' "$T/t2rx_$t2rn.log" | head -6; fi
+    done
+    rm -rf "$T/t2rx_gr" "$T/t2rx_gr.cf32"
+  else
+    echo "SKIP  T2 RX against gr-dtv samples (GNU Radio gr-dtv not installed)"
+  fi
+  rm -f "$T"/t2rx_q*.cf32
 fi
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"

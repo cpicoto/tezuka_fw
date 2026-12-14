@@ -615,6 +615,23 @@ path has never run.
   change in T2 forces a new key-up. New host test `tb_si_t2`. Checked on
   the PC only: host tests, daemon without FPGA, pages in a browser with
   T2 support faked. No receiver has read this NIT.
+- Receive front end, sub-issue 47, simulation part (14 Dec 2026):
+  `rtl/dvbt2_rx_core.v` (decimator, `dvbt2_p1_detect.v`, `gi_sync.v` in a
+  new T2 frame mode, external 2K FFT, `dvbt2_eq.v`) sends one record of
+  1706 words per symbol: the carriers divided by a channel estimate made
+  from the P2 pilots, with a channel power byte each. Software
+  (`dvbt2_rxword.h`) fits one complex factor and a phase slope per symbol
+  from its pilots; the per-symbol correction was moved out of the FPGA
+  because sample clock drift within a frame broke it there. Details and
+  proposed registers: `fpga/dvbt/docs/t2_rx_front_end.md`.
+  `run_checks.sh` section 8 (41 lines; 113 in all, all passing, DVB-T
+  lines unchanged): 8 modes clean, noise, frequency and timing offset,
+  echoes, 20 ppm clock error, gr-dtv samples; loss against `t2_rx_model`
+  at most 0.5 dB. Limits: P1 is detected, not decoded (software sets the
+  guard interval and whole-carrier offset); the channel must hold still
+  for a frame; only 32-symbol frames were tested; not wired into
+  `dvbt_rx_axi.v`, not synthesized (about 23 multipliers by source count,
+  tight on LibreSDR), not on a board.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

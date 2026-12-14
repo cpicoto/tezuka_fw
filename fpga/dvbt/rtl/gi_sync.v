@@ -30,6 +30,27 @@ module gi_sync #(
     input  wire signed [15:0] in_i,
     input  wire signed [15:0] in_q,
 
+    // DVB-T2 frame mode (docs/t2_rx_front_end.md). With t2_mode = 0 none of this is used and
+    // the block behaves exactly as before. With t2_mode = 1:
+    //  - the samples sent to the FFT are the ones 2048 samples back (the far end of the
+    //    correlator's delay line), so a P1 symbol is known before its samples are sent;
+    //  - p1_hold (P1 being detected) freezes the timing tracker and the CFO filter, and keeps
+    //    a new FFT window from starting; p1_jump (one clock, within about 2000 samples after
+    //    the end of P1) moves the symbol grid by the 2048 samples of P1, which has no guard
+    //    interval, and starts the symbol count of the frame;
+    //  - FFT windows are sent only for the symbols of a frame, from the first P2 symbol on,
+    //    each with its index in the frame on sym_tag (valid from sym_start to the next);
+    //  - the +/-1 sample timing corrections of the tracker do not move the FFT window inside
+    //    a frame (the equalizer holds one channel estimate per frame); they take effect at
+    //    the next P1.
+    //  - t2_icfo whole carriers of frequency offset are taken out together with the fraction.
+    input  wire        t2_mode,
+    input  wire signed [7:0] t2_icfo,
+    input  wire        p1_hold,
+    input  wire        p1_jump,
+    output reg  [11:0] sym_tag,
+    output reg         t2_fsync,
+
     // Synchronized, fractional-CFO-corrected 2048-sample OFDM symbols (AXI4-Stream)
     // tdata = {Q[15:0], I[15:0]} (Xilinx xfft convention)
     output reg         m_axis_tvalid,
@@ -150,8 +171,8 @@ module gi_sync #(
         end else begin
             s2_valid <= s1_valid;
             if (s1_valid) begin
-                s2_xi  <= s1_xi;
-                s2_xq  <= s1_xq;
+                s2_xi  <= t2_mode ? s1_di : s1_xi;   // T2: the sample 2048 back goes to the FFT
+                s2_xq  <= t2_mode ? s1_dq : s1_xq;
                 if (delay_primed) begin
                     s2_pre <= prod_re_full[32:8];
                     s2_pim <= prod_im_full[32:8];
@@ -406,6 +427,32 @@ module gi_sync #(
     reg               hold_active;
     reg               emit_en;      // armed only at a clean win_begin boundary after lock
 
+    // DVB-T2 frame mode: the window counter of the delayed samples (e_cnt = symbol counter + GI,
+    // because the samples sent are 2048 = n_sym - GI behind), the P1 jump and the frame count
+    reg               jump_req;     // p1_jump seen, symbol counter not moved yet
+    reg               jump_d1;      // symbol counter moved, s5_idx still on the old grid
+    reg               e_jump_pend;  // window counter to be realigned once no window is being sent
+    reg               e_valid;
+    reg [11:0]        e_cnt;
+    reg               win_active;
+    reg               fs_pre;       // frame found, still inside its P1
+    reg [11:0]        fsym;         // symbol of the frame the window counter is in
+
+    wire [12:0] cnt_jump_w  = {1'b0, sym_cnt} + {3'b0, gi_len} + 13'd1;        // symbol counter + GI + 1
+    wire [11:0] cnt_jump    = (cnt_jump_w >= {1'b0, n_sym}) ? cnt_jump_w[11:0] - n_sym : cnt_jump_w[11:0];
+    wire [12:0] e_align_w   = {1'b0, s5_idx} + {3'b0, gi_len} + 13'd1;
+    wire [11:0] e_align     = (e_align_w >= {1'b0, n_sym}) ? e_align_w[11:0] - n_sym : e_align_w[11:0];
+    wire [11:0] w_idx       = t2_mode ? e_cnt : s5_idx;
+    wire        w_at_begin  = (w_idx == win_begin);
+    wire        w_in_win    = (w_idx >= win_begin) && (w_idx <= win_end);
+    wire        t2_start_ok = e_valid && t2_fsync && !fs_pre && !p1_hold && !e_jump_pend && !jump_d1 && !jump_req;
+    wire        w_start     = s5_locked && w_at_begin && (!t2_mode || t2_start_ok);
+    wire        w_en        = t2_mode ? (s5_locked && (win_active || w_start) && w_in_win)
+                                      : (s5_locked && (emit_en || w_at_begin) && w_in_win);
+    wire        w_last      = t2_mode ? (s5_locked && win_active && (w_idx == win_end))
+                                      : (s5_locked && emit_en && (w_idx == win_end));
+    wire        trk_frozen  = t2_mode && (p1_hold || jump_req);
+
     integer k_i;
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -450,9 +497,21 @@ module gi_sync #(
             trk_center_epwr <= 36'd0;
             for (k_i = 0; k_i < 9; k_i = k_i + 1)
                 trk_prof[k_i] <= 32'sd0;
+            jump_req        <= 1'b0;
+            jump_d1         <= 1'b0;
+            e_jump_pend     <= 1'b0;
+            e_valid         <= 1'b0;
+            e_cnt           <= 12'd0;
+            win_active      <= 1'b0;
+            fs_pre          <= 1'b0;
+            fsym            <= 12'd0;
+            sym_tag         <= 12'd0;
+            t2_fsync        <= 1'b0;
         end else begin
             cfo_trig     <= 1'b0;
             rot_in_valid <= 1'b0;
+            if (t2_mode && p1_jump && locked)
+                jump_req <= 1'b1;
 
             // Cycle 4 -> 5: Advance sym_cnt & latch metadata aligned with prof_ram BRAM read
             s5_valid <= s4_valid;
@@ -490,7 +549,14 @@ module gi_sync #(
                     end
                 end else begin
                     // Locked mode
-                    if (sym_cnt == 12'd5 && pending_slip != 2'sd0) begin
+                    if (t2_mode && jump_req) begin
+                        // P1 has no guard interval: the grid moves by 2048 = n_sym - GI samples
+                        jump_req     <= 1'b0;
+                        jump_d1      <= 1'b1;
+                        sym_cnt      <= cnt_jump;
+                        pending_slip <= 2'sd0;
+                        hold_active  <= 1'b0;
+                    end else if (sym_cnt == 12'd5 && pending_slip != 2'sd0) begin
                         if (pending_slip == 2'sd1) begin
                             // Stretch symbol by +1 sample (hold sym_cnt at 5 once)
                             if (!hold_active) begin
@@ -527,13 +593,52 @@ module gi_sync #(
                 rot_in_valid  <= 1'b1;
                 rot_in_i      <= s5_xi;
                 rot_in_q      <= s5_xq;
-                rot_win_en    <= s5_locked && (emit_en || (s5_idx == win_begin)) &&
-                                 (s5_idx >= win_begin) && (s5_idx <= win_end);
-                rot_win_start <= s5_locked && (s5_idx == win_begin);
-                rot_win_last  <= s5_locked && emit_en && (s5_idx == win_end);
+                rot_win_en    <= w_en;
+                rot_win_start <= w_start;
+                rot_win_last  <= w_last;
 
-                if (s5_locked && emit_en && (s5_idx == win_end))
+                if (w_last)
                     sym_count <= sym_count + 32'd1;
+
+                // DVB-T2 frame mode: window counter of the delayed samples, frame symbol count
+                if (!t2_mode || !s5_locked) begin
+                    jump_req    <= 1'b0;
+                    jump_d1     <= 1'b0;
+                    e_jump_pend <= 1'b0;
+                    e_valid     <= 1'b0;
+                    win_active  <= 1'b0;
+                    fs_pre      <= 1'b0;
+                    t2_fsync    <= 1'b0;
+                end else begin
+                    if (jump_d1) begin
+                        jump_d1     <= 1'b0;
+                        e_jump_pend <= 1'b1;
+                    end
+                    if (w_start) begin
+                        win_active <= 1'b1;
+                        sym_tag    <= fsym;
+                    end else if (w_idx == win_end) begin
+                        win_active <= 1'b0;
+                    end
+                    if (!e_valid || (e_jump_pend && !(win_active && (w_idx != win_end)))) begin
+                        e_cnt   <= e_align;
+                        e_valid <= 1'b1;
+                        if (e_jump_pend) begin
+                            e_jump_pend <= 1'b0;
+                            t2_fsync    <= 1'b1;
+                            fs_pre      <= 1'b1;        // windows start again after the end of P1
+                            fsym        <= 12'd0;
+                        end
+                    end else if (e_cnt == n_sym_m1) begin
+                        e_cnt <= 12'd0;
+                        if (fs_pre)
+                            fs_pre <= 1'b0;
+                        else if (t2_fsync && fsym != 12'hFFF)
+                            fsym <= fsym + 12'd1;
+                    end else begin
+                        e_cnt <= e_cnt + 12'd1;
+                    end
+                end
 
                 if (!s5_locked) begin
                     // Track maximum across the symbol sweep
@@ -565,7 +670,7 @@ module gi_sync #(
                             confirm_cnt <= 4'd0;
                         end
                     end
-                end else begin
+                end else if (!trk_frozen) begin
                     // Locked mode: update 9-tap centered tracker
                     if (s5_idx >= (n_sym - 12'd5)) begin
                         // taps 0..4
@@ -732,6 +837,8 @@ module gi_sync #(
     // Multiply input x[n] by exp(-j * theta[n]), where theta[n+1] = theta[n] + cfo_phase_inc
     // Equivalently accumulate nco_phase <= nco_phase - cfo_phase_inc and rotate by +nco_phase.
     reg signed [31:0] nco_phase;
+    // DVB-T2 frame mode: whole carriers of offset (2^32 / 2048 = 2^21 per carrier), set by software
+    wire signed [31:0] icfo_inc = t2_mode ? {{3{t2_icfo[7]}}, t2_icfo, 21'd0} : 32'sd0;
 
     reg signed [19:0] rot_x [0:16];
     reg signed [19:0] rot_y [0:16];
@@ -761,7 +868,7 @@ module gi_sync #(
             rot_s[0] <= rot_in_valid && rot_win_start;
             rot_l[0] <= rot_in_valid && rot_win_last;
             if (rot_in_valid) begin
-                nco_phase <= nco_phase - cfo_phase_inc;
+                nco_phase <= nco_phase - cfo_phase_inc - icfo_inc;
                 case (nco_phase[31:30])
                     2'b01: begin // [+90, +180) -> pre-rotate +90 deg
                         rot_x[0] <= -in_y_ext;
