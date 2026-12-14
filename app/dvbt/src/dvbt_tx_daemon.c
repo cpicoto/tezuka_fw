@@ -423,6 +423,9 @@ static int dvbt_bw_is_duplex(double bw_mhz) {
 static long dvbt_bw_target_fs_hz(double bw_mhz) {
     if (dvbt_bw_is_duplex(bw_mhz)) return 6857143L;
     double mult = dvbt_bw_uses_interp3(bw_mhz) ? 3.0 : 1.0;
+    // DVB-T2 at 1.7 MHz: the standard's elementary period is 71/131 us, not 7/8 of 1/1.7 us
+    // (EN 302 755); the AD9363 runs at 3 x 131/71 = 5.535211 MS/s with the x3 filter
+    if (g_tx_standard == 1 && bw_mhz > 1.65 && bw_mhz < 1.75) return (long)(dvbt2_mod_fs_hz(bw_mhz) * mult + 0.5);
     return (long)(bw_mhz * (8000000.0 / 7.0) * mult + 0.5);
 }
 
@@ -1869,7 +1872,7 @@ static void* tx_mod_thread(void* arg) {
                 }
                 if (t2rc == 0) {
                     // DMA blocks of about 10 ms, a whole number of 16 words; 8 of them queue more than one T2 frame burst
-                    double wps = bw * (8.0e6 / 7.0) * (double)t2.frame_words / (double)dvbt2_mod_cfg_frame_samples(&t2c);
+                    double wps = dvbt2_mod_fs_hz(bw) * (double)t2.frame_words / (double)dvbt2_mod_cfg_frame_samples(&t2c);
                     uint32_t bw_words = ((uint32_t)(wps * 0.010) + 15U) & ~15U;
                     if (bw_words < 4096U) bw_words = 4096U;
                     uint32_t* nb = (uint32_t*)realloc(t2_batch, (size_t)bw_words * sizeof(uint32_t));

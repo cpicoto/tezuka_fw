@@ -655,6 +655,11 @@ path has never run.
   keep up with loses records and drops frames; the standard is not
   saved over a restart; no last-good memory of guard interval and
   offset.
+- Sub-issue 53, host part (14 Dec 2026): in DVB-T2 at 1.7 MHz the
+  modulator and the transmit daemon use the standard's sample rate,
+  131/71 MHz (the AD9363 at 3 x that, 5.535211 MS/s, with the x3
+  filter); DVB-T at 1.7 MHz keeps 8/7 x 1.7. One matrix case. Not tried
+  on a board; the receive side at 1.7 MHz is not done.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC
