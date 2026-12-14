@@ -123,8 +123,8 @@ the provider name and "waiting for signal lock" in big letters, for example
 - **Provider name**: the slate shows the **Provider name** of the Service &
   Auxiliary Stream card (`s0_provider` in `/boot/dvbt/mux.json`; empty =
   TEZUKA). The board renders it once, 3 s after the name changes, at the
-  lowest CPU priority (`dvbt_slate`; a few seconds of one core on a PC,
-  longer on the board), and keeps it on the SD card as
+  lowest CPU priority (`dvbt_slate`; about 70 s of one of the two cores on a
+  LibreSDR, single-threaded), and keeps it on the SD card as
   `/boot/dvbt/idle_slate.ts` (without an SD card in `/tmp`, rendered again
   after a reboot). While the new one is rendered the previous slate keeps
   playing.

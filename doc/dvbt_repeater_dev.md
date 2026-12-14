@@ -180,8 +180,16 @@ it costs what playing the test card costs: a file in RAM, paced by its PCRs.
   order), then `ffmpeg -c copy -muxrate 520k -pcr_period 40` adds the PCRs and
   the constant-rate pacing. Without ffmpeg (or if the audio step fails) it
   writes a video-only file itself.
-- Output: `<out>.tmp`, renamed when complete. Host: about 3.5 s for the whole
-  loop (x86-64).
+- Output: `<out>.tmp`, renamed when complete.
+- Cost, measured: on a LibreSDR (Zynq-7020, 2 x Cortex-A9, daemons running,
+  transmitter off) one render at nice 19 takes 70.4 s of one core: scene
+  1.4 s, drawing 24.4 s, H.264 encode 23.6 s (NEON), AAC encode (ffmpeg)
+  19.8 s, remux 1.0 s; output 2.08 MB, 296 kbps video. It runs once per
+  provider name and is single-threaded, so the other core stays free; at nice
+  19 it yields to the TX daemon. Live encoding of the same scene would need
+  about 1 s of CPU per second of video (draw + encode at 15 fps) on top of
+  the FEC and multiplexer, which is why the slate is pre-rendered. Host
+  (x86-64): about 3.5 s.
 
 **Daemon** (`dvbt_tx_daemon.c`):
 
