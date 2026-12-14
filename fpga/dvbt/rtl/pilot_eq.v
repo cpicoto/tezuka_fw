@@ -332,11 +332,12 @@ module pilot_eq #(
     reg [31:0] spw1, spw2, spw3, spw4, spw5, spw6;
     wire [7:0] sm_h = {6'd0, sm_sel};
 
-    // Single-BRAM sp_mem prefetch registers
+    // Single-BRAM sp_mem prefetch + continual-pilot k=0/1704 edge anchor registers
     reg [2:0]  tail_step;
     reg [31:0] sp_mem_q;
     reg [31:0] cur_h0, cur_h1;
     reg [31:0] sp_hlast_reg;
+    reg [31:0] cp0_h, cp1704_h;
     reg [7:0]  sp_rd_next;
 
     reg [10:0] eq_k;
@@ -442,6 +443,31 @@ module pilot_eq #(
             sp_mem_q <= sp_mem[sp_rd_addr];
         end
     end
+
+    // Edge linear interpolation helper: map distance off in 0..span-1 (span in {3,6,9}) to d in 0..11
+    function [3:0] edge_d_map;
+        input [3:0] off;
+        input [3:0] span;
+        begin
+            case (span)
+                4'd3:    edge_d_map = {off[1:0], 2'b00}; // 0, 4, 8 -> exact 0/3, 1/3, 2/3
+                4'd6:    edge_d_map = {off[2:0], 1'b0};  // 0, 2, 4, 6, 8, 10 -> exact k/6
+                default: begin                           // span == 9: round(off * 12 / 9)
+                    case (off)
+                        4'd0: edge_d_map = 4'd0;
+                        4'd1: edge_d_map = 4'd1;
+                        4'd2: edge_d_map = 4'd3;
+                        4'd3: edge_d_map = 4'd4;
+                        4'd4: edge_d_map = 4'd5;
+                        4'd5: edge_d_map = 4'd7;
+                        4'd6: edge_d_map = 4'd8;
+                        4'd7: edge_d_map = 4'd9;
+                        default: edge_d_map = 4'd11;
+                    endcase
+                end
+            endcase
+        end
+    endfunction
 
     wire signed [15:0] eq1_h0r = eq1_h0[15:0];
     wire signed [15:0] eq1_h0i = eq1_h0[31:16];
@@ -606,10 +632,11 @@ module pilot_eq #(
     reg [10:0] fft_rd_addr_comb;
     always @(*) begin
         case (state)
-            ST_SP_SYNC: fft_rd_addr_comb = act_base + sp_scan_k;
-            ST_RUN_SP:  fft_rd_addr_comb = act_base + sp_ext_k;
-            ST_RUN_EQ:  fft_rd_addr_comb = act_base + eq_k;
-            default:    fft_rd_addr_comb = 11'd0;
+            ST_SP_SYNC:     fft_rd_addr_comb = act_base + sp_scan_k;
+            ST_RUN_SP:      fft_rd_addr_comb = act_base + sp_ext_k;
+            ST_RUN_SP_TAIL: fft_rd_addr_comb = act_base + ((tail_step == 3'd0) ? 11'd0 : 11'd1704);
+            ST_RUN_EQ:      fft_rd_addr_comb = act_base + eq_k;
+            default:        fft_rd_addr_comb = 11'd0;
         endcase
     end
 
@@ -686,6 +713,8 @@ module pilot_eq #(
             cur_h0         <= 32'd0;
             cur_h1         <= 32'd0;
             sp_hlast_reg   <= 32'd0;
+            cp0_h          <= 32'd0;
+            cp1704_h       <= 32'd0;
             sp_rd_next     <= 8'd0;
             eq_k           <= 11'd0;
             eq_mod12       <= 4'd0;
@@ -926,13 +955,19 @@ module pilot_eq #(
                 end
 
                 // ------------------------------------------------------------
-                // 5b. Flush last h raw pilots into sp_mem and prefetch H[0..2]
+                // 5b. Flush last h raw pilots into sp_mem, read CP0/CP1704, prefetch H[0..2]
                 // ------------------------------------------------------------
                 ST_RUN_SP_TAIL: begin
                     case (tail_step)
-                        3'd0: tail_step <= 3'd1;
-                        3'd1: tail_step <= 3'd2;
-                        3'd2: tail_step <= 3'd3; // sp_mem[0] read issued
+                        3'd0: tail_step <= 3'd1; // fft_rd_addr_comb = k=0 (CP0)
+                        3'd1: begin
+                            cp0_h     <= prbs_neg[0] ? {-fft_rd_im, -fft_rd_re} : {fft_rd_im, fft_rd_re};
+                            tail_step <= 3'd2;   // fft_rd_addr_comb = k=1704 (CP1704)
+                        end
+                        3'd2: begin
+                            cp1704_h  <= prbs_neg[1704] ? {-fft_rd_im, -fft_rd_re} : {fft_rd_im, fft_rd_re};
+                            tail_step <= 3'd3;   // sp_mem[0] read issued
+                        end
                         3'd3: begin
                             cur_h0    <= sp_mem_q;
                             tail_step <= 3'd4;   // sp_mem[1] read issued
@@ -968,11 +1003,18 @@ module pilot_eq #(
                         eq1_tps_idx  <= tps_idx(eq_k);
 
                         if (eq_k < sp_first_k) begin
-                            eq1_edge <= 1'b1;
-                            eq1_d    <= 4'd0;
-                            eq1_h0   <= cur_h0;
+                            // Anchor left edge using continual pilot at k=0 -> first SP
+                            eq1_edge <= 1'b0;
+                            eq1_d    <= edge_d_map(eq_k[3:0], sp_first_k[3:0]);
+                            eq1_h0   <= cp0_h;
                             eq1_h1   <= cur_h0;
-                        end else if (eq_k >= sp_last_k) begin
+                        end else if (eq_k > sp_last_k) begin
+                            // Anchor right edge using last SP -> continual pilot at k=1704
+                            eq1_edge <= 1'b0;
+                            eq1_d    <= edge_d_map(eq_k[3:0] - sp_last_k[3:0], 4'd8 - sp_last_k[3:0]);
+                            eq1_h0   <= sp_hlast_reg;
+                            eq1_h1   <= cp1704_h;
+                        end else if (eq_k == sp_last_k) begin
                             eq1_edge <= 1'b1;
                             eq1_d    <= 4'd0;
                             eq1_h0   <= sp_hlast_reg;
