@@ -377,21 +377,85 @@ Done on the PC (WSL, GNU Radio 3.10.9.2), nothing on a board:
   output bit for bit. With noise added about 2 dB above threshold, the
   library's receive direction (cell de-interleaver, demapper, 8-bit LDPC
   decoder, BCH) returns every BB frame.
-- `fpga/dvbt/sim/grdtv/run_t2_phase0.sh` runs both over 39 cases: 24
+- `app/dvbt/src/dvbt2_frame.h`: our frame builder, a C header in the style
+  of `dvbt_tx_fec.h`, for the transmit daemon. From the PLP cells of one
+  T2 frame it makes the L1-pre and L1-post signalling (fields, CRC-32,
+  BCH, 16200-bit LDPC, shortening, puncturing, mapping), the frame of
+  cells with the L1 cells spread over the 8 P2 symbols and the dummy
+  cells, the frequency interleaver, the 1705 carriers of each symbol with
+  P2, scattered, continual and edge pilots (the input of the IFFT), and
+  the P1 symbol. 2K, SISO, one PLP, no PAPR reduction; it does not depend
+  on `app/zynqrx`.
+- `fpga/dvbt/sim/grdtv/t2_frame_check.cpp`: that header against the stage
+  files. L1-pre, L1-post, frame mapper and frequency interleaver equal
+  gr-dtv's cell for cell; the symbols after pilot insertion (through an
+  IFFT in the check; the FPGA has its own), the guard interval and P1
+  agree with gr-dtv's samples to 8e-7, which is single precision rounding
+  in gr-dtv's IFFT.
+- `app/dvbt/src/dvbt2_tx.h` and `dvbt2_tx.cpp`: the whole software
+  transmit chain behind a C interface for the daemon. One call per T2
+  frame takes the transport stream bytes of that frame and returns its
+  cells in transmission order: BB frames in normal mode, BB scrambler,
+  BCH, LDPC, bit interleaver, mapper, rotation, cell and time interleaver
+  (the `app/zynqrx` library), then the frame builder.
+  `fpga/dvbt/sim/grdtv/t2_tx_check.cpp` feeds it the transport stream
+  gr-dtv was given and compares with gr-dtv's cells after its frequency
+  interleaver: equal, with no difference at all, in every case. It
+  cross-compiles for the Zynq with the board SDK (not run there).
+- `app/dvbt/src/dvbt2_rx.h` and `dvbt2_rx.cpp`: the software receive back
+  end, the counterpart of `dvbt2_tx.h`. `dvbt2_rx_l1()` decodes L1-pre and
+  L1-post from the cells of the 8 P2 symbols and returns the whole
+  configuration; `dvbt2_rx_frame()` takes the equalized cells of a frame
+  to 188-byte packets (frequency de-interleaver, frame de-mapper, cell
+  and time de-interleaver, soft de-mapper, LDPC, BCH, BB frames).
+- `fpga/dvbt/sim/grdtv/t2_rx_model.cpp`: a reference receiver for
+  simulation around that back end (P1 search by correlation, FFT, channel
+  from the P2 pilots). Given only gr-dtv's samples it finds the guard
+  interval, reads the mode from the L1 signalling and returns the
+  transport stream gr-dtv was fed, byte for byte, in every case, clean
+  and with white noise. This is the model the transmit core's output is
+  to be judged with in phase T1. It does not track a sample clock
+  offset, so it is not yet a receiver for off-air captures.
+- `fpga/dvbt/sim/grdtv/t2_tx_model.cpp`: transport stream to samples with
+  our chain and no GNU Radio; its samples equal gr-dtv's to 6e-7.
+- `fpga/dvbt/sim/grdtv/run_t2_phase0.sh` runs all of it over 46 cases: 24
   constellation and rate pairs, rotation for each constellation, time
-  interleaver with 1 and 3 blocks, the 200-symbol frame of the plan, and
-  the six 2K guard interval and pilot pairs. Result: 39 passed, 0 failed.
-  The check does fail when it should (one bit changed in a dump; noise
-  3 dB below threshold).
+  interleaver with 1 and 3 blocks, the 200-symbol frame of the plan, the
+  six 2K guard interval and pilot pairs (four of them with a frame
+  closing symbol), L1-post in QPSK, 16-QAM and 64-QAM, and four
+  loop-backs of our transmitter into our receiver for the options gr-dtv
+  does not make. Result: 46 passed, 0 failed. The checks do fail when
+  they should (one bit or one cell changed in a dump; a wrong code rate
+  in the L1-post; noise 3 dB below threshold; a damaged P2 symbol).
 
 What this settles: the library is usable as the coding half of the
 transmit daemon and as the software back end, for every 16k mode of the
-plan. What it does not: the frame mapper, L1 signalling, frequency
-interleaver, pilots and P1 have no code of ours yet (their stage files
-exist as the reference); no speed figure for the Zynq (the PC does about
-40 Mbit/s of coded bits per thread in QPSK 1/2 at 3 dB, which says
-nothing about a Cortex-A9); the OnAir decoder, the utilisation split, the
-board benchmarks and test S0 are not started.
+plan, and the whole transmit chain from transport stream to samples now
+exists in our code and equals gr-dtv's. What it does not:
+
+- Equal to gr-dtv is not the same as accepted by a receiver. No
+  independent decoder has seen the signal yet: the OnAir decoder trial
+  and test S0 (TBS5530, set-top boxes) are not started.
+- Where the header departs from gr-dtv there is no outside reference:
+  T2 version 1.2.1 and 1.3.1 in the L1-pre (gr-dtv writes 1 for what it
+  calls 1.3.1) and L1-post scrambling. The loop-backs show only that our
+  transmitter and our receiver agree with each other on them. High
+  efficiency mode is not built; both sides refuse it.
+- Our receiver decoding gr-dtv's signal is a second witness for gr-dtv's
+  side of the standard only as far as the two share nothing: the LDPC and
+  BCH tables of `app/zynqrx` come from the same lineage as gr-dtv's, and
+  the L1 tables in `dvbt2_frame.h` were taken from gr-dtv's source.
+- The chain has not been timed on the Zynq. On the PC, one thread, a
+  frame of 8 + 200 symbols (64.4 ms of signal at 6 MHz, 193 ms at 2 MHz)
+  takes 9.3 ms to build in QPSK 1/2 and 13.5 ms in 16-QAM 2/3. That is
+  only 5 to 7 times faster than real time at 6 MHz on a desktop
+  processor, and a Cortex-A9 is far slower than that, so 6 MHz on the
+  Zynq is in doubt until measured and the chain will need optimising
+  (the bit interleaver and mapper work a bit at a time today). `t2_tx_check
+  - --bench N` is the benchmark to run on a board with RF muted.
+- The decode side has no Zynq figure either (the PC does about 40 Mbit/s
+  of coded bits per thread in QPSK 1/2 at 3 dB); the utilisation split
+  and the board benchmarks are not started.
 
 Frame figures of the first-version mode at 6 MHz, GI 1/32, PP4, from the
 reference transmitter: a frame of 8 P2 and 200 data symbols lasts 64.4 ms
