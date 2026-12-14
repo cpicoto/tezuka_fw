@@ -17,15 +17,20 @@ DVBT_MPEGTS_JS = $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/common/overlay_datv/
 
 # The local site is rsynced as-is: drop binaries from a manual build in app/dvbt.
 define DVBT_CLEAN_STALE_BUILDS
-	rm -f $(@D)/dvbt_rx_daemon $(@D)/dvbt_tx_daemon $(@D)/dvbt_ssdpd
+	rm -f $(@D)/dvbt_rx_daemon $(@D)/dvbt_tx_daemon $(@D)/dvbt_ssdpd $(@D)/*.o
 endef
 DVBT_POST_RSYNC_HOOKS += DVBT_CLEAN_STALE_BUILDS
 
+# The transmit daemon's DVB-T2 chain is C++ and compiles the T2 coding library
+# straight from app/zynqrx (sources only: the zynqrx package itself is not needed).
 define DVBT_BUILD_CMDS
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) \
 		CC="$(TARGET_CC)" \
+		CXX="$(TARGET_CXX)" \
 		CFLAGS="$(TARGET_CFLAGS) -O3" \
-		LDFLAGS="$(TARGET_LDFLAGS)"
+		CXXFLAGS="$(TARGET_CXXFLAGS) -O3" \
+		LDFLAGS="$(TARGET_LDFLAGS)" \
+		ZYNQRX="$(BR2_EXTERNAL_PLUTOSDR_PATH)/app/zynqrx"
 endef
 
 # The daemons look for their pages in /root/dvbt-web and /root/DVB-T, and run

@@ -150,7 +150,27 @@
     </div>
 
     <div class="row">
-      <label><span>DVB-T Bandwidth, Modulation, FEC &amp; Guard Interval</span><span class="mono" id="lbl-mux-info">2.011 Mbps net TS</span></label>
+      <label><span>Standard, Bandwidth, Modulation, FEC &amp; Guard Interval</span><span class="mono" id="lbl-mux-info">2.011 Mbps net TS</span></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+        <select id="f-std" title="Transmission standard">
+          <option value="dvbt" selected>DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (needs a newer FPGA image)</option>
+        </select>
+        <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
+          <option value="QPSK">QPSK</option>
+          <option value="16QAM" selected>16-QAM</option>
+          <option value="64QAM">64-QAM</option>
+          <option value="256QAM">256-QAM</option>
+        </select>
+        <select id="f-t2-rate" title="DVB-T2 LDPC code rate" style="display:none">
+          <option value="1/2">LDPC 1/2</option>
+          <option value="3/5">LDPC 3/5</option>
+          <option value="2/3" selected>LDPC 2/3</option>
+          <option value="3/4">LDPC 3/4</option>
+          <option value="4/5">LDPC 4/5</option>
+          <option value="5/6">LDPC 5/6</option>
+        </select>
+      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
         <select id="f-bw" title="Channel Bandwidth">
           <option value="1">1 MHz</option>
@@ -441,12 +461,59 @@ function syncFpgaModSupport(hasV5) {
     updateMuxLabel();
   }
 }
+// DVB-T2: the standard selector swaps the DVB-T modulation and FEC fields for the T2 ones.
+// The T2 rate depends on the frame layout, which the daemon works out: it is shown once the
+// daemon reports it for the settings in the form (after a start), not computed here.
+let t2Supported = false, savedStdApplied = false, t2Rate = { key: '', bps: 0 };
+function isT2() { return document.getElementById('f-std').value === 'dvbt2'; }
+function t2FormKey() {
+  return [document.getElementById('f-bw').value, document.getElementById('f-gi').value,
+          document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value].join('|');
+}
+function syncStd() {
+  const t2 = isT2();
+  document.getElementById('f-t2-mod').style.display = t2 ? '' : 'none';
+  document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
+  document.getElementById('f-mod').disabled = t2;
+  document.getElementById('f-fec').disabled = t2;
+}
+function syncT2Status(s) {
+  const sup = !!(s.t2 && s.t2.supported);
+  const opt = document.querySelector('#f-std option[value="dvbt2"]');
+  if (sup !== t2Supported || !opt.dataset.seen) {
+    t2Supported = sup;
+    opt.dataset.seen = '1';
+    opt.disabled = !sup;
+    opt.textContent = sup ? 'DVB-T2' : 'DVB-T2 (needs a newer FPGA image)';
+    if (!sup && isT2()) { document.getElementById('f-std').value = 'dvbt'; syncStd(); updateMuxLabel(); }
+  }
+  if (sup && !savedStdApplied) {
+    // first status: take the daemon's standard and T2 settings unless this browser saved its own
+    savedStdApplied = true;
+    const sv = savedTxPrefs || {};
+    document.getElementById('f-std').value = sv.standard || s.standard || 'dvbt';
+    const m = sv.t2_modulation || (s.t2 && s.t2.modulation), r = sv.t2_rate || (s.t2 && s.t2.rate);
+    if (m && [...document.getElementById('f-t2-mod').options].some(o => o.value === m)) document.getElementById('f-t2-mod').value = m;
+    if (r && [...document.getElementById('f-t2-rate').options].some(o => o.value === r)) document.getElementById('f-t2-rate').value = r;
+    syncStd();
+  }
+  if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
+    const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate].join('|');
+    if (key !== t2Rate.key || s.muxrate_bps !== t2Rate.bps) { t2Rate = { key, bps: s.muxrate_bps }; if (isT2()) updateMuxLabel(); }
+  }
+}
 function updateMuxLabel() {
   const bw = parseFloat(document.getElementById('f-bw').value) || 2;
   const mod = document.getElementById('f-mod').value || 'QPSK';
   const fec = document.getElementById('f-fec').value || '2/3';
   const gi = parseInt(document.getElementById('f-gi').value, 10) || 0;
-  const mux = calcDvbtMuxBps(bw, fec, gi, mod);
+  if (isT2() && t2Rate.key !== t2FormKey()) {
+    document.getElementById('lbl-mux-info').textContent = 'DVB-T2: rate shown after start';
+    const h = document.getElementById('lbl-mod-hint');
+    if (h) h.textContent = '';
+    return;
+  }
+  const mux = isT2() ? t2Rate.bps : calcDvbtMuxBps(bw, fec, gi, mod);
   document.getElementById('lbl-mux-info').textContent = `${(mux / 1e6).toFixed(3)} Mbps`;
   const clkEl = document.getElementById('lbl-clk-mode');
   if (clkEl) clkEl.textContent = '';
@@ -465,6 +532,9 @@ function saveTxPrefs() {
     modulation: document.getElementById('f-mod').value || 'QPSK',
     fec_rate: document.getElementById('f-fec').value,
     gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
+    standard: document.getElementById('f-std').value,
+    t2_modulation: document.getElementById('f-t2-mod').value,
+    t2_rate: document.getElementById('f-t2-rate').value,
     source: srcEl.value,
     atten_db: parseFloat(attEl.value),
     iq_gain_db: parseFloat(iqgEl.value),
@@ -496,7 +566,8 @@ if (savedTxPrefs) {
   }
   if (typeof savedTxPrefs.auto_key === 'boolean') autoKeyEl.checked = savedTxPrefs.auto_key;
 }
-['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi'].forEach(id => document.getElementById(id).addEventListener('change', () => { updateMuxLabel(); saveTxPrefs(); }));
+document.getElementById('f-std').addEventListener('change', syncStd);
+['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-std', 'f-t2-mod', 'f-t2-rate'].forEach(id => document.getElementById(id).addEventListener('change', () => { updateMuxLabel(); saveTxPrefs(); }));
 updateMuxLabel();
 
 let callLocked = false;
@@ -734,6 +805,9 @@ startBtn.addEventListener('click', async () => {
       fec_rate: document.getElementById('f-fec').value,
       gi_sel: parseInt(document.getElementById('f-gi').value, 10) || 0,
       modulation: document.getElementById('f-mod').value || 'QPSK',
+      standard: document.getElementById('f-std').value,
+      t2_modulation: document.getElementById('f-t2-mod').value,
+      t2_rate: document.getElementById('f-t2-rate').value,
       rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
       atten_db: parseFloat(attEl.value),
       iq_gain_db: parseFloat(iqgEl.value),
@@ -840,7 +914,7 @@ async function poll() {
     document.getElementById('s-lo').textContent = s.hw_powerdown ? 'MUTED (OFF)' : 'ACTIVE (ON)';
     document.getElementById('s-fs').textContent = `${Number(s.hw_fs_mhz || 0).toFixed(3)} MSPS`;
     document.getElementById('s-fpga').textContent = fp.present
-      ? (fp.tx_active ? `MODULATING (${s.modulation || 'QPSK'})` : 'IDLE')
+      ? (fp.tx_active ? `MODULATING (${s.standard === 'dvbt2' && s.t2 ? 'DVB-T2 ' + s.t2.modulation : (s.modulation || 'QPSK')})` : 'IDLE')
       : 'OFFLINE';
     document.getElementById('s-syms').textContent = Number(fp.sym_count || 0).toLocaleString();
     const ck = s.clkref || {};
@@ -887,6 +961,7 @@ async function poll() {
     fifoEl.style.color = (fp.underruns > 0) ? 'var(--red)' : ((fp.clip_count > 0) ? 'var(--accent)' : '');
     document.getElementById('s-in').textContent = Number(s.in_pkts || 0).toLocaleString();
     document.getElementById('s-null').textContent = Number(s.null_pkts || 0).toLocaleString();
+    syncT2Status(s);
     {
       // codec of the transmitted program; an H.265 program gives no picture on H.264-only receivers
       const lbl = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };

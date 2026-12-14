@@ -524,8 +524,9 @@ Ships as: T2 transmit on all three boards.
 
 #### Phase T1 status (13 Dec 2026, branch `feat/dvbt2`)
 
-The FPGA part is written and passes in simulation; the daemon part is
-not started.
+The FPGA part is written and passes in simulation. The daemon part is
+written and builds, and was run on the PC without an FPGA; its transmit
+path has never run.
 
 - `fpga/dvbt/rtl/dvbt_tx_core.v`, `dvbt_tx_axi.v`: symbol mode behind
   `CTRL[14]`, announced by `CAP_VER` bit 6. Word format and levels are in
@@ -554,6 +555,38 @@ not started.
   carry 22 MB/s at 6 MHz, and the core buffers only about 2 ms.
 - Stale since this change: the transmit register map in
   `fpga/dvbt/docs/vivado_integration.md` and `fpga/dvbt/README.md`.
+- `app/dvbt/src/dvbt2_mod.h`: the modulator the daemon calls. Packets in
+  one by one, the DMA words of a whole T2 frame out when its last byte
+  arrives. It picks the frame for a bandwidth (pilot pattern by guard
+  interval, data symbols for about 64 ms, as many FEC blocks as fit) and
+  gives the exact transport stream rate. `t2_mod_check` reads its words
+  as the core does and `t2_rx_model` decodes them: five modes from 1 to
+  8 MHz in `run_t2_phase0.sh`, which now passes 51 of 51.
+- `dvbt_tx_daemon.c`: a `standard` setting (`dvbt` / `dvbt2`) with
+  `t2_modulation`, `t2_rate`, `t2_pp`, `t2_frame_ms` on
+  `POST /api/tx/start`, saved with the RF preferences; bandwidth and
+  guard interval are shared with DVB-T. The rate function returns the T2
+  rate, so the multiplexer and the status follow. At key-up in T2 the
+  daemon sets `CTRL[14]`, opens 8 DMA blocks of about 10 ms and cuts the
+  word stream into them. A bitstream without `CAP_VER` bit 6 is refused
+  with a message. Status: `standard` and a `t2` object.
+- `tx_standalone.html`: standard selector with T2 constellation and code
+  rate; the T2 rate is shown once the daemon reports it.
+- Build: the daemon now links C++ (`dvbt2_tx.cpp` and three sources of
+  `app/zynqrx`); `package/dvbt` passes `CXX` and the path and depends on
+  a C++ toolchain. Cross-compiled with the SDKs of `plutoskyr2_dvbt` and
+  `libre_dvbt`; no image was built.
+- Checked on the PC only: `make test` passes; the daemon, started without
+  an FPGA, takes the T2 settings, reports the rate (21.71 Mbit/s for
+  64-QAM 3/4 at 6 MHz), saves and restores them, refuses key-up for lack
+  of the T2 bitstream and goes back to DVB-T.
+- Open in the daemon: the T2 path from key-up to DMA has never executed.
+  A frame is modulated in one burst on the real-time thread while the DMA
+  queue (80 ms) drains, so the burst must stay well under that; on the PC
+  it is 9 to 14 ms per 64 ms frame, on the Zynq unknown. In mux mode the
+  NIT still carries the DVB-T delivery descriptor. The session log and
+  the presets name the DVB-T modulation. The repeater and camera pages
+  have no T2 control (they leave the standard as set).
 
 ### Phase T2: T2 receive, front end with software LDPC (3 to 4 weeks)
 

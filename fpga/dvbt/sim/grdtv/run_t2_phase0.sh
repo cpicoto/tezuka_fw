@@ -24,6 +24,9 @@
 #   7. t2_tx_model into t2_rx_model, without GNU Radio: our transmitter's samples through our
 #      receiver for the L1 options gr-dtv does not make (T2 version 1.2.1 and 1.3.1, scrambled
 #      L1-post, a superframe of 5 frames). This only shows the two agree with each other.
+#   8. t2_mod_check into t2_rx_model: the modulator of the transmit daemon
+#      (app/dvbt/src/dvbt2_mod.h), fed packet by packet with the frame it picks itself for a
+#      bandwidth; its DMA words are read as the FPGA core reads them and decoded.
 #
 #   fpga/dvbt/sim/grdtv/run_t2_phase0.sh [quick]     (work files in ${TMPDIR:-/tmp}/dvbt_t2_phase0)
 # "quick" runs code rates 1/2 and 2/3 only.
@@ -52,6 +55,12 @@ g++ -std=c++20 -O3 -march=native -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/s
   "$TOP/app/dvbt/src/dvbt2_tx.cpp" "$Z/src/t2fec.cpp" "$Z/src/t2fec_tables.cpp" "$Z/src/ldpc.cpp" -lpthread \
   -o "$T/t2_tx_model" >>"$T/build.log" 2>&1 \
   || { echo "FAIL  build t2_tx_model (see $T/build.log)"; exit 1; }
+g++ -std=c++20 -O3 -march=native -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/src" "$G/t2_mod_check.cpp" \
+  "$TOP/app/dvbt/src/dvbt2_tx.cpp" "$Z/src/t2fec.cpp" "$Z/src/t2fec_tables.cpp" "$Z/src/ldpc.cpp" -lpthread \
+  -o "$T/t2_mod_check" >>"$T/build.log" 2>&1 \
+  || { echo "FAIL  build t2_mod_check (see $T/build.log)"; exit 1; }
+gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_mod.h" >>"$T/build.log" 2>&1 \
+  || { echo "FAIL  dvbt2_mod.h is not valid C99 (see $T/build.log)"; exit 1; }
 # the frame builder is a C header of the transmit daemon: it must also pass as C99
 gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_frame.h" >>"$T/build.log" 2>&1 \
   || { echo "FAIL  dvbt2_frame.h is not valid C99 (see $T/build.log)"; exit 1; }
@@ -137,6 +146,25 @@ loop loop_v121 --version 1
 loop loop_v131 --version 2
 loop loop_v131_scrambled --version 2 --l1scramble
 loop loop_v131_all --version 2 --l1scramble --l1mod 3 --mod 3 --rate 5 --rot --ti 2 --gi 2 --pp 2 --superframe 5 --cell 0x1234
+
+# the daemon's modulator: name, then t2_mod_check options
+modc() {
+  local name=$1; shift
+  local log="$T/$name.log"
+  if "$T/t2_mod_check" "$T/loop_in.ts" "$T/$name.cf32" --frames 3 "$@" >"$log" 2>&1 \
+     && "$T/t2_rx_model" "$T/$name.cf32" --ref "$T/loop_in.ts" --expect-frames 3 >>"$log" 2>&1; then
+    echo "PASS  $name  $(grep -o 'TS [0-9.]* kbit/s' "$log"), $(grep -o '[0-9]* bytes compared' "$log")" >"$T/res/$name"
+  else
+    echo "FAIL  $name  $(grep FAIL "$log" | head -3 | tr '\n' ';')" >"$T/res/$name"
+  fi
+  rm -f "$T/$name.cf32"
+}
+python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from grdtv_common import test_ts; test_ts(30000).tofile(sys.argv[2])" "$G" "$T/loop_in.ts"
+modc mod_qpsk12_6mhz --mod 0 --rate 0 --gi 0 --bw 6
+modc mod_16qam23_2mhz --mod 1 --rate 2 --gi 1 --bw 2
+modc mod_64qam34_6mhz_30ms --mod 2 --rate 3 --gi 2 --bw 6 --frame-ms 30
+modc mod_256qam56_8mhz --mod 3 --rate 5 --gi 3 --bw 8
+modc mod_16qam35_1mhz_pp7 --mod 1 --rate 1 --gi 0 --pp 7 --bw 1 --frame-ms 250
 rm -f "$T/loop_in.ts"
 
 cat "$T"/res/* | sort

@@ -3,7 +3,9 @@
 #   make CC=arm-linux-gnueabihf-gcc CFLAGS="-O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard"
 
 CC     ?= gcc
+CXX    ?= g++
 CFLAGS ?= -O3
+CXXFLAGS ?= $(CFLAGS)
 override CFLAGS += -Wall -Wextra
 LDLIBS := -lm -pthread
 
@@ -11,11 +13,25 @@ BINS := dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd
 
 all: $(BINS)
 
+# DVB-T2 (dvbt2_mod.h): the transmit daemon links the T2 chain, which is C++ and uses the
+# T2 coding library of app/zynqrx. Buildroot passes ZYNQRX, since it builds a copy of this
+# directory alone.
+ZYNQRX ?= ../zynqrx
+T2_CXXFLAGS := -std=c++20 $(CXXFLAGS) -Wall -Wextra -Isrc -I$(ZYNQRX)/include -I$(ZYNQRX)/src
+T2_OBJS := dvbt2_tx.o t2fec.o t2fec_tables.o ldpc.o
+T2_HDRS := src/dvbt2_mod.h src/dvbt2_tx.h src/dvbt2_frame.h src/dvbt2_symword.h
+
+dvbt2_tx.o: src/dvbt2_tx.cpp src/dvbt2_tx.h src/dvbt2_frame.h
+	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
+t2fec.o t2fec_tables.o ldpc.o: %.o: $(ZYNQRX)/src/%.cpp
+	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
+
 dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h
-	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h $(T2_HDRS) $(T2_OBJS)
+	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
+	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 
 dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
@@ -51,6 +67,6 @@ test: $(TESTS)
 	./tb_mux_hevc
 
 clean:
-	rm -f $(BINS) $(TESTS)
+	rm -f $(BINS) $(TESTS) *.o
 
 .PHONY: all clean test
