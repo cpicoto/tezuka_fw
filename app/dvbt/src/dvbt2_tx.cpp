@@ -6,6 +6,7 @@
 #include "dvbt2_tx.h"
 
 #include <complex>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -15,7 +16,136 @@ using namespace dect2;
 
 static_assert(sizeof(cf32) == sizeof(dvbt2_cf), "cell layouts differ");
 
+// ---------------------------------------------------------------------------
+// Fast encoders. The library's BCH and LDPC encoders work a bit at a time,
+// which is most of the transmit time. These do the same work a byte and a
+// 360-bit word at a time; dvbt2_tx_open checks them against the library on
+// random data and falls back to the library if they ever disagree.
+// ---------------------------------------------------------------------------
+namespace {
+
+// 360 bits, bit t in w[t >> 6] bit (t & 63); bits 360..383 stay 0
+struct W360 { uint64_t w[6]; };
+const uint64_t kTop40 = ((uint64_t)1 << 40) - 1;
+
+inline void xorRotl(W360& acc, const W360& x, int s) { // acc ^= x rotated so that bit t goes to (t + s) mod 360
+    if (s == 0) { for (int i = 0; i < 6; i++) acc.w[i] ^= x.w[i]; return; }
+    uint64_t lo[6] = {0, 0, 0, 0, 0, 0}, hi[6] = {0, 0, 0, 0, 0, 0};
+    int ws = s >> 6, bs = s & 63;                 // x << s
+    for (int i = 5; i >= ws; i--) {
+        uint64_t v = x.w[i - ws] << bs;
+        if (bs && i - ws - 1 >= 0) v |= x.w[i - ws - 1] >> (64 - bs);
+        lo[i] = v;
+    }
+    int r = 360 - s, wr = r >> 6, br = r & 63;    // x >> (360 - s)
+    for (int i = 0; i + wr < 6; i++) {
+        uint64_t v = x.w[i + wr] >> br;
+        if (br && i + wr + 1 < 6) v |= x.w[i + wr + 1] << (64 - br);
+        hi[i] = v;
+    }
+    for (int i = 0; i < 5; i++) acc.w[i] ^= lo[i] | hi[i];
+    acc.w[5] ^= (lo[5] | hi[5]) & kTop40;
+}
+
+struct FastEnc {
+    bool ok = false;
+    int q = 0, groups = 0, kLdpc = 0, kBch = 0;
+    std::vector<std::vector<LdpcCode::Conn>> layers;
+    uint64_t bchTab[256][3];
+    uint64_t spread[256];                 // a byte as 8 bytes of one bit each, first bit first in memory
+    std::vector<uint8_t> prbsBytes;       // BB scrambler, packed
+    std::vector<W360> info, par;
+
+    void init(const dvbt2_frame_t& f, const LdpcCode& ldpc, int kbch) {
+        q = ldpc.q(); groups = ldpc.groups(); kLdpc = ldpc.k(); kBch = kbch;
+        layers = ldpc.layers();
+        info.resize((size_t)groups);
+        par.resize((size_t)q);
+        for (int v = 0; v < 256; v++) {
+            // BCH: the register after the 8 bits of v, from zero (dvbt2_bch_encode, a byte at a time)
+            uint64_t s0 = 0, s1 = 0, s2 = 0;
+            for (int i = 7; i >= 0; i--) {
+                unsigned fb = ((unsigned)v >> i & 1) ^ (unsigned)((s2 >> 39) & 1);
+                s2 = ((s2 << 1) | (s1 >> 63)) & kTop40;
+                s1 = (s1 << 1) | (s0 >> 63);
+                s0 <<= 1;
+                if (fb) { s0 ^= f.bch_g[0]; s1 ^= f.bch_g[1]; s2 ^= f.bch_g[2]; }
+            }
+            bchTab[v][0] = s0; bchTab[v][1] = s1; bchTab[v][2] = s2;
+            uint8_t b[8];
+            for (int i = 0; i < 8; i++) b[i] = (uint8_t)((v >> (7 - i)) & 1);
+            memcpy(&spread[v], b, 8);
+        }
+        const uint8_t* pr = bbRandomiser();
+        prbsBytes.assign((size_t)kbch / 8, 0);
+        for (int i = 0; i < kbch; i++) prbsBytes[(size_t)(i >> 3)] |= (uint8_t)(pr[i] << (7 - (i & 7)));
+    }
+
+    // BCH parity of `bytes` (kBch / 8 of them, first bit = MSB), written as 168 bits of one byte each
+    void bch(const uint8_t* bytes, uint8_t* parity) const {
+        uint64_t s0 = 0, s1 = 0, s2 = 0;
+        for (int i = 0, n = kBch / 8; i < n; i++) {
+            const uint64_t* t = bchTab[(unsigned)((s2 >> 32) & 0xFF) ^ bytes[i]];
+            s2 = (((s2 << 8) | (s1 >> 56)) & kTop40) ^ t[2];
+            s1 = ((s1 << 8) | (s0 >> 56)) ^ t[1];
+            s0 = (s0 << 8) ^ t[0];
+        }
+        for (int i = 0; i < 168; i++) {
+            parity[i] = (uint8_t)((s2 >> 39) & 1);
+            s2 = ((s2 << 1) | (s1 >> 63)) & kTop40;
+            s1 = (s1 << 1) | (s0 >> 63);
+            s0 <<= 1;
+        }
+    }
+
+    // LDPC parity: bits[0..kLdpc) in, bits[kLdpc..n) out, one byte per bit
+    void ldpc(uint8_t* bits) {
+        for (int g = 0; g < groups; g++) {
+            const uint8_t* b = bits + g * 360;
+            W360& x = info[(size_t)g];
+            for (int w = 0; w < 6; w++) {
+                uint64_t v = 0;
+                for (int i = 0, n = w < 5 ? 64 : 40; i < n; i++) v |= (uint64_t)b[w * 64 + i] << i;
+                x.w[w] = v;
+            }
+        }
+        // parity bit q*t + r, before accumulation, is bit t of row r: the sum of the groups that reach row r, rotated
+        W360 all = {{0, 0, 0, 0, 0, 0}};
+        for (int r = 0; r < q; r++) {
+            W360& row = par[(size_t)r];
+            row = W360{{0, 0, 0, 0, 0, 0}};
+            for (const LdpcCode::Conn& c : layers[(size_t)r]) xorRotl(row, info[(size_t)c.group], c.shift);
+            for (int i = 0; i < 6; i++) all.w[i] ^= row.w[i];
+        }
+        // accumulator p[j] ^= p[j-1] over j = q*t + r. The last row ends up as the running sum over t of `all`
+        W360 last;
+        uint64_t carry = 0;
+        for (int i = 0; i < 6; i++) {
+            uint64_t x = all.w[i];
+            x ^= x << 1; x ^= x << 2; x ^= x << 4; x ^= x << 8; x ^= x << 16; x ^= x << 32;
+            if (carry) x = ~x;
+            carry = x >> 63;
+            last.w[i] = x;
+        }
+        last.w[5] &= kTop40;
+        // row 0 takes the last row of the column before; then each row adds the one above
+        W360 prev;
+        for (int i = 5; i >= 0; i--) prev.w[i] = (last.w[i] << 1) | (i ? last.w[i - 1] >> 63 : 0);
+        prev.w[5] &= kTop40;
+        uint8_t* p = bits + kLdpc;
+        for (int r = 0; r < q; r++) {
+            W360& row = par[(size_t)r];
+            for (int i = 0; i < 6; i++) { row.w[i] ^= prev.w[i]; prev.w[i] = row.w[i]; }
+            for (int t = 0; t < 360; t++) p[q * t + r] = (uint8_t)((row.w[t >> 6] >> (t & 63)) & 1);
+        }
+    }
+};
+
+} // namespace
+
 struct dvbt2_tx {
+    FastEnc fast;
+    std::vector<uint8_t> bytes;
     dvbt2_frame_t frame;
     PlpFec fec;
     FecDims dims;
@@ -63,6 +193,34 @@ extern "C" dvbt2_tx_t* dvbt2_tx_open(const dvbt2_cfg_t* cfg, int* err) {
         for (int k = 0; k < 8; k++) c = (c & 0x80) ? ((c << 1) ^ 0xD5) : (c << 1);
         tx->crc_tab[v] = (uint8_t)c;
     }
+    // the fast encoders, checked against the library on three random blocks
+    {
+        const int kbch = tx->dims.kBch, kl = tx->dims.kLdpc, n = tx->dims.nLdpc;
+        const BchCode& bch = bchFor(tx->fec);
+        const LdpcCode& ldpc = ldpcFor(tx->fec);
+        tx->fast.init(tx->frame, ldpc, kbch);
+        tx->bytes.resize((size_t)kbch / 8);
+        bool same = ldpc.q() * 360 == n - kl && ldpc.groups() * 360 == kl && kbch % 8 == 0 && kl == kbch + 168;
+        uint32_t lfsr = 0x1234567u;
+        std::vector<uint8_t> a, b;
+        for (int trial = 0; trial < 3 && same; trial++) {
+            a.assign((size_t)n, 0);
+            for (int i = 0; i < kbch / 8; i++) {
+                lfsr = lfsr * 1664525u + 1013904223u;
+                uint8_t byte = trial == 2 ? 0xFF : (uint8_t)(lfsr >> 24);
+                tx->bytes[(size_t)i] = byte;
+                memcpy(&a[(size_t)i * 8], &tx->fast.spread[byte], 8);
+            }
+            b.assign(a.begin(), a.begin() + kbch);
+            tx->fast.bch(tx->bytes.data(), &a[(size_t)kbch]);
+            tx->fast.ldpc(a.data());
+            bch.encode(b, kbch);
+            b.resize((size_t)n);
+            ldpc.encode(b);
+            same = a == b;
+        }
+        tx->fast.ok = same;
+    }
     tx->labels.resize((size_t)tx->dims.cellsPerBlock);
     tx->plp.resize((size_t)tx->frame.plp_cells);
     tx->mapped.resize((size_t)tx->frame.frame_cells);
@@ -71,6 +229,8 @@ extern "C" dvbt2_tx_t* dvbt2_tx_open(const dvbt2_cfg_t* cfg, int* err) {
 }
 
 extern "C" void dvbt2_tx_close(dvbt2_tx_t* tx) { delete tx; }
+extern "C" int dvbt2_tx_fast(const dvbt2_tx_t* tx) { return tx->fast.ok ? 1 : 0; }
+extern "C" void dvbt2_tx_set_fast(dvbt2_tx_t* tx, int on) { if (!on) tx->fast.ok = false; }
 extern "C" int dvbt2_tx_frame_bytes(const dvbt2_tx_t* tx) { return tx->frame.cfg.fec_blocks * tx->dfl / 8; }
 extern "C" const dvbt2_frame_t* dvbt2_tx_layout(const dvbt2_tx_t* tx) { return &tx->frame; }
 
@@ -88,25 +248,52 @@ extern "C" void dvbt2_tx_frame(dvbt2_tx_t* tx, const uint8_t* ts, dvbt2_cf* cell
         BbHeader h;
         h.dfl = tx->dfl;
         h.syncd = tx->pkt_pos ? (188 - tx->pkt_pos) * 8 : 0; // bits to the first packet start
-        v.assign((size_t)kbch, 0);
-        buildBbHeader(h, v.data());
-        // data field: the TS bytes, each sync byte replaced by the CRC-8 of the packet before it
-        uint8_t* o = v.data() + 80;
-        for (int i = 0; i < dfl_bytes; i++) {
-            uint8_t byte = *ts++;
-            if (tx->pkt_pos == 0) {
-                byte = tx->crc;
-                tx->crc = 0;
-            } else {
-                tx->crc = tx->crc_tab[tx->crc ^ byte];
-            }
-            if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
-            for (int k = 7; k >= 0; k--) *o++ = (byte >> k) & 1;
-        }
-        for (int i = 0; i < kbch; i++) v[(size_t)i] ^= prbs[i];
-        bch.encode(v, kbch);
         v.resize((size_t)n);
-        ldpc.encode(v);
+        buildBbHeader(h, v.data());
+        if (tx->fast.ok) {
+            // the same steps as below on bytes: BB frame, scrambler, BCH, LDPC
+            uint8_t* by = tx->bytes.data();
+            const uint8_t* pb = tx->fast.prbsBytes.data();
+            for (int i = 0; i < 10; i++) {
+                unsigned x = 0;
+                for (int k = 0; k < 8; k++) x = (x << 1) | v[(size_t)(i * 8 + k)];
+                by[i] = (uint8_t)(x ^ pb[i]);
+            }
+            for (int i = 0; i < dfl_bytes; i++) {
+                uint8_t byte = *ts++;
+                if (tx->pkt_pos == 0) {
+                    byte = tx->crc;
+                    tx->crc = 0;
+                } else {
+                    tx->crc = tx->crc_tab[tx->crc ^ byte];
+                }
+                if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
+                by[10 + i] = (uint8_t)(byte ^ pb[10 + i]);
+            }
+            for (int i = 0; i < kbch / 8; i++) memcpy(&v[(size_t)i * 8], &tx->fast.spread[by[i]], 8);
+            tx->fast.bch(by, &v[(size_t)kbch]);
+            tx->fast.ldpc(v.data());
+        } else {
+            // data field: the TS bytes, each sync byte replaced by the CRC-8 of the packet before it
+            std::fill(v.begin() + 80, v.begin() + kbch, 0);
+            uint8_t* o = v.data() + 80;
+            for (int i = 0; i < dfl_bytes; i++) {
+                uint8_t byte = *ts++;
+                if (tx->pkt_pos == 0) {
+                    byte = tx->crc;
+                    tx->crc = 0;
+                } else {
+                    tx->crc = tx->crc_tab[tx->crc ^ byte];
+                }
+                if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
+                for (int k = 7; k >= 0; k--) *o++ = (byte >> k) & 1;
+            }
+            for (int i = 0; i < kbch; i++) v[(size_t)i] ^= prbs[i];
+            v.resize((size_t)kbch);
+            bch.encode(v, kbch);
+            v.resize((size_t)n);
+            ldpc.encode(v);
+        }
         for (int c = 0; c < cpb; c++) {
             unsigned l = 0;
             for (int p = 0; p < bpc; p++) l = (l << 1) | v[(size_t)map[(size_t)(c * bpc + p)]];

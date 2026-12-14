@@ -93,11 +93,20 @@ static inline uint32_t dvbt2_symword_iq(double i, double q, int* clipped) {
 // values that had to be clipped (0 for any T2 constellation and pilot boost: the largest
 // value is 7/3, 28000).
 static inline int dvbt2_symword_pack_symbol(int sym_idx, const dvbt2_cf* car, uint32_t* out) {
+    // single precision and a plain cast: this runs for every carrier of every symbol (5.5 million
+    // a second at 6 MHz), and lrint() on doubles was the largest single cost of the transmit chain
+    const float one = (float)DVBT2_SYMWORD_CARRIER_ONE;
     int clipped = 0;
     out[0] = dvbt2_symword_hdr_sym(sym_idx);
-    for (int k = 0; k < DVBT2_K_TOTAL; k++)
-        out[1 + k] = dvbt2_symword_iq(DVBT2_SYMWORD_CARRIER_ONE * (double)car[k].re,
-                                      DVBT2_SYMWORD_CARRIER_ONE * (double)car[k].im, &clipped);
+    for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+        float fi = one * car[k].re, fq = one * car[k].im;
+        int vi = (int)(fi + (fi >= 0.0f ? 0.5f : -0.5f)), vq = (int)(fq + (fq >= 0.0f ? 0.5f : -0.5f));
+        if (vi > 32767) { vi = 32767; clipped++; }
+        if (vi < -32768) { vi = -32768; clipped++; }
+        if (vq > 32767) { vq = 32767; clipped++; }
+        if (vq < -32768) { vq = -32768; clipped++; }
+        out[1 + k] = ((uint32_t)(uint16_t)(int16_t)vq << 16) | (uint32_t)(uint16_t)(int16_t)vi;
+    }
     return clipped;
 }
 

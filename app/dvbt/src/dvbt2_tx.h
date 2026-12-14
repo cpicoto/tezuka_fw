@@ -36,6 +36,11 @@ void dvbt2_tx_close(dvbt2_tx_t* tx);
 int dvbt2_tx_max_fec_blocks(const dvbt2_cfg_t* cfg);
 
 // Transport stream bytes one T2 frame carries: fec_blocks * (Kbch - 80) / 8
+// 1 when the byte-wise BCH and word-wise LDPC encoders are in use (they passed their check
+// against the library at open), 0 when the library's bit-wise encoders are. dvbt2_tx_set_fast
+// with 0 turns the fast ones off, for comparison; they cannot be turned back on.
+int dvbt2_tx_fast(const dvbt2_tx_t* tx);
+void dvbt2_tx_set_fast(dvbt2_tx_t* tx, int on);
 int dvbt2_tx_frame_bytes(const dvbt2_tx_t* tx);
 
 // Sizes, carrier maps and the P1 symbol of this configuration

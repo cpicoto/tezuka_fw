@@ -580,6 +580,26 @@ path has never run.
   an FPGA, takes the T2 settings, reports the rate (21.71 Mbit/s for
   64-QAM 3/4 at 6 MHz), saves and restores them, refuses key-up for lack
   of the T2 bitstream and goes back to DVB-T.
+- Speed (14 Dec 2026): the library's BCH and LDPC encoders work a bit at
+  a time and were most of the transmit time. `dvbt2_tx.cpp` now has a
+  byte-wise BCH and an LDPC encoder on 360-bit words, checked against the
+  library at every open (it falls back to the library if they differ,
+  and `t2_tx_check` fails if that happens), and the word packing no
+  longer rounds in double precision. Output unchanged: the matrix still
+  passes 51 of 51 and the transmit core bench still passes. On the PC,
+  one thread, a 64 ms frame at 6 MHz now takes 5 to 9 ms (QPSK 1/2 to
+  256-QAM 5/6), from 10 to 28 ms. What is left is mostly per cell (five
+  passes over the frame's cells in floating point), not per bit; if the
+  Zynq needs more, the next steps are to carry the cells as 16-bit words
+  from the mapper on, and to use the second core.
+- `app/dvbt/test/dvbt2_bench.cpp`, built as `dvbt2_bench` and installed
+  in `/usr/bin` of the DVB-T images: times the transmit chain and the
+  software receive back end for all 24 modes as a share of real time, on
+  whatever processor it runs on, with no FPGA and no RF. This is the
+  measurement of sub-issue 41; it has only been run on the PC, where the
+  transmit chain needs at most 14 % of one core at 6 MHz and the receive
+  back end 20 to 80 % for most modes (more for 256-QAM at low rates,
+  where its noise margin is too small).
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     std::string dir = argv[1];
     dvbt2_cfg_t c;
     memset(&c, 0, sizeof c);
-    int frames = 2, bench = 0;
+    int frames = 2, bench = 0, slow = 0;
     c.pp = 4; c.num_t2_frames = 2; c.data_symbols = 200;
     // what gr-dtv's frame mapper puts in the L1 fields it does not take as parameters
     c.network_id = 0x3085; c.t2_system_id = 0x8001; c.frequency = 729833333u; c.plp_group_id = 1;
@@ -60,15 +60,19 @@ int main(int argc, char** argv) {
         else if (a == "--ti") c.ti_blocks = val();
         else if (a == "--l1mod") c.l1_mod = val();
         else if (a == "--bench") bench = val();
+        else if (a == "--slow") slow = 1; // the library's bit-wise encoders, for comparison
         else if (a == "--rot") c.plp_rotation = 1;
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     int err = 0;
     dvbt2_tx_t* tx = dvbt2_tx_open(&c, &err);
     if (!tx) { printf("FAIL  dvbt2_tx_open returned error %d\n", err); return 1; }
+    int notfast = !dvbt2_tx_fast(tx);
+    if (notfast) printf("FAIL  the fast encoders did not pass their check against the library; the slow ones are in use\n");
+    if (slow) dvbt2_tx_set_fast(tx, 0);
     const dvbt2_frame_t* f = dvbt2_tx_layout(tx);
     const size_t fb = (size_t)dvbt2_tx_frame_bytes(tx), fc = (size_t)f->frame_cells;
-    int fail = 0;
+    int fail = notfast;
     if (dvbt2_tx_max_fec_blocks(&c) < c.fec_blocks) { printf("FAIL  dvbt2_tx_max_fec_blocks is below the %d blocks in use\n", c.fec_blocks); fail++; }
 
     std::vector<dvbt2_cf> out(fc);
