@@ -776,6 +776,20 @@ bitstream, a board. Limits: no rotated constellations (those stay on the
 software path), time interleaving off or one FEC block per TI block,
 rates 4/5 and 5/6 not run through the whole chain.
 
+Since then (15 Dec 2026) the first two of those exist. The wrapper has
+the back end behind `ENABLE_T2_BE` (default 0): input `dclk`, registers
+0x60 to 0x78, CAP_VER bit 8 (0x000801FF), the change between symbol
+records and the back end's stream made between records;
+`tb_t2_rx_axi_be.cpp` is section 12 of `run_checks.sh` (210 lines in
+all, all passing, the earlier 189 unchanged). The software side is
+`dvbt2_demod_be.h` and `dvbt2_rx_block` (the BCH tail shared with the
+frame decoder), tested on recordings of the RTL chain
+(`app/dvbt/test/dvbt2_demod_be_rec.sh`, 7 lines), and the receive daemon
+enables the back end once it is locked on a mode the hardware can do,
+falling back to software otherwise. The daemon's register definitions
+were compared with the wrapper's table but the two have never run
+together. The tcl and xdc changes have not been read by Vivado.
+
 ### Phase T4: completion (2 to 3 weeks, by need)
 
 T2-Lite signalling and rates 1/3 and 2/5; standard 1.7 MHz; rotation in

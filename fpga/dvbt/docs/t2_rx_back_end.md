@@ -5,9 +5,11 @@ Back end B of `doc/dvbt2/dvbt2_port_plan.md` (section 5, blocks 9 and 11 to 18),
 the hardware LDPC decoder (`rtl/dvbt2_ldpc_dec.v`, `docs/t2_ldpc_decoder.md`), and the records
 that carry the decoded FEC blocks to software.
 
-Status: simulation and one out-of-context Vivado run. Not wired into `dvbt_rx_axi.v`, no registers, no DMA wiring, no
-bitstream, never on a board. Section 7 says what was checked and how; figures
-marked [est] are estimates, everything else was measured in simulation or by Vivado.
+Status: simulation and one out-of-context Vivado run. Wired into `dvbt_rx_core.v` /
+`dvbt_rx_axi.v` behind the parameter `ENABLE_T2_BE` (default 0), with registers and the DMA
+stream, in simulation only (section 8). No bitstream, never on a board; the block design script
+and the constraints for it are written and untested. Section 7 says what was checked and how;
+figures marked [est] are estimates, everything else was measured in simulation or by Vivado.
 
 ## 1. Scope
 
@@ -301,15 +303,17 @@ with the AXI wrapper.
 
 `sim/run_t2_ldpc.sh` still passes in full with the decoder's new port.
 
+The back end inside the receiver wrapper has its own bench and its own lines in
+`sim/run_checks.sh`: section 8.4.
+
 The loss figures are coarse: one noise realisation per point, 15 to 63 FEC blocks, 0.25 dB
 steps, and the hardware chain decodes frames 2 to 4 of the signal where the software chain
 decodes 1 to 4.
 
-**Not verified.** Anything on hardware. The AXI registers and DMA wiring (not written). The
-clock domain crossings beyond simulation with unrelated clock ratios (no CDC tool, no
-constraints file: the gray pointers need the `set_max_delay -datapath_only` of
-`vivado/dvbt_cdc.xdc`, the `cfg_*` and `enable` paths into `dclk` a false path). Timing with
-the real decoder attached. More than 24 data symbols per frame, more than 5 frames per run,
+**Not verified.** Anything on hardware. The AXI registers and DMA wiring in a bitstream (they
+are in simulation, section 8). The clock domain crossings beyond simulation with unrelated
+clock ratios (no CDC tool; the constraints are in `vivado/dvbt_cdc.xdc`, rule 5, written from
+the RTL names and never read by Vivado). Timing with the real decoder attached. More than 24 data symbols per frame, more than 5 frames per run,
 sample rates other than one sample per clock (`decim3`). A change of mode on the air. Rates 4/5 and 5/6
 through the whole chain (they are in steps 1 and 5 and in
 the decoder's own checks).
@@ -339,3 +343,135 @@ the decoder's own checks).
 - The decoder was changed (the random-access port), not wrapped.
 - The benches of steps 4 and 6 have small Verilog tops (`sim/tb_t2_be_cells.v`,
   `sim/tb_t2_rx_be.v`).
+
+## 8. In the receiver: `dvbt_rx_core.v` / `dvbt_rx_axi.v`
+
+Simulation only. `ENABLE_T2_BE = 1` (module parameter of `dvbt_rx_axi`, default 0, needs
+`ENABLE_T2`) puts `dvbt2_rx_be` behind the word stream of `dvbt2_eq` inside `dvbt_rx_core.v`.
+With the default 0 nothing is built, the registers below read 0, `CAP_VER` is `0x000700FF` as
+before and the DMA words of a T2 run are the same, word for word (checked against the RTL
+before this change, 8.4).
+
+### 8.1 Registers (AXI-Lite, base `0x43C30000`)
+
+`CAP_VER` bit 8 announces the back end; the version field goes up by one: `0x000801FF`.
+
+| Offset | Name | | Bits |
+|---|---|---|---|
+| `0x60` | `T2_BE_CTRL` | R/W | `[0]` enable (`enable` of `dvbt2_rx_be`, and the DMA stream: 8.2). `[1]` p2_fwd (`cfg_p2_fwd`), reset 1. `[13:8]` max_iter (`cfg_max_iter`), reset 22. Reset value `0x00001602` |
+| `0x64` | `T2_BE_FRAME` | R/W | `[2:0]` `cfg_ppi` (0..4 = PP1..PP5, 5 = PP7). `[3]` `cfg_fc`. `[5:4]` `cfg_mod`. `[8:6]` `cfg_cod`. `[9]` `cfg_ti`. `[27:16]` `cfg_data_symbols` |
+| `0x68` | `T2_BE_CELLS` | R/W | `[20:0]` `cfg_plp_cells`. `[31:21]` `cfg_l1post_cells` |
+| `0x6C` | `T2_BE_STAT` | RO | `[0]` active: the DMA carries the back end's stream. `[1]` armed: the back end is enabled. `[2]` `st_map_overflow`, `[3]` `st_overrun`: since enable was last set, kept after it is cleared. `[31:16]` `st_aborts` (frames broken) since the receiver was last reset |
+| `0x70` | `T2_BE_SLOPE` | RO | `st_theta`, sign-extended to 32 bits: slope of the last symbol, 2^-24 turn per carrier (x 2048 / 2^24 = samples of timing offset) |
+| `0x74` | `T2_BE_GAIN` | RO | `[15:0]` `st_gain` of the last symbol. `[31:16]` `st_p2_dropped` since the receiver was last reset |
+| `0x78` | `T2_BE_RECS` | RO | `[15:0]` FEC block records, `[31:16]` frame records put on the DMA since enable was last set (they wrap; kept after it is cleared) |
+| `0x7C` | | | reads 0 |
+
+The values of section 3 go into `0x64` and `0x68` as they are (`tb_t2_rx_axi_be.cpp`, function
+`doEnable`, is the reference for the driver).
+
+### 8.2 What the driver does, and what the core does for it
+
+One sequence: T2 mode on (`CTRL[16]`, `CTRL[0]`), read symbol records from the DMA, decode L1
+from the P2 records, check that the mode is one of section 1, then write `T2_BE_FRAME`,
+`T2_BE_CELLS`, `T2_BE_CTRL` with bit 0 set, in that order. Nothing to wait for between the
+writes. To stop: write `T2_BE_CTRL` with bit 0 clear.
+
+- **The stream.** With enable 0 the DMA carries the symbol records of the front end, as
+  without the back end. With enable 1 it carries the back end's stream: the P2 records passed
+  on (when p2_fwd is 1), FEC block records, frame records (4.5); the records of the data
+  symbols are not sent. The core changes from one to the other only when no record is under
+  way on either side, so no record is cut and none is sent twice: the stream stays a sequence
+  of whole records, told apart by their first word (`0xD2E` / `0xD2B`). The change happens
+  at the first gap in both streams, in the bench within one OFDM symbol of the write
+  (`T2_BE_STAT[0]` shows it; with a stream as full as 256-QAM 5/6 at guard interval 1/32,
+  section 6, it can take until the P2 symbols are over: not tried). After enable the back end
+  starts with the next symbol 0 it sees, so the first FEC block record comes during the next
+  frame. Up to then the stream has P2 records only.
+- **Which records belong to which side** cannot be told from the DMA words alone for the P2
+  records (they are the same records). What software can rely on: a record of a data symbol
+  (`0xD2E`, bit 16 clear) only ever comes from the front end, a `0xD2B` record only from the
+  back end.
+- **enable is cleared by the core** when `CTRL` is written with enable = 0, with soft_reset = 1
+  or with another t2_mode, and it cannot be set while `CTRL` has enable = 0, t2_mode = 0 or
+  soft_reset = 1. Each of those resets the back end with the rest of the receiver. So after
+  any restart of the receiver the driver runs the same sequence again (new L1, new values),
+  and it can read `T2_BE_CTRL[0]` back to see whether the back end is still on.
+- **Writing `0x64`, `0x68` or max_iter while enable is 1** is allowed. The core takes the
+  stream back to symbol records between two records, switches the back end off, applies the
+  new values, switches it on and changes the stream over again. The FEC blocks in the back
+  end at that moment are lost (one frame or two), the same as clearing and setting enable.
+  The same happens when the writes of the sequence above follow each other faster than the
+  sample clock can take them: the core never runs the back end on values that were applied
+  while it was running. p2_fwd is the exception: it can change at any time without a restart
+  (it is looked at when a P2 record starts).
+- **Clearing enable** lets the record under way finish and waits for a gap in both streams
+  (at most 131 071 sample clocks, 62 OFDM symbols, then a record is cut: only when `dclk` has
+  stopped). The FEC blocks still inside the back end are dropped.
+  A P2 record that was waiting behind a block record at that moment is not sent on either
+  side (not seen in the bench; the P2 records wait at most 419 words).
+- **Counters.** `T2_BE_RECS` and the two flags of `T2_BE_STAT` start at 0 with every start of
+  the back end (also a restart by a write of `0x64` / `0x68`) and stay readable after enable
+  is cleared. Frames broken and P2 records dropped are cleared only with the receiver
+  (`CTRL`). A restart of a running back end counts one broken frame.
+- All status registers are read through the wrapper's snapshot: a value is up to about 4
+  sample clocks old.
+
+How it is done: the registers cross to the sample clock in the wrapper's control handshake
+(one 62-bit shadow word, all values together). A sequencer in `dvbt_rx_core.v` holds the
+configuration the back end runs with (`be_cfg`): when the request differs from it, or enable
+is cleared, it waits for a gap between records, takes the stream and the back end's enable
+away, waits 33 sample clocks (the back end needs 8 clocks of the slower clock to empty),
+copies the request, waits 8 clocks and enables. The reset of the `dclk` side is the reset of
+the T2 blocks, registered on the sample clock and taken through two flip-flops on `dclk`.
+`st_overrun` comes back through two flip-flops.
+
+### 8.3 The decoder clock: what the block design must provide
+
+A new input `dclk` on `dvbt_rx_axi`: 100 MHz (88 MHz or more for 256-QAM in 6 MHz, section 6;
+the back end met 10 ns out of context, the decoder alone 8.5 ns). The core treats it as
+asynchronous to `iq_clk` and never relates it to `s_axi_aclk`, so the 100 MHz `sys_cpu_clk`
+(FCLK_CLK0) that already feeds `s_axi_aclk` can be connected: no MMCM, no PS change. The
+existing HW FEC makes its 50 MHz itself, with an MMCM inside `dvbt_rx_axi.v` from `s_axi_aclk`
+(in simulation the bench drives `fec_clk_sim` instead); 50 MHz is too slow for the LDPC
+decoder, and an MMCM for 100 MHz from a 100 MHz clock would add nothing. `dclk` must run
+whenever the back end is enabled and must be faster than a quarter of the sample clock for
+the resets to work; it has no reset input of its own. With `ENABLE_T2_BE = 0` the pin is not
+used.
+
+`vivado/integrate_dvbt_rx.tcl` connects `dclk` to `sys_cpu_clk` and, with
+`DVBT_RX_ENABLE_T2_BE=1` in the environment, adds the sources (the `.mem` files as memory
+initialization files) and sets the parameter. `vivado/dvbt_cdc.xdc`, rule 5, has the
+constraints of the two FIFO crossings, of enable / reset / overrun and the false path of the
+configuration into `dclk`. **Both are untested: Vivado has not read either.** The sample-rate
+multicycle of `vivado/dvbt_timing.xdc` covers every flip-flop under `u_dvbt_rx_core`, the ones
+on `dclk` included, but only for paths that start on the sample clock: it does not relax the
+decoder's own paths, and rule 5 takes precedence on the crossings. Whether the whole design
+fits and meets timing next to the rest of the receiver is not known (section 5: 13.5 block RAM
+tiles here plus 27.5 for the decoder).
+
+### 8.4 Verification
+
+`sim/tb_t2_rx_axi_be.cpp`, section 12 of `sim/run_checks.sh`: the wrapper with four clocks
+that are not locked (sample clock, AXI 2.2 times it, `dclk` 14.6 times it unless noted, HW FEC
+clock), the FFT as a model. The bench is the driver and the software behind the DMA: registers
+over AXI-Lite, L1 from the P2 records, the writes of 8.2 while the samples run, the stream
+taken apart by the record headers, BCH / de-scrambling / de-framing on the FEC block records,
+the transport stream compared with the transmitter's input; symbol records it does not hand
+to the hardware go through the software chain (`dvbt2_rx_frame`).
+
+| What | Result |
+|---|---|
+| Lint `-Wall`: the wrapper with the back end (HW FEC 1 and 0, `FFT_IN_BITREV` 1; the back end's own files with the style warnings off that `run_t2_be.sh` has off), without it, and with `ENABLE_T2_BE = 1` but no T2 front end | clean |
+| Registers: reset values, read-back with all ones, enable refused with the receiver off / in DVB-T / in soft reset and cleared by each of them | as 8.1, 8.2 |
+| QPSK 1/2; 16-QAM 2/3 GI 1/4 PP1 with frame closing symbol; 256-QAM 3/4: clean, 3 frames each | every FEC block decoded, transport stream equal; `T2_BE_RECS` equal to the records seen, no overflow, no overrun, no P2 record dropped; `T2_BE_STAT` active within 50 sample clocks of the write (the bench looks every 50; the write falls right after a P2 record) |
+| 64-QAM 3/4 at 18 dB SNR; 256-QAM 3/4 with +20 ppm sample clock error, and with -20 ppm at 24 dB; QPSK 1/2 with +20 ppm at 3 dB and 0.37 carriers of offset | the same |
+| `dclk` at 8.6 times the sample clock with p2_fwd = 0 (64-QAM); at 20.9 times with 30 iterations allowed (QPSK) | the same; no P2 record in the stream with p2_fwd = 0 |
+| One run, 16-QAM: symbol records (a frame decoded in software), back end enabled (2 frames), `T2_BE_CTRL` written with another iteration limit and enable still 1 (restart by the core, 1 more frame), enable cleared, symbol records (a frame decoded in software), then DVB-T by a `CTRL` write only; the writes fall inside a record | no word outside a record, no record cut, every part of the transport stream equal to the transmitter's and in order; the stream changed over 1700 sample clocks after the enable write and 1450 after the write that cleared it (the records under way were finished first); one frame lost at each change and at the restart; DVB-T locks with no bad packet, and its DMA words are those of the same signal through the core without the back end (section 9 of the script) |
+| The same without the restart, 256-QAM at 26 dB (changes 1300 and 650 clocks after the writes); and 16-QAM with the writes right after a record | the same; in the last one the frame decoded in software before, the two in hardware and the frames in software after are consecutive: no frame lost |
+| Core with the back end, never enabled; core built with `ENABLE_T2_BE = 0` | 4 frames decoded in software; `CAP_VER` `0x000700FF` and `0x60`..`0x7C` read 0 without it; the DMA words of the two runs are equal |
+| Outside the script, once: the DMA words of four T2 runs (QPSK clean, 16-QAM GI 1/4, 64-QAM at 18 dB, 256-QAM +20 ppm) from the RTL before this change, from `ENABLE_T2_BE = 0` and from `ENABLE_T2_BE = 1` never enabled | equal, word for word (count and hash) |
+
+Not verified here: anything in Vivado or on a board (8.3); the driver (`app/`); a change of
+the signal's mode while the back end runs; `dclk` slower than 8.6 times the sample clock;
+p2_fwd changed while running; a stopped `dclk`; the 2 MHz path (`CTRL[4]`) with the back end.

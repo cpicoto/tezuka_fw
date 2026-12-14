@@ -20,6 +20,12 @@
 #      0x4C..0x5C): registers over AXI-Lite, DMA words through app/dvbt/src/dvbt2_demod.h to the
 #      transport stream; DVB-T, then DVB-T2, then DVB-T again in one run; a core built without the
 #      T2 front end (ENABLE_T2=0)
+#  10. DVB-T2 hardware LDPC decoder (sim/run_t2_ldpc.sh, without its frame error rate step)
+#  11. DVB-T2 hardware receive back end by itself (sim/run_t2_be.sh)
+#  12. The back end as it is built into the receiver (rtl/dvbt_rx_axi.v with ENABLE_T2_BE=1, registers
+#      0x60..0x78, decoder clock dclk; docs/t2_rx_back_end.md section 8): lint with and without it,
+#      registers over AXI-Lite, L1 from the P2 records, FEC block records to the transport stream;
+#      symbol records -> back end -> symbol records -> DVB-T in one run; a core built without it
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -472,6 +478,87 @@ TMPDIR="$T" bash "$D/sim/run_t2_be.sh" >"$T/t2_be.log" 2>&1
 grep -E '^(PASS|FAIL)' "$T/t2_be.log" | sed 's/^PASS  /PASS  T2 back end: /; s/^FAIL  /FAIL  T2 back end: /'
 grep -q '^FAIL' "$T/t2_be.log" && fail=1
 grep -q '^PASS' "$T/t2_be.log" || { bad "T2 back end checks did not run (t2_be.log)"; }
+
+# ---- 12. The DVB-T2 hardware back end as built into the receiver (docs/t2_rx_back_end.md, section 8) ----
+# rtl/dvbt_rx_axi.v with ENABLE_T2_BE=1: dvbt2_rx_be behind the T2 front end, its registers at 0x60..0x78,
+# the decoder clock dclk. tb_t2_rx_axi_be is the driver and the software behind the DMA: registers over
+# AXI-Lite on a clock of its own, L1 from the P2 records, T2_BE_FRAME / T2_BE_CELLS / T2_BE_CTRL written
+# while the samples run, then the FEC block records through BCH, de-scrambling and de-framing to a
+# transport stream that must equal the transmitter's input. dclk runs at 14.6 times the sample clock
+# (100 MHz against 48/7 MS/s) unless said otherwise. The bench runs in rtl/ (the .mem files).
+BEV="rtl/dvbt2_rx_be.v rtl/dvbt2_be_corr.v rtl/dvbt2_be_map.v rtl/dvbt2_be_cells.v rtl/dvbt2_be_demap.v rtl/dvbt2_be_out.v \
+     rtl/dvbt2_ldpc_dec.v rtl/dvbt2_ldpc_ram.v rtl/dvbt2_ldpc_ram_be.v rtl/dvbt2_ldpc_rot.v"
+# Lint: the wrapper and dvbt_rx_core.v under the full -Wall of section 1; the back end's own files with the
+# style warnings off that run_t2_be.sh has off for them (blocking assignments in functions, unused bits).
+{ echo '`verilator_config'
+  for f in 'dvbt2_be_*.v' 'dvbt2_rx_be.v' 'dvbt2_ldpc_*.v'; do
+    for r in BLKSEQ UNUSEDSIGNAL UNUSEDPARAM DECLFILENAME PINCONNECTEMPTY; do echo "lint_off -rule $r -file \"*/$f\""; done
+  done; } >"$T/t2be_lint.vlt"
+for c in "be1 -GENABLE_T2_BE=1|HW FEC 1" "be1_nofec -GENABLE_T2_BE=1 -GENABLE_HW_FEC=0|HW FEC 0" "be1_br -GENABLE_T2_BE=1 -GFFT_IN_BITREV=1|HW FEC 1, FFT_IN_BITREV=1"; do
+  set -- ${c%%|*}; n=$1; shift
+  verilator --lint-only -Wall -Irtl "$@" "$T/t2be_lint.vlt" $RX $BEV --top-module dvbt_rx_axi >"$T/lint_rx_$n.log" 2>&1 \
+    && ok "lint RX with the T2 back end (${c#*|})" || { bad "lint RX with the T2 back end (${c#*|})"; head -20 "$T/lint_rx_$n.log"; }
+done
+verilator --lint-only -Wall -Irtl -GENABLE_T2_BE=0 $RX --top-module dvbt_rx_axi >"$T/lint_rx_be0.log" 2>&1 \
+  && ok "lint RX (ENABLE_T2_BE=0 given: without the T2 back end, as the lines of section 1)" || { bad "lint RX (ENABLE_T2_BE=0)"; head -20 "$T/lint_rx_be0.log"; }
+verilator --lint-only -Wall -Irtl -GENABLE_T2=0 -GENABLE_T2_BE=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_be1_not2.log" 2>&1 \
+  && ok "lint RX (ENABLE_T2_BE=1 without the T2 front end: no back end is built)" || { bad "lint RX (ENABLE_T2_BE=1, ENABLE_T2=0)"; head -20 "$T/lint_rx_be1_not2.log"; }
+if [ "${t2rx_ready:-0}" = 1 ]; then
+  t2be_ready=1
+  for b in "t2be -GENABLE_T2_BE=1 $BEV" "t2be0"; do
+    set -- $b; n=$1; shift
+    vb --Mdir "$T/$n" --top-module dvbt_rx_axi -CFLAGS "-std=c++20 -I$Z/include -I$Z/src -I$D/sim" -LDFLAGS -lpthread "$@" $RX \
+      "$D/sim/tb_t2_rx_axi_be.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/${n}_build.log" 2>&1 \
+      || { bad "build tb_t2_rx_axi_be ($n)"; t2be_ready=0; }
+  done
+  #        name   mod rate gi pp frames
+  for s in "q12   0 0 0 4 5" "q16   1 2 3 1 5" "q64   2 3 0 7 5" "q256  3 3 0 4 5" "q16l  1 2 0 4 9" "q256l 3 3 0 4 9"; do
+    set -- $s
+    "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2be_$1.cf32" --mod "$2" --rate "$3" --gi "$4" --pp "$5" --symbols 24 --frames "$6" \
+      >"$T/t2be_sig_$1.log" 2>&1 &
+  done
+  wait
+  for n in q12 q16 q64 q256 q16l q256l; do [ -s "$T/t2be_$n.cf32" ] || { bad "t2_tx_model $n (section 12)"; t2be_ready=0; }; done
+  if [ $t2be_ready = 1 ]; then
+    #      tag     build signal gi  text | bench options
+    BEC=("q12     t2be  q12   0 QPSK 1/2 GI 1/32 PP4, clean|"
+         "q16     t2be  q16   3 16-QAM 2/3 GI 1/4 PP1 (frame closing symbol), clean|"
+         "q64n    t2be  q64   0 64-QAM 3/4 GI 1/32 PP7 (frame closing symbol), white noise, 18 dB SNR|--snr 18"
+         "q256    t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, clean|"
+         "q256s   t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, sample clock +20 ppm|--sfo 20"
+         "q256sn  t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, sample clock -20 ppm, 24 dB SNR|--sfo -20 --snr 24"
+         "q12sn   t2be  q12   0 QPSK 1/2 GI 1/32 PP4, sample clock +20 ppm, 3 dB SNR, 0.37 carriers of frequency offset|--sfo 20 --snr 3 --cfo 0.37"
+         "q64slow t2be  q64   0 64-QAM 3/4 GI 1/32 PP7, dclk 8.6 times the sample clock, no P2 records (T2_BE_CTRL[1] = 0)|--dclk 17 --nofwd"
+         "q12fast t2be  q12   0 QPSK 1/2 GI 1/32 PP4, dclk 20.9 times the sample clock, 30 iterations allowed|--dclk 7 --iters 30"
+         "seq16   t2be  q16l  0 16-QAM 2/3: symbol records, back end, restart by a register write, symbol records, DVB-T; writes in the middle of a record|--seq --frames 2 --delay 900 --rewrite --dvbt $NOISY"
+         "seq256  t2be  q256l 0 256-QAM 3/4 at 26 dB SNR: symbol records, back end, symbol records; writes in the middle of a record|--seq --frames 2 --delay 1300 --snr 26"
+         "seq16b  t2be  q16l  0 16-QAM 2/3: symbol records, back end, symbol records; writes right after a record|--seq --frames 2"
+         "idle    t2be  q12   0 QPSK 1/2, back end never enabled|--idle"
+         "nobe    t2be0 q12   0 QPSK 1/2, core built with ENABLE_T2_BE=0|--no-be")
+    for c in "${BEC[@]}"; do
+      set -- ${c%%|*}
+      ( cd rtl && "$T/$2/tb" "$T/t2be_$3.cf32" --ref "$T/t2rx_in.ts" --gi "$4" ${c#*|} ) >"$T/t2be_$1.log" 2>&1 &
+    done
+    wait
+    for c in "${BEC[@]}"; do
+      set -- ${c%%|*}
+      v=$(grep 'VERDICT' "$T/t2be_$1.log")
+      if echo "$v" | grep -q 'VERDICT: PASS'; then ok "T2 back end in dvbt_rx_axi, ${*:5}: ${v#*PASS  }"
+      else bad "T2 back end in dvbt_rx_axi, ${*:5} (t2be_$1.log)"; grep -E 'FAIL|stream:' "$T/t2be_$1.log" | head -8; fi
+    done
+    # without the back end the DMA words of a T2 run are those of a core that has it and never enables it
+    d0=$(grep '^dma: ' "$T/t2be_nobe.log"); d1=$(grep '^dma: ' "$T/t2be_idle.log")
+    if [ -n "$d0" ] && [ "$d0" = "$d1" ]; then ok "T2 symbol records equal with and without the back end in the build: ${d0#dma: }"
+    else bad "T2 symbol records with / without the back end in the build"; echo "  $d0"; echo "  $d1"; fi
+    # DVB-T after the back end was used: the words of section 9's DVB-T pass (same signal, core without the back end)
+    b2=$(grep '^dvbt\[B\]' "$T/t2be_seq16.log"); a1=""; [ -n "${sw_log:-}" ] && a1=$(grep '^dvbt\[A\]' "$sw_log")
+    if [ -n "$b2" ] && [ "${a1#*: }" = "${b2#*: }" ]; then ok "DVB-T words after the T2 back end equal those of the core without it (section 9): ${b2#*ts_locked=1 }"
+    else bad "DVB-T words after the T2 back end against section 9"; echo "  $a1"; echo "  $b2"; fi
+  fi
+  rm -f "$T"/t2be_*.cf32
+else
+  bad "T2 back end in dvbt_rx_axi: not run (section 8 did not build its signal generator)"
+fi
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail

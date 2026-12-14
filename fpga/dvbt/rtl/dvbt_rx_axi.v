@@ -63,7 +63,9 @@
 //                           bit6=16-QAM and 64-QAM reception, CTRL[15:14], MER sums
 //                           with 16/64-QAM decisions, same MER formula,
 //                           bit7=DVB-T2 front end: CTRL[16], registers 0x4C..0x5C.
-//                           Built with ENABLE_T2 = 0: 32'h0006007F, as before)
+//                           Built with ENABLE_T2 = 0: 32'h0006007F, as before.
+//                           bit8=DVB-T2 hardware back end: registers 0x60..0x78; built with
+//                           ENABLE_T2_BE = 1 (and ENABLE_T2): 32'h000801FF)
 //   0x24 TS_OK_PKTS  (RO) : 32-bit HW RS-clean MPEG-TS packets emitted
 //   0x28 TS_BAD_PKTS (RO) : 32-bit HW RS-uncorrectable packets dropped
 //   0x2C TS_RS_FIXES (RO) : 32-bit HW RS byte errors corrected
@@ -93,6 +95,42 @@
 //   0x5C T2_DROP     (RO) : [15:0] FFT frames not turned into a record
 //                           The four are 0 in DVB-T mode and are cleared by enable = 0, by
 //                           soft_reset and by a change of t2_mode.
+//   DVB-T2 hardware back end (CAP_VER bit 8, docs/t2_rx_back_end.md section 8; all read 0
+//   without it). Software decodes L1 from the P2 records, writes T2_BE_FRAME and T2_BE_CELLS,
+//   then T2_BE_CTRL with [0] = 1: one sequence, in that order, nothing to wait for.
+//   0x60 T2_BE_CTRL  (R/W): [0] enable: 1 = the back end runs with the values of 0x64 / 0x68 and
+//                             [13:8], and the DMA carries its stream (P2 records passed on,
+//                             FEC block records, frame records) instead of the symbol records.
+//                             0 = back end off and empty, symbol records as without it.
+//                             Can only be set while CTRL has enable = 1, t2_mode = 1 and
+//                             soft_reset = 0, and is cleared by a write to CTRL that clears
+//                             enable, sets soft_reset or changes t2_mode: read it back.
+//                             [1] p2_fwd: 1 = the records of the P2 symbols are passed on while
+//                             [0] = 1 (reset value 1; may be changed at any time)
+//                             [13:8] max_iter: LDPC iteration limit (reset value 22)
+//   0x64 T2_BE_FRAME (R/W): [2:0] pilot pattern (0..4 = PP1..PP5, 5 = PP7), [3] the last symbol
+//                             is a frame closing symbol, [5:4] PLP_MOD, [8:6] PLP_COD (0..5),
+//                             [9] time interleaving with one FEC block per TI block (0 = off),
+//                             [27:16] NUM_DATA_SYMBOLS
+//   0x68 T2_BE_CELLS (R/W): [20:0] PLP cells of a frame (FEC blocks x cells per block),
+//                             [31:21] L1_POST_SIZE
+//                           Writing 0x64, 0x68 or max_iter while [0] = 1 is allowed: the core
+//                           takes the back end down, applies the values and starts it again
+//                           (the FEC blocks under way are lost, as with [0] = 0 then 1).
+//   0x6C T2_BE_STAT  (RO) : [0] active: the DMA carries the back end's stream (the change is
+//                             made between two records, as a rule within one OFDM symbol of
+//                             the write),
+//                             [1] armed: the back end is enabled, [2] words lost on the way to
+//                             the decoder clock (dclk stopped), [3] FEC blocks overwritten in
+//                             the cell memory (decoder too slow); [3:2] since enable was last
+//                             set, kept after it is cleared. [31:16] frames broken (a symbol
+//                             missing or out of order) since the receiver was last reset
+//   0x70 T2_BE_SLOPE (RO) : signed: phase slope of the last symbol, 2^-24 turn per carrier
+//   0x74 T2_BE_GAIN  (RO) : [15:0] gain of the last symbol, [31:16] P2 records not passed on
+//                             (dropped) since the receiver was last reset
+//   0x78 T2_BE_RECS  (RO) : [15:0] FEC block records, [31:16] frame records sent to the DMA
+//                             since enable was last set (they wrap; kept after it is cleared)
+//   0x7C                    reads 0
 // ============================================================================
 
 module dvbt_rx_axi #(
@@ -102,7 +140,11 @@ module dvbt_rx_axi #(
     parameter integer FFT_IN_BITREV      = 0,
     // 0 = build without the DVB-T2 front end (dvbt2_p1_detect, dvbt2_eq): CAP_VER bit 7 is 0,
     // CTRL[16] and 0x4C..0x5C read 0 and the core is the DVB-T receiver of CAP_VER 0x0006007F
-    parameter integer ENABLE_T2          = 1
+    parameter integer ENABLE_T2          = 1,
+    // 1 = with the DVB-T2 hardware back end (dvbt2_rx_be: de-interleavers, demapper, LDPC decoder
+    // on dclk; docs/t2_rx_back_end.md). Needs ENABLE_T2. 0: CAP_VER bit 8 is 0, 0x60..0x78 read 0,
+    // dclk is not used and the core is the one of CAP_VER 0x000700FF
+    parameter integer ENABLE_T2_BE       = 0
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -131,6 +173,11 @@ module dvbt_rx_axi #(
     // HW FEC clock, driven by the bench (in hardware an MMCM makes it from s_axi_aclk)
     input  wire                          fec_clk_sim,
 `endif
+
+    // DVB-T2 back end: decoder clock, 100 MHz (88 MHz or more for 256-QAM in 6 MHz), treated as
+    // asynchronous to iq_clk and to s_axi_aclk. The block design may connect the net of
+    // s_axi_aclk (100 MHz FCLK_CLK0). Not used (tie it low) with ENABLE_T2_BE = 0.
+    input  wire                          dclk,
 
     // Baseband IQ Stream Interface (iq_clk = util_ad9361_divclk_clk_out)
     input  wire                          iq_clk,
@@ -169,7 +216,10 @@ module dvbt_rx_axi #(
     // bit 5: HW FEC on fec_clk with code rates 1/2 .. 7/8, bit 6: 16/64-QAM (CTRL[15:14]),
     // bit 7: DVB-T2 front end (CTRL[16], 0x4C..0x5C); the version goes up by one with it
     localparam [31:0] CAP_VER_T  = (ENABLE_HW_FEC != 0) ? 32'h0006_007F : 32'h0004_001B;
-    localparam [31:0] CAP_VER    = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
+    // bit 8: DVB-T2 hardware back end (0x60..0x78); the version goes up by one with it
+    localparam integer HAS_BE    = (ENABLE_T2 != 0 && ENABLE_T2_BE != 0) ? 1 : 0;
+    localparam [31:0] CAP_VER_F  = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
+    localparam [31:0] CAP_VER    = (HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)
@@ -218,10 +268,23 @@ module dvbt_rx_axi #(
     reg        reg_t2_mode;
     reg [7:0]  reg_t2_icfo;
     reg [9:0]  reg_t2_p1_thr;
+    // T2 back end (0x60..0x68)
+    reg        reg_be_enable;
+    reg        reg_be_p2_fwd;
+    reg [5:0]  reg_be_max_iter;
+    reg [2:0]  reg_be_ppi;
+    reg        reg_be_fc;
+    reg [1:0]  reg_be_mod;
+    reg [2:0]  reg_be_cod;
+    reg        reg_be_ti;
+    reg [11:0] reg_be_data_symbols;
+    reg [20:0] reg_be_plp_cells;
+    reg [10:0] reg_be_l1post;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
     reg [16:0] cdc_ctrl_shadow;
     reg [17:0] cdc_t2_shadow;
+    reg [61:0] cdc_be_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
     reg        cdc_ctrl_req_tog;
@@ -254,6 +317,10 @@ module dvbt_rx_axi #(
     reg [31:0] axi_t2_peak_snap;
     reg [31:0] axi_t2_rec_snap;
     reg [15:0] axi_t2_drop_snap;
+    reg [19:0] axi_be_stat_snap;
+    reg [19:0] axi_be_theta_snap;
+    reg [31:0] axi_be_gain_snap;
+    reg [31:0] axi_be_recs_snap;
 
     // Signals driven from iq_clk domain (declared here for forward visibility)
     reg        cdc_ctrl_ack_iq;
@@ -278,6 +345,10 @@ module dvbt_rx_axi #(
     reg [31:0] cdc_snap_t2_peak_iq;
     reg [31:0] cdc_snap_t2_rec_iq;
     reg [15:0] cdc_snap_t2_drop_iq;
+    reg [19:0] cdc_snap_be_stat_iq;
+    reg [19:0] cdc_snap_be_theta_iq;
+    reg [31:0] cdc_snap_be_gain_iq;
+    reg [31:0] cdc_snap_be_recs_iq;
 
     reg        aw_hold;
     reg [C_S_AXI_ADDR_WIDTH-1:0] aw_addr_hold;
@@ -323,9 +394,21 @@ module dvbt_rx_axi #(
             reg_t2_mode          <= 1'b0;       // Default DVB-T
             reg_t2_icfo          <= 8'd0;
             reg_t2_p1_thr        <= (ENABLE_T2 != 0) ? 10'd256 : 10'd0;
+            reg_be_enable        <= 1'b0;       // Back end off: symbol records
+            reg_be_p2_fwd        <= (HAS_BE != 0) ? 1'b1 : 1'b0;
+            reg_be_max_iter      <= (HAS_BE != 0) ? 6'd22 : 6'd0;
+            reg_be_ppi           <= 3'd0;
+            reg_be_fc            <= 1'b0;
+            reg_be_mod           <= 2'd0;
+            reg_be_cod           <= 3'd0;
+            reg_be_ti            <= 1'b0;
+            reg_be_data_symbols  <= 12'd0;
+            reg_be_plp_cells     <= 21'd0;
+            reg_be_l1post        <= 11'd0;
 
             cdc_ctrl_shadow      <= 17'd0;
             cdc_t2_shadow        <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
+            cdc_be_shadow        <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             cdc_fft_shadow       <= 16'h0AAB;
             cdc_fft_pulse_shadow <= 1'b0;
             cdc_ctrl_req_tog     <= 1'b0;
@@ -357,6 +440,10 @@ module dvbt_rx_axi #(
             axi_t2_peak_snap     <= 32'd0;
             axi_t2_rec_snap      <= 32'd0;
             axi_t2_drop_snap     <= 16'd0;
+            axi_be_stat_snap     <= 20'd0;
+            axi_be_theta_snap    <= 20'd0;
+            axi_be_gain_snap     <= 32'd0;
+            axi_be_recs_snap     <= 32'd0;
         end else begin
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
@@ -369,6 +456,8 @@ module dvbt_rx_axi #(
                 cdc_ctrl_shadow      <= {reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_t2_shadow        <= {reg_t2_p1_thr, reg_t2_icfo};
+                cdc_be_shadow        <= {reg_be_l1post, reg_be_plp_cells, reg_be_data_symbols, reg_be_ti, reg_be_cod,
+                                         reg_be_mod, reg_be_fc, reg_be_ppi, reg_be_max_iter, reg_be_p2_fwd, reg_be_enable};
                 cdc_fft_shadow       <= reg_fft_cfg;
                 cdc_fft_pulse_shadow <= cdc_fft_dirty;
                 cdc_ctrl_req_tog     <= ~cdc_ctrl_req_tog;
@@ -398,6 +487,10 @@ module dvbt_rx_axi #(
                 axi_t2_peak_snap  <= cdc_snap_t2_peak_iq;
                 axi_t2_rec_snap   <= cdc_snap_t2_rec_iq;
                 axi_t2_drop_snap  <= cdc_snap_t2_drop_iq;
+                axi_be_stat_snap  <= cdc_snap_be_stat_iq;
+                axi_be_theta_snap <= cdc_snap_be_theta_iq;
+                axi_be_gain_snap  <= cdc_snap_be_gain_iq;
+                axi_be_recs_snap  <= cdc_snap_be_recs_iq;
                 cdc_snap_req_axi <= ~cdc_snap_req_axi;
             end
 
@@ -443,6 +536,53 @@ module dvbt_rx_axi #(
                         if (wr_strb_eff[2]) begin
                             reg_t2_mode     <= (ENABLE_T2 != 0) ? wr_data_eff[16] : 1'b0;
                             cdc_ctrl_dirty  <= 1'b1;
+                        end
+                        // The T2 back end goes off with the receiver, with a soft reset and with a
+                        // change of mode: software sets T2_BE_CTRL[0] again when it has L1 again
+                        if ((wr_strb_eff[0] && (!wr_data_eff[0] || wr_data_eff[3])) ||
+                            (wr_strb_eff[2] && (wr_data_eff[16] != reg_t2_mode)))
+                            reg_be_enable <= 1'b0;
+                    end
+                    5'h18: begin   // T2_BE_CTRL
+                        if (HAS_BE != 0) begin
+                            if (wr_strb_eff[0]) begin
+                                reg_be_enable <= wr_data_eff[0] && reg_enable && reg_t2_mode && !reg_soft_rst;
+                                reg_be_p2_fwd <= wr_data_eff[1];
+                            end
+                            if (wr_strb_eff[1]) reg_be_max_iter <= wr_data_eff[13:8];
+                            if (wr_strb_eff[0] || wr_strb_eff[1])
+                                cdc_ctrl_dirty <= 1'b1;
+                        end
+                    end
+                    5'h19: begin   // T2_BE_FRAME
+                        if (HAS_BE != 0) begin
+                            if (wr_strb_eff[0]) begin
+                                reg_be_ppi      <= wr_data_eff[2:0];
+                                reg_be_fc       <= wr_data_eff[3];
+                                reg_be_mod      <= wr_data_eff[5:4];
+                                reg_be_cod[1:0] <= wr_data_eff[7:6];
+                            end
+                            if (wr_strb_eff[1]) begin
+                                reg_be_cod[2]   <= wr_data_eff[8];
+                                reg_be_ti       <= wr_data_eff[9];
+                            end
+                            if (wr_strb_eff[2]) reg_be_data_symbols[7:0]  <= wr_data_eff[23:16];
+                            if (wr_strb_eff[3]) reg_be_data_symbols[11:8] <= wr_data_eff[27:24];
+                            if (wr_strb_eff != 4'd0)
+                                cdc_ctrl_dirty <= 1'b1;
+                        end
+                    end
+                    5'h1A: begin   // T2_BE_CELLS
+                        if (HAS_BE != 0) begin
+                            if (wr_strb_eff[0]) reg_be_plp_cells[7:0]   <= wr_data_eff[7:0];
+                            if (wr_strb_eff[1]) reg_be_plp_cells[15:8]  <= wr_data_eff[15:8];
+                            if (wr_strb_eff[2]) begin
+                                reg_be_plp_cells[20:16] <= wr_data_eff[20:16];
+                                reg_be_l1post[2:0]      <= wr_data_eff[23:21];
+                            end
+                            if (wr_strb_eff[3]) reg_be_l1post[10:3]     <= wr_data_eff[31:24];
+                            if (wr_strb_eff != 4'd0)
+                                cdc_ctrl_dirty <= 1'b1;
                         end
                     end
                     5'h13: begin   // T2_CFG
@@ -503,6 +643,13 @@ module dvbt_rx_axi #(
                     5'h15: s_axi_rdata <= axi_t2_peak_snap;
                     5'h16: s_axi_rdata <= axi_t2_rec_snap;
                     5'h17: s_axi_rdata <= {16'd0, axi_t2_drop_snap};
+                    5'h18: s_axi_rdata <= {18'd0, reg_be_max_iter, 6'd0, reg_be_p2_fwd, reg_be_enable};
+                    5'h19: s_axi_rdata <= {4'd0, reg_be_data_symbols, 6'd0, reg_be_ti, reg_be_cod, reg_be_mod, reg_be_fc, reg_be_ppi};
+                    5'h1A: s_axi_rdata <= {reg_be_l1post, reg_be_plp_cells};
+                    5'h1B: s_axi_rdata <= {axi_be_stat_snap[19:4], 12'd0, axi_be_stat_snap[3:0]};
+                    5'h1C: s_axi_rdata <= {{12{axi_be_theta_snap[19]}}, axi_be_theta_snap};
+                    5'h1D: s_axi_rdata <= axi_be_gain_snap;
+                    5'h1E: s_axi_rdata <= axi_be_recs_snap;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -522,6 +669,7 @@ module dvbt_rx_axi #(
 
     reg [16:0] iq_ctrl;
     reg [17:0] iq_t2_cfg;
+    reg [61:0] iq_be_cfg;
     reg [15:0] iq_fft_cfg;
 
     wire       iq_enable      = iq_ctrl[0];
@@ -597,6 +745,16 @@ module dvbt_rx_axi #(
     wire [31:0] w_t2_p1_peak;
     wire [31:0] w_t2_rec_count;
     wire [15:0] w_t2_drop_count;
+    wire        w_be_active;
+    wire        w_be_armed;
+    wire        w_be_map_overflow;
+    wire        w_be_overrun;
+    wire signed [19:0] w_be_theta;
+    wire [15:0] w_be_gain;
+    wire [15:0] w_be_aborts;
+    wire [15:0] w_be_p2_dropped;
+    wire [15:0] w_be_blocks;
+    wire [15:0] w_be_frames;
 
     // RF channel select (RX1 / RX2): only the demodulator input switches; the
     // disabled bypass always forwards RX1 exactly as stock.
@@ -607,12 +765,14 @@ module dvbt_rx_axi #(
     dvbt_rx_core #(
         .ENABLE_HW_FEC (ENABLE_HW_FEC),
         .FFT_IN_BITREV (FFT_IN_BITREV),
-        .ENABLE_T2     (ENABLE_T2)
+        .ENABLE_T2     (ENABLE_T2),
+        .ENABLE_T2_BE  (HAS_BE)
     ) u_dvbt_rx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst && !iq_mode_rst),
         .fec_clk           (fec_clk),
         .fec_clk_ok        (fec_clk_ok),
+        .dclk              (dclk),
         .enable            (iq_enable),
         .gi_sel            (iq_gi_sel),
         .decim3_en         (iq_decim3),
@@ -624,6 +784,17 @@ module dvbt_rx_axi #(
         .t2_mode           (iq_t2_mode),
         .t2_icfo           (iq_t2_icfo),
         .t2_p1_thr         (iq_t2_p1_thr),
+        .be_enable         (iq_be_cfg[0]),
+        .be_p2_fwd         (iq_be_cfg[1]),
+        .be_max_iter       (iq_be_cfg[7:2]),
+        .be_ppi            (iq_be_cfg[10:8]),
+        .be_fc             (iq_be_cfg[11]),
+        .be_mod            (iq_be_cfg[13:12]),
+        .be_cod            (iq_be_cfg[16:14]),
+        .be_ti             (iq_be_cfg[17]),
+        .be_data_symbols   (iq_be_cfg[29:18]),
+        .be_plp_cells      (iq_be_cfg[50:30]),
+        .be_l1post_cells   (iq_be_cfg[61:51]),
         .in_valid          (strobe_in),
         .in_i              (core_re_in),
         .in_q              (core_im_in),
@@ -662,7 +833,17 @@ module dvbt_rx_axi #(
         .t2_p1_count       (w_t2_p1_count),
         .t2_p1_peak        (w_t2_p1_peak),
         .t2_rec_count      (w_t2_rec_count),
-        .t2_drop_count     (w_t2_drop_count)
+        .t2_drop_count     (w_t2_drop_count),
+        .be_active         (w_be_active),
+        .be_armed          (w_be_armed),
+        .be_map_overflow   (w_be_map_overflow),
+        .be_overrun        (w_be_overrun),
+        .be_theta          (w_be_theta),
+        .be_gain           (w_be_gain),
+        .be_aborts         (w_be_aborts),
+        .be_p2_dropped     (w_be_p2_dropped),
+        .be_blocks         (w_be_blocks),
+        .be_frames         (w_be_frames)
     );
 
     // Count emitted DMA words (iq_clk domain)
@@ -685,6 +866,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_ack_iq       <= 1'b0;
             iq_ctrl               <= 17'd0;
             iq_t2_cfg             <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
+            iq_be_cfg             <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             iq_fft_cfg            <= 16'h0AAB;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
             m_axis_fft_cfg_tdata  <= 16'h0AAB;
@@ -712,6 +894,10 @@ module dvbt_rx_axi #(
             cdc_snap_t2_peak_iq   <= 32'd0;
             cdc_snap_t2_rec_iq    <= 32'd0;
             cdc_snap_t2_drop_iq   <= 16'd0;
+            cdc_snap_be_stat_iq   <= 20'd0;
+            cdc_snap_be_theta_iq  <= 20'd0;
+            cdc_snap_be_gain_iq   <= 32'd0;
+            cdc_snap_be_recs_iq   <= 32'd0;
         end else begin
             // 2-FF sync request toggles from s_axi_aclk
             cdc_ctrl_req_iq1 <= cdc_ctrl_req_tog;
@@ -731,6 +917,7 @@ module dvbt_rx_axi #(
             if (cdc_ctrl_req_iq2 != cdc_ctrl_ack_iq) begin
                 iq_ctrl         <= cdc_ctrl_shadow;
                 iq_t2_cfg       <= cdc_t2_shadow;
+                iq_be_cfg       <= cdc_be_shadow;
                 iq_fft_cfg      <= cdc_fft_shadow;
                 cdc_ctrl_ack_iq <= cdc_ctrl_req_iq2;
                 if (cdc_fft_pulse_shadow) begin
@@ -761,6 +948,10 @@ module dvbt_rx_axi #(
                 cdc_snap_t2_peak_iq  <= w_t2_p1_peak;
                 cdc_snap_t2_rec_iq   <= w_t2_rec_count;
                 cdc_snap_t2_drop_iq  <= w_t2_drop_count;
+                cdc_snap_be_stat_iq  <= {w_be_aborts, w_be_overrun, w_be_map_overflow, w_be_armed, w_be_active};
+                cdc_snap_be_theta_iq <= w_be_theta;
+                cdc_snap_be_gain_iq  <= {w_be_p2_dropped, w_be_gain};
+                cdc_snap_be_recs_iq  <= {w_be_frames, w_be_blocks};
                 cdc_snap_ack_iq    <= cdc_snap_req_iq2;
             end
         end

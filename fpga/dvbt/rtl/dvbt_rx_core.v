@@ -21,17 +21,24 @@
 //       held in reset meanwhile, and the T2 blocks are held in reset in DVB-T.
 //       Whoever changes t2_mode must reset this core (and the FFT) around the change:
 //       dvbt_rx_axi.v does.
+//   - the same with be_enable == 1 (ENABLE_T2_BE != 0; docs/t2_rx_back_end.md): the hardware
+//       back end dvbt2_rx_be (per-symbol correction, de-interleavers, demapper, LDPC decoder on
+//       dclk) takes the records of dvbt2_eq and the DMA carries its stream instead: the P2
+//       records passed on, FEC block records, frame records. The sequencer here arms it, and
+//       changes the stream over only between records (section 8 of the note).
 // ============================================================================
 
 module dvbt_rx_core #(
     parameter integer ENABLE_HW_FEC = 1,
     parameter integer FFT_IN_BITREV = 0,
-    parameter integer ENABLE_T2     = 1     // 0 = build without the DVB-T2 front end (t2_mode ignored)
+    parameter integer ENABLE_T2     = 1,    // 0 = build without the DVB-T2 front end (t2_mode ignored)
+    parameter integer ENABLE_T2_BE  = 0     // 1 = with the DVB-T2 hardware back end (needs ENABLE_T2)
 ) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        fec_clk,      // HW FEC decoder clock (see dvbt_rx_fec.v)
     input  wire        fec_clk_ok,   // fec_clk running (MMCM locked)
+    input  wire        dclk,         // T2 back end: decoder clock (100 MHz), asynchronous to clk
 
     // Control inputs (from AXI-Lite control register)
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T RX
@@ -45,6 +52,19 @@ module dvbt_rx_core #(
     input  wire        t2_mode,      // 1 = DVB-T2 front end (symbol records to the DMA)
     input  wire signed [7:0] t2_icfo,   // T2: whole carriers of frequency offset to take out
     input  wire [9:0]  t2_p1_thr,    // T2: P1 detection threshold (256)
+    // T2 hardware back end: what software asks for (the cfg_* inputs of dvbt2_rx_be). They may
+    // change at any time: the sequencer below takes the back end down, applies them and arms it again.
+    input  wire        be_enable,
+    input  wire        be_p2_fwd,
+    input  wire [2:0]  be_ppi,
+    input  wire [11:0] be_data_symbols,
+    input  wire        be_fc,
+    input  wire [10:0] be_l1post_cells,
+    input  wire [1:0]  be_mod,
+    input  wire [2:0]  be_cod,
+    input  wire [20:0] be_plp_cells,
+    input  wire        be_ti,
+    input  wire [5:0]  be_max_iter,
 
     // Baseband RX IQ input (from mux_decim_{i,q})
     input  wire        in_valid,
@@ -99,7 +119,19 @@ module dvbt_rx_core #(
     output wire [15:0] t2_p1_count,     // P1 symbols detected
     output wire [31:0] t2_p1_peak,      // P1 correlation at the last one, in units of mean power / 256
     output wire [31:0] t2_rec_count,    // records sent
-    output wire [15:0] t2_drop_count    // FFT frames not turned into a record
+    output wire [15:0] t2_drop_count,   // FFT frames not turned into a record
+
+    // DVB-T2 hardware back end status (all 0 without ENABLE_T2_BE)
+    output wire        be_active,       // the DMA carries the back end's stream
+    output wire        be_armed,        // the back end is enabled with the configuration asked for
+    output wire        be_map_overflow, // since it was armed: words lost on the way to dclk
+    output wire        be_overrun,      // since it was armed: FEC blocks overwritten in the cell memory
+    output wire signed [19:0] be_theta, // slope of the last symbol, 2^-24 turn per carrier
+    output wire [15:0] be_gain,
+    output wire [15:0] be_aborts,       // frames broken
+    output wire [15:0] be_p2_dropped,   // P2 records not passed on
+    output wire [15:0] be_blocks,       // since it was armed: FEC block records sent to the DMA
+    output wire [15:0] be_frames        // since it was armed: frame records sent to the DMA
 );
 
     wire        core_rst_n = rst_n & enable;
@@ -334,10 +366,179 @@ module dvbt_rx_core #(
     wire [15:0] dvbt_out_i     = use_hw_fec ? fec_out_i     : soft_out_i;
     wire [15:0] dvbt_out_q     = use_hw_fec ? fec_out_q     : soft_out_q;
 
-    // DVB-T2: the symbol records take the place of the DVB-T output
-    wire        rx_out_valid = t2_on ? t2_eq_valid       : dvbt_out_valid;
-    wire [15:0] rx_out_i     = t2_on ? t2_eq_data[15:0]  : dvbt_out_i;
-    wire [15:0] rx_out_q     = t2_on ? t2_eq_data[31:16] : dvbt_out_q;
+    // DVB-T2 hardware back end (docs/t2_rx_back_end.md, section 8) behind the word stream of
+    // dvbt2_eq. t2_out_* is what goes to the DMA in T2 mode: the symbol records, or the back
+    // end's stream while be_active.
+    wire        t2_out_valid;
+    wire [31:0] t2_out_data;
+
+    generate
+        if (ENABLE_T2 != 0 && ENABLE_T2_BE != 0) begin : gen_t2_be
+            // ---- reset of the decoder clock side: t2_rst_n registered, then two flip-flops on dclk
+            reg be_rst_q;
+            (* ASYNC_REG = "TRUE" *) reg be_drst_s1;
+            (* ASYNC_REG = "TRUE" *) reg be_drst_s2;
+            always @(posedge clk)  be_rst_q <= t2_rst_n;
+            always @(posedge dclk) begin be_drst_s1 <= be_rst_q; be_drst_s2 <= be_drst_s1; end
+
+            // ---- the back end; its output is taken at once (the DMA port has no back pressure)
+            reg         be_en;                 // its enable
+            reg  [59:0] be_cfg;                // the configuration it runs with (static while be_en)
+            wire        bo_valid, bo_last, bo_map_ovf, bo_overrun_d;
+            wire [31:0] bo_data;
+            dvbt2_rx_be u_t2_be (
+                .clk              (clk),
+                .rst_n            (t2_rst_n),
+                .dclk             (dclk),
+                .drst_n           (be_drst_s2),
+                .enable           (be_en),
+                .cfg_p2_fwd       (be_p2_fwd),
+                .cfg_ppi          (be_cfg[2:0]),
+                .cfg_data_symbols (be_cfg[14:3]),
+                .cfg_fc           (be_cfg[15]),
+                .cfg_l1post_cells (be_cfg[26:16]),
+                .cfg_mod          (be_cfg[28:27]),
+                .cfg_cod          (be_cfg[31:29]),
+                .cfg_plp_cells    (be_cfg[52:32]),
+                .cfg_ti           (be_cfg[53]),
+                .cfg_max_iter     (be_cfg[59:54]),
+                .in_valid         (t2_eq_valid),
+                .in_data          (t2_eq_data),
+                .out_valid        (bo_valid),
+                .out_ready        (1'b1),
+                .out_data         (bo_data),
+                .out_last         (bo_last),
+                .st_theta         (be_theta),
+                .st_gain          (be_gain),
+                .st_aborts        (be_aborts),
+                .st_p2_dropped    (be_p2_dropped),
+                .st_map_overflow  (bo_map_ovf),
+                .st_overrun       (bo_overrun_d)
+            );
+            (* ASYNC_REG = "TRUE" *) reg be_ovr_s1;
+            (* ASYNC_REG = "TRUE" *) reg be_ovr_s2;
+            always @(posedge clk) begin be_ovr_s1 <= bo_overrun_d; be_ovr_s2 <= be_ovr_s1; end
+
+            // ---- sequencer. Software's request (be_enable and the be_* values) can change at
+            // any time and in any order. The back end is enabled only with values that were
+            // applied while it was off, it is off for at least 32 clocks before it is enabled
+            // again (it needs 8 clocks of the slower clock to empty), and the stream to the DMA
+            // changes between the symbol records and the back end's only when neither has a
+            // record under way: no record is cut, none is sent twice.
+            wire [59:0] be_req = {be_max_iter, be_ti, be_plp_cells, be_cod, be_mod, be_l1post_cells,
+                                  be_fc, be_data_symbols, be_ppi};
+            localparam [2:0] Q_HOLD = 3'd0, Q_OFF = 3'd1, Q_ARM = 3'd2, Q_ON = 3'd3, Q_LEAVE = 3'd4;
+            reg  [2:0]  q_st;
+            reg  [5:0]  q_cnt;
+            reg  [16:0] q_to;
+            reg         be_sel;                // 1 = the back end's stream goes to the DMA
+            reg         eq_busy;               // a symbol record is under way (1706 words)
+            reg  [10:0] eq_left;
+            reg         bo_busy;               // a record of the back end is under way
+            reg         bo_p2;                 // ... and it is a P2 record (not cut by be_en = 0)
+            reg         f_map_ovf, f_overrun;
+            reg  [15:0] n_blocks, n_frames;
+            wire        quiet    = !t2_eq_valid && !eq_busy && !bo_valid && !bo_busy;
+            wire        bo_first = bo_valid && !bo_busy;
+            wire        want_off = !be_enable || (be_req != be_cfg);
+
+            always @(posedge clk) begin
+                if (!t2_rst_n) begin
+                    q_st <= Q_HOLD; q_cnt <= 6'd32; q_to <= 17'd0;
+                    be_en <= 1'b0; be_sel <= 1'b0; be_cfg <= 60'd0;
+                    eq_busy <= 1'b0; eq_left <= 11'd0; bo_busy <= 1'b0; bo_p2 <= 1'b0;
+                    f_map_ovf <= 1'b0; f_overrun <= 1'b0; n_blocks <= 16'd0; n_frames <= 16'd0;
+                end else begin
+                    // records under way
+                    if (t2_eq_valid) begin
+                        if (!eq_busy) begin eq_busy <= 1'b1; eq_left <= 11'd1705; end
+                        else begin
+                            eq_left <= eq_left - 11'd1;
+                            if (eq_left == 11'd1) eq_busy <= 1'b0;
+                        end
+                    end
+                    if (bo_valid) begin
+                        if (!bo_busy) begin bo_p2 <= (bo_data[31:20] == 12'hD2E); bo_busy <= !bo_last; end
+                        else if (bo_last) bo_busy <= 1'b0;
+                    end
+                    // status kept after the back end is taken down, cleared when it is armed
+                    if (bo_map_ovf) f_map_ovf <= 1'b1;
+                    if (be_ovr_s2)  f_overrun <= 1'b1;
+                    if (be_sel && bo_first && bo_data[31:20] == 12'hD2B) begin
+                        if (bo_data[19:18] == 2'd1) n_blocks <= n_blocks + 16'd1;
+                        if (bo_data[19:18] == 2'd2) n_frames <= n_frames + 16'd1;
+                    end
+
+                    case (q_st)
+                    Q_HOLD: begin                              // off, emptying
+                        q_cnt <= q_cnt - 6'd1;
+                        if (q_cnt == 6'd0) begin
+                            q_st <= Q_OFF;
+                            if (!bo_p2) bo_busy <= 1'b0;       // a block or frame record cut by be_en = 0
+                        end
+                    end
+                    Q_OFF: if (be_enable) begin
+                        be_cfg <= be_req;
+                        f_map_ovf <= 1'b0; f_overrun <= 1'b0; n_blocks <= 16'd0; n_frames <= 16'd0;
+                        q_cnt <= 6'd7;
+                        q_st <= Q_ARM;
+                    end
+                    Q_ARM: begin                               // the configuration settles
+                        q_cnt <= q_cnt - 6'd1;
+                        if (q_cnt == 6'd0) begin be_en <= 1'b1; q_st <= Q_ON; end
+                    end
+                    Q_ON: begin
+                        if (want_off) begin q_st <= Q_LEAVE; q_to <= 17'd131071; end
+                        else if (!be_sel && quiet) be_sel <= 1'b1;
+                    end
+                    Q_LEAVE: begin                             // back to the symbol records, then off
+                        // (the limit, 62 OFDM symbols, is for a stream that stopped inside a
+                        // record: dclk gone. The record is cut then.)
+                        q_to <= q_to - 17'd1;
+                        if (!be_sel || quiet || q_to == 17'd0) begin
+                            be_sel <= 1'b0; be_en <= 1'b0;
+                            q_cnt <= 6'd32;
+                            q_st <= Q_HOLD;
+                        end
+                    end
+                    default: q_st <= Q_HOLD;
+                    endcase
+                end
+            end
+
+            assign t2_out_valid    = be_sel ? bo_valid : t2_eq_valid;
+            assign t2_out_data     = be_sel ? bo_data  : t2_eq_data;
+            assign be_active       = be_sel;
+            assign be_armed        = be_en;
+            assign be_map_overflow = f_map_ovf;
+            assign be_overrun      = f_overrun;
+            assign be_blocks       = n_blocks;
+            assign be_frames       = n_frames;
+        end else begin : gen_no_t2_be
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_t2_be = dclk ^ be_enable ^ be_p2_fwd ^ (^be_ppi) ^ (^be_data_symbols) ^ be_fc ^
+                                (^be_l1post_cells) ^ (^be_mod) ^ (^be_cod) ^ (^be_plp_cells) ^ be_ti ^
+                                (^be_max_iter);
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign t2_out_valid    = t2_eq_valid;
+            assign t2_out_data     = t2_eq_data;
+            assign be_active       = 1'b0;
+            assign be_armed        = 1'b0;
+            assign be_map_overflow = 1'b0;
+            assign be_overrun      = 1'b0;
+            assign be_theta        = 20'sd0;
+            assign be_gain         = 16'd0;
+            assign be_aborts       = 16'd0;
+            assign be_p2_dropped   = 16'd0;
+            assign be_blocks       = 16'd0;
+            assign be_frames       = 16'd0;
+        end
+    endgenerate
+
+    // DVB-T2: the symbol records (or the back end's records) take the place of the DVB-T output
+    wire        rx_out_valid = t2_on ? t2_out_valid       : dvbt_out_valid;
+    wire [15:0] rx_out_i     = t2_on ? t2_out_data[15:0]  : dvbt_out_i;
+    wire [15:0] rx_out_q     = t2_on ? t2_out_data[31:16] : dvbt_out_q;
 
     // Bypass mux: enable=0 -> raw IQ; enable=1 -> soft bits, HW-decoded 188B TS or T2 records
     assign out_valid = enable ? rx_out_valid : in_valid;

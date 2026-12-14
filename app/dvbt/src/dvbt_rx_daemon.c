@@ -92,7 +92,7 @@ typedef struct {
     int fec_auto;     // CTRL[8]: 1 = HW auto-search of the code rate (1/2 <-> 2/3; all five with CAP_VER[5])
     int fec_auto_default; // fec_auto as configured; TPS turns the search off while it knows the rate
     int t2_ok;        // CAP_VER[7]: DVB-T2 front end (CTRL[16], registers 0x4C..0x5C)
-    int t2be_ok;      // CAP_T2BE_BIT: DVB-T2 hardware back end (REG_T2BE_*, placeholders for now)
+    int t2be_ok;      // CAP_T2BE_BIT: DVB-T2 hardware back end (REG_T2BE_*)
 } FpgaCtrl;
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
@@ -227,14 +227,13 @@ static const char* fec_rate_text(void) {
 // ---------------------------------------------------------------------------------------------
 // DVB-T2 hardware back end (rtl/dvbt2_rx_be.v behind the T2 front end).
 //
-// PLACEHOLDERS: the registers are being added to dvbt_rx_axi.v and are not final. The capability
-// bit, the offsets and the bit fields below are TO BE SET FROM fpga/dvbt/docs/t2_rx_back_end.md
-// when its register table is written (they follow the register header of dvbt_rx_axi.v as it
-// stood while this was written, and were never run against it). Until then CAP_T2BE_BIT is 0, so
-// t2be_ok is never set, none of the four functions below touches a register and the receiver is
-// exactly the one without the back end. Everything that touches these registers is in
-// t2be_enable(), t2be_disable(), t2be_is_on() and t2be_read_status(); nothing else in this file
-// does.
+// The registers are those of dvbt_rx_axi.v (CAP_VER bit 8, 0x60..0x78; table and behaviour in
+// fpga/dvbt/docs/t2_rx_back_end.md section 8). The definitions below were compared with that
+// table; the daemon has never run against the wrapper, in simulation or on a board. Without the
+// capability bit t2be_ok is not set, none of the four functions below touches a register and
+// the receiver is exactly the one without the back end. Everything that touches these registers
+// is in t2be_enable(), t2be_disable(), t2be_is_on() and t2be_read_status(); nothing else in
+// this file does.
 //
 // What the daemon expects of the register set:
 //   - a capability bit in CAP_VER
@@ -246,13 +245,13 @@ static const char* fec_rate_text(void) {
 //   - enable reads back 0 when the core dropped it (a write to CTRL that stops the receiver)
 //   - status: frames broken, P2 records dropped, the two overflow flags
 // ---------------------------------------------------------------------------------------------
-#define CAP_T2BE_BIT       0U           // PLACEHOLDER: the CAP_VER bit (dvbt_rx_axi.v in progress: 1U << 8)
-#define REG_T2BE_CTRL      (0x60 / 4)   // PLACEHOLDER: [0] enable, [1] cfg_p2_fwd, [13:8] cfg_max_iter
-#define REG_T2BE_FRAME     (0x64 / 4)   // PLACEHOLDER: [2:0] cfg_ppi, [3] cfg_fc, [5:4] cfg_mod, [8:6] cfg_cod,
-                                        //              [9] cfg_ti, [27:16] cfg_data_symbols
-#define REG_T2BE_CELLS     (0x68 / 4)   // PLACEHOLDER: [20:0] cfg_plp_cells, [31:21] cfg_l1post_cells
-#define REG_T2BE_STAT      (0x6C / 4)   // PLACEHOLDER: [2] st_map_overflow, [3] st_overrun, [31:16] frames broken
-#define REG_T2BE_GAIN      (0x74 / 4)   // PLACEHOLDER: [31:16] P2 records dropped
+#define CAP_T2BE_BIT       (1U << 8)    // CAP_VER: the back end is in the bitstream (ENABLE_T2_BE)
+#define REG_T2BE_CTRL      (0x60 / 4)   // [0] enable, [1] cfg_p2_fwd, [13:8] cfg_max_iter
+#define REG_T2BE_FRAME     (0x64 / 4)   // [2:0] cfg_ppi, [3] cfg_fc, [5:4] cfg_mod, [8:6] cfg_cod,
+                                        // [9] cfg_ti, [27:16] cfg_data_symbols
+#define REG_T2BE_CELLS     (0x68 / 4)   // [20:0] cfg_plp_cells, [31:21] cfg_l1post_cells
+#define REG_T2BE_STAT      (0x6C / 4)   // [2] st_map_overflow, [3] st_overrun, [31:16] frames broken
+#define REG_T2BE_GAIN      (0x74 / 4)   // [31:16] P2 records dropped
 #define T2BE_CTRL_EN       (1U << 0)
 #define T2BE_CTRL_P2FWD    (1U << 1)
 
@@ -295,7 +294,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->regs[REG_CTRL] = ctrl;
 }
 
-// DVB-T2 hardware back end, register access 1 of 4 (see the PLACEHOLDERS above): the
+// DVB-T2 hardware back end, register access 1 of 4 (see the note above): the
 // configuration software read from L1 (dvbt2_demod_be.h), then enable. From here the DMA carries
 // the back end's stream; the back end starts with the next symbol 0, its frame counter at 0.
 // Also used while it is on, for a change of mode.
