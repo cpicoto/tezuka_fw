@@ -170,7 +170,8 @@ static volatile int g_constel = 0;
 // DVB-T2 (CAP_VER bit 7; fpga/dvbt/docs/t2_rx_front_end.md, dvbt2_demod.h): the FPGA sends equalized
 // symbols, everything after that is software in this daemon (rx_t2_run)
 static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard")
-static volatile int g_t2_icfo_max = 3;      // whole carriers of frequency offset searched either way
+static volatile int g_t2_icfo_max = 8;      // whole carriers of frequency offset searched either way
+                                            // (POST /api/config "t2_icfo_max", 0..40; a carrier is fs/2048)
 // -H: the file of -2 -i is a recording of the stream behind the hardware back end (dvbt2_demod_be.h)
 static int g_t2_be_file = 0;
 typedef struct {
@@ -2135,6 +2136,9 @@ static void* http_worker_fn(void* arg) {
                             g_rf_port = want2 ? 2 : 1;
                             if (w->fpga) w->fpga->chan2 = want2;
                         }
+                        double icfo_d = 0.0;
+                        if (parse_json_double(body, "t2_icfo_max", &icfo_d) == 0 && icfo_d >= 0.0 && icfo_d <= 40.0)
+                            g_t2_icfo_max = (int)icfo_d;
                         double taps_d = 0.0;
                         if (parse_json_double(body, "pilot_smooth", &taps_d) == 0) {
                             int taps = (int)taps_d;
