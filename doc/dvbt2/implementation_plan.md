@@ -447,8 +447,13 @@ Done on the PC (WSL, GNU Radio 3.10.9.2), nothing on a board:
   interval, reads the mode from the L1 signalling and returns the
   transport stream gr-dtv was fed, byte for byte, in every case, clean
   and with white noise. This is the model the transmit core's output is
-  to be judged with in phase T1. It does not track a sample clock
-  offset, so it is not yet a receiver for off-air captures.
+  to be judged with in phase T1. With `--track` (14 Dec 2026) it also
+  takes captures: a carrier offset of up to 12 carrier spacings, a
+  sample clock tens of ppm off, any level, 16-bit samples (`--cs16`).
+  Tested only on our own samples impaired by `t2_impair.py` (six cases
+  in the matrix, down to 4 dB SNR); no real capture has been through it,
+  and it expects the T2 sample rate and a channel that does not change
+  within a frame.
 - `fpga/dvbt/sim/grdtv/t2_tx_model.cpp`: transport stream to samples with
   our chain and no GNU Radio; its samples equal gr-dtv's to 6e-7.
 - `fpga/dvbt/sim/grdtv/run_t2_phase0.sh` runs all of it over 46 cases: 24
@@ -561,7 +566,7 @@ path has never run.
   interval, data symbols for about 64 ms, as many FEC blocks as fit) and
   gives the exact transport stream rate. `t2_mod_check` reads its words
   as the core does and `t2_rx_model` decodes them: five modes from 1 to
-  8 MHz in `run_t2_phase0.sh`, which now passes 51 of 51.
+  8 MHz in `run_t2_phase0.sh`, which now passes 57 of 57.
 - `dvbt_tx_daemon.c`: a `standard` setting (`dvbt` / `dvbt2`) with
   `t2_modulation`, `t2_rate`, `t2_pp`, `t2_frame_ms` on
   `POST /api/tx/start`, saved with the RF preferences; bandwidth and

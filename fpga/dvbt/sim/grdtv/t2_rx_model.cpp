@@ -1,8 +1,8 @@
 // DVB-T2 reference receiver for simulation: baseband samples of a 2K SISO T2 signal back to
 // the transport stream, with nothing known in advance but the sample alignment (or --search).
 //
-//   t2_rx_model IQ.cf32 [--out file.ts] [--ref 00_ts.u8] [--offset N | --search] [--frames N]
-//               [--snr dB] [--expect-frames N] [--quiet]
+//   t2_rx_model IQ.cf32 [--out file.ts] [--ref 00_ts.u8] [--offset N | --search | --track]
+//               [--cs16] [--frames N] [--snr dB] [--expect-frames N] [--quiet]
 //
 //   P1          --search finds the first P1 by correlation with the known 2K SISO P1 symbol;
 //               otherwise the first frame starts at sample --offset (default 0)
@@ -11,6 +11,13 @@
 //               Good for simulation output and clean files; it does not track a clock offset.
 //   back end    app/dvbt/src/dvbt2_rx.h: L1-pre and L1-post (guard interval found by trying
 //               the four), then the PLP to 188-byte packets
+//
+// --track is for captures off the air (or off a cable): a carrier frequency offset of up to
+// 12 carrier spacings either way, a sample clock some tens of ppm off, any level. It finds the
+// fractional frequency offset from the guard intervals, the integer part and the frame start
+// from P1, looks for P1 again at every frame, opens the FFT window a quarter of the guard
+// interval early and corrects a phase slope per symbol from its pilots. The input must be at
+// the T2 sample rate (8/7 x bandwidth); nothing is resampled. --cs16 reads 16-bit I/Q.
 //
 // --snr adds white noise (dB relative to the mean signal power) before anything else.
 // --ref compares the recovered stream with the transport stream the transmitter was given.
@@ -72,13 +79,19 @@ static void fft(std::vector<cd>& x, int sign) {
     }
 }
 
-// carriers 0..1704 of the symbol whose useful part starts at sample `at`
-static void carriers(const std::vector<dvbt2_cf>& iq, size_t at, std::vector<cd>& car) {
+// carriers 0..1704 of the symbol whose useful part starts at sample `at` + `adv`: the window is
+// opened `adv` samples early (inside the guard interval) and the phase slope that causes is taken out
+static void carriers(const std::vector<dvbt2_cf>& iq, size_t at, std::vector<cd>& car, int adv = 0) {
     std::vector<cd> x(DVBT2_FFT);
     for (int i = 0; i < DVBT2_FFT; i++) x[(size_t)i] = cd(iq[at + (size_t)i].re, iq[at + (size_t)i].im);
     fft(x, -1);
     car.resize(DVBT2_K_TOTAL);
     for (int k = 0; k < DVBT2_K_TOTAL; k++) car[(size_t)k] = x[(size_t)((k - 852 + DVBT2_FFT) % DVBT2_FFT)];
+    if (adv)
+        for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+            double ph = 2.0 * M_PI * (double)adv * (k - 852) / DVBT2_FFT;
+            car[(size_t)k] *= cd(std::cos(ph), std::sin(ph));
+        }
 }
 
 // reference value of the pilot at carrier k of symbol `sym`; 0 when the carrier is not a pilot
@@ -114,7 +127,7 @@ int main(int argc, char** argv) {
     std::string in = argv[1], outPath, refPath;
     long offset = 0;
     int maxFrames = 1 << 30, expectFrames = 1;
-    bool search = false, quiet = false;
+    bool search = false, quiet = false, track = false, cs16 = false;
     double snr = 1e9;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -126,10 +139,19 @@ int main(int argc, char** argv) {
         else if (a == "--expect-frames") expectFrames = atoi(val().c_str());
         else if (a == "--snr") snr = atof(val().c_str());
         else if (a == "--search") search = true;
+        else if (a == "--track") track = true;
+        else if (a == "--cs16") cs16 = true;
         else if (a == "--quiet") quiet = true;
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
-    auto iq = load<dvbt2_cf>(in);
+    std::vector<dvbt2_cf> iq;
+    if (cs16) {
+        auto raw = load<int16_t>(in);
+        iq.resize(raw.size() / 2);
+        for (size_t i = 0; i < iq.size(); i++) { iq[i].re = raw[2 * i] / 32768.0f; iq[i].im = raw[2 * i + 1] / 32768.0f; }
+    } else {
+        iq = load<dvbt2_cf>(in);
+    }
     if (snr < 1e8) {
         double p = 0;
         for (auto& v : iq) p += (double)v.re * v.re + (double)v.im * v.im;
@@ -146,6 +168,78 @@ int main(int argc, char** argv) {
         memset(&c, 0, sizeof c);
         c.pp = 4; c.num_t2_frames = 2; c.data_symbols = 16; c.fec_blocks = 1;
         if (dvbt2_frame_init(&probe, &c)) { fprintf(stderr, "internal: probe configuration rejected\n"); return 2; }
+    }
+    if (track) {
+        // 1. fractional frequency offset: every guard interval repeats 2048 samples later, turned by the offset
+        size_t span = std::min<size_t>(iq.size() > 2 * DVBT2_FFT ? iq.size() - 2 * DVBT2_FFT : 0, 400000);
+        std::vector<cd> r(span);
+        cd run(0, 0);
+        const int win = 64;
+        auto prod = [&](size_t n) { return cd(iq[n].re, iq[n].im) * std::conj(cd(iq[n + DVBT2_FFT].re, iq[n + DVBT2_FFT].im)); };
+        double top = 0;
+        for (size_t n = 0; n + win < span; n++) {
+            if (n == 0) for (int k = 0; k < win; k++) run += prod((size_t)k);
+            else run += prod(n + win - 1) - prod(n - 1);
+            r[n] = run;
+            top = std::max(top, std::abs(run));
+        }
+        cd sum(0, 0);
+        for (size_t n = 0; n + win < span; n++) if (std::abs(r[n]) > 0.5 * top) sum += r[n];
+        double frac = -std::arg(sum) / (2.0 * M_PI); // in carrier spacings, -0.5..0.5
+        // 2. integer part and frame start: P1 at trial offsets of whole carrier spacings
+        size_t n2 = 1;
+        while (n2 < std::min<size_t>(iq.size(), 700000)) n2 <<= 1;
+        if (n2 > iq.size()) n2 >>= 1;
+        std::vector<cd> X(n2), Y(n2), P(n2);
+        for (size_t n = 0; n < n2; n++) {
+            double ph = -2.0 * M_PI * frac * (double)n / DVBT2_FFT;
+            X[n] = cd(iq[n].re, iq[n].im) * cd(std::cos(ph), std::sin(ph));
+        }
+        fft(X, -1);
+        double best = 0;
+        int bestM = 0;
+        size_t bestN = 0;
+        for (int mtrial = -12; mtrial <= 12; mtrial++) {
+            std::fill(P.begin(), P.end(), cd(0, 0));
+            for (int k = 0; k < DVBT2_P1_LEN; k++) {
+                double ph = 2.0 * M_PI * mtrial * (double)k / DVBT2_FFT;
+                P[(size_t)k] = cd(probe.p1[k].re, probe.p1[k].im) * cd(std::cos(ph), std::sin(ph));
+            }
+            fft(P, -1);
+            for (size_t n = 0; n < n2; n++) Y[n] = X[n] * std::conj(P[n]);
+            fft(Y, +1);
+            for (size_t n = 0; n + DVBT2_P1_LEN < n2; n++) {
+                double v = std::norm(Y[n]);
+                if (v > best) { best = v; bestM = mtrial; bestN = n; }
+            }
+        }
+        // the first P1 of that offset within 3 dB of the best
+        {
+            std::fill(P.begin(), P.end(), cd(0, 0));
+            for (int k = 0; k < DVBT2_P1_LEN; k++) {
+                double ph = 2.0 * M_PI * bestM * (double)k / DVBT2_FFT;
+                P[(size_t)k] = cd(probe.p1[k].re, probe.p1[k].im) * cd(std::cos(ph), std::sin(ph));
+            }
+            fft(P, -1);
+            for (size_t n = 0; n < n2; n++) Y[n] = X[n] * std::conj(P[n]);
+            fft(Y, +1);
+            for (size_t n = 0; n + DVBT2_P1_LEN < n2; n++)
+                if (std::norm(Y[n]) >= 0.5 * best) {
+                    size_t mm = n;
+                    while (mm + 1 < n2 && mm < n + 64 && std::norm(Y[mm + 1]) > std::norm(Y[mm])) mm++;
+                    bestN = mm;
+                    break;
+                }
+        }
+        offset = (long)bestN;
+        double cfo = frac + bestM; // carrier spacings
+        for (size_t n = 0; n < iq.size(); n++) {
+            double ph = -2.0 * M_PI * cfo * (double)n / DVBT2_FFT;
+            cd v = cd(iq[n].re, iq[n].im) * cd(std::cos(ph), std::sin(ph));
+            iq[n].re = (float)v.real();
+            iq[n].im = (float)v.imag();
+        }
+        if (!quiet) printf("track: frequency offset %.3f carrier spacings (%.1f Hz at 6 MHz), first P1 at sample %ld\n", cfo, cfo * 48e6 / 7 / DVBT2_FFT, offset);
     }
     if (search) {
         // first sample where the correlation with P1 is within 3 dB of its largest value
@@ -195,7 +289,7 @@ int main(int argc, char** argv) {
                 int G = DVBT2_FFT >> (5 - g);
                 if (at + DVBT2_P1_LEN + (size_t)DVBT2_N_P2 * (size_t)(DVBT2_FFT + G) > iq.size()) continue;
                 for (int l = 0; l < DVBT2_N_P2; l++) {
-                    carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + G) + (size_t)G, car);
+                    carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + G) + (size_t)(G - (track ? G / 4 : 0)), car, track ? G / 4 : 0);
                     p2_channel(&probe, l, car, h);
                     for (int k = 0; k < DVBT2_K_TOTAL; k++) {
                         cd v = car[(size_t)k] / h[(size_t)k];
@@ -228,20 +322,36 @@ int main(int argc, char** argv) {
                        cfg.cell_id, cfg.network_id, cfg.t2_system_id, cfg.frequency);
         }
         size_t frameLen = DVBT2_P1_LEN + (size_t)f->symbols * (size_t)(DVBT2_FFT + guard);
+        const int adv = track ? guard / 4 : 0;
+        if (track && frames > 0 && at >= 48 && at + 48 + DVBT2_P1_LEN <= iq.size()) {
+            // the sample clocks differ: look for this frame's P1 around where it should be
+            double best = -1;
+            size_t bestAt = at;
+            for (size_t n = at - 48; n <= at + 48; n++) {
+                double re = 0, im = 0;
+                for (int k = 0; k < DVBT2_P1_LEN; k++) {
+                    const dvbt2_cf &x = iq[n + (size_t)k], &p = probe.p1[k];
+                    re += (double)x.re * p.re + (double)x.im * p.im;
+                    im += (double)x.im * p.re - (double)x.re * p.im;
+                }
+                if (re * re + im * im > best) { best = re * re + im * im; bestAt = n; }
+            }
+            at = bestAt;
+        }
         if (at + frameLen > iq.size()) break;
         // channel: mean over the 8 P2 symbols
         hsum.assign(DVBT2_K_TOTAL, cd(0, 0));
         for (int l = 0; l < DVBT2_N_P2; l++) {
-            carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + guard) + (size_t)guard, car);
+            carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + guard) + (size_t)(guard - adv), car, adv);
             p2_channel(f, l, car, h);
             for (int k = 0; k < DVBT2_K_TOTAL; k++) hsum[(size_t)k] += h[(size_t)k] / (double)DVBT2_N_P2;
         }
         size_t got = 0;
-        double eSum = 0;
+        double eSum = 0, slopePrev = 0;
         long eN = 0;
         for (int l = 0; l < f->symbols; l++) {
             const uint8_t* map = sym_map(f, l);
-            carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + guard) + (size_t)guard, car);
+            carriers(iq, at + DVBT2_P1_LEN + (size_t)l * (size_t)(DVBT2_FFT + guard) + (size_t)(guard - adv), car, adv);
             cd num(0, 0);
             double den = 0;
             for (int k = 0; k < DVBT2_K_TOTAL; k++) {
@@ -252,8 +362,51 @@ int main(int argc, char** argv) {
                 den += std::norm(m);
             }
             cd c = den > 0 ? num / den : cd(1, 0);
+            // Timing drift shows as a phase slope over the carriers. It moves little from one symbol
+            // to the next, so start from the last symbol's slope and fit the rest: a weighted
+            // least-squares line through the pilots' phases, which uses the whole width of the band.
+            double slope = track ? slopePrev : 0;
+            for (int pass = 0; track && pass < 2; pass++) {
+                num = cd(0, 0);
+                den = 0;
+                for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+                    double r = pilot_ref(f, map, l, k);
+                    if (r == 0.0) continue;
+                    double ph = slope * (k - 852);
+                    cd m2 = hsum[(size_t)k] * r * cd(std::cos(ph), std::sin(ph));
+                    num += car[(size_t)k] * std::conj(m2);
+                    den += std::norm(m2);
+                }
+                c = den > 0 ? num / den : cd(1, 0);
+                double sw = 0, swk = 0, swkk = 0, swt = 0, swkt = 0;
+                for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+                    double r = pilot_ref(f, map, l, k);
+                    if (r == 0.0) continue;
+                    double ph = slope * (k - 852);
+                    cd z = car[(size_t)k] * std::conj(hsum[(size_t)k] * r * c * cd(std::cos(ph), std::sin(ph)));
+                    double w = std::norm(hsum[(size_t)k] * r), th = std::arg(z), x = k - 852;
+                    sw += w; swk += w * x; swkk += w * x * x; swt += w * th; swkt += w * x * th;
+                }
+                double d = sw * swkk - swk * swk;
+                if (d > 0) slope += (sw * swkt - swk * swt) / d;
+            }
+            if (track) {
+                slopePrev = slope;
+                num = cd(0, 0);
+                den = 0;
+                for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+                    double r = pilot_ref(f, map, l, k);
+                    if (r == 0.0) continue;
+                    double ph = slope * (k - 852);
+                    cd m2 = hsum[(size_t)k] * r * cd(std::cos(ph), std::sin(ph));
+                    num += car[(size_t)k] * std::conj(m2);
+                    den += std::norm(m2);
+                }
+                c = den > 0 ? num / den : cd(1, 0);
+            }
             for (int k = 0; k < DVBT2_K_TOTAL; k++) {
-                cd v = car[(size_t)k] / (hsum[(size_t)k] * c);
+                double ph = slope * (k - 852);
+                cd v = car[(size_t)k] / (hsum[(size_t)k] * c * cd(std::cos(ph), std::sin(ph)));
                 eq[(size_t)k].re = (float)v.real();
                 eq[(size_t)k].im = (float)v.imag();
                 double r = pilot_ref(f, map, l, k);

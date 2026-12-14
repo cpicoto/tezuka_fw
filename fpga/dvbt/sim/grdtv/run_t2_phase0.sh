@@ -27,6 +27,9 @@
 #   8. t2_mod_check into t2_rx_model: the modulator of the transmit daemon
 #      (app/dvbt/src/dvbt2_mod.h), fed packet by packet with the frame it picks itself for a
 #      bandwidth; its DMA words are read as the FPGA core reads them and decoded.
+#   9. t2_rx_model --track on our transmitter's samples made to look like captures
+#      (t2_impair.py): frequency offsets up to 12 carrier spacings, sample clocks up to 30 ppm
+#      off, other levels, noise, 16-bit samples. The same file without --track must not decode.
 #
 #   fpga/dvbt/sim/grdtv/run_t2_phase0.sh [quick]     (work files in ${TMPDIR:-/tmp}/dvbt_t2_phase0)
 # "quick" runs code rates 1/2 and 2/3 only.
@@ -160,6 +163,26 @@ modc() {
   rm -f "$T/$name.cf32"
 }
 python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from grdtv_common import test_ts; test_ts(30000).tofile(sys.argv[2])" "$G" "$T/loop_in.ts"
+# captures: name, "t2_tx_model options", carrier offset in spacings, ppm, gain, SNR, lead, format
+trk() {
+  local name=$1 log="$T/$1.log" ext=$8 extra=""
+  [ "$ext" = cs16 ] && extra="--cs16"
+  if "$T/t2_tx_model" "$T/loop_in.ts" "$T/$name.clean" --frames 5 $2 >"$log" 2>&1 \
+     && python3 "$G/t2_impair.py" "$T/$name.clean" "$T/$name.$ext" "$3" "$4" "$5" "$6" "$7" "$ext" >>"$log" 2>&1 \
+     && "$T/t2_rx_model" "$T/$name.$ext" --track $extra --ref "$T/loop_in.ts" --expect-frames 5 >>"$log" 2>&1 \
+     && ! "$T/t2_rx_model" "$T/$name.$ext" --search $extra --ref "$T/loop_in.ts" --quiet >>"$log" 2>&1; then
+    echo "PASS  $name  $(grep -o 'frequency offset [-0-9.]* carrier spacings' "$log"), $(grep -o '[0-9]* bytes compared' "$log" | head -1)" >"$T/res/$name"
+  else
+    echo "FAIL  $name  $(grep FAIL "$log" | head -3 | tr '\n' ';')" >"$T/res/$name"
+  fi
+  rm -f "$T/$name.clean" "$T/$name.$ext"
+}
+trk track_16qam23 "--mod 1 --rate 2 --symbols 198" 3.37 15 0.05 20 23456 cf32
+trk track_64qam34_gi8_cs16 "--mod 2 --rate 3 --gi 2 --pp 2 --symbols 100" -7.8 -25 0.6 25 777 cs16
+trk track_256qam35_gi4 "--mod 3 --rate 1 --gi 3 --pp 1 --symbols 60" 0.49 5 1 28 100000 cf32
+trk track_256qam56_gi16 "--mod 3 --rate 5 --gi 1 --symbols 150" -2.2 -10 1 30 100000 cf32
+trk track_qpsk12_pp7 "--mod 0 --rate 0 --pp 7 --symbols 198" -11.5 30 0.3 6 5000 cf32
+trk track_qpsk12_4db "--mod 0 --rate 0 --symbols 198" 11.9 -30 2 4 5000 cf32
 modc mod_qpsk12_6mhz --mod 0 --rate 0 --gi 0 --bw 6
 modc mod_16qam23_2mhz --mod 1 --rate 2 --gi 1 --bw 2
 modc mod_64qam34_6mhz_30ms --mod 2 --rate 3 --gi 2 --bw 6 --frame-ms 30
