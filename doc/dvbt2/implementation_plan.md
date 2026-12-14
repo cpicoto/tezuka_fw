@@ -748,6 +748,34 @@ two FIFO crossings, the demapper and de-interleaver in front), a
 bitstream, a board. The -1 speed grade was used; out-of-context timing
 has no neighbours.
 
+The chain in front of the decoder exists in simulation (sub-issue 52,
+`fpga/dvbt/rtl/dvbt2_rx_be.v`, `fpga/dvbt/docs/t2_rx_back_end.md`):
+per-symbol correction with a phase slope term, data cell extraction,
+frequency de-interleaver, frame de-mapper and cell de-interleaver folded
+into the write address of one cell memory, soft demapper and bit
+de-interleaver writing straight into the decoder (which gained a
+random-access LLR port), LDPC on its own clock. Software keeps L1 (from
+the P2 records, passed on unchanged), writes the mode into the back end,
+and does BCH, de-scrambling and de-framing on records of kLdpc bits.
+`sim/run_t2_be.sh` (54 lines, all passing; section 11 of
+`run_checks.sh`) checks the tables and maps against the software exactly,
+each block against its model, and the whole chain to a transport stream
+equal to the transmitter's input: eight modes QPSK to 256-QAM, noise,
+20 ppm sample clock error, carrier offset, echo. Loss against the
+all-software chain: 0 dB at QPSK 1/2 and 64-QAM 3/4, 0.25 dB at 256-QAM
+3/4 (one noise realisation per point). Out of context on xc7z020-1,
+without the decoder: 3518 LUT, 2582 flip-flops, 13.5 block RAM tiles,
+20 DSP, timing met at 16 ns and 10 ns. With the decoder that is about
+9700 LUT, 41 tiles and 20 DSP for the back end.
+
+Not done: the AXI registers and the DMA mux in `dvbt_rx_axi.v`, the
+100 MHz clock, constraints for the two new FIFO crossings, the software
+side (a parser for the 0xD2B records and the BCH tail of
+`dvbt2_rx_frame` as a function of its own; the bench has a copy), a
+bitstream, a board. Limits: no rotated constellations (those stay on the
+software path), time interleaving off or one FEC block per TI block,
+rates 4/5 and 5/6 not run through the whole chain.
+
 ### Phase T4: completion (2 to 3 weeks, by need)
 
 T2-Lite signalling and rates 1/3 and 2/5; standard 1.7 MHz; rotation in

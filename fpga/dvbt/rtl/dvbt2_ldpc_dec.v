@@ -15,6 +15,14 @@
 // starts decoding. One frame is buffered: the next can be written while the
 // previous one is decoded.
 //
+// Second way in, for a source that has the LLRs in another order (the T2 bit
+// de-interleaver, dvbt2_be_demap.v): ra_valid writes ra_llr to word ra_word,
+// lane ra_lane of the input buffer (the layout under "input buffer" below),
+// in any order, while in_ready is 1; ra_last, on a clock of its own at least
+// two clocks after the last write, says the frame is complete and reads
+// cfg_rate. A frame comes in one way or the other, never both. Tie ra_valid
+// and ra_last to 0 when not used.
+//
 // Output: st_valid for one clock with st_iters (iterations run) and st_ok
 // (all parity checks passed and no decision changed in the last iteration),
 // then the K information bits as K/8 bytes, first bit in bit 7, out_valid /
@@ -52,6 +60,12 @@ module dvbt2_ldpc_dec #(
     input  wire        in_valid,
     output wire        in_ready,
     input  wire [5:0]  in_llr,
+
+    input  wire        ra_valid,
+    input  wire [8:0]  ra_word,      // LDPC_WAW bits (45 groups x 9 words)
+    input  wire [5:0]  ra_lane,
+    input  wire [5:0]  ra_llr,
+    input  wire        ra_last,
 
     output reg         out_valid,
     input  wire        out_ready,
@@ -117,16 +131,17 @@ module dvbt2_ldpc_dec #(
     reg [5:0]     iw_lane, iw_d;
 
     always @(posedge clk) begin
-        iw_we   <= in_acc;
-        iw_wa   <= in_addr;
-        iw_lane <= in_u;
-        iw_d    <= in_llr;
+        iw_we   <= in_acc || ra_valid;
+        iw_wa   <= ra_valid ? ra_word : in_addr;
+        iw_lane <= ra_valid ? ra_lane : in_u;
+        iw_d    <= ra_valid ? ra_llr : in_llr;
         if (!rst_n) begin
             in_full <= 1'b0; in_started <= 1'b0; in_par <= 1'b0;
             in_g <= 6'd0; in_r <= 6'd0; in_u <= 6'd0; in_v <= 5'd0; in_rate <= 3'd0;
             iw_we <= 1'b0;
         end else begin
             if (copy_done) in_full <= 1'b0;
+            if (ra_last && !in_full) begin in_full <= 1'b1; in_rate <= (cfg_rate > 3'd5) ? 3'd0 : cfg_rate; end
             if (in_acc) begin
                 in_started <= 1'b1;
                 in_rate    <= in_rate_now;

@@ -465,5 +465,13 @@ grep -E '^(PASS|FAIL)' "$T/t2_ldpc.log" | sed 's/^PASS  /PASS  T2 LDPC: /; s/^FA
 grep -q '^FAIL' "$T/t2_ldpc.log" && fail=1
 grep -q '^PASS' "$T/t2_ldpc.log" || { bad "T2 LDPC checks did not run (t2_ldpc.log)"; }
 
+# ---- 11. DVB-T2 hardware receive back end (rtl/dvbt2_rx_be.v, docs/t2_rx_back_end.md) ----
+# Its own script: tables and maps against the software, each block against its model, and the
+# chain front end + back end + LDPC decoder to a transport stream.
+TMPDIR="$T" bash "$D/sim/run_t2_be.sh" >"$T/t2_be.log" 2>&1
+grep -E '^(PASS|FAIL)' "$T/t2_be.log" | sed 's/^PASS  /PASS  T2 back end: /; s/^FAIL  /FAIL  T2 back end: /'
+grep -q '^FAIL' "$T/t2_be.log" && fail=1
+grep -q '^PASS' "$T/t2_be.log" || { bad "T2 back end checks did not run (t2_be.log)"; }
+
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail
