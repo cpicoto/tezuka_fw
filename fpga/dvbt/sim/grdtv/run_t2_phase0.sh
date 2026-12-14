@@ -187,6 +187,7 @@ modc mod_qpsk12_6mhz --mod 0 --rate 0 --gi 0 --bw 6
 modc mod_16qam23_2mhz --mod 1 --rate 2 --gi 1 --bw 2
 modc mod_64qam34_6mhz_30ms --mod 2 --rate 3 --gi 2 --bw 6 --frame-ms 30
 modc mod_256qam56_8mhz --mod 3 --rate 5 --gi 3 --bw 8
+modc mod_16qam23_1p7mhz --mod 1 --rate 2 --gi 0 --bw 1.7
 modc mod_16qam35_1mhz_pp7 --mod 1 --rate 1 --gi 0 --pp 7 --bw 1 --frame-ms 250
 rm -f "$T/loop_in.ts"
 

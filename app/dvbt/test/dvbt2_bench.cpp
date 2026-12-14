@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
             dvbt2_tx_t* tx = dvbt2_tx_open(&c, &err);
             dvbt2_rx_t* rx = dvbt2_rx_open(&c, &err);
             if (!tx || !rx) { printf("%s %s: chain did not open (%d)\n", mods[mod], rates[cod], err); return 1; }
-            const double frame_s = (double)dvbt2_mod_cfg_frame_samples(&c) / (bw * 8e6 / 7);
+            const double frame_s = (double)dvbt2_mod_cfg_frame_samples(&c) / dvbt2_mod_fs_hz(bw);
             const int fb = m.frame_bytes, fc = m.f->frame_cells;
             std::vector<uint8_t> ts((size_t)fb + 188), out((size_t)fb);
             for (size_t i = 0; i < ts.size(); i++) ts[i] = (i % 188) ? (uint8_t)rng() : 0x47;

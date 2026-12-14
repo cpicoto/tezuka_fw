@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
     rc = dvbt2_mod_open(&m, &c);
     if (rc) { printf("FAIL  dvbt2_mod_open returned %d\n", rc); return 1; }
     const int guard = DVBT2_FFT >> (5 - c.gi), nsym = m.f->symbols;
-    double bps = dvbt2_mod_ts_bps(&c, bw), frame_s = (double)dvbt2_mod_cfg_frame_samples(&c) / (bw * 8e6 / 7);
+    double bps = dvbt2_mod_ts_bps(&c, bw), frame_s = (double)dvbt2_mod_cfg_frame_samples(&c) / dvbt2_mod_fs_hz(bw);
     printf("mode: %d data symbols, PP%d, %d FEC blocks, frame %.2f ms, %d TS bytes and %u words per frame, TS %.1f kbit/s, "
            "DMA %.2f MB/s\n", c.data_symbols, c.pp, c.fec_blocks, 1e3 * frame_s, m.frame_bytes, m.frame_words, bps / 1e3,
            4.0 * m.frame_words / frame_s / 1e6);

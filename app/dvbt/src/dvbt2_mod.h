@@ -52,6 +52,13 @@ typedef struct {
     uint64_t overruns;      // frames built while words of the one before were unread (caller's error)
 } Dvbt2Mod;
 
+// Sample rate of the T2 signal for a channel bandwidth in MHz: 8/7 x bandwidth, except the
+// 1.7 MHz channel, whose elementary period is 71/131 us (EN 302 755 table 65), not 8/7 x 1.7
+static inline double dvbt2_mod_fs_hz(double bw_mhz) {
+    if (bw_mhz > 1.65 && bw_mhz < 1.75) return 131.0e6 / 71.0;
+    return bw_mhz * (8.0e6 / 7.0);
+}
+
 // A configuration for one PLP that fills the frame. `mod` 0..3 = QPSK, 16-QAM, 64-QAM, 256-QAM;
 // `cod` 0..5 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6; `gi` 0..3 = 1/32, 1/16, 1/8, 1/4. `pp` 0 picks the
 // pilot pattern for the guard interval (PP4, PP4, PP2, PP1), else 1..7. `frame_ms` is the frame
@@ -71,7 +78,7 @@ static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi
     c->t2_system_id = 0x8001;
     c->plp_group_id = 1;
     {
-        double fs = bw_mhz * (8.0e6 / 7.0), sym_s = (double)(DVBT2_FFT + (DVBT2_FFT >> (5 - gi))) / fs;
+        double fs = dvbt2_mod_fs_hz(bw_mhz), sym_s = (double)(DVBT2_FFT + (DVBT2_FFT >> (5 - gi))) / fs;
         double want = (frame_ms > 0.0 ? frame_ms : 64.0) * 1e-3, most = 0.250 - (double)DVBT2_P1_LEN / fs;
         int n = (int)((want - (double)DVBT2_P1_LEN / fs) / sym_s + 0.5) - DVBT2_N_P2;
         int cap = (int)(most / sym_s) - DVBT2_N_P2;
@@ -99,7 +106,7 @@ static inline int dvbt2_mod_cfg_frame_bytes(const dvbt2_cfg_t* c) {
 
 // Exact transport stream rate in bit/s: what the multiplexer has to deliver, no more, no less
 static inline double dvbt2_mod_ts_bps(const dvbt2_cfg_t* c, double bw_mhz) {
-    return (double)dvbt2_mod_cfg_frame_bytes(c) * 8.0 * bw_mhz * (8.0e6 / 7.0) / (double)dvbt2_mod_cfg_frame_samples(c);
+    return (double)dvbt2_mod_cfg_frame_bytes(c) * 8.0 * dvbt2_mod_fs_hz(bw_mhz) / (double)dvbt2_mod_cfg_frame_samples(c);
 }
 
 static inline void dvbt2_mod_close(Dvbt2Mod* m) {
