@@ -77,8 +77,13 @@ LibreSDR, transmitter off, 1.7 MHz 16-QAM 2/3, guard interval 1/8, 60 frames of 
 | | before | after |
 |---|---|---|
 | transmit coding | 27.5 ms (43 %) | 2.9 ms (5 %) |
-| receive decoding, after the equalizer | 47.5 ms (75 %) | 11.9 ms (19 %) |
+| receive decoding, after the equalizer, strong signal (12 dB above the threshold) | 47.5 ms (75 %) | 11.9 ms (19 %) |
+| the same, weak signal (2 dB above the threshold, 20 frames) | 86.7 ms (136 %) | 52.0 ms (82 %) |
 | whole receiver on one thread (`dvbt2_rx_load`, 25 dB) | 1.0 times real time | 2.4 times real time |
+
+The signal level matters: 12 dB above the threshold the LDPC decoder needs no iterations, 2 dB above it needs 3.9 on
+average. The command is `dvbt2_bench --bw 1.7 --gi 2 --mode 1 2 --frames 60 --margin 12`; without `--margin` the
+program uses 2 dB.
 
 `dvbt2_fast_check` compares with the old path: the same transmit words in all 289 configurations tried, and as many bad
 blocks as the library down to 1 dB below the threshold (3 more of 612 at most, and 2 fewer of 1224). The short form also
