@@ -290,6 +290,7 @@
     <span id="b-gi" class="badge">GI SYNC: --</span>
     <span id="b-eq" class="badge">EQ LOCK: --</span>
     <span id="b-ts" class="badge">TS LOCK: --</span>
+    <span id="b-codec" class="badge" style="display:none;" title="Video codec of the received program, from its PMT"></span>
     <span id="b-arch" class="badge">ARM-NEON</span>
     <a id="lnk-tx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">TX Control &nearr;</span></a>
   </div>
@@ -301,6 +302,7 @@
     <h2>Live Monitor</h2>
     <div class="video-wrap">
       <video id="video" controls autoplay muted playsinline></video>
+      <div id="codec-note" style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;flex-direction:column;gap:8px;padding:16px;text-align:center;background:#000;color:#ddd;font-size:0.9rem;line-height:1.4;"></div>
     </div>
     <div class="video-bar">
       <div class="btn-group">
@@ -382,8 +384,10 @@
     </div>
 
     <div class="form-row">
-      <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
+      <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
+        <option value="1">1 MHz</option>
+        <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
         <option value="4">4 MHz</option>
         <option value="6" selected>6 MHz</option>
@@ -401,6 +405,14 @@
         <div class="stat"><div class="k">Mode / hierarchy</div><div class="v" id="d-mode">--</div></div>
       </div>
       <div class="mono" id="d-note" style="margin-top:6px;">Only the frequency and bandwidth are needed: the receiver finds the rest by itself.</div>
+    </div>
+
+    <div class="form-row">
+      <label for="f-std"><span>Standard</span></label>
+      <select id="f-std" title="DVB-T2 needs a bitstream with the DVB-T2 front end">
+        <option value="dvbt" selected>DVB-T</option>
+        <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
+      </select>
     </div>
 
     <div class="form-row">
@@ -688,6 +700,11 @@ async function syncRxPresetsFromSdr() {
 }
 
 function applyPreset(p, autoApply) {
+  // presets have no standard: one wider than DVB-T2 can do here is a DVB-T channel
+  if (Number(p.bw_mhz) > 2.1 && document.getElementById('f-std').value === 'dvbt2') {
+    document.getElementById('f-std').value = 'dvbt';
+    syncStdForm();
+  }
   document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
   document.getElementById('f-bw').value = String(p.bw_mhz);
   if (autoApply) applyConfig();
@@ -737,7 +754,7 @@ document.getElementById('btn-add-preset').addEventListener('click', () => {
     document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
     return;
   }
-  const bw = parseInt(document.getElementById('f-bw').value, 10);
+  const bw = parseFloat(document.getElementById('f-bw').value);
   const nameInput = document.getElementById('f-preset-name');
   const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
   const cur = loadCustomPresets();
@@ -767,6 +784,57 @@ gRange.addEventListener('input', updateGainUI);
 gMode.addEventListener('change', updateGainUI);
 updateGainUI();
 
+// H.265 (HEVC) programs: the board only passes the stream on, the picture is decoded in this browser.
+// mpegts.js plays through Media Source Extensions, so that is what must know the codec.
+const HEVC_MSE_OK = (() => {
+  const types = ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+  try {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    if (MS && MS.isTypeSupported && types.some(t => MS.isTypeSupported(t))) return true;
+  } catch (e) {}
+  return false;
+})();
+const HEVC_FILE_OK = (() => {      // a decoder is there, but not for live streams
+  try { return !!document.createElement('video').canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'); } catch (e) { return false; }
+})();
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+let hevcBlocked = false;           // an HEVC program is being received and this browser cannot decode it
+
+function updateCodec(s) {
+  const codec = s.ts_locked ? (s.video_codec || 'unknown') : 'unknown';
+  const badge = document.getElementById('b-codec');
+  const note = document.getElementById('codec-note');
+  if (badge) {
+    badge.style.display = CODEC_LABEL[codec] ? 'inline-block' : 'none';
+    badge.textContent = CODEC_LABEL[codec] || '';
+    badge.className = 'badge' + ((codec === 'hevc' && !HEVC_MSE_OK) ? ' warn' : '');
+  }
+  const blocked = (codec === 'hevc' && !HEVC_MSE_OK);
+  if (blocked !== hevcBlocked) {
+    hevcBlocked = blocked;
+    if (blocked) {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      destroyPlayerOnly();
+    } else if (wantPlay) {
+      startPlayerInternal();
+    }
+  }
+  if (!note) return;
+  if (!blocked) { note.style.display = 'none'; return; }
+  // no picture here: say why, and show that the stream itself is arriving
+  const pid = s.video_pid ? ('0x' + Number(s.video_pid).toString(16)) : '--';
+  const line = (k, v) => `<div><span style="color:#888">${k}</span> ${v}</div>`;
+  note.style.display = 'flex';
+  note.innerHTML =
+    '<div style="font-weight:600;color:#fff">H.265 (HEVC) program</div>' +
+    '<div>This browser cannot decode H.265' + (HEVC_FILE_OK ? ' in a live stream' : '') +
+    ', so there is no picture here. The signal is received and can be watched in a player that has an H.265 decoder (the stream is at /stream.ts).</div>' +
+    '<div class="mono" style="font-size:0.8rem;color:#bbb">' +
+    line('video PID', pid) + line('TS rate', (s.ts_mbps || 0).toFixed(2) + ' Mbps') +
+    line('packets', (s.ok_pkts || 0) + ' ok / ' + (s.bad_pkts || 0) + ' bad') + '</div>';
+  playerInfo.textContent = 'H.265: no decoder in this browser (stream statistics only)';
+}
+
 function destroyPlayerOnly() {
   if (player) {
     try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
@@ -785,6 +853,7 @@ function scheduleReconnect(reason) {
 
 function startPlayerInternal() {
   destroyPlayerOnly();
+  if (hevcBlocked) return;         // updateCodec() starts the player again when the program changes
   if (!window.mpegts || !window.mpegts.isSupported()) {
     playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
     return;
@@ -816,7 +885,7 @@ function startPlayerInternal() {
     if (player !== p) return;
     const res = info.width ? `${info.width}x${info.height}` : '';
     const fps = info.fps ? `${info.fps.toFixed(2)}fps` : '';
-    playerInfo.textContent = `Locked: ${info.videoCodec || 'H.264'} ${res} ${fps}`;
+    playerInfo.textContent = `Locked: ${info.videoCodec || 'video'} ${res} ${fps}`;
   });
   p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
     if (player !== p) return;
@@ -883,8 +952,9 @@ async function applyConfig() {
   msg.textContent = 'Applying configuration...';
   const payload = {
     freq_mhz: freqVal,
-    bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
+    bw_mhz: parseFloat(document.getElementById('f-bw').value),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
+    standard: document.getElementById('f-std').value,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -960,10 +1030,59 @@ setInterval(pollFwd, 2000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
+function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
+document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });
+let stdInit = false;
+function updateStandard(s) {
+  const sel = document.getElementById('f-std'), t2 = s.t2 || {};
+  const opt = sel.querySelector('option[value="dvbt2"]');
+  opt.disabled = !t2.supported;
+  opt.textContent = t2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+  // the daemon's standard once, then the form is the user's
+  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; syncStdForm(); }
+}
+
 function updateDetected(s) {
   const t = s.tps || {}, d = s.decoder || {};
   const set = (id, v) => { document.getElementById(id).textContent = v; };
   const note = document.getElementById('d-note');
+  updateStandard(s);
+  if (s.standard === 'dvbt2') {
+    // DVB-T2: everything comes from the L1 signalling of the signal
+    const t2 = s.t2 || {};
+    if (t2.locked) {
+      set('d-mod', (t2.modulation || '--') + (t2.rotated ? ' rotated' : ''));
+      set('d-rate', t2.rate || '--');
+      set('d-gi', t2.gi || '--');
+      set('d-mode', `2K / PP${t2.pp}`);
+      set('tps-src', 'from L1');
+      const it = Number(t2.ldpc_iterations);
+      note.textContent = s.ts_locked
+        ? `DVB-T2 locked: ${t2.data_symbols} data symbols and ${t2.fec_blocks} FEC blocks per frame` +
+          (isFinite(it) ? `, ${it.toFixed(1)} LDPC iterations per block` : '') +
+          (t2.frames_skipped ? `, ${t2.frames_skipped} frames skipped: this mode is too fast for the processor` : '') +
+          (t2.frames_broken ? `, ${t2.frames_broken} frames with symbols missing` : '') + '.'
+        : 'DVB-T2: L1 read; the frames do not decode cleanly yet.';
+    } else {
+      set('d-mod', '--'); set('d-rate', '--'); set('d-mode', '2K');
+      set('d-gi', (d.guard_interval || '--') + ' (searching)');
+      set('tps-src', 'searching');
+      note.textContent = t2.frame_sync
+        ? `DVB-T2: frames found, reading L1 (trying a frequency offset of ${t2.icfo || 0} carriers).`
+        : 'DVB-T2: searching for a signal (guard interval, then frequency offset).';
+    }
+    return;
+  }
   if (t.valid) {
     set('d-mod', t.constellation || '--');
     set('d-rate', t.code_rate || '--');
@@ -988,7 +1107,7 @@ function updateDetected(s) {
 // they only ever count up (and start from an arbitrary value), so only their change over a window means anything.
 const qualHist = [];
 function updateQuality(s) {
-  const mer = Number(s.mer_db), snr = Number(s.snr_est_db);
+  const mer = (s.standard === 'dvbt2' && s.t2) ? Number(s.t2.mer_db) : Number(s.mer_db), snr = Number(s.snr_est_db);
   const merEl = document.getElementById('s-mer');
   if (isFinite(mer) && mer > 0) merEl.textContent = `${mer.toFixed(1)} dB`;
   else if (isFinite(snr) && snr > 0) merEl.textContent = `~${snr.toFixed(1)} dB`;
@@ -1207,6 +1326,7 @@ async function pollStatus() {
     }
     setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
     updateDetected(s);
+    updateCodec(s);
     document.getElementById('b-arch').textContent = s.arch || 'FEC';
 
     if (s.fpga && s.fpga.present) {
@@ -1248,11 +1368,14 @@ async function pollStatus() {
       document.getElementById('s-rf').style.color = s.input_strong ? 'var(--red)' : '';
       document.getElementById('s-rf').title = s.input_strong ? (s.input_note || 'Input very strong') : '';
       if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
-        if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
+        if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
+        const bwSel = document.getElementById('f-bw');
+        if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
+        else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
         else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
         else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
         else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';

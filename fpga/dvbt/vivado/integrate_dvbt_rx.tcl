@@ -9,8 +9,17 @@
 # What it does:
 #   1. Adds rtl/{dvbt_rx_axi.v, dvbt_rx_core.v, gi_sync.v, pilot_eq.v,
 #      sym_deinterleaver.v, dvbt_qam_demap.v, dvbt_2k_prbs_init.vh,
-#      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh}
-#      to the Vivado project sources.
+#      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh} and the DVB-T2 front end
+#      rtl/{dvbt2_p1_detect.v, dvbt2_delay.v, dvbt2_eq.v, dvbt2_pilot_init.vh,
+#      dvbt2_recip_init.vh, dvbt2_p1rot_init.vh} (CTRL[16], docs/t2_rx_front_end.md)
+#      to the Vivado project sources. DVBT_RX_ENABLE_T2=0 in the environment
+#      builds the receiver without the DVB-T2 front end (ENABLE_T2 = 0).
+#      DVBT_RX_ENABLE_T2_BE=1 in the environment adds the DVB-T2 hardware back end
+#      (ENABLE_T2_BE = 1, CAP_VER bit 8, registers 0x60..0x78; docs/t2_rx_back_end.md
+#      section 8): rtl/{dvbt2_rx_be.v, dvbt2_be_*.v, dvbt2_ldpc_*.v} with their .vh and
+#      .mem files, and its decoder clock dclk on the 100 MHz sys_cpu_clk.
+#      UNTESTED: that part of this script has never been run by Vivado, and no
+#      bitstream has been built with the back end.
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
 #      Bit-Reversed Order, Scaled fixed-point 16-bit).
 #   3. Instantiates dvbt_rx_axi inline on RX Channel 0 between
@@ -28,6 +37,12 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" \
         "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_recip_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_p1_detect.v" \
+        "${dvbt_rtl_dir}/dvbt2_delay.v" \
+        "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
@@ -43,8 +58,39 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_qam_demap.v" \
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
-    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh"]]
+    set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
+        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" "${dvbt_rtl_dir}/dvbt2_recip_init.vh" "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
+
+    # DVB-T2 hardware back end (DVBT_RX_ENABLE_T2_BE=1; needs the T2 front end). UNTESTED in Vivado.
+    # The .mem files are read with $readmemb / $readmemh by name: they must be sources of the
+    # project (Vivado then finds them whatever its working directory is).
+    set dvbt_rx_t2_be [expr {[info exists ::env(DVBT_RX_ENABLE_T2_BE)] && $::env(DVBT_RX_ENABLE_T2_BE) eq "1"}]
+    if {$dvbt_rx_t2_be && [info exists ::env(DVBT_RX_ENABLE_T2)] && $::env(DVBT_RX_ENABLE_T2) eq "0"} {
+        error "dvbt_rx: DVBT_RX_ENABLE_T2_BE=1 needs the DVB-T2 front end (DVBT_RX_ENABLE_T2 must not be 0)"
+    }
+    if {$dvbt_rx_t2_be} {
+        add_files -norecurse [list \
+            "${dvbt_rtl_dir}/dvbt2_be_tab.vh" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_tab.vh" \
+            "${dvbt_rtl_dir}/dvbt2_be_pilot.mem" \
+            "${dvbt_rtl_dir}/dvbt2_be_sincos.mem" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_rom.mem" \
+            "${dvbt_rtl_dir}/dvbt2_rx_be.v" \
+            "${dvbt_rtl_dir}/dvbt2_be_corr.v" \
+            "${dvbt_rtl_dir}/dvbt2_be_map.v" \
+            "${dvbt_rtl_dir}/dvbt2_be_cells.v" \
+            "${dvbt_rtl_dir}/dvbt2_be_demap.v" \
+            "${dvbt_rtl_dir}/dvbt2_be_out.v" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_dec.v" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_ram.v" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_ram_be.v" \
+            "${dvbt_rtl_dir}/dvbt2_ldpc_rot.v" \
+        ]
+        set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt2_be_tab.vh" "${dvbt_rtl_dir}/dvbt2_ldpc_tab.vh"]]
+        set_property file_type {Memory Initialization Files} [get_files [list "${dvbt_rtl_dir}/dvbt2_be_pilot.mem" \
+            "${dvbt_rtl_dir}/dvbt2_be_sincos.mem" "${dvbt_rtl_dir}/dvbt2_ldpc_rom.mem"]]
+    }
     update_compile_order -fileset sources_1
 
     # 2. Instantiate free Xilinx 2K FFT IP (xfft v9.1)
@@ -67,11 +113,27 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     # 3. Instantiate dvbt_rx_axi module reference (FFT_IN_BITREV=1 matches bit_reversed_order -> -2 BRAM36)
     set dvbt_rx [create_bd_cell -type module -reference dvbt_rx_axi dvbt_rx_0]
     set_property CONFIG.FFT_IN_BITREV {1} $dvbt_rx
+    # DVB-T2 front end (ENABLE_T2, default 1: CTRL[16], CAP_VER bit 7). It adds multipliers and block
+    # RAM (docs/t2_rx_front_end.md, "Logic estimate"); DVBT_RX_ENABLE_T2=0 builds without it.
+    if {[info exists ::env(DVBT_RX_ENABLE_T2)] && $::env(DVBT_RX_ENABLE_T2) eq "0"} {
+        set_property CONFIG.ENABLE_T2 {0} $dvbt_rx
+    }
+    # DVB-T2 hardware back end (ENABLE_T2_BE, default 0: CAP_VER bit 8, registers 0x60..0x78). It adds
+    # about 13.5 block RAM tiles, 20 DSP48 and 3500 LUT, and the LDPC decoder 27.5 tiles more
+    # (docs/t2_rx_back_end.md section 5, docs/t2_ldpc_decoder.md). UNTESTED in Vivado.
+    if {$dvbt_rx_t2_be} {
+        set_property CONFIG.ENABLE_T2_BE {1} $dvbt_rx
+    }
 
     # 4. Clocks & resets
     # AXI-Lite: 100 MHz sys_cpu_clk; IQ datapath & xfft: util_ad9361_divclk/clk_out (6.857 MHz)
     ad_connect sys_cpu_clk dvbt_rx_0/s_axi_aclk
     ad_connect sys_cpu_resetn dvbt_rx_0/s_axi_aresetn
+    # Decoder clock of the DVB-T2 back end: the same 100 MHz net (the core treats dclk as
+    # asynchronous to iq_clk; it needs 88 MHz or more for 256-QAM in 6 MHz). Without the back
+    # end the pin is not used inside the core; it is connected all the same so that it is not
+    # left open. UNTESTED in Vivado.
+    ad_connect sys_cpu_clk dvbt_rx_0/dclk
 
     ad_connect util_ad9361_divclk/clk_out dvbt_rx_0/iq_clk
     ad_connect util_ad9361_divclk/clk_out xfft_dvbt_2k/aclk

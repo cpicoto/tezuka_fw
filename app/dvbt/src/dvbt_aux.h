@@ -12,13 +12,14 @@
 #ifndef DVBT_AUX_H
 #define DVBT_AUX_H
 
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dvbt_mux.h"
 
-#define AUX_CARD_MAX_BYTES (4 * 1024 * 1024)
+#define AUX_CARD_MAX_BYTES (16 * 1024 * 1024)
 #define AUX_CARD_USER   "/boot/dvbt/aux_testcard.ts"       // an operator's own card, if present
 #define AUX_CARD_SYSTEM "/usr/share/dvbt/aux_testcard.ts"  // installed by package/dvbt
 #define AUX_EP_IDLE_NS  1000000000LL                       // endpoint silent this long: test card
@@ -136,6 +137,91 @@ static inline int aux_card_load(AuxCard* c, const char* path) {
     return c->n > 0 ? 0 : -6;
 }
 
+// Time of the next packet from the start of playback (27 MHz)
+static inline int64_t aux_card_next_t27(const AuxCard* c) { return c->loop * c->period27 + c->t27[c->idx]; }
+
+// Copy the next packet to p and step on. delay27: how much later than its time in the file it is sent
+// (27 MHz); it goes into the PCR only, so that the PCR is right for the position it has on the air.
+static inline void aux_card_take(AuxCard* c, uint8_t* p, int64_t delay27) {
+    memcpy(p, c->pkts + 188 * c->idx, 188);
+    uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+    int64_t shift27 = c->loop * c->period27;
+    uint64_t pcr;
+    if ((shift27 || delay27) && mux_pcr_get(p, &pcr))
+        mux_pcr_set(p, (uint64_t)(((double)pcr + fmod((double)(shift27 + delay27), MUX_PCR_WRAP))) % (uint64_t)MUX_PCR_WRAP);
+    if (shift27) {
+        int dts_off, off = mux_pes_ts_offsets(p, &dts_off);
+        if (off) {
+            uint64_t sh = (uint64_t)(shift27 / 300) % (uint64_t)MUX_PTS_WRAP;
+            mux_pes_ts_set(&p[off], (mux_pes_ts_get(&p[off]) + sh) % (uint64_t)MUX_PTS_WRAP);
+            if (dts_off > 0) mux_pes_ts_set(&p[dts_off], (mux_pes_ts_get(&p[dts_off]) + sh) % (uint64_t)MUX_PTS_WRAP);
+        }
+    }
+    // continuity counters run on across the loop point
+    if (p[3] & 0x10) {
+        if (!c->cc_seen[pid]) { c->cc_seen[pid] = 1; c->cc[pid] = p[3] & 0x0F; }
+        p[3] = (uint8_t)((p[3] & 0xF0) | (c->cc[pid] & 0x0F));
+        c->cc[pid] = (uint8_t)((c->cc[pid] + 1) & 0x0F);
+    } else if (c->cc_seen[pid]) {
+        p[3] = (uint8_t)((p[3] & 0xF0) | ((c->cc[pid] - 1) & 0x0F));
+    }
+    if (++c->idx >= c->n) { c->idx = 0; c->loop++; }
+}
+
+// One slot of a constant-rate output that carries nothing but the card: slot k leaves k * 1504 / bps
+// seconds after the first. Returns 1 with the packet in p, or 0 when none is due (send a null packet).
+static inline int aux_card_slot(AuxCard* c, int64_t k, int bps, uint8_t* p) {
+    if (!c->n || c->period27 <= 0 || bps <= 0) return 0;
+    int64_t slot27 = (int64_t)((double)k * 1504.0 * 27e6 / (double)bps);
+    int64_t tt = aux_card_next_t27(c);
+    if (tt > slot27) return 0;
+    aux_card_take(c, p, slot27 - tt);
+    return 1;
+}
+
+// The card fits an output of bps with 3 % to spare (the SDT the transmitter adds, and the peaks)
+static inline int aux_card_fits(const AuxCard* c, int bps) { return c->n > 0 && c->kbps * 1000.0 <= 0.97 * (double)bps; }
+
+// Load path, or when it does not fit bps the largest of its smaller versions that does: NAME_<rate>k.ts
+// next to NAME.ts, as tools/make_testcards.py --muxrate names them. Returns 0 = c holds a card that fits,
+// 1 = none fits (c holds the one asked for), < 0 = path cannot be loaded.
+static inline int aux_card_load_fit(AuxCard* c, const char* path, int bps, char* used, size_t used_sz) {
+    if (used_sz) snprintf(used, used_sz, "%s", path);
+    int rc = aux_card_load(c, path);
+    if (rc != 0) return rc;
+    if (aux_card_fits(c, bps)) return 0;
+    char dir[256], base[256];
+    const char* sl = strrchr(path, '/');
+    const char* dot = strrchr(path, '.');
+    if (!sl || !dot || dot < sl || (size_t)(dot - path) >= sizeof(dir)) return 1;
+    snprintf(dir, sizeof(dir), "%.*s", (int)(sl - path), path);
+    snprintf(base, sizeof(base), "%.*s_", (int)(dot - sl - 1), sl + 1);
+    for (long below = 1000000; below > 0;) {       // from the highest rate in the name down
+        long best = 0;
+        char best_name[256] = "";
+        DIR* dh = opendir(dir[0] ? dir : "/");
+        if (!dh) return 1;
+        for (struct dirent* e; (e = readdir(dh));) {
+            if (strncmp(e->d_name, base, strlen(base)) != 0) continue;
+            char* end = NULL;
+            long k = strtol(e->d_name + strlen(base), &end, 10);
+            if (!end || strcmp(end, "k.ts") != 0 || k <= best || k >= below) continue;
+            best = k;
+            snprintf(best_name, sizeof(best_name), "%s", e->d_name);
+        }
+        closedir(dh);
+        if (best <= 0) break;
+        char full[520];
+        snprintf(full, sizeof(full), "%s/%s", dir, best_name);
+        if (aux_card_load(c, full) == 0 && aux_card_fits(c, bps)) {
+            if (used_sz) snprintf(used, used_sz, "%s", full);
+            return 0;
+        }
+        below = best;
+    }
+    return aux_card_load(c, path) == 0 ? 1 : -1;
+}
+
 // Push every packet that is due at now_ns into the aux input (si < 0) or mux source si; returns the number pushed
 static inline int aux_card_pump_src(AuxCard* c, Mux* m, int64_t now_ns, int si) {
     if (!c->n || c->period27 <= 0) return 0;
@@ -143,39 +229,17 @@ static inline int aux_card_pump_src(AuxCard* c, Mux* m, int64_t now_ns, int si) 
     int pushed = 0;
     uint8_t p[188];
     for (int guard = 0; guard < 2000; ++guard) {
-        int64_t tt = c->loop * c->period27 + c->t27[c->idx];
+        int64_t tt = aux_card_next_t27(c);
         int64_t t_ns = c->t0_ns + tt * 1000 / 27;
         if (t_ns > now_ns) break;
         if (now_ns - t_ns > 1000000000LL) {       // more than 1 s behind (stalled): re-anchor on now
             c->t0_ns = now_ns - tt * 1000 / 27;
             t_ns = now_ns;
         }
-        memcpy(p, c->pkts + 188 * c->idx, 188);
-        uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
-        int64_t shift27 = c->loop * c->period27;
-        if (shift27) {
-            uint64_t pcr;
-            if (mux_pcr_get(p, &pcr))
-                mux_pcr_set(p, (uint64_t)(((double)pcr + fmod((double)shift27, MUX_PCR_WRAP))) % (uint64_t)MUX_PCR_WRAP);
-            int dts_off, off = mux_pes_ts_offsets(p, &dts_off);
-            if (off) {
-                uint64_t sh = (uint64_t)(shift27 / 300) % (uint64_t)MUX_PTS_WRAP;
-                mux_pes_ts_set(&p[off], (mux_pes_ts_get(&p[off]) + sh) % (uint64_t)MUX_PTS_WRAP);
-                if (dts_off > 0) mux_pes_ts_set(&p[dts_off], (mux_pes_ts_get(&p[dts_off]) + sh) % (uint64_t)MUX_PTS_WRAP);
-            }
-        }
-        // continuity counters run on across the loop point
-        if (p[3] & 0x10) {
-            if (!c->cc_seen[pid]) { c->cc_seen[pid] = 1; c->cc[pid] = p[3] & 0x0F; }
-            p[3] = (uint8_t)((p[3] & 0xF0) | (c->cc[pid] & 0x0F));
-            c->cc[pid] = (uint8_t)((c->cc[pid] + 1) & 0x0F);
-        } else if (c->cc_seen[pid]) {
-            p[3] = (uint8_t)((p[3] & 0xF0) | ((c->cc[pid] - 1) & 0x0F));
-        }
+        aux_card_take(c, p, 0);
         if (si < 0) mux_aux_push(m, p, 1, t_ns);
         else mux_source_push(m, si, p, 1, t_ns);
         pushed++;
-        if (++c->idx >= c->n) { c->idx = 0; c->loop++; }
     }
     return pushed;
 }

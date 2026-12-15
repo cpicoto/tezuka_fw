@@ -45,7 +45,9 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include "dvbt_rtmutex.h"
 #include "dvbt_si.h"
+#include "dvbt_codec.h"
 
 #define MUX_MAX_SRC     4
 #define MUX_MAX_ES      8
@@ -217,12 +219,12 @@ static inline int64_t mux_now_ns(void) {
 
 static inline void mux_init(Mux* m) {
     memset(m, 0, sizeof(*m));
-    pthread_mutex_init(&m->lock, NULL);
+    rt_mutex_init(&m->lock);
     m->tsid = 435; m->onid = 435; m->network_id = 435;
     snprintf(m->network_name, sizeof(m->network_name), "TEZUKA");
     for (int i = 0; i < MUX_MAX_SRC; ++i) {
         MuxSource* s = &m->src[i];
-        pthread_mutex_init(&s->lock, NULL);
+        rt_mutex_init(&s->lock);
         s->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         s->in_pmt_ver = -1;
         s->sid = (uint16_t)(435 + i);
@@ -233,7 +235,7 @@ static inline void mux_init(Mux* m) {
     }
     {
         MuxSource* a = &m->aux.s;
-        pthread_mutex_init(&a->lock, NULL);
+        rt_mutex_init(&a->lock);
         a->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         a->in_pmt_ver = -1;
         a->is_aux = 1;
@@ -845,7 +847,9 @@ static inline void mux_emit_sdt_nit_eit(Mux* m, int64_t now_ns, time_t now) {
     size_t l = si_build_sdt(sec, sizeof(sec), m->tsid, m->onid, 0, sv, n);
     mux_version(sec, l, &m->ver_sdt, &m->sig_sdt, 1);
     if (l) { mux_rebuild(sec, l, m->ver_sdt); mux_pend_section(m, sec, l, SI_PID_SDT); }
-    l = si_build_nit(sec, sizeof(sec), m->network_id, 0, m->network_name, m->tsid, m->onid, &m->dv, sv, n);
+    // DVB-T2: the T2 delivery descriptor, under the network_id the L1 signalling carries
+    l = si_build_nit(sec, sizeof(sec), m->dv.t2 ? m->dv.t2_network_id : m->network_id, 0, m->network_name,
+                     m->tsid, m->onid, &m->dv, sv, n);
     mux_version(sec, l, &m->ver_nit, &m->sig_nit, 1);
     if (l) { mux_rebuild(sec, l, m->ver_nit); mux_pend_section(m, sec, l, SI_PID_NIT); }
     if (!eit_ok) return;
@@ -1296,29 +1300,6 @@ static inline int mux_enabled_count(Mux* m) {
     return n;
 }
 
-// Bit rate of a CBR TS file from its first and last PCR on the first PCR PID (test card pacing in mux mode).
-// Leaves the file position at the start. Returns 2 Mbit/s if it cannot tell.
-static inline double mux_ts_file_bitrate(FILE* f) {
-    double rate = 2000000.0;
-    if (!f) return rate;
-    fseek(f, 0, SEEK_SET);
-    uint8_t p[188];
-    long k = 0, k0 = -1, k1 = -1;
-    int pid0 = -1;
-    uint64_t pcr0 = 0, pcr1 = 0, pcr;
-    while (fread(p, 1, 188, f) == 188) {
-        if (p[0] == 0x47 && mux_pcr_get(p, &pcr)) {
-            int pid = ((p[1] & 0x1F) << 8) | p[2];
-            if (pid0 < 0) { pid0 = pid; k0 = k; pcr0 = pcr; }
-            else if (pid == pid0) { k1 = k; pcr1 = pcr; }
-        }
-        k++;
-    }
-    if (k0 >= 0 && k1 > k0 && pcr1 > pcr0) rate = (double)(k1 - k0) * 1504.0 / ((double)(pcr1 - pcr0) / 27e6);
-    fseek(f, 0, SEEK_SET);
-    return rate;
-}
-
 // ---- status JSON ----------------------------------------------------------------------------------
 // JSON string escape (quotes, backslash, control characters); out always NUL-terminated
 static inline const char* mux_json_esc(const char* in, char* out, size_t n) {
@@ -1374,8 +1355,8 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
              ovl ? "true" : "false", ovl_s, (unsigned long long)s->ovf_pkts, (unsigned long long)s->ovf_other_pkts,
              (unsigned long long)s->ovf_episodes);
         for (int k = 0; k < s->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
-                 s->es[k].type, s->es[k].in_pid, s->es[k].out_pid,
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 s->es[k].type, codec_stream_type_name(s->es[k].type), s->es[k].in_pid, s->es[k].out_pid,
                  s->es[k].is_video ? "video" : s->es[k].is_audio ? "audio" : s->es[k].is_data ? "data" : "other",
                  (unsigned long long)s->es[k].out_pkts, (unsigned long long)s->es[k].drop_pkts);
         MUXJ("]}");
@@ -1407,8 +1388,8 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
              (unsigned long long)m->aux.pts_mapped, (unsigned long long)m->aux.unmapped_drops, a->cap_kbps,
              (unsigned long long)a->ovf_pkts);
         for (int k = 0; k < a->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
-                 a->es[k].type, a->es[k].in_pid, a->es[k].out_pid,
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 a->es[k].type, codec_stream_type_name(a->es[k].type), a->es[k].in_pid, a->es[k].out_pid,
                  a->es[k].is_video ? "video" : a->es[k].is_audio ? "audio" : "dropped", (unsigned long long)a->es[k].out_pkts,
                  (unsigned long long)a->es[k].drop_pkts);
         MUXJ("]}}");

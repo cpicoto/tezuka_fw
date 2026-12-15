@@ -270,6 +270,14 @@
         </div>
       </div>
 
+      <div class="row">
+        <label><span>Standard</span></label>
+        <select id="f-std" title="Transmission standard of the SDR">
+          <option value="dvbt" selected>DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
+        </select>
+      </div>
+
       <div class="two">
         <div class="row">
           <label><span>Bandwidth</span><span class="mono" id="lbl-mux">2.011M mux</span></label>
@@ -286,7 +294,13 @@
           </select>
         </div>
         <div class="row">
-          <label><span>Modulation</span></label>
+          <label><span id="lbl-mod-k">Modulation</span></label>
+          <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
+            <option value="QPSK" selected>QPSK</option>
+            <option value="16QAM">16-QAM</option>
+            <option value="64QAM">64-QAM</option>
+            <option value="256QAM">256-QAM</option>
+          </select>
           <select id="f-mod">
             <option value="QPSK" selected>QPSK</option>
             <option value="16QAM" disabled>16-QAM (FPGA v5)</option>
@@ -297,7 +311,15 @@
 
       <div class="two">
         <div class="row">
-          <label><span>Inner FEC</span></label>
+          <label><span id="lbl-fec-k">Inner FEC</span></label>
+          <select id="f-t2-rate" title="DVB-T2 LDPC code rate" style="display:none">
+            <option value="1/2">1/2</option>
+            <option value="3/5">3/5</option>
+            <option value="2/3" selected>2/3</option>
+            <option value="3/4">3/4</option>
+            <option value="4/5">4/5</option>
+            <option value="5/6">5/6</option>
+          </select>
           <select id="f-fec">
             <option value="1/2">1/2</option>
             <option value="2/3" selected>2/3</option>
@@ -575,10 +597,23 @@ function sanitizeTxPresets(arr) {
     const gi = (parseInt(p.gi_sel, 10) || 0) & 3;
     const mod = ['QPSK', '16QAM', '64QAM'].includes(p.modulation) ? p.modulation : 'QPSK';
     const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
-    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod });
+    const o = { label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw, fec_rate: fec, gi_sel: gi, modulation: mod };
+    // no "standard" = DVB-T
+    if (p.standard === 'dvbt2') {
+      o.standard = 'dvbt2';
+      o.t2_modulation = ['QPSK', '16QAM', '64QAM', '256QAM'].includes(p.t2_modulation) ? p.t2_modulation : '16QAM';
+      o.t2_rate = ['1/2', '3/5', '2/3', '3/4', '4/5', '5/6'].includes(p.t2_rate) ? p.t2_rate : '2/3';
+    } else {
+      o.standard = 'dvbt';
+    }
+    out.push(o);
     if (out.length >= 24) break;
   }
   return out;
+}
+function presetModeText(p) {
+  return p.standard === 'dvbt2' ? `DVB-T2 ${p.t2_modulation} · LDPC ${p.t2_rate}`
+                                : `${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
 }
 function loadTxPresets() {
   try { const raw = localStorage.getItem(TX_PRESET_KEY); return raw ? sanitizeTxPresets(JSON.parse(raw)) : []; } catch (e) { return []; }
@@ -645,13 +680,17 @@ function renderTxPresets() {
     chip.dataset.freq = String(p.freq_mhz);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${p.modulation || 'QPSK'} · FEC ${p.fec_rate}`;
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${presetModeText(p)}`;
     btn.textContent = p.label;
     btn.addEventListener('click', () => {
+      if (p.standard === 'dvbt2' && !t2Supported) { showErr('This preset is DVB-T2, which the FPGA image of this board does not have.'); return; }
+      $('f-std').value = p.standard === 'dvbt2' ? 'dvbt2' : 'dvbt';
+      if (p.standard === 'dvbt2') { $('f-t2-mod').value = p.t2_modulation; $('f-t2-rate').value = p.t2_rate; }
       if (p.bw_mhz && [...$('f-bw').options].some(o => o.value === String(p.bw_mhz))) $('f-bw').value = String(p.bw_mhz);
       if (p.fec_rate && [...$('f-fec').options].some(o => o.value === p.fec_rate)) $('f-fec').value = p.fec_rate;
       if (p.gi_sel != null && [...$('f-gi').options].some(o => o.value === String(p.gi_sel))) $('f-gi').value = String(p.gi_sel);
       if (p.modulation && [...$('f-mod').options].some(o => o.value === p.modulation && !o.disabled)) $('f-mod').value = p.modulation;
+      syncStd();
       updateBitrateBounds(false);
       applyTxFreq(p.freq_mhz);
     });
@@ -679,13 +718,88 @@ function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   const fs = Number(bw || 2) * (8e6 / 7);
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[fec] || 2/3) * (188 / 204));
 }
+// Transmission standard. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC; bandwidth
+// and guard interval are shared. The rate of a T2 mode depends on its frame layout, which the daemon
+// works out (GET /api/tx/modes).
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
+let t2Supported = false, stdInit = false;
+let t2Modes = { key: '', list: [], pending: '' };
+let vbRestore = 0;   // saved video bitrate, until the rate of the saved T2 mode is known (the limits before that are lower)
+function isT2() { return $('f-std').value === 'dvbt2'; }
+function syncStd() {
+  const t2 = isT2();
+  $('f-mod').style.display = $('f-fec').style.display = t2 ? 'none' : '';
+  $('f-t2-mod').style.display = $('f-t2-rate').style.display = t2 ? '' : 'none';
+  $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
+  $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'Inner FEC';
+  limitBwForT2($('f-bw'), t2);
+}
+function noteSdrStandard(t) {
+  if (!t || !t.standard) return;
+  t2Supported = !!(t.t2 && t.t2.supported);
+  const o = $('f-std').querySelector('option[value="dvbt2"]');
+  o.disabled = !t2Supported;
+  o.textContent = t2Supported ? 'DVB-T2' : 'DVB-T2 (needs a newer FPGA image)';
+  if (!stdInit) {
+    // first status: this browser's own choice, else what the SDR is set to
+    stdInit = true;
+    const sv = savedWcamPrefs || {}, pick = (id, v) => { if ([...$(id).options].some(x => x.value === v)) $(id).value = v; };
+    pick('f-t2-mod', sv.t2mod || (t.t2 && t.t2.modulation));
+    pick('f-t2-rate', sv.t2rate || (t.t2 && t.t2.rate));
+    $('f-std').value = t2Supported ? (sv.std || t.standard) : 'dvbt';
+    syncStd();
+    if (isT2()) vbRestore = Number(sv.vb) || 0;
+    updateBitrateBounds(false);
+  } else if (!t2Supported && isT2()) { $('f-std').value = 'dvbt'; syncStd(); updateBitrateBounds(false); }
+}
+async function loadT2Modes(bw, gi) {
+  const key = `${bw}|${gi}`;
+  if (t2Modes.key === key || t2Modes.pending === key) return;
+  t2Modes.pending = key;
+  try {
+    const r = await fetch(TX_HTTP + `/api/tx/modes?standard=dvbt2&bw_mhz=${bw}&gi_sel=${gi}`, { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    const j = r.ok ? await r.json() : null;
+    if (j && Array.isArray(j.modes)) { t2Modes = { key, list: j.modes, pending: '' }; updateBitrateBounds(false); vbRestore = 0; }
+  } catch (e) {}
+  if (t2Modes.pending === key) t2Modes.pending = '';
+}
 function curDvbtParams() {
   const bw = parseFloat($('f-bw').value) || 2;
   const fec = $('f-fec').value || '2/3';
   const gi = parseInt($('f-gi').value, 10) || 0;
   const mod = $('f-mod').value || 'QPSK';
-  const mux = calcDvbtMuxBps(bw, fec, gi, mod);
-  return { bw, fec, gi, mod, mux };
+  const t2 = isT2(), t2mod = $('f-t2-mod').value, t2rate = $('f-t2-rate').value;
+  let mux = calcDvbtMuxBps(bw, fec, gi, mod);
+  if (t2) {
+    const o = t2Modes.key === `${bw}|${gi}` ? t2Modes.list.find(x => x.modulation === t2mod && x.rate === t2rate) : null;
+    const [a, b] = t2rate.split('/').map(Number);
+    // until the daemon's list is here: a little under what the mode carries (the start reply has the exact rate)
+    mux = o ? Number(o.muxrate_bps) : Math.round(bw * 6e5 * ({ QPSK: 2, '16QAM': 4, '64QAM': 6, '256QAM': 8 }[t2mod] || 2) * a / b);
+    if (!o) loadT2Modes(bw, gi);
+  }
+  return { bw, fec, gi, mod, mux, t2, t2mod, t2rate };
+}
+// the modulation part of /api/tx/start: always with the standard, so the SDR sends what this form shows
+function dvbtStartFields(dp) {
+  const o = { bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, standard: dp.t2 ? 'dvbt2' : 'dvbt' };
+  if (dp.t2) { o.t2_modulation = dp.t2mod; o.t2_rate = dp.t2rate; }
+  if (!stdInit) {
+    // no status yet, so the form does not show the standard: this browser's own choice, else the one the SDR is set to
+    const sv = savedWcamPrefs || {};
+    delete o.standard;
+    if (sv.std) o.standard = sv.std;
+    if (sv.std === 'dvbt2') { o.t2_modulation = sv.t2mod; o.t2_rate = sv.t2rate; }
+  }
+  return o;
 }
 let fpgaHasV5 = false, savedModApplied = false;
 function syncFpgaModSupport(hasV5) {
@@ -711,25 +825,31 @@ function syncFpgaModSupport(hasV5) {
   }
 }
 function updateBitrateBounds(autoRecommend = false) {
-  const { bw, fec, gi, mod, mux } = curDvbtParams();
+  const { bw, fec, gi, mod, mux, t2, t2mod, t2rate } = curDvbtParams();
   const duplex = (Math.abs(bw - 2) < 0.05 || Math.abs(bw - 6) < 0.05);
-  $('lbl-mux').textContent = `${(mux / 1e6).toFixed(3)}M ${mod}${duplex ? '' : ' (simplex)'}`;
+  $('lbl-mux').textContent = `${(mux / 1e6).toFixed(3)}M ${t2 ? 'DVB-T2 ' + t2mod + ' ' + t2rate : mod}${duplex ? '' : ' (simplex)'}`;
   const abK = parseInt($('f-ab').value, 10) || 128;
   const maxVb = Math.max(350, Math.min(16000, Math.floor(((mux / 1000) * 0.84 - abK) / 50) * 50));
   const sl = $('f-vb');
   sl.max = String(maxVb);
   if (autoRecommend) {
-    const rec = (Math.abs(bw - 2) < 0.05 && mod === 'QPSK' && fec === '2/3' && gi === 0)
+    vbRestore = 0;
+    const rec = (!t2 && Math.abs(bw - 2) < 0.05 && mod === 'QPSK' && fec === '2/3' && gi === 0)
       ? 1100
       : Math.max(350, Math.min(12000, Math.min(maxVb, Math.floor((maxVb * 0.85) / 50) * 50)));
     sl.value = String(rec);
+  } else if (vbRestore > 0) {
+    sl.value = String(Math.min(vbRestore, maxVb));
   } else if (Number(sl.value) > maxVb) {
     sl.value = String(maxVb);
   }
   $('lbl-vb').textContent = sl.value;
   const hint = $('lbl-mod-hint');
   if (hint) {
-    if (mod === '16QAM') {
+    if (t2) {
+      hint.textContent = 'DVB-T2: 1, 1.7 and 2 MHz on this board. With another board as the receiver use QPSK.';
+      hint.style.color = 'var(--muted)';
+    } else if (mod === '16QAM') {
       hint.textContent = '16-QAM: 2× bitrate · needs ~15–18 dB MER & linear PA (watch clip_count / IQ gain)';
       hint.style.color = 'var(--accent)';
     } else if (mod === '64QAM') {
@@ -744,7 +864,11 @@ function updateBitrateBounds(autoRecommend = false) {
 function saveWcamPrefs() {
   const { w, h } = curRes();
   const { bw, fec, gi, mod } = curDvbtParams();
+  const was = savedWcamPrefs || {};   // until the first status the form does not show the standard yet
+  const sv = stdInit ? { std: $('f-std').value, t2mod: $('f-t2-mod').value, t2rate: $('f-t2-rate').value }
+                     : { std: was.std, t2mod: was.t2mod, t2rate: was.t2rate };
   const p = {
+    ...sv,
     camId: $('f-cam').value || '',
     micId: $('f-mic').value || '',
     w, h,
@@ -1565,7 +1689,7 @@ async function startStreaming(modeOverride = '') {
   if (myGen !== streamGen) return;
 
   const dp = curDvbtParams();
-  const muxBps = calcDvbtMuxBps(dp.bw, dp.fec, dp.gi, dp.mod);
+  let muxBps = dp.mux;   // DVB-T: from the form; DVB-T2: the daemon's rate (exact after the start reply below)
   const vb = (Number($('f-vb').value) || 1100) * 1000;
   const ab = (Number($('f-ab').value) || 128) * 1000;
   const vt = mediaStream.getVideoTracks()[0];
@@ -1592,7 +1716,7 @@ async function startStreaming(modeOverride = '') {
       return;
     }
     const txPort = parseInt($('f-tx-port')?.value, 10) || 1;
-    const armBody = { freq_mhz: fMhz, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true };
+    const armBody = { freq_mhz: fMhz, ...dvbtStartFields(dp), source: 'tcp', auto_key: true };
     if (txPort === 2) armBody.rf_port = 2;
     const ar = await fetch(TX_HTTP + '/api/tx/start', {
       method: 'POST',
@@ -1606,6 +1730,15 @@ async function startStreaming(modeOverride = '') {
       const ej = await ar.json().catch(() => ({}));
       showErr(ej.error || `SDR TX start rejected (HTTP ${ar.status})`);
       return;
+    }
+    if (ar) {
+      // the reply is the status after the settings were taken: in DVB-T2 it has the rate for them
+      const aj = await ar.json().catch(() => null);
+      if (myGen !== streamGen) return;
+      if (aj && aj.ok) {
+        noteSdrStandard(aj);
+        if (aj.standard === 'dvbt2' && aj.muxrate_bps > 0) muxBps = aj.muxrate_bps;
+      }
     }
   }
 
@@ -2551,13 +2684,15 @@ document.querySelectorAll('.fps-btn').forEach(b => b.addEventListener('click', (
   if (streaming) startStreaming();
   else if (mediaStream) openCamera().catch(() => {});
 }));
-['f-bw', 'f-mod', 'f-fec', 'f-gi'].forEach(id => $(id).addEventListener('change', () => {
+['f-std', 'f-t2-mod', 'f-t2-rate', 'f-bw', 'f-mod', 'f-fec', 'f-gi'].forEach(id => $(id).addEventListener('change', () => {
+  syncStd();
   updateBitrateBounds(true);
   saveWcamPrefs();
   if (streaming) startStreaming();
 }));
 let vbLiveTimer = null;
 $('f-vb').addEventListener('input', () => {
+  vbRestore = 0;
   $('lbl-vb').textContent = $('f-vb').value;
   saveWcamPrefs();
   if (streaming) {
@@ -2589,7 +2724,7 @@ async function applyTxFreq(f) {
     method: 'POST',
     credentials: 'same-origin',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ freq_mhz: f, bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod, source: 'tcp', auto_key: true }),
+    body: JSON.stringify({ freq_mhz: f, ...dvbtStartFields(dp), source: 'tcp', auto_key: true }),
   }).catch(() => null);
   if (r && !r.ok) {
     const ej = await r.json().catch(() => ({}));
@@ -2609,7 +2744,9 @@ $('btn-add-preset')?.addEventListener('click', () => {
   const nameInput = $('f-preset-name');
   const label = (nameInput?.value || '').trim() || `${f.toFixed(2)} MHz`;
   const cur = loadTxPresets();
-  cur.push({ label, freq_mhz: Number(f.toFixed(3)), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod });
+  const np = { label, freq_mhz: Number(f.toFixed(3)), bw_mhz: dp.bw, fec_rate: dp.fec, gi_sel: dp.gi, modulation: dp.mod };
+  if (dp.t2) { np.standard = 'dvbt2'; np.t2_modulation = dp.t2mod; np.t2_rate = dp.t2rate; }
+  cur.push(np);
   saveTxPresets(cur);
   if (nameInput) nameInput.value = '';
   renderTxPresets();
@@ -2624,7 +2761,7 @@ $('f-rx-port')?.addEventListener('change', async () => {
     const r = await rr.json();
     const cfg = {
       rf_port: rp,
-      bw_mhz: (r.fpga && r.fpga.decim3) ? 2 : 6,
+      bw_mhz: Number(r.bw_mhz) > 0 ? Number(r.bw_mhz) : (r.fpga && r.fpga.decim3) ? 2 : 6,
       fec_rate: r.fec_rate || '1/2',
       gi_sel: r.gi_sel || 0,
       gain_mode: r.gain_mode || 'slow_attack',
@@ -2902,7 +3039,10 @@ async function pollSdr() {
         stopStreaming(false);
       }
       const rfFreqTxt = (t.freq_mhz >= 70 && t.freq_mhz <= 6000) ? `${t.freq_mhz.toFixed(2)}M` : 'Unset';
-      $('st-rf').textContent = `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
+      noteSdrStandard(t);
+      $('st-rf').textContent = (t.standard === 'dvbt2' && t.t2)
+        ? `${rfFreqTxt} (${t.bw_mhz}M DVB-T2 ${t.t2.modulation} ${t.t2.rate} ${t.gi_str || '1/32'})`
+        : `${rfFreqTxt} (${t.bw_mhz}M ${t.modulation || 'QPSK'} ${t.fec_rate} ${t.gi_str || '1/32'})`;
       const undEl = $('st-und');
       const clips = Number((t.fpga && t.fpga.clip_count) || 0);
       const unds = Number((t.fpga && t.fpga.underruns) || 0);

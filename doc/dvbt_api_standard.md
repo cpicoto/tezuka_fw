@@ -1,0 +1,185 @@
+# Switching between DVB-T and DVB-T2: the API
+
+For programs that control a board: apps, scripts, the web pages. The transmitter and the receiver each
+have their own standard, and each is switched on its own daemon.
+
+| | Transmitter | Receiver |
+|---|---|---|
+| Port, HTTP / HTTPS | 8089 / 8489 | 8088 / 8488, or `/rx/...` on the transmitter's port |
+| Read | `GET /api/tx/standard` | `GET /api/standard` |
+| Switch | `POST /api/tx/standard` | `POST /api/standard` |
+| Saved over a restart | yes; the bandwidth in DVB-T2 only | yes; the bandwidth in DVB-T2 only |
+
+Neither call ever puts the transmitter on the air or arms it. Every call needs a paired device:
+`Authorization: Bearer <token>`, as everywhere else in the API. A switch needs the operator or admin role.
+
+DVB-T2 needs an FPGA bitstream that has it. Ask `t2_supported`; do not go by a firmware version.
+
+## Limits
+
+DVB-T2 is encoded and decoded by the board's processor, so the channel width is limited to
+**1, 1.7 and 2 MHz** (`t2_bandwidths_mhz`). Wider channels are refused.
+
+After a restart a DVB-T transmitter is at 2 MHz and a DVB-T receiver at 6 MHz.
+
+Within those, measured on both Zynq-7020 boards without video running:
+
+- Transmit, both cores encoding: QPSK and 16-QAM take up to 78 % of the time there is, 64-QAM up to 85 %. 256-QAM
+  at 2 MHz takes up to 99 % and will not hold.
+- Receive on a board: use QPSK. 2 MHz is marginal.
+
+When the processor does not keep up, the board mutes itself (see "Why the transmitter stopped").
+
+Receiver and transmitter share one sample clock. Both can run at the same time when:
+
+- each is at 2 or 6 MHz, in any combination, or
+- both have the same bandwidth. At 1.7 MHz they also need the same standard, because DVB-T2 has its own
+  sample rate there.
+
+## Transmitter
+
+### `GET /api/tx/standard`
+
+```json
+{"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
+ "t2_bandwidths_mhz":[1,1.7,2],
+ "t2_modulation":"QPSK","t2_rate":"2/3","t2_pp":0,"t2_frame_ms":64,
+ "modulation":"QPSK","fec_rate":"2/3","bw_mhz":2,"gi_str":"1/32",
+ "muxrate_bps":1986945,"on_air":false}
+```
+
+- `t2_...` are the DVB-T2 settings; `modulation` and `fec_rate` are the DVB-T ones. Both sets are kept, and
+  `standard` says which one is used. `bw_mhz` and `gi_str` apply to both.
+- `muxrate_bps` is the transport stream rate of the standard in use.
+- `t2_pp` 0 means that the pilot pattern follows the guard interval.
+
+### `POST /api/tx/standard`
+
+```json
+{"standard":"dvbt2","t2_modulation":"QPSK","t2_rate":"2/3","bw_mhz":2}
+```
+
+| Field | Values | |
+|---|---|---|
+| `standard` | `dvbt`, `dvbt2` | required |
+| `t2_modulation` | `QPSK`, `16QAM`, `64QAM`, `256QAM` | optional |
+| `t2_rate` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5`, `5/6` | optional |
+| `t2_pp` | 0 (automatic), 1 to 5, 7 | optional |
+| `t2_frame_ms` | 10 to 250 | optional |
+| `bw_mhz` | 1, 1.7, 2, 3 to 8 (DVB-T2: 1, 1.7, 2) | optional |
+
+A field that is left out stays as it is. The reply is the one of `GET`. The whole request is checked first:
+after an error nothing has changed.
+
+When the saved bandwidth is wider than DVB-T2 allows, send `bw_mhz` with the switch.
+
+If the transmitter is armed, the new standard is used the next time a stream keys it.
+
+### `GET /api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0`
+
+The modes of a standard and their exact net rates. `gi_sel` is 0 to 3 for 1/32, 1/16, 1/8, 1/4.
+Parameters that are left out take the current settings.
+
+```json
+{"ok":true,"standard":"dvbt2","bw_mhz":2,"gi_sel":0,"gi_str":"1/32","supported":true,
+ "pp_setting":0,"frame_ms":64,"bandwidths_mhz":[1,1.7,2],"live":true,
+ "modes":[
+  {"modulation":"QPSK","rate":"2/3","muxrate_bps":1986945,"pp":4,"data_symbols":60,"fec_blocks":12},
+  {"modulation":"16QAM","rate":"2/3","muxrate_bps":4139468,"pp":4,"data_symbols":60,"fec_blocks":25}
+ ]}
+```
+
+(Shortened: the list has 24 modes.) The rate depends on the layout of the T2 frame, so take it from here
+and do not compute it. `live` is false for a bandwidth the board refuses in DVB-T2.
+
+### `POST /api/tx/start`
+
+Takes `standard`, `t2_modulation`, `t2_rate`, `t2_pp` and `t2_frame_ms` next to its other fields.
+**This call keys or arms the transmitter.**
+
+Without `standard` the saved one is used: a program that does not send it transmits DVB-T2 when the
+board was left in DVB-T2. Always send it.
+
+Unlike `/api/tx/standard`, an invalid `t2_modulation` or `t2_rate` here is ignored and the saved value stays.
+
+`/api/tx/status` has `standard`, `muxrate_bps` and
+`"t2":{"supported","modulation","rate","pp","frame_ms","data_symbols","fec_blocks"}`.
+
+## Receiver
+
+### `GET /api/standard` and `POST /api/standard`
+
+```json
+{"standard":"dvbt2","bw_mhz":2}
+```
+
+`standard` is required, `bw_mhz` optional. Frequency, gain and RF input stay as they are, and the
+receiver starts looking for the signal again. Both calls reply:
+
+```json
+{"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
+ "t2_bandwidths_mhz":[1,1.7,2],"bw_mhz":2}
+```
+
+### `POST /api/config`
+
+Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8. Without `standard` the current
+one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and stays as it is in DVB-T2.
+
+### `GET /api/status`
+
+- `standard`, and `bw_mhz`, the channel width. Use `bw_mhz`. Do not derive the width from `fs_hz`: at 1 to 2 MHz
+  the radio runs at three times the rate (`fpga.decim3`).
+- `t2`: `supported`, `active`, `locked`, `modulation`, `rate`, `gi`, `pp`, `rotated`, `mer_db`,
+  `frame_sync`, `frames`, `frames_bad`, `frames_broken`, `frames_skipped`, `blocks`, `bad_blocks`, `ldpc_iterations` and more.
+  `modulation` and `rate` are empty while not locked. `mer_db` is -99 without a reading.
+- In DVB-T2 `tps` and `decoder` do not describe the signal. `locks` and `fpga.gi_locked` / `fpga.eq_locked` follow the
+  DVB-T2 receiver (frames found, L1 read), so that a program that only knows DVB-T sees the lock. A DVB-T2
+  signal is received when `ts_locked` and `t2.locked` are both true.
+- `t2.frames_skipped` going up while locked means that the mode is too fast for the processor: the decoder is
+  busy and whole frames are left out. `t2.frames_broken` counts frames with symbols missing.
+
+## Errors
+
+`{"ok":false,"code":"...","error":"..."}`. `error` is a sentence for the user.
+
+| HTTP | `code` | Where | Meaning |
+|---|---|---|---|
+| 400 | `bad_standard` | all | `standard` is missing (in the two switch calls) or unknown |
+| 400 | `bad_mode` | `/api/tx/standard` | a DVB-T2 setting or `bw_mhz` is not valid |
+| 400 | `bad_bandwidth` | `/api/standard` | `bw_mhz` is not 1 to 8 |
+| 401 | | all | not paired (`auth_required`) |
+| 403 | | all | the role is too low; on the receiver also `"net_lock":true`: only admins may change it during a net |
+| 409 | `t2_unsupported` | all | the bitstream has no DVB-T2 |
+| 409 | `t2_bandwidth` | all | too wide for DVB-T2; `t2_bandwidths_mhz` lists what works |
+| 409 | `on_air` | `/api/tx/standard` | on the air, or about to be: stop transmitting first |
+| 409 | `tx_active` | receiver | the transmitter is on the air and this bandwidth needs another sample clock |
+| 500 | `radio` | receiver | the radio did not take the sample rate |
+
+401 and 403 have no `code`.
+
+**Older firmware** answers 404 to the two switch calls. Treat such a board as DVB-T only.
+
+## Why the transmitter stopped
+
+`session.unkey_reason` in `/api/tx/status` (also `latency.unkey_reason`):
+
+| Value | Meaning |
+|---|---|
+| `underrun` | the processor could not make the signal fast enough; the board muted itself. Choose a lower modulation or a narrower channel |
+| `stall` | the signal stopped inside the board. The board mutes and starts again by itself; after more than 3 stops in 60 s it stays off. `fpga.stalls` counts the stops |
+| `deadman` | the controlling program was not heard for `safety.deadman_sec` |
+| `tot` | the time limit `safety.max_tx_sec` was reached |
+| `eof`, `idle` | the video stream ended or paused |
+| `stop`, `inhibit`, `disarm`, `restart`, `dma_error` | as named |
+
+The built-in test card and `file:/boot/dvbt/test_*.ts` are played at the speed they were made for. If the card does not
+fit the mode, the board takes the largest `<name>_<kbit/s>k.ts` next to it that fits. If there is none, it does not
+transmit and the status message says what is needed (with the multiplexer on, the card is left out instead).
+
+An encoder that sends more than `muxrate_bps` does not stop the transmitter, but packets are dropped and the
+picture breaks up.
+
+## Test
+
+`app/dvbt/test/api_standard.sh` runs both daemons on a PC with a file in place of the FPGA registers.

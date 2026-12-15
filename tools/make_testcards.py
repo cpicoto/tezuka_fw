@@ -14,6 +14,21 @@ The call sign is the operator profile's (/boot/dvbt/operator.json); the board na
 tree model. Needs ffmpeg with libx264, drawtext and mp2 (ffmpeg.org builds do). Run it again after the
 call sign changes. --install refuses while the board is on air, keeps the old cards in
 <out>/backup-<host>/ and replaces each file only after its checksum matches.
+
+H.265 (the board passes it through, it does not encode; needs ffmpeg with libx265):
+
+  python3 tools/make_testcards.py --call AD7NP --board "PlutoSky R2" --out cards/ --codec hevc
+  python3 tools/make_testcards.py --call AD7NP --board "PlutoSky R2" --out cards/ --codec hevc --muxrate 1000000 --aux
+
+--codec hevc makes the same three cards as H.265 Main (8 bit), same PIDs, program and rates, PMT stream
+type 0x24, named test_pattern_hevc.ts, test_smpte_hevc.ts, test_motion_hevc.ts so they sit next to the
+H.264 ones in /boot/dvbt (the TX daemon plays any /boot/dvbt/test_*.ts: source "file:/boot/dvbt/<name>").
+--muxrate makes cards for another channel rate (for example 1000000 for a 1.0 Mbit/s mode); the name gets
+the rate, as in test_pattern_hevc_1000k.ts. The TX daemon takes the largest of these versions by itself when
+the card that was chosen does not fit the channel: --muxrate 1000000 is for DVB-T2 at 1.7 MHz QPSK 2/3 and
+--muxrate 500000 for every 1 MHz mode. --aux also makes the repeater's aux card (aux_testcard.ts for
+H.264, to the recipe in doc/dvbt_repeater_dev.md; aux_testcard_hevc.ts for H.265), which is not installed
+by --install: copy it to /boot/dvbt/aux_testcard.ts on the board to use it.
 """
 import argparse
 import hashlib
@@ -27,6 +42,37 @@ FPS = "30000/1001"
 FRAMES = 300
 MUXRATE = 2010000
 CARDS = ("test_pattern", "test_smpte", "test_motion")
+STREAM_TYPE = {"h264": 0x1B, "hevc": 0x24}
+
+
+def card_file(card, codec, muxrate):
+    """File name of a card: the H.264 cards at the default rate keep the names the daemon and pages know"""
+    name = card + ("_hevc" if codec == "hevc" else "")
+    if muxrate != MUXRATE:
+        name += f"_{muxrate // 1000}k"
+    return name + ".ts"
+
+
+def video_args(codec, muxrate):
+    """Encoder arguments: constant bit rate, an IDR every 30 frames, no B-frames, one reference"""
+    if codec == "h264" and muxrate == MUXRATE:        # the cards that shipped: unchanged
+        return ["-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-bf", "0", "-g", "30", "-b:v", "1450k", "-minrate", "1450k", "-maxrate", "1450k", "-bufsize", "1450k",
+                "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=30:min-keyint=30:scenecut=0:ref=1"]
+    # video gets the share of the channel it has at 2.01 Mbit/s (1450 of 2010 kbit/s); the rest is the
+    # audio (64 kbit/s), the PES / TS headers, the tables and some null padding
+    # small cards: the audio, the tables and the PCRs need about 130 kbit/s whatever the rate
+    vk = max(100, int(round(min(muxrate * 1450.0 / MUXRATE, 0.92 * muxrate / 1000.0 - 130.0) / 10.0)) * 10)     # kbit/s
+    if codec == "h264":
+        return ["-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-bf", "0", "-g", "30", "-b:v", f"{vk}k", "-minrate", f"{vk}k", "-maxrate", f"{vk}k", "-bufsize", f"{vk}k",
+                "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=30:min-keyint=30:scenecut=0:ref=1"]
+    # H.265 Main, 8 bit, level 3.1 (720p30): parameter sets with every IDR and an access unit delimiter in
+    # front of every picture, as a receiver that tunes in mid-stream needs
+    return ["-c:v", "libx265", "-profile:v", "main", "-preset", "medium", "-pix_fmt", "yuv420p",
+            "-bf", "0", "-g", "30", "-b:v", f"{vk}k", "-maxrate", f"{vk}k", "-bufsize", f"{vk}k",
+            "-x265-params", (f"log-level=error:level-idc=3.1:keyint=30:min-keyint=30:scenecut=0:bframes=0:ref=1:"
+                             f"open-gop=0:repeat-headers=1:aud=1:hrd=1:vbv-maxrate={vk}:vbv-bufsize={vk}")]
 
 
 def ssh(host, cmd, binary_out=None, binary_in=None, timeout=60):
@@ -92,18 +138,20 @@ def graph(card, call, board, font):
     raise ValueError(card)
 
 
-def make(card, call, board, out):
+def have_encoder(name):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return any(len(ln.split()) > 1 and ln.split()[1] == name for ln in r.stdout.splitlines())
+
+
+def make(card, call, board, out, codec="h264", muxrate=MUXRATE):
     font = font_arg()
     svc = f"{call} {board}"[:32]
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
            "-f", "lavfi", "-i", graph(card, call, board, font),
            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
-           "-frames:v", str(FRAMES), "-t", "10.01",
-           "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-preset", "medium", "-pix_fmt", "yuv420p",
-           "-bf", "0", "-g", "30", "-b:v", "1450k", "-minrate", "1450k", "-maxrate", "1450k", "-bufsize", "1450k",
-           "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=30:min-keyint=30:scenecut=0:ref=1",
+           "-frames:v", str(FRAMES), "-t", "10.01"] + video_args(codec, muxrate) + [
            "-c:a", "mp2", "-b:a", "64k", "-ar", "48000", "-ac", "2",
-           "-f", "mpegts", "-muxrate", str(MUXRATE), "-pcr_period", "40", "-pat_period", "0.1",
+           "-f", "mpegts", "-muxrate", str(muxrate), "-pcr_period", "40", "-pat_period", "0.1",
            "-mpegts_service_id", "435", "-mpegts_pmt_start_pid", "1600", "-mpegts_start_pid", "1601",
            "-metadata", f"service_name={svc}", "-metadata", f"service_provider={call}", out]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -111,8 +159,52 @@ def make(card, call, board, out):
         sys.exit(f"ffmpeg failed for {card}: {r.stderr.strip()[-400:]}")
 
 
-def check(path):
-    """Same structure as the shipped cards: 188-byte aligned, PIDs, constant rate, decodes clean"""
+def make_aux(out, codec):
+    """The repeater's aux card (doc/dvbt_repeater_dev.md, "Test card asset"): 720x480 colour bars, 120 frames,
+    an IDR every 60, no audio, 200 kbit/s TS, program 1, PMT 0x100, video 0x101"""
+    if codec == "hevc":
+        venc = ["-c:v", "libx265", "-profile:v", "main", "-preset", "veryslow", "-pix_fmt", "yuv420p",
+                "-b:v", "60k", "-maxrate", "60k", "-bufsize", "240k",
+                "-x265-params", ("log-level=error:level-idc=3.0:keyint=60:min-keyint=60:scenecut=0:bframes=0:open-gop=0:"
+                                 "repeat-headers=1:aud=1:hrd=1:vbv-maxrate=60:vbv-bufsize=240")]
+    else:
+        venc = ["-c:v", "libx264", "-preset", "veryslow", "-tune", "stillimage", "-profile:v", "main", "-level:v", "3.0",
+                "-pix_fmt", "yuv420p",
+                "-x264-params", "keyint=60:min-keyint=60:scenecut=0:bframes=0:nal-hrd=cbr:force-cfr=1",
+                "-b:v", "60k", "-maxrate", "60k", "-bufsize", "240k"]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "lavfi", "-i", f"smptebars=size=720x480:rate={FPS}", "-frames:v", "120", "-an"] + venc + [
+           "-f", "mpegts", "-muxrate", "200k", "-pcr_period", "30", "-muxdelay", "0.5",
+           "-mpegts_service_id", "1", "-mpegts_pmt_start_pid", "0x100", "-mpegts_start_pid", "0x101",
+           "-metadata", "service_name=AUX TEST", "-metadata", "service_provider=TEZUKA", out]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"ffmpeg failed for the aux card: {r.stderr.strip()[-400:]}")
+
+
+def pmt_video_type(d, pmt_pid, video_pid):
+    """stream_type of video_pid in the first PMT on pmt_pid (a PMT that fits one packet), or None"""
+    for k in range(len(d) // 188):
+        p = d[188 * k:188 * k + 188]
+        if (((p[1] & 0x1F) << 8) | p[2]) != pmt_pid or not (p[1] & 0x40) or not (p[3] & 0x10):
+            continue
+        o = 4 + ((1 + p[4]) if (p[3] & 0x20) else 0)
+        sec = p[o + 1 + p[o]:]
+        if len(sec) < 12 or sec[0] != 0x02:
+            continue
+        end = min(len(sec), 3 + (((sec[1] & 0x0F) << 8) | sec[2]) - 4)
+        i = 12 + (((sec[10] & 0x0F) << 8) | sec[11])
+        while i + 5 <= end:
+            if (((sec[i + 1] & 0x1F) << 8) | sec[i + 2]) == video_pid:
+                return sec[i]
+            i += 5 + (((sec[i + 3] & 0x0F) << 8) | sec[i + 4])
+        return None
+    return None
+
+
+def check(path, codec=None, need=(0x0, 0x11, 0x640, 0x641, 0x642), pmt_pid=0x640, video_pid=0x641):
+    """Same structure as the shipped cards: 188-byte aligned, PIDs, constant rate, decodes clean; with
+    codec, also the video stream type the PMT announces (0x1B H.264, 0x24 H.265)"""
     d = open(path, "rb").read()
     if len(d) % 188 or any(d[i] != 0x47 for i in range(0, len(d), 188)):
         return "not 188-byte aligned"
@@ -120,34 +212,42 @@ def check(path):
     for k in range(len(d) // 188):
         pid = ((d[188 * k + 1] & 0x1F) << 8) | d[188 * k + 2]
         pids[pid] = pids.get(pid, 0) + 1
-    need = {0x0, 0x11, 0x640, 0x641, 0x642}
+    need = set(need)
     if not need <= set(pids):
         return f"missing PIDs {sorted(need - set(pids))}"
+    if codec:
+        st = pmt_video_type(d, pmt_pid, video_pid)
+        if st != STREAM_TYPE[codec]:
+            return f"PMT video stream type {st if st is None else hex(st)}, expected {hex(STREAM_TYPE[codec])}"
     r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "null", "-"], capture_output=True, text=True)
     if r.stderr.strip():
         return "decode errors: " + r.stderr.strip()[:200]
     return None
 
 
-def install(host, out):
+def install(host, out, files=None):
+    files = files or [f"{c}.ts" for c in CARDS]
     state = ssh(host, "devmem 0x43C40000").strip()
     if state != "0x00000000":
         sys.exit(f"{host}: the TX core is not off ({state}): not installing")
     back = os.path.join(out, f"backup-{host}")
     os.makedirs(back, exist_ok=True)
-    for c in CARDS:
-        ssh(host, f"cat /boot/dvbt/{c}.ts", binary_out=os.path.join(back, f"{c}.ts"))
+    for fn in files:
+        bp = os.path.join(back, fn)
+        ssh(host, f"cat /boot/dvbt/{fn}", binary_out=bp)
+        if os.path.exists(bp) and os.path.getsize(bp) == 0:   # a card the board did not have yet
+            os.remove(bp)
     print(f"old cards saved in {back}")
-    for c in CARDS:
-        src = os.path.join(out, f"{c}.ts")
+    for fn in files:
+        src = os.path.join(out, fn)
         md5 = hashlib.md5(open(src, "rb").read()).hexdigest()
-        rc = ssh(host, f"cat > /boot/dvbt/{c}.ts.new", binary_in=src, timeout=120)
-        got = ssh(host, f"md5sum /boot/dvbt/{c}.ts.new").split()[0] if rc == 0 else ""
+        rc = ssh(host, f"cat > /boot/dvbt/{fn}.new", binary_in=src, timeout=120)
+        got = ssh(host, f"md5sum /boot/dvbt/{fn}.new").split()[0] if rc == 0 else ""
         if got != md5:
-            ssh(host, f"rm -f /boot/dvbt/{c}.ts.new")
-            sys.exit(f"{host}: checksum mismatch on {c}.ts (card not replaced)")
-        ssh(host, f"mv /boot/dvbt/{c}.ts.new /boot/dvbt/{c}.ts && sync")
-        print(f"installed {c}.ts  {md5}")
+            ssh(host, f"rm -f /boot/dvbt/{fn}.new")
+            sys.exit(f"{host}: checksum mismatch on {fn} (card not replaced)")
+        ssh(host, f"mv /boot/dvbt/{fn}.new /boot/dvbt/{fn} && sync")
+        print(f"installed {fn}  {md5}")
 
 
 def main():
@@ -159,17 +259,28 @@ def main():
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--install-only", action="store_true",
                     help="skip making the cards and install the ones already in --out (after you have looked at them)")
+    ap.add_argument("--codec", choices=("h264", "hevc"), default="h264",
+                    help="video codec of the cards (default h264); hevc needs ffmpeg with libx265")
+    ap.add_argument("--muxrate", type=int, default=MUXRATE,
+                    help=f"TS bit rate of the cards in bit/s (default {MUXRATE}, the 2 MHz QPSK 2/3 channel rate)")
+    ap.add_argument("--aux", action="store_true", help="also make the repeater's aux card (not installed by --install)")
     a = ap.parse_args()
+    if a.muxrate < 300000 or a.muxrate > 32000000:
+        sys.exit("--muxrate: 300000 to 32000000 bit/s")
+    files = [card_file(c, a.codec, a.muxrate) for c in CARDS]
     if a.install_only:
         if not a.host:
             sys.exit("--install-only needs --host")
-        for c in CARDS:
-            p = os.path.join(a.out, f"{c}.ts")
-            bad = check(p) if os.path.exists(p) else "missing"
+        for fn in files:
+            p = os.path.join(a.out, fn)
+            bad = check(p, a.codec) if os.path.exists(p) else "missing"
             if bad:
                 sys.exit(f"{p}: {bad}")
-        install(a.host, a.out)
+        install(a.host, a.out, files)
         return
+    enc = "libx265" if a.codec == "hevc" else "libx264"
+    if not have_encoder(enc):
+        sys.exit(f"this ffmpeg has no {enc} encoder: --codec {a.codec} needs it")
     call, board = a.call, a.board
     if a.host and not (call and board):
         c2, b2 = board_identity(a.host)
@@ -177,17 +288,25 @@ def main():
     if not call or not board:
         sys.exit("give --host, or --call and --board")
     os.makedirs(a.out, exist_ok=True)
-    for c in CARDS:
-        p = os.path.join(a.out, f"{c}.ts")
-        make(c, call, board, p)
-        bad = check(p)
-        print(f"{c}.ts  {os.path.getsize(p)} bytes  {call} / {board}" + (f"  PROBLEM: {bad}" if bad else "  ok"))
+    for c, fn in zip(CARDS, files):
+        p = os.path.join(a.out, fn)
+        make(c, call, board, p, a.codec, a.muxrate)
+        bad = check(p, a.codec)
+        print(f"{fn}  {os.path.getsize(p)} bytes  {call} / {board}" + (f"  PROBLEM: {bad}" if bad else "  ok"))
+        if bad:
+            sys.exit(1)
+    if a.aux:
+        fn = "aux_testcard_hevc.ts" if a.codec == "hevc" else "aux_testcard.ts"
+        p = os.path.join(a.out, fn)
+        make_aux(p, a.codec)
+        bad = check(p, a.codec, need=(0x0, 0x100, 0x101), pmt_pid=0x100, video_pid=0x101)
+        print(f"{fn}  {os.path.getsize(p)} bytes" + (f"  PROBLEM: {bad}" if bad else "  ok"))
         if bad:
             sys.exit(1)
     if a.install:
         if not a.host:
             sys.exit("--install needs --host")
-        install(a.host, a.out)
+        install(a.host, a.out, files)
 
 
 if __name__ == "__main__":

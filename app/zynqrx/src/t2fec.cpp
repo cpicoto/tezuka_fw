@@ -1,5 +1,6 @@
 #include "dect2/t2fec.h"
 #include "dect2/t2fec_tables.h"
+#include "dect2/simd.h"
 
 #include <algorithm>
 #include <cmath>
@@ -414,17 +415,61 @@ const AxisLut& axisLut(int mod) {
 }
 } // namespace
 
+namespace {
+// QPSK: the two LLRs of a cell are linear in its two coordinates. x: re, im of the cells; kr, ki: 4 x level of bit 0; R: the range of the tables
+DECT2_FLOAT_LOOP void qpskLlr(const float* __restrict x, const float* __restrict n0, int n, float kr, float ki, float R, float* __restrict o) {
+    for (int s = 0; s < n; s++) {
+        float nv = 2 * n0[s];
+        nv = nv < 1e-9f ? 1e-9f : nv;
+        const float w = 1.f / nv;
+        float a = x[2 * s], b = x[2 * s + 1];
+        a = a > R ? R : a; a = a < -R ? -R : a;
+        b = b > R ? R : b; b = b < -R ? -R : b;
+        o[2 * s] = w * kr * a;
+        o[2 * s + 1] = w * ki * b;
+    }
+}
+// 16-QAM: the same minima as axisLlr over the four levels of each axis (index: first bit of the axis high), without its loops and tables.
+// Bits 0 and 2 of a label select the in-phase level, 1 and 3 the quadrature level.
+DECT2_FLOAT_LOOP void qam16Llr(const float* __restrict x, const float* __restrict n0, int n, const float* lr, const float* li, float R, float* __restrict o) {
+    const float a0 = lr[0], a1 = lr[1], a2 = lr[2], a3 = lr[3], b0 = li[0], b1 = li[1], b2 = li[2], b3 = li[3];
+    auto mn = [](float u, float v) { return u < v ? u : v; };
+    for (int s = 0; s < n; s++) {
+        float nv = 2 * n0[s];
+        nv = nv < 1e-9f ? 1e-9f : nv;
+        const float w = 1.f / nv;
+        float a = x[2 * s], b = x[2 * s + 1];
+        a = a > R ? R : a; a = a < -R ? -R : a;
+        b = b > R ? R : b; b = b < -R ? -R : b;
+        const float d0 = (a - a0) * (a - a0), d1 = (a - a1) * (a - a1), d2 = (a - a2) * (a - a2), d3 = (a - a3) * (a - a3);
+        const float e0 = (b - b0) * (b - b0), e1 = (b - b1) * (b - b1), e2 = (b - b2) * (b - b2), e3 = (b - b3) * (b - b3);
+        o[4 * s] = w * (mn(d2, d3) - mn(d0, d1));
+        o[4 * s + 1] = w * (mn(e2, e3) - mn(e0, e1));
+        o[4 * s + 2] = w * (mn(d1, d3) - mn(d0, d2));
+        o[4 * s + 3] = w * (mn(e1, e3) - mn(e0, e2));
+    }
+}
+} // namespace
+
 void qamDemapBlock(const PlpFec& f, const cf32* cells, const float* n0, int nCells, float* llr) {
     const AxisMap& A = axisMap(f.mod);
     const AxisLut& L = axisLut(f.mod);
     const int M = 2 * (f.mod + 1), nb = A.bitsPerAxis;
     float cr = 1.f, sr = 0.f;
     if (f.rotation) { double a = kRotDeg[f.mod] * M_PI / 180.0; cr = (float)std::cos(a); sr = (float)std::sin(a); }
+    if (f.mod == 0 && !f.rotation && A.reBits[0] == 0) {
+        qpskLlr(reinterpret_cast<const float*>(cells), n0, nCells, 4 * A.reLevel[0], 4 * A.imLevel[0], L.R, llr);
+        return;
+    }
+    if (f.mod == 1 && !f.rotation && A.reBits[0] == 0 && A.reBits[1] == 2 && A.imBits[0] == 1 && A.imBits[1] == 3) {
+        qam16Llr(reinterpret_cast<const float*>(cells), n0, nCells, A.reLevel.data(), A.imLevel.data(), L.R, llr);
+        return;
+    }
     float lr[8], li[8];
     for (int s = 0; s < nCells; s++) {
         float yI, yQ, nv;
         if (f.rotation) {
-            int s1 = (s + 1) % nCells;
+            int s1 = s + 1 < nCells ? s + 1 : 0;
             // derotate the (I from this cell, Q from the next cell) observation back onto the unrotated grid
             float aI = cells[s].real(), aQ = cells[s1].imag();
             yI = aI * cr + aQ * sr;
@@ -533,7 +578,7 @@ void ciForward(const PlpFec& f, int blocks, int tiBlocks, const T* in, T* out) {
         int nb = s < tl.numSmall ? tl.small : tl.big;
         auto sh = ciShifts(p, nb);
         for (int r = 0; r < nb; r++) {
-            for (int w = 0; w < p.cell; w++) ti[((perm[w] + sh[r]) % p.cell) + index] = *in++;
+            for (int w = 0; w < p.cell; w++) { int c = perm[w] + sh[r]; if (c >= p.cell) c -= p.cell; ti[c + index] = *in++; } // no modulo: a Cortex-A9 has no divider
             index += p.cell;
         }
     }
@@ -572,7 +617,7 @@ void ciInverse(const PlpFec& f, int blocks, int tiBlocks, const T* in, T* out) {
         int nb = s < tl.numSmall ? tl.small : tl.big;
         auto sh = ciShifts(p, nb);
         for (int r = 0; r < nb; r++) {
-            for (int w = 0; w < p.cell; w++) *out++ = ti[((perm[w] + sh[r]) % p.cell) + index];
+            for (int w = 0; w < p.cell; w++) { int c = perm[w] + sh[r]; if (c >= p.cell) c -= p.cell; *out++ = ti[c + index]; }
             index += p.cell;
         }
     }

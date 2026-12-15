@@ -82,7 +82,7 @@
   /* Quarter-size monitor: half the width of the page, 16:9 */
   .video-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border-soft); }
   .video-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
-  .video-wrap .nosig { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 0.9rem; pointer-events: none; }
+  .video-wrap .nosig { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 0.9rem; pointer-events: none; text-align: center; padding: 0 16px; }
   .onair-tag { position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 6px; font-weight: 800; font-size: 0.8rem; letter-spacing: 0.1em; background: #c93b2b; color: #fff; display: none; box-shadow: 0 0 14px rgba(201,59,43,0.7); animation: pulse 1.2s ease-in-out infinite; }
   .video-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 
@@ -157,8 +157,9 @@
       </div>
       <div class="stats">
         <div class="stat"><div class="k">Detected video</div><div class="v" id="s-video">--</div></div>
-        <div class="stat"><div class="k">Received mode</div><div class="v" id="s-mode">--</div></div>
+        <div class="stat" title="What the receiver found in the signal"><div class="k" id="k-mode">Received mode (DVB-T)</div><div class="v" id="s-mode">--</div></div>
         <div class="stat" title="Modulation error ratio of the received signal"><div class="k">RX MER</div><div class="v" id="s-mer">--</div></div>
+        <div class="stat" title="Standard, mode and transport stream rate the transmitter is set to"><div class="k">Output mode</div><div class="v" id="s-out">--</div></div>
         <div class="stat"><div class="k">RX TS rate / TX capacity</div><div class="v" id="s-rate">--</div></div>
         <div class="stat"><div class="k">Packets repeated</div><div class="v" id="s-rep">--</div></div>
         <div class="stat"><div class="k">TX FIFO / clips</div><div class="v" id="s-fifo">--</div></div>
@@ -170,6 +171,13 @@
   <div class="bottom">
     <div class="card">
       <h2><span>Receive</span><span class="mono">dvbt_rx_daemon</span></h2>
+      <div class="row">
+        <label><span>Input standard</span></label>
+        <select id="f-rx-std" title="DVB-T2 input needs an FPGA image with the DVB-T2 receive front end">
+          <option value="dvbt">DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
+        </select>
+      </div>
       <div class="row">
         <label><span>RX RF Port</span></label>
         <select id="f-rx-port">
@@ -184,11 +192,13 @@
       <div class="row">
         <label><span>RX Bandwidth</span></label>
         <select id="f-rx-bw">
-          <option value="2">2 MHz</option>
+          <option value="1">1 MHz</option>
+          <option value="1.7">1.7 MHz</option>
+          <option value="2" selected>2 MHz</option>
           <option value="6">6 MHz</option>
         </select>
       </div>
-      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting.</div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock: 2 and 6 MHz work together in any combination, 1 and 1.7 MHz only with the same bandwidth on both sides. DVB-T2 works at 1, 1.7 and 2 MHz. A DVB-T2 input is decoded in software: use QPSK.</div>
     </div>
 
     <div class="card">
@@ -206,32 +216,55 @@
           <input type="number" id="f-tx-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
         </div>
       </div>
+      <div class="row">
+        <label><span>Output standard</span><span class="mono" id="lbl-std-note"></span></label>
+        <select id="f-std" title="Standard of the transmitted signal; the received signal has its own (Input standard)">
+          <option value="dvbt">DVB-T</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
+        </select>
+      </div>
       <div class="pair row">
         <div>
           <label><span>TX Bandwidth</span></label>
           <select id="f-tx-bw">
-            <option value="2">2 MHz</option>
+            <option value="1">1 MHz</option>
+            <option value="1.7">1.7 MHz</option>
+            <option value="2" selected>2 MHz</option>
             <option value="6">6 MHz</option>
           </select>
         </div>
         <div>
-          <label><span>Modulation</span></label>
+          <label><span id="lbl-mod-k">Modulation</span></label>
           <select id="f-mod">
             <option value="QPSK">QPSK</option>
             <option value="16QAM" disabled>16-QAM (FPGA v5)</option>
             <option value="64QAM" disabled>64-QAM (FPGA v5)</option>
           </select>
+          <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
+            <option value="QPSK">QPSK</option>
+            <option value="16QAM" selected>16-QAM</option>
+            <option value="64QAM">64-QAM</option>
+            <option value="256QAM">256-QAM</option>
+          </select>
         </div>
       </div>
       <div class="pair row">
         <div>
-          <label><span>FEC</span></label>
+          <label><span id="lbl-fec-k">FEC</span></label>
           <select id="f-fec">
             <option value="1/2">1/2</option>
             <option value="2/3">2/3</option>
             <option value="3/4">3/4</option>
             <option value="5/6">5/6</option>
             <option value="7/8">7/8</option>
+          </select>
+          <select id="f-t2-rate" title="DVB-T2 LDPC code rate" style="display:none">
+            <option value="1/2">1/2</option>
+            <option value="3/5">3/5</option>
+            <option value="2/3" selected>2/3</option>
+            <option value="3/4">3/4</option>
+            <option value="4/5">4/5</option>
+            <option value="5/6">5/6</option>
           </select>
         </div>
         <div>
@@ -473,7 +506,8 @@ async function api(base, path, body) {
 // ---- Form state (remembered in this browser) --------------------------------------------------
 const PREFS_KEY = 'dvbt_repeater_prefs_v1';
 const MUX_SNAPSHOT_KEY = 'dvbt_repeater_mux_snapshot_v1';
-const FIELDS = ['f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg'];
+const FIELDS = ['f-rx-std', 'f-rx-port', 'f-rx-freq', 'f-rx-bw', 'f-tx-port', 'f-tx-freq', 'f-tx-bw', 'f-mod', 'f-fec', 'f-gi', 'f-att', 'f-iqg',
+                'f-std', 'f-t2-mod', 'f-t2-rate'];
 // The repeater defaults to RX1 and TX1. Ports saved before that default (no ports_v) are ignored once,
 // so an older RX2/TX2 choice does not come back; a port picked from now on is remembered.
 const PORT_FIELDS = ['f-rx-port', 'f-tx-port'];
@@ -497,7 +531,66 @@ let havePrefs = false;
     el.value = String(v);
   });
 })();
-FIELDS.forEach((id) => $(id).addEventListener('change', () => { savePrefs(); updateRateLabels(); }));
+FIELDS.forEach((id) => $(id).addEventListener('change', () => { syncStd(); savePrefs(); updateRateLabels(); }));
+
+// ---- Output standard --------------------------------------------------------------------------
+// The transmitter can send DVB-T or, on an FPGA image that has it, DVB-T2 (one PLP, 2K). The receive
+// side has its own standard (Input standard), also DVB-T2 only on an image that has that front end.
+// In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
+// bandwidth and guard interval are shared.
+let t2Supported = false;
+function isT2() { return $('f-std').value === 'dvbt2'; }
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
+function syncStd() {
+  const t2 = isT2(), rx2 = $('f-rx-std').value === 'dvbt2';
+  limitBwForT2($('f-tx-bw'), t2);
+  limitBwForT2($('f-rx-bw'), rx2);
+  $('f-mod').style.display = t2 ? 'none' : '';
+  $('f-fec').style.display = t2 ? 'none' : '';
+  $('f-t2-mod').style.display = t2 ? '' : 'none';
+  $('f-t2-rate').style.display = t2 ? '' : 'none';
+  $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
+  $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'FEC';
+  $('lbl-std-note').textContent = (t2 || rx2) ? `${rx2 ? 'DVB-T2' : 'DVB-T'} in, ${t2 ? 'DVB-T2' : 'DVB-T'} out` : '';
+}
+// DVB-T2 rates come from the transmitter daemon (GET /api/tx/modes): they depend on the T2 frame layout,
+// which the daemon works out. Kept per bandwidth and guard interval; 0 while not known.
+let t2Modes = { key: '', list: [], pending: '' };
+const T2_MOD_TXT = { QPSK: 'QPSK', '16QAM': '16-QAM', '64QAM': '64-QAM', '256QAM': '256-QAM' };
+function t2ModesKey() { return `${Number($('f-tx-bw').value)}|${parseInt($('f-gi').value, 10) & 3}`; }
+async function loadT2Modes() {
+  const key = t2ModesKey();
+  if (!isT2() || t2Modes.key === key || t2Modes.pending === key) return;
+  t2Modes.pending = key;
+  try {
+    const [bw, gi] = key.split('|');
+    const j = await api(TX_BASE, `/api/tx/modes?standard=dvbt2&bw_mhz=${bw}&gi_sel=${gi}`);
+    if (Array.isArray(j.modes)) t2Modes = { key, list: j.modes, pending: '' };
+  } catch (e) {}                       // a daemon without /api/tx/modes: the rate comes from its status once started
+  if (t2Modes.pending === key) t2Modes.pending = '';
+  // only with the list: updateRateLabels() asks again while it is missing (render() does that at the poll rate)
+  if (t2Modes.key === key) updateRateLabels();
+}
+function t2MuxBps() {
+  const m = $('f-t2-mod').value, r = $('f-t2-rate').value;
+  if (t2Modes.key === t2ModesKey()) {
+    const o = t2Modes.list.find((x) => x.modulation === m && x.rate === r);
+    if (o) return Number(o.muxrate_bps) || 0;
+  }
+  // the daemon's own figure (from its status, see render), when it is set to exactly what the form shows
+  return t2StatusRate.key === `${t2ModesKey()}|${m}|${r}` ? t2StatusRate.bps : 0;
+}
+let t2StatusRate = { key: '', bps: 0 };
+syncStd();
 
 const fmtDb = (v, sign) => (sign && v >= 0 ? '+' : '') + Number(v).toFixed(1) + ' dB';
 function updateSliderLabels(clips) {
@@ -509,6 +602,7 @@ updateSliderLabels(0);
 
 // ---- DVB-T capacity of the TX settings ------------------------------------------------------
 function txMuxBps() {
+  if (isT2()) return t2MuxBps();                    // 0 while the daemon has not given the rate
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
   const mBits = { QPSK: 2, '16QAM': 4, '64QAM': 6 }[$('f-mod').value] || 2;
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
@@ -532,6 +626,12 @@ function rxPayloadMbps() {
 // one and carries need_bps with ~5 % room for the tables, '' when even 64-QAM 7/8 does not
 function txModeFor(needBps) {
   const capBps = txMuxBps();
+  if (isT2()) {
+    if (t2Modes.key !== t2ModesKey()) return '';
+    const t2o = t2Modes.list.map((x) => ({ bps: Number(x.muxrate_bps) || 0, txt: `DVB-T2 ${T2_MOD_TXT[x.modulation] || x.modulation} ${x.rate}` }))
+      .sort((x, y) => x.bps - y.bps).find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
+    return t2o ? `${t2o.txt} (${(t2o.bps / 1e6).toFixed(2)} Mbps)` : '';
+  }
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
   const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
   const opts = [];
@@ -545,10 +645,20 @@ function txModeFor(needBps) {
   const o = opts.find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
   return o ? `${o.txt} (${(o.bps / 1e6).toFixed(2)} Mbps)` : '';
 }
+// the fastest mode of the output standard, for the "even ... is too slow" messages
+function fastestModeTxt() { return isT2() ? 'DVB-T2 256-QAM 5/6' : '64-QAM 7/8'; }
 function updateRateLabels() {
   const cap = txMuxBps() / 1e6;
-  $('lbl-mux-info').textContent = `${cap.toFixed(3)} Mbps`;
   const hint = $('lbl-rate-hint');
+  if (isT2()) loadT2Modes();
+  if (isT2() && !(cap > 0)) {
+    // no capacity figure: nothing below can be judged
+    $('lbl-mux-info').textContent = 'DVB-T2 rate: --';
+    hint.textContent = 'DVB-T2 output: the transmitter daemon gives the rate of this mode (it depends on the T2 frame). Not known yet, so whether the received program fits cannot be said here.';
+    hint.style.color = '';
+    return;
+  }
+  $('lbl-mux-info').textContent = `${isT2() ? 'DVB-T2 ' : ''}${cap.toFixed(3)} Mbps`;
   const pay = rxPayloadMbps();
   const auxOn = auxMbps > 0;
   const need = pay + auxMbps;
@@ -565,7 +675,7 @@ function updateRateLabels() {
     hint.textContent = `No room for the aux stream: the received program (${pay.toFixed(2)} Mbps without null packets) ` +
       `plus the aux stream (${auxMbps.toFixed(2)} Mbps) need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps, so the mux ` +
       `${auxDropping ? 'is dropping' : 'will drop'} aux packets (the received program keeps priority). ` +
-      (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even 64-QAM 7/8 is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
+      (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even ${fastestModeTxt()} is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
     hint.style.color = 'var(--accent)';
   } else if (pay > 0) {
     hint.textContent = `The received program (${pay.toFixed(2)} Mbps without null packets)` +
@@ -614,6 +724,12 @@ function validate() {
   if (Math.abs(txF - rxF) < (rxBw + txBw) / 2) {
     return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${((rxBw + txBw) / 2).toFixed(1)} MHz apart.`;
   }
+  const duplex = (b) => b === 2 || b === 6;
+  if (!(duplex(rxBw) && duplex(txBw)) && (rxBw !== txBw || (rxBw === 1.7 && $('f-rx-std').value !== $('f-std').value))) {
+    return rxBw === txBw ? '1.7 MHz has another sample clock in DVB-T2 than in DVB-T: use the same standard on both sides, or 2 MHz.'
+      : `RX ${rxBw} MHz and TX ${txBw} MHz need different sample clocks: use the same bandwidth, or 2 and 6 MHz.`;
+  }
+  if (isT2() && !t2Supported) return 'DVB-T2 output needs an FPGA image with the DVB-T2 mode: choose DVB-T, or update the image.';
   return '';
 }
 
@@ -629,10 +745,11 @@ $('btn-start').addEventListener('click', async () => {
     // 1. Receiver: retune only if something changed (a retune restarts acquisition)
     const st = await api(RX_BASE, '/api/status');
     const curPort = st.rf_port === 2 ? 2 : 1;
-    const curBw = (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
-    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort) {
+    const curBw = Number(st.bw_mhz) > 0 ? Number(st.bw_mhz) : (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
+    const rxStd = ($('f-rx-std').value === 'dvbt2' && st.t2 && st.t2.supported) ? 'dvbt2' : 'dvbt';
+    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort || (st.standard || 'dvbt') !== rxStd) {
       setMsg('Tuning the receiver...');
-      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort });
+      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort, standard: rxStd });
     }
     // 2. Multiplexer: on, with the received program as its only service. Keep the previous
     //    settings so Stop can put them back.
@@ -655,6 +772,10 @@ $('btn-start').addEventListener('click', async () => {
       modulation: $('f-mod').value,
       fec_rate: $('f-fec').value,
       gi_sel: parseInt($('f-gi').value, 10) & 3,
+      // output standard: always sent, so the repeater transmits what this form shows
+      standard: $('f-std').value,
+      t2_modulation: $('f-t2-mod').value,
+      t2_rate: $('f-t2-rate').value,
       rf_port: Number($('f-tx-port').value),
       atten_db: parseFloat($('f-att').value),
       iq_gain_db: parseFloat($('f-iqg').value),
@@ -697,6 +818,19 @@ $('btn-stop').addEventListener('click', async () => {
 const video = $('video');
 let player = null, reconnectTimer = null, lastVideoTime = -1, stallTicks = 0;
 let mediaInfo = '';
+// H.265 (HEVC) programs: the repeater only passes the stream on; this monitor decodes it in the browser
+// through Media Source Extensions (mpegts.js), so that is what must know the codec.
+const HEVC_MSE_OK = (() => {
+  const types = ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+  try {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    if (MS && MS.isTypeSupported && types.some(t => MS.isTypeSupported(t))) return true;
+  } catch (e) {}
+  return false;
+})();
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+let hevcBlocked = false;   // the received program is H.265 and this browser cannot decode it
+
 function destroyPlayer() {
   if (!player) return;
   try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
@@ -709,6 +843,7 @@ function scheduleReconnect(reason) {
 }
 function startPlayer() {
   destroyPlayer();
+  if (hevcBlocked) return;
   if (!window.mpegts || !window.mpegts.isSupported()) { $('player-info').textContent = 'This browser cannot play MPEG-TS (no MSE)'; return; }
   const tok = getAuthToken();
   const url = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
@@ -884,7 +1019,7 @@ function renderRep() {
   let auxTxt = 'aux off';
   if (a.enabled) {
     auxTxt = a.origin === 'endpoint' ? `aux stream on :${a.port}` : a.origin === 'testcard' ? 'test card' : 'no aux stream';
-    if (a.on_air && p.aux_video) auxTxt += `, video 0x${p.aux_video.toString(16)}`;
+    if (a.on_air && p.aux_video) auxTxt += `, video 0x${p.aux_video.toString(16)}` + (CODEC_LABEL[p.aux_video_codec] ? ` ${CODEC_LABEL[p.aux_video_codec]}` : '');
     if (a.on_air && p.aux_audio) auxTxt += `, audio 0x${p.aux_audio.toString(16)}`;
     if (a.testcard && !a.testcard_ok && a.testcard_path) auxTxt += ', test card missing';
   }
@@ -901,26 +1036,43 @@ function render() {
   if (s) {
     tsLocked = !!s.ts_locked;
     setBadge('b-rx', tsLocked ? 'RX: TS LOCKED' : 'RX: NO LOCK', tsLocked ? 'ok' : 'warn');
-    const bw = (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
+    const bw = Number(s.bw_mhz) > 0 ? Number(s.bw_mhz) : (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
     $('lbl-rx-now').textContent = s.freq_hz > 0 ? `RX${s.rf_port === 2 ? 2 : 1} · ${(s.freq_hz / 1e6).toFixed(3)} MHz · ${bw} MHz` : '--';
     if (!formInit && s.freq_hz > 0 && !havePrefs) {
       $('f-rx-freq').value = (s.freq_hz / 1e6).toFixed(3);
-      $('f-rx-bw').value = String(bw);
+      $('f-rx-bw').value = String([1, 1.7, 2, 6].includes(bw) ? bw : bw <= 3 ? 2 : 6);
     }
     const o2 = $('f-rx-port').querySelector('option[value="2"]');
     o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
     if (!s.rf_port_select) $('f-rx-port').value = '1';
 
-    const tps = s.tps || {}, d = s.decoder || {};
-    $('s-mode').textContent = tps.valid
+    const tps = s.tps || {}, d = s.decoder || {}, rt2 = s.t2 || {}, rxT2 = s.standard === 'dvbt2';
+    const o2s = $('f-rx-std').querySelector('option[value="dvbt2"]');
+    o2s.disabled = !rt2.supported; o2s.textContent = rt2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+    if (!formInit && !havePrefs && rt2.supported && s.standard === 'dvbt2') $('f-rx-std').value = 'dvbt2';
+    if (!rt2.supported && $('f-rx-std').value !== 'dvbt') { $('f-rx-std').value = 'dvbt'; syncStd(); }
+    $('k-mode').textContent = rxT2 ? 'Received mode (DVB-T2)' : 'Received mode (DVB-T)';
+    $('s-mode').textContent = rxT2
+      ? (rt2.locked ? `${rt2.modulation || '?'} ${rt2.rate || '?'} GI ${rt2.gi || '?'} PP${rt2.pp}` : 'searching...')
+      : tps.valid
       ? `${tps.constellation || '?'} ${tps.code_rate || '?'} GI ${tps.guard_interval || '?'}`
       : (tsLocked ? `${d.modulation || '?'} ${d.code_rate || '?'} GI ${d.guard_interval || '?'}` : 'searching...');
-    const mer = Number(s.mer_db);
+    const mer = rxT2 ? Number(rt2.mer_db) : Number(s.mer_db);
     $('s-mer').textContent = tsLocked && isFinite(mer) && mer > 0 ? `${mer.toFixed(1)} dB` : '--';
     rxTsMbps = tsLocked ? Number(s.ts_mbps) || 0 : 0;
-    $('s-video').textContent = tsLocked ? (mediaInfo || 'waiting for video...') : 'no signal';
-    $('nosig').style.display = tsLocked && video.videoWidth ? 'none' : '';
-    $('nosig').textContent = tsLocked ? 'Locked, waiting for video...' : 'No signal';
+    // codec from the receiver daemon (the program's PMT); picture details from the player once it decodes
+    const rxCodec = tsLocked ? (s.video_codec || 'unknown') : 'unknown';
+    const rxCodecLbl = CODEC_LABEL[rxCodec] || '';
+    hevcBlocked = rxCodec === 'hevc' && !HEVC_MSE_OK;
+    $('s-video').textContent = !tsLocked ? 'no signal'
+      : hevcBlocked ? 'H.265 (HEVC), not decodable in this browser'
+      : (mediaInfo || (rxCodecLbl ? `${rxCodecLbl}, waiting for video...` : 'waiting for video...'));
+    $('nosig').style.display = tsLocked && video.videoWidth && !hevcBlocked ? 'none' : '';
+    $('nosig').textContent = !tsLocked ? 'No signal'
+      : hevcBlocked ? `H.265 (HEVC) program: this browser cannot decode it, so there is no picture here. ` +
+                      `Received at ${(Number(s.ts_mbps) || 0).toFixed(2)} Mbps, ${Number(s.ok_pkts || 0).toLocaleString()} packets ok, ` +
+                      `${Number(s.bad_pkts || 0).toLocaleString()} bad.`
+      : 'Locked, waiting for video...';
     $('s-rep').textContent = s.repeat_out ? Number(s.repeat_pkts || 0).toLocaleString() : 'feed off';
   } else {
     setBadge('b-rx', 'RX: OFFLINE', 'err');
@@ -933,10 +1085,34 @@ function render() {
       t.inhibit ? 'warn' : t.on_air ? 'err' : t.armed ? 'warn' : 'ok');
     if (!formInit && !havePrefs) {
       if (t.freq_mhz >= 70) $('f-tx-freq').value = Number(t.freq_mhz).toFixed(3);
-      if (t.bw_mhz === 2 || t.bw_mhz === 6) $('f-tx-bw').value = String(t.bw_mhz);
+      if ([1, 1.7, 2, 6].includes(t.bw_mhz)) $('f-tx-bw').value = String(t.bw_mhz);
       if (t.fec_rate) $('f-fec').value = t.fec_rate;
       if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
       if (t.modulation) $('f-mod').value = t.modulation;
+      if (t.standard === 'dvbt2' || t.standard === 'dvbt') $('f-std').value = t.standard;
+      if (t.t2 && [...$('f-t2-mod').options].some((o) => o.value === t.t2.modulation)) $('f-t2-mod').value = t.t2.modulation;
+      if (t.t2 && [...$('f-t2-rate').options].some((o) => o.value === t.t2.rate)) $('f-t2-rate').value = t.t2.rate;
+    }
+    // DVB-T2 output needs the FPGA image that has it (status t2.supported)
+    t2Supported = !!(t.t2 && t.t2.supported);
+    t2StatusRate = (t.standard === 'dvbt2' && t.t2)
+      ? { key: `${Number(t.bw_mhz)}|${t.gi_sel & 3}|${t.t2.modulation}|${t.t2.rate}`, bps: Number(t.muxrate_bps) || 0 }
+      : { key: '', bps: 0 };
+    {
+      const o = $('f-std').querySelector('option[value="dvbt2"]');
+      o.disabled = !t2Supported;
+      o.textContent = t2Supported ? 'DVB-T2' : 'DVB-T2 (needs a newer FPGA image)';
+      if (!t2Supported && isT2()) $('f-std').value = 'dvbt';
+      syncStd();
+    }
+    // what the transmitter is set to (not the form): standard, mode, rate
+    {
+      const o = (repS && repS.output) || null;
+      const t2o = o ? o.standard === 'dvbt2' : t.standard === 'dvbt2';
+      const om = o ? o.modulation : (t2o && t.t2 ? t.t2.modulation : t.modulation);
+      const or = o ? o.rate : (t2o && t.t2 ? t.t2.rate : t.fec_rate);
+      const ob = Number(o ? o.muxrate_bps : t.muxrate_bps) || 0;
+      $('s-out').textContent = `${t2o ? 'DVB-T2' : 'DVB-T'} ${om || '?'} ${or || '?'} GI ${(o && o.gi) || t.gi_str || '?'}` + (ob > 0 ? ` · ${(ob / 1e6).toFixed(2)} Mbps` : '');
     }
     ['16QAM', '64QAM'].forEach((m) => {
       const o = $('f-mod').querySelector(`option[value="${m}"]`);
@@ -960,9 +1136,14 @@ function render() {
     const tot = sf.max_tx_sec > 0 ? (t.on_air && sf.tot_rem_s >= 0 ? `TOT ${fmtT(sf.tot_rem_s)} left` : `TOT ${fmtT(sf.max_tx_sec)}`) : 'TOT off';
     $('s-safety').textContent = (sf.tripped === 1 ? 'TRIPPED (session lost) · ' : sf.tripped === 2 ? 'TRIPPED (max TX time) · ' : '') + `${dm} · ${tot}`;
     $('s-safety').style.color = sf.tripped ? 'var(--red)' : '';
-    $('lbl-session').textContent = t.on_air && ss.active ? `on air ${fmtT(ss.duration_s)}` : '';
+    $('lbl-session').textContent = (t.on_air && ss.active ? `on air ${fmtT(ss.duration_s)}` : '') +
+      (t.on_air && CODEC_LABEL[t.video_codec] ? ` · ${CODEC_LABEL[t.video_codec]}` : '');
+    // an H.265 program on air: receivers that only decode H.264 / MPEG-2 (HiDes HV-120) show no picture
+    $('lbl-session').title = t.hevc_on_air ? 'An H.265 (HEVC) program is on air. Receivers with only an H.264 / MPEG-2 decoder, such as the HiDes HV-120, show no picture for it.' : '';
+    $('lbl-session').style.color = t.hevc_on_air ? 'var(--accent)' : '';
   } else {
     setBadge('b-tx', 'TX: OFFLINE', 'err');
+    $('s-out').textContent = '--';
   }
   if (s && t) formInit = true;
   const cap = txMuxBps() / 1e6;
@@ -978,7 +1159,11 @@ function render() {
   let cls = 'idle', head = 'OFF', sub = 'The repeater is stopped.';
   if (t && t.inhibit) { cls = 'armed'; head = 'INHIBITED'; sub = 'TX inhibit is set: clear it on the Transmitter page.'; }
   else if (feedOn && onAir && repS && repS.mode === 'net') { cls = 'live'; head = 'ON AIR - NETMODE'; sub = `${tsLocked ? 'Repeating' : 'No received signal, carrier held'}, netmode ends in ${fmtT((repS.netmode || {}).remaining_s)}`; }
-  else if (feedOn && onAir) { cls = 'live'; head = 'ON AIR'; sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t.modulation || ''} ${t.fec_rate || ''} GI ${t.gi_str || ''}`; }
+  else if (feedOn && onAir) {
+    const t2a = t.standard === 'dvbt2' && t.t2;
+    cls = 'live'; head = 'ON AIR';
+    sub = `Repeating ${t.freq_mhz ? Number(t.freq_mhz).toFixed(3) + ' MHz' : ''} · ${t2a ? 'DVB-T2 ' + t.t2.modulation : (t.modulation || '')} ${t2a ? t.t2.rate : (t.fec_rate || '')} GI ${t.gi_str || ''}`;
+  }
   else if (feedOn && txUp) { cls = 'armed'; head = 'ARMED'; sub = tsLocked ? 'Locked: keying up...' : 'Waiting for the receiver to lock.'; }
   else if (feedOn) { cls = 'armed'; head = 'TX STOPPED'; sub = 'The feed is on but the transmitter is not armed (deadman or TOT?). Start again.'; }
   else if (onAir) { cls = 'live'; head = 'TX ON AIR'; sub = 'The transmitter is on air from another source, not repeating.'; }
@@ -1123,7 +1308,7 @@ function renderFeeds() {
     const sug = txModeFor(need * 1e6);
     hint.textContent = `The local program, the aux stream and the remote receivers need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps: ` +
       `the mux ${cut > 0 ? 'is cutting' : 'will cut'} the remote receivers (the local program keeps priority). ` +
-      (sug ? `To carry them all, use at least ${sug} at this bandwidth and guard interval.` : 'Even 64-QAM 7/8 is too slow here: use a wider channel, a shorter guard interval or lower input rates.');
+      (sug ? `To carry them all, use at least ${sug} at this bandwidth and guard interval.` : `Even ${fastestModeTxt()} is too slow here: use a wider channel, a shorter guard interval or lower input rates.`);
     hint.style.color = cut > 0 ? 'var(--red)' : 'var(--accent)';
   } else {
     hint.textContent = (total > 0 ? `Remote receivers: ${total.toFixed(2)} Mbps; with the local program ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps. ` : '') +
@@ -1153,6 +1338,13 @@ setInterval(() => {
   if (!tsLocked) {
     stallTicks = 0;
     if (player) { destroyPlayer(); mediaInfo = ''; $('player-info').textContent = 'Player: waiting for lock'; }
+    return;
+  }
+  if (hevcBlocked) {       // no decoder for it here: the status shows the stream statistics instead
+    stallTicks = 0;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (player) { destroyPlayer(); mediaInfo = ''; }
+    $('player-info').textContent = 'H.265: no decoder in this browser (stream statistics only)';
     return;
   }
   if (!player && !reconnectTimer) { startPlayer(); return; }

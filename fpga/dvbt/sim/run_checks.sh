@@ -9,9 +9,27 @@
 #   5. QAM golden vectors (grdtv/make_qam_vectors.py on the TX core's 16/64-QAM output with noise):
 #      dvbt_qam_demap.v and sym_deinterleaver.v bit-exact against dvbt_qam_softbits_ref.py
 #   6. gi_sync locks on the matching guard interval and never on a wrong one (all 16 pairs, 6 dB SNR)
+#   7. DVB-T2 symbol mode of the TX core (docs/t2_symbol_mode.md): T2 frames from
+#      app/dvbt/src/dvbt2_frame.h, packed by dvbt2_symword.h, against the expected samples (EVM),
+#      every guard interval, 1x and x3; with GNU Radio installed also against gr-dtv's samples
+#   8. DVB-T2 receive front end (docs/t2_rx_front_end.md): rtl/dvbt2_rx_core.v with T2 samples (clean,
+#      noise, frequency, timing and sample clock offsets, echo, 2 MHz path), its DMA words through
+#      dvbt2_rxword.h and the software back end to the transport stream; decoding thresholds next to
+#      the reference receiver's
+#   9. The same front end as it is built into the receiver (rtl/dvbt_rx_axi.v, CTRL[16], registers
+#      0x4C..0x5C): registers over AXI-Lite, DMA words through app/dvbt/src/dvbt2_demod.h to the
+#      transport stream; DVB-T, then DVB-T2, then DVB-T again in one run; a core built without the
+#      T2 front end (ENABLE_T2=0)
+#  10. DVB-T2 hardware LDPC decoder (sim/run_t2_ldpc.sh, without its frame error rate step)
+#  11. DVB-T2 hardware receive back end by itself (sim/run_t2_be.sh)
+#  12. The back end as it is built into the receiver (rtl/dvbt_rx_axi.v with ENABLE_T2_BE=1, registers
+#      0x60..0x78, decoder clock dclk; docs/t2_rx_back_end.md section 8): lint with and without it,
+#      registers over AXI-Lite, L1 from the P2 records, FEC block records to the transport stream;
+#      symbol records -> back end -> symbol records -> DVB-T in one run; a core built without it
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
+export PYTHONDONTWRITEBYTECODE=1                  # no __pycache__ in the source tree
 D="$(cd "$(dirname "$0")/.." && pwd)"            # fpga/dvbt
 TOP="$(cd "$D/../.." && pwd)"                     # repository root
 T="${TMPDIR:-/tmp}/dvbt_rtl_checks"; mkdir -p "$T"; cd "$D"
@@ -22,7 +40,7 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 vb() { $V "$@" || $V "$@"; }
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
-    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
+    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
 TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
@@ -36,6 +54,13 @@ for g in 1 0; do
 done
 verilator --lint-only -Wall -Irtl -GENABLE_HW_FEC=1 -GFFT_IN_BITREV=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_bitrev.log" 2>&1 \
   && ok "lint RX (HW FEC 1, FFT_IN_BITREV=1)" || { bad "lint RX (FFT_IN_BITREV=1)"; head -20 "$T/lint_rx_bitrev.log"; }
+# The lines above are the receiver with the DVB-T2 front end (ENABLE_T2=1, the default); without it:
+for g in 1 0; do
+  verilator --lint-only -Wall -Irtl -GENABLE_HW_FEC=$g -GENABLE_T2=0 $RX --top-module dvbt_rx_axi >"$T/lint_rx${g}_not2.log" 2>&1 \
+    && ok "lint RX (HW FEC $g, without the T2 front end)" || { bad "lint RX (HW FEC $g, without the T2 front end)"; head -20 "$T/lint_rx${g}_not2.log"; }
+done
+verilator --lint-only -Wall -Irtl -GENABLE_T2=0 -GFFT_IN_BITREV=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_bitrev_not2.log" 2>&1 \
+  && ok "lint RX (without the T2 front end, FFT_IN_BITREV=1)" || { bad "lint RX (without the T2 front end, FFT_IN_BITREV=1)"; head -20 "$T/lint_rx_bitrev_not2.log"; }
 
 # 2. FEC benches
 vb --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \
@@ -190,6 +215,350 @@ for g in 0 1 2 3; do
 done
 [ $gi_match = 4 ] && ok "gi_sync locks on the matching GI (4 of 4, 6 dB SNR)" || { bad "gi_sync matching GI ($gi_match of 4)"; cat "$T/gisync.log"; }
 [ $gi_wrong = 12 ] && ok "gi_sync stays unlocked on a wrong GI (12 of 12, 6 dB SNR)" || { bad "gi_sync wrong GI ($gi_wrong of 12 unlocked)"; cat "$T/gisync.log"; }
+
+# 7. DVB-T2 symbol mode (TX CTRL[14], CAP_VER bit 6). tb_t2_tx_core builds T2 frames (256-QAM cells
+#    unless said otherwise), drives the core and prints the error vector magnitude of the output
+#    against the expected signal after removing one gain and the delay; it fails above -60 dB, on
+#    any underrun inside the stream, on a wrong P1 level, on a clip or a wrong counter.
+gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_symword.h" >"$T/t2_c99.log" 2>&1 \
+  && ok "dvbt2_symword.h is valid C99" || { bad "dvbt2_symword.h as C99"; head -5 "$T/t2_c99.log"; }
+vb --Mdir "$T/t2core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+  "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2core_build.log" 2>&1 || bad "build tb_t2_tx_core"
+vb --Mdir "$T/t2axi" --top-module dvbt_tx_axi -CFLAGS -DT2_TB_AXI $TX "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2axi_build.log" 2>&1 \
+  || bad "build tb_t2_tx_core (dvbt_tx_axi)"
+t2n=0
+t2_check() {   # <label> <t2core|t2axi> <bench options...>
+  local label=$1 tb=$2 v; shift 2; t2n=$((t2n + 1))
+  "$T/$tb/tb" "$@" >"$T/t2_$t2n.log" 2>&1
+  v=$(grep 'VERDICT' "$T/t2_$t2n.log")
+  if echo "$v" | grep -q 'VERDICT: PASS'; then ok "T2 symbol mode, $label: ${v#*PASS  }"
+  else bad "T2 symbol mode, $label (t2_$t2n.log)"; grep -E 'FAIL|core:' "$T/t2_$t2n.log" | head -6; fi
+}
+for g in 0 1 2 3; do
+  gtxt=$(echo "1/32 1/16 1/8 1/4" | cut -d' ' -f$(( g + 1 )))
+  t2_check "GI $gtxt 1x, 3 frames" t2core --gi $g
+  t2_check "GI $gtxt x3, 3 frames" t2core --gi $g --interp3
+done
+t2_check "GI 1/4 PP1 16-QAM 1x" t2core --gi 3 --pp 1 --mod 1 --symbols 12
+t2_check "GI 1/32 PP7 QPSK 1x, 5 short frames" t2core --gi 0 --pp 7 --mod 0 --symbols 7 --frames 5
+t2_check "GI 1/32 1x, 16-sample window" t2core --gi 0 --win 2
+t2_check "GI 1/16 x3, 8-sample window" t2core --gi 1 --win 1 --interp3
+t2_check "GI 1/32 1x, gaps in the DAC requests and IFFT back-pressure" t2core --gi 0 --stress
+t2_check "GI 1/8 x3, gaps in the DAC requests and IFFT back-pressure" t2core --gi 2 --stress --interp3
+t2_check "GI 1/32 1x, IFFT latency of 2000 clocks" t2core --gi 0 --lat 2000
+t2_check "GI 1/32 1x, DMA underrun in the second frame" t2core --gi 0 --test underrun
+t2_check "GI 1/4 1x, DMA underrun in the second frame" t2core --gi 3 --test underrun
+t2_check "GI 1/32 1x, stray words and a missing record" t2core --gi 0 --test errors
+t2_check "GI 1/32 1x through the AXI registers" t2axi --gi 0
+t2_check "GI 1/16 x3 with window through the AXI registers" t2axi --gi 1 --interp3 --win 2
+# against gr-dtv's own transmitted samples, when GNU Radio is there
+if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then
+  PYTHONWARNINGS=ignore python3 "$D/sim/grdtv/grdtv_t2_tx.py" "$T/t2_gr.cf32" --mod 16qam --rate 2/3 --gi 1/32 --pp 4 \
+    --symbols 20 --frames 3 --dump "$T/t2_gr" >"$T/t2_gr.log" 2>&1 || bad "grdtv_t2_tx.py"
+  fb=$(python3 -c "import json; print(json.load(open('$T/t2_gr/t2_dims.json'))['fecblocks'])" 2>/dev/null)
+  t2_check "gr-dtv samples, 16-QAM 2/3 GI 1/32 1x" t2core --gi 0 --pp 4 --mod 1 --rate 2 --blocks "${fb:-9}" --symbols 20 --grdtv "$T/t2_gr"
+  t2_check "gr-dtv samples, 16-QAM 2/3 GI 1/32 x3" t2core --gi 0 --pp 4 --mod 1 --rate 2 --blocks "${fb:-9}" --symbols 20 --grdtv "$T/t2_gr" --interp3
+  rm -rf "$T/t2_gr" "$T/t2_gr.cf32"
+else
+  echo "SKIP  T2 symbol mode against gr-dtv samples (GNU Radio gr-dtv not installed)"
+fi
+
+# 8. DVB-T2 receive front end (docs/t2_rx_front_end.md): rtl/dvbt2_rx_core.v = decimator, P1 detector,
+#    gi_sync in its T2 frame mode, channel estimate from the P2 pilots. tb_t2_rx_core feeds it T2
+#    samples from our own transmitter model (grdtv/t2_tx_model.cpp), impaired, takes the DMA words,
+#    unpacks them with app/dvbt/src/dvbt2_rxword.h, runs the software back end (dvbt2_rx_l1,
+#    dvbt2_rx_frame) and passes only when the transport stream equals the transmitter's input.
+#    Then the lowest SNR at which each mode decodes, next to what the floating point reference
+#    receiver (grdtv/t2_rx_model.cpp) needs on the same samples: the implementation loss.
+Z="$TOP/app/zynqrx"; ZS="$Z/src/t2fec.cpp $Z/src/t2fec_tables.cpp $Z/src/ldpc.cpp"
+T2RX="rtl/dvbt2_rx_core.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v rtl/gi_sync.v rtl/decim3_fir.v"
+gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_rxword.h" >"$T/t2rx_c99.log" 2>&1 \
+  && ok "dvbt2_rxword.h is valid C99" || { bad "dvbt2_rxword.h as C99"; head -5 "$T/t2rx_c99.log"; }
+mkdir -p "$T/t2rx_tab"
+if g++ -std=c++17 -O1 -I "$TOP/app/dvbt/src" "$D/sim/gen_t2_rx_tables.cpp" -o "$T/gen_t2_rx_tables" >"$T/t2rx_gen.log" 2>&1 \
+   && "$T/gen_t2_rx_tables" "$T/t2rx_tab" >>"$T/t2rx_gen.log" 2>&1 \
+   && ( for v in dvbt2_pilot_init dvbt2_recip_init dvbt2_p1rot_init; do diff -q "$T/t2rx_tab/$v.vh" "rtl/$v.vh" >>"$T/t2rx_gen.log" 2>&1 || exit 1; done ); then
+  ok "T2 RX tables in rtl/ equal the ones generated from dvbt2_frame.h"
+else bad "T2 RX tables (gen_t2_rx_tables.cpp against rtl/dvbt2_*_init.vh)"; tail -3 "$T/t2rx_gen.log"; fi
+verilator --lint-only -Wall -Irtl $T2RX --top-module dvbt2_rx_core >"$T/lint_t2rx.log" 2>&1 \
+  && ok "lint T2 RX (dvbt2_rx_core)" || { bad "lint T2 RX"; head -20 "$T/lint_t2rx.log"; }
+verilator --lint-only -Wall -Irtl -GFFT_IN_BITREV=1 $T2RX --top-module dvbt2_rx_core >"$T/lint_t2rx_br.log" 2>&1 \
+  && ok "lint T2 RX (FFT_IN_BITREV=1)" || { bad "lint T2 RX (FFT_IN_BITREV=1)"; head -20 "$T/lint_t2rx_br.log"; }
+t2rx_ready=1
+for m in tx rx; do
+  g++ -std=c++20 -O3 -march=native -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/src" "$D/sim/grdtv/t2_${m}_model.cpp" \
+    "$TOP/app/dvbt/src/dvbt2_$m.cpp" $ZS -o "$T/t2_${m}_model" -lpthread >"$T/t2_${m}_model_build.log" 2>&1 \
+    || { bad "build t2_${m}_model"; t2rx_ready=0; }
+done
+vb --Mdir "$T/t2rx" --top-module dvbt2_rx_core -CFLAGS "-std=c++20 -I$Z/include -I$Z/src" -LDFLAGS -lpthread $T2RX \
+  "$D/sim/tb_t2_rx_core.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/t2rx_build.log" 2>&1 \
+  || { bad "build tb_t2_rx_core"; t2rx_ready=0; }
+python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from grdtv_common import test_ts; test_ts(30000).tofile(sys.argv[2])" \
+  "$D/sim/grdtv" "$T/t2rx_in.ts" || { bad "test transport stream"; t2rx_ready=0; }
+if [ $t2rx_ready = 1 ]; then
+  # signals: 5 T2 frames of 8 + 24 symbols each (the first frame is spent on the guard interval lock)
+  #          name       mod rate gi pp   text
+  T2SIG=("q12   0 0 0 4 QPSK 1/2 GI 1/32 PP4"            "q16   1 2 3 1 16-QAM 2/3 GI 1/4 PP1 (frame closing symbol)" \
+         "q64   2 3 0 7 64-QAM 3/4 GI 1/32 PP7 (frame closing symbol)" "q256  3 3 0 4 256-QAM 3/4 GI 1/32 PP4" \
+         "q256g 3 3 3 1 256-QAM 3/4 GI 1/4 PP1 (frame closing symbol)" "q16b  1 1 1 2 16-QAM 3/5 GI 1/16 PP2" \
+         "q64b  2 2 2 3 64-QAM 2/3 GI 1/8 PP3 (frame closing symbol)"  "q12b  0 3 1 5 QPSK 3/4 GI 1/16 PP5 (frame closing symbol)")
+  declare -A T2GI T2TXT
+  for s in "${T2SIG[@]}"; do
+    set -- $s; n=$1; T2GI[$n]=$4; T2TXT[$n]="${*:6}"
+    "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2rx_$n.cf32" --mod "$2" --rate "$3" --gi "$4" --pp "$5" --symbols 24 --frames 5 \
+      >"$T/t2rx_sig_$n.log" 2>&1 || bad "t2_tx_model $n"
+  done
+  t2rn=0
+  t2rx_check() {   # <signal> <what> <bench options...>
+    local n=$1 what=$2 v; shift 2; t2rn=$((t2rn + 1))
+    "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "${T2GI[$n]}" --frames 4 "$@" >"$T/t2rx_$t2rn.log" 2>&1
+    v=$(grep 'VERDICT' "$T/t2rx_$t2rn.log")
+    if echo "$v" | grep -q 'VERDICT: PASS'; then
+      ok "T2 RX, ${T2TXT[$n]}, $what: $(echo "$v" | sed 's/.*PASS  \(.*\) all decoded.*, \(noise [0-9.-]* dB\) below.*/\1, \2 below the cells/')"
+    else bad "T2 RX, ${T2TXT[$n]}, $what (t2rx_$t2rn.log)"; grep -E 'FAIL|core:' "$T/t2rx_$t2rn.log" | head -6; fi
+  }
+  for n in q12 q16 q64 q256 q256g q16b q64b q12b; do t2rx_check $n "clean"; done
+  # the receive daemon's software (app/dvbt/src/dvbt2_demod.h) on the words of three of those runs, played
+  # one after the other with junk in between: word stream cut anywhere, mode changes, packet alignment
+  for n in q16 q64 q12b; do
+    "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "${T2GI[$n]}" --frames 4 --snr 25 --rec "$T/t2rx_$n.u32" >"$T/t2rx_rec_$n.log" 2>&1
+  done
+  if gcc -O2 -Wall -Wextra -I "$TOP/app/dvbt/src" -c "$TOP/app/dvbt/test/dvbt2_demod_check.c" -o "$T/dvbt2_demod_check.o" >"$T/t2rx_demod.log" 2>&1 \
+     && g++ -std=c++20 -O3 -I "$TOP/app/dvbt/src" -I "$Z/include" -I "$Z/src" "$T/dvbt2_demod_check.o" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS \
+          -lpthread -o "$T/dvbt2_demod_check" >>"$T/t2rx_demod.log" 2>&1 \
+     && "$T/dvbt2_demod_check" "$T/t2rx_q16.u32" "$T/t2rx_q64.u32" "$T/t2rx_q12b.u32" "$T/t2rx_q16.u32" --ref "$T/t2rx_in.ts" \
+          --frames 16 --junk 5000 --changes 3 >>"$T/t2rx_demod.log" 2>&1; then
+    ok "T2 RX, dvbt2_demod.h on recorded words: $(grep -o '[0-9]* frames (0 bad, [0-9]* broken)' "$T/t2rx_demod.log"), $(grep -o '[0-9]* mode changes' "$T/t2rx_demod.log")"
+  else bad "T2 RX, dvbt2_demod.h on recorded words (t2rx_demod.log)"; grep FAIL "$T/t2rx_demod.log" | head -5; fi
+  rm -f "$T"/t2rx_*.u32
+  t2rx_check q12   "white noise, 2 dB SNR" --snr 2
+  t2rx_check q64   "white noise, 17 dB SNR" --snr 17
+  t2rx_check q256g "white noise, 22 dB SNR" --snr 22
+  t2rx_check q12   "frequency offset 0.37 carriers" --cfo 0.37
+  t2rx_check q256  "frequency offset -0.45 carriers, 26 dB SNR" --cfo -0.45 --snr 26
+  t2rx_check q16   "frequency offset 3.3 carriers, 3 of them set in the core (ICFO)" --cfo 3.3 --icfo 3
+  t2rx_check q64   "timing offset 1234 samples" --lead 1234
+  t2rx_check q256g "timing offset 2999 samples, 26 dB SNR" --lead 2999 --snr 26
+  t2rx_check q12   "echo -6 dB at 40 samples" --echo 40,-6,70
+  t2rx_check q256  "echo -10 dB at 24 samples, 30 dB SNR" --echo 24,-10,120 --snr 30
+  t2rx_check q16   "echo -6 dB at 120 samples, 25 dB SNR" --echo 120,-6,70 --snr 25
+  t2rx_check q64   "18 dB SNR, 0.45 carriers, 777 samples late, echo -9 dB at 30 samples" --snr 18 --cfo 0.45 --lead 777 --echo 30,-9,200
+  t2rx_check q256  "sample clock +20 ppm" --sfo 20
+  t2rx_check q12   "sample clock -20 ppm, 3 dB SNR" --sfo -20 --snr 3
+  t2rx_check q256  "2 MHz path (x3 decimator), 24 dB SNR" --decim3 --snr 24
+  t2rx_check q12b  "2 MHz path (x3 decimator), 6 dB SNR" --decim3 --snr 6
+  t2rx_check q16   "a sample every third clock, 12 dB SNR" --gap 2 --snr 12
+  t2rx_check q256  "FFT latency 3000 clocks" --lat 3000
+  t2rx_check q256  "input 12 dB lower (100 LSB RMS)" --level 100
+  t2rx_check q64   "input 5 dB higher (700 LSB RMS, clipping at 2047)" --level 700
+
+  # no signal: noise alone must give no P1 and no record
+  python3 -c "import sys, numpy as np; r = np.random.default_rng(7); (r.standard_normal(600000) * 0.7).astype(np.float32).tofile(sys.argv[1])" "$T/t2rx_noise.cf32"
+  for g in 0 3; do
+    c=$("$T/t2rx/tb" "$T/t2rx_noise.cf32" --gi $g 2>&1 | grep '^core:')
+    echo "$c" | grep -q ' 0 P1 symbols .* 0 records' && ok "T2 RX, noise only, GI setting $g: no P1 found, no record sent" \
+      || { bad "T2 RX, noise only, GI setting $g"; echo "  $c"; }
+  done
+  rm -f "$T/t2rx_noise.cf32"
+
+  # Thresholds: white noise in steps of 0.25 dB downwards from <start>, on frames 1..4 of the signal,
+  # the same noisy samples for the RTL (with gi_sync, P1 detection and all) and for t2_rx_model
+  # (told where frame 1 starts). "Decodes" = every FEC block of the 4 frames, stream equal.
+  t2rx_thr() {   # <signal> <start SNR>
+    local n=$1 gi=${T2GI[$1]} s d i rtl=none mdl=none rdone=0 mdone=0
+    local off=$(( 2048 + 32 * (2048 + (2048 >> (5 - gi))) ))
+    for i in $(seq 0 31); do
+      s=$(awk -v a="$2" -v i="$i" 'BEGIN { printf "%.2f", a - 0.25 * i }'); d="$T/t2rx_thr_${n}_$s.cf32"
+      if "$T/t2rx/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "$gi" --frames 4 --snr "$s" --dump "$d" --quiet >/dev/null 2>&1; then
+        [ $rdone = 0 ] && rtl=$s
+      else rdone=1; fi
+      if [ $mdone = 0 ]; then
+        if "$T/t2_rx_model" "$d" --ref "$T/t2rx_in.ts" --offset "$off" --expect-frames 4 --quiet >/dev/null 2>&1; then mdl=$s; else mdone=1; fi
+      fi
+      rm -f "$d"
+      [ $rdone = 1 ] && [ $mdone = 1 ] && break
+    done
+    echo "$rtl $mdl" >"$T/t2rx_thr_$n.txt"
+  }
+  for c in "q12 3" "q16 11" "q64 17.5" "q256 22.5" "q256g 22.5"; do t2rx_thr $c & done; wait
+  for n in q12 q16 q64 q256 q256g; do
+    read -r rtl mdl <"$T/t2rx_thr_$n.txt"
+    if [ "$rtl" != none ] && [ "$mdl" != none ] && awk -v r="$rtl" -v m="$mdl" 'BEGIN { exit !(r - m <= 1.0) }'; then
+      ok "T2 RX threshold, ${T2TXT[$n]}: RTL decodes down to $rtl dB SNR, t2_rx_model down to $mdl dB (loss $(awk -v r="$rtl" -v m="$mdl" 'BEGIN { printf "%.2f", r - m }') dB)"
+    else bad "T2 RX threshold, ${T2TXT[$n]}: RTL $rtl dB, t2_rx_model $mdl dB (loss above 1 dB, or no decode at the start SNR)"; fi
+  done
+
+  # gr-dtv's transmitter, when GNU Radio is there
+  if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then
+    for c in "16qam 2/3 1/32 4 0 12" "64qam 3/5 1/4 1 3 19"; do
+      set -- $c
+      rm -rf "$T/t2rx_gr"
+      PYTHONWARNINGS=ignore python3 "$D/sim/grdtv/grdtv_t2_tx.py" "$T/t2rx_gr.cf32" --mod "$1" --rate "$2" --gi "$3" --pp "$4" \
+        --symbols 24 --frames 5 --dump "$T/t2rx_gr" >"$T/t2rx_gr.log" 2>&1 || bad "grdtv_t2_tx.py $1 $2"
+      t2rn=$((t2rn + 1))
+      "$T/t2rx/tb" "$T/t2rx_gr.cf32" --ref "$T/t2rx_gr/00_ts.u8" --gi "$5" --frames 4 --snr "$6" >"$T/t2rx_$t2rn.log" 2>&1
+      v=$(grep 'VERDICT' "$T/t2rx_$t2rn.log")
+      if echo "$v" | grep -q 'VERDICT: PASS'; then
+        ok "T2 RX, gr-dtv samples $1 $2 GI $3 PP$4, $6 dB SNR: $(echo "$v" | sed 's/.*PASS  \(.*\) all decoded.*, \(noise [0-9.-]* dB\) below.*/\1, \2 below the cells/')"
+      else bad "T2 RX, gr-dtv samples $1 $2 GI $3 PP$4 (t2rx_$t2rn.log)"; grep -E 'FAIL|core:' "$T/t2rx_$t2rn.log" | head -6; fi
+    done
+    rm -rf "$T/t2rx_gr" "$T/t2rx_gr.cf32"
+  else
+    echo "SKIP  T2 RX against gr-dtv samples (GNU Radio gr-dtv not installed)"
+  fi
+
+  # 9. The T2 front end as built into the receiver: rtl/dvbt_rx_axi.v with CTRL[16] = 1. It shares the
+  #    decimator, gi_sync and the FFT port with DVB-T. tb_t2_rx_axi writes and reads the registers over
+  #    AXI-Lite on a clock of its own (CTRL, T2_CFG 0x4C, FFT_CFG; STATUS, CFO_INC, SYM_COUNT, DMA_WORDS,
+  #    T2_STAT 0x50, T2_P1_PEAK 0x54, T2_REC_COUNT 0x58, T2_DROP 0x5C, polled while the samples run),
+  #    gives the DMA words to app/dvbt/src/dvbt2_demod.h and passes only when the transport stream
+  #    equals the transmitter's input and the status registers agree with what went over the ports.
+  #    With --dvbt it receives a DVB-T signal (HW FEC) before and after the T2 signal, writing CTRL only.
+  t2axi_ready=1
+  for b in "t2rxaxi" "t2rxaxi_not2 -GENABLE_T2=0" "t2rxaxi_br -GFFT_IN_BITREV=1"; do
+    set -- $b
+    vb --Mdir "$T/$1" --top-module dvbt_rx_axi ${2:-} -CFLAGS "-std=c++20 -I$Z/include -I$Z/src" -LDFLAGS -lpthread $RX \
+      "$D/sim/tb_t2_rx_axi.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/$1_build.log" 2>&1 \
+      || { bad "build tb_t2_rx_axi ($1)"; t2axi_ready=0; }
+  done
+  if [ $t2axi_ready = 1 ]; then
+    t2an=0
+    t2axi_check() {   # <build> <signal> <what> <bench options...>
+      local b=$1 n=$2 what=$3 v; shift 3; t2an=$((t2an + 1))
+      "$T/$b/tb" "$T/t2rx_$n.cf32" --ref "$T/t2rx_in.ts" --gi "${T2GI[$n]}" "$@" >"$T/t2rxaxi_$t2an.log" 2>&1
+      v=$(grep 'VERDICT' "$T/t2rxaxi_$t2an.log")
+      if echo "$v" | grep -q 'VERDICT: PASS'; then
+        ok "T2 RX in dvbt_rx_axi, ${T2TXT[$n]}, $what: $(echo "$v" | sed 's/.*PASS  //; s/ (from its byte [0-9]*)//')"
+      else bad "T2 RX in dvbt_rx_axi, ${T2TXT[$n]}, $what (t2rxaxi_$t2an.log)"; grep -E 'FAIL|status' "$T/t2rxaxi_$t2an.log" | head -8; fi
+    }
+    t2axi_check t2rxaxi q12   "clean"
+    t2axi_check t2rxaxi q256  "clean"
+    t2axi_check t2rxaxi q64   "white noise, 17 dB SNR" --snr 17
+    t2axi_check t2rxaxi q16   "frequency offset 3.3 carriers, 3 of them in T2_CFG" --cfo 3.3 --icfo 3
+    t2axi_check t2rxaxi q16b  "frequency offset -2.4 carriers, -2 in T2_CFG, 15 dB SNR, on RX2 (CTRL[5])" --cfo -2.4 --icfo -2 --snr 15 --rx2
+    t2axi_check t2rxaxi q256  "2 MHz path (CTRL[4]), 24 dB SNR" --decim3 --snr 24
+    t2axi_check t2rxaxi q64   "FFT_CFG 0x0AA9 (FFT scaled by 32, not 64), FFT latency 3000 clocks" --fftcfg 0AA9 --lat 3000
+    t2axi_check t2rxaxi_br q256 "core built with FFT_IN_BITREV=1, 26 dB SNR" --bitrev --snr 26
+    # DVB-T (QPSK 2/3 at ${SNR} dB, HW FEC), then this T2 signal, then the DVB-T signal again: CTRL writes only
+    t2axi_check t2rxaxi q16   "after DVB-T and before DVB-T in one run, P1 threshold 300" --thr 300 --dvbt "$NOISY"
+    sw_log="$T/t2rxaxi_$t2an.log"
+    t2axi_check t2rxaxi_br q16 "after DVB-T and before DVB-T, core built with FFT_IN_BITREV=1" --bitrev --dvbt "$NOISY"
+    # without T2_CFG the same offset must not decode: the register is what takes the whole carriers out
+    "$T/t2rxaxi/tb" "$T/t2rx_q16.cf32" --ref "$T/t2rx_in.ts" --gi 3 --cfo 3.3 >"$T/t2rxaxi_noicfo.log" 2>&1
+    if grep -q 'VERDICT: FAIL' "$T/t2rxaxi_noicfo.log" && grep -q 'did not find the mode' "$T/t2rxaxi_noicfo.log" \
+       && ! grep -q 'T2_REC_COUNT [0-9]*, DMA_WORDS' "$T/t2rxaxi_noicfo.log"; then
+      ok "T2 RX in dvbt_rx_axi, 3.3 carriers of offset with T2_CFG left at 0: records come, L1 does not decode (as it must)"
+    else bad "T2 RX in dvbt_rx_axi, offset without T2_CFG (t2rxaxi_noicfo.log)"; fi
+    # a core built without the T2 front end: no capability bit, the registers read 0, and DVB-T gives the
+    # same words as the core with the front end gave before it was ever put in T2 mode
+    "$T/t2rxaxi_not2/tb" "$T/t2rx_q16.cf32" --ref "$T/t2rx_in.ts" --no-t2 --dvbt "$NOISY" >"$T/t2rxaxi_not2.log" 2>&1
+    v=$(grep 'VERDICT' "$T/t2rxaxi_not2.log")
+    echo "$v" | grep -q 'VERDICT: PASS' && ok "dvbt_rx_axi built with ENABLE_T2=0: ${v#*PASS  }" \
+      || { bad "dvbt_rx_axi built with ENABLE_T2=0 (t2rxaxi_not2.log)"; grep FAIL "$T/t2rxaxi_not2.log" | head -5; }
+    a0=$(grep '^dvbt\[A\]' "$T/t2rxaxi_not2.log"); a1=$(grep '^dvbt\[A\]' "$sw_log"); b1=$(grep '^dvbt\[B\]' "$sw_log")
+    if [ -n "$a0" ] && [ "$a0" = "$a1" ] && [ "${a1#*: }" = "${b1#*: }" ]; then
+      ok "DVB-T words equal with and without the T2 front end, and before and after T2 mode: ${a0#*ts_locked=1 }"
+    else bad "DVB-T words with / without the T2 front end, before / after T2 mode"; echo "  $a0"; echo "  $a1"; echo "  $b1"; fi
+  fi
+  rm -f "$T"/t2rx_q*.cf32
+fi
+
+# ---- 10. DVB-T2 hardware LDPC decoder (rtl/dvbt2_ldpc_dec.v, docs/t2_ldpc_decoder.md) ----
+# Its own script: tables, lint, RTL against the integer model. The frame error rate step is
+# left out here (about 5 minutes); run sim/run_t2_ldpc.sh by itself for it.
+TMPDIR="$T" FER_FRAMES=0 bash "$D/sim/run_t2_ldpc.sh" >"$T/t2_ldpc.log" 2>&1
+grep -E '^(PASS|FAIL)' "$T/t2_ldpc.log" | sed 's/^PASS  /PASS  T2 LDPC: /; s/^FAIL  /FAIL  T2 LDPC: /'
+grep -q '^FAIL' "$T/t2_ldpc.log" && fail=1
+grep -q '^PASS' "$T/t2_ldpc.log" || { bad "T2 LDPC checks did not run (t2_ldpc.log)"; }
+
+# ---- 11. DVB-T2 hardware receive back end (rtl/dvbt2_rx_be.v, docs/t2_rx_back_end.md) ----
+# Its own script: tables and maps against the software, each block against its model, and the
+# chain front end + back end + LDPC decoder to a transport stream.
+TMPDIR="$T" bash "$D/sim/run_t2_be.sh" >"$T/t2_be.log" 2>&1
+grep -E '^(PASS|FAIL)' "$T/t2_be.log" | sed 's/^PASS  /PASS  T2 back end: /; s/^FAIL  /FAIL  T2 back end: /'
+grep -q '^FAIL' "$T/t2_be.log" && fail=1
+grep -q '^PASS' "$T/t2_be.log" || { bad "T2 back end checks did not run (t2_be.log)"; }
+
+# ---- 12. The DVB-T2 hardware back end as built into the receiver (docs/t2_rx_back_end.md, section 8) ----
+# rtl/dvbt_rx_axi.v with ENABLE_T2_BE=1: dvbt2_rx_be behind the T2 front end, its registers at 0x60..0x78,
+# the decoder clock dclk. tb_t2_rx_axi_be is the driver and the software behind the DMA: registers over
+# AXI-Lite on a clock of its own, L1 from the P2 records, T2_BE_FRAME / T2_BE_CELLS / T2_BE_CTRL written
+# while the samples run, then the FEC block records through BCH, de-scrambling and de-framing to a
+# transport stream that must equal the transmitter's input. dclk runs at 14.6 times the sample clock
+# (100 MHz against 48/7 MS/s) unless said otherwise. The bench runs in rtl/ (the .mem files).
+BEV="rtl/dvbt2_rx_be.v rtl/dvbt2_be_corr.v rtl/dvbt2_be_map.v rtl/dvbt2_be_cells.v rtl/dvbt2_be_demap.v rtl/dvbt2_be_out.v \
+     rtl/dvbt2_ldpc_dec.v rtl/dvbt2_ldpc_ram.v rtl/dvbt2_ldpc_ram_be.v rtl/dvbt2_ldpc_rot.v"
+# Lint: the wrapper and dvbt_rx_core.v under the full -Wall of section 1; the back end's own files with the
+# style warnings off that run_t2_be.sh has off for them (blocking assignments in functions, unused bits).
+{ echo '`verilator_config'
+  for f in 'dvbt2_be_*.v' 'dvbt2_rx_be.v' 'dvbt2_ldpc_*.v'; do
+    for r in BLKSEQ UNUSEDSIGNAL UNUSEDPARAM DECLFILENAME PINCONNECTEMPTY; do echo "lint_off -rule $r -file \"*/$f\""; done
+  done; } >"$T/t2be_lint.vlt"
+for c in "be1 -GENABLE_T2_BE=1|HW FEC 1" "be1_nofec -GENABLE_T2_BE=1 -GENABLE_HW_FEC=0|HW FEC 0" "be1_br -GENABLE_T2_BE=1 -GFFT_IN_BITREV=1|HW FEC 1, FFT_IN_BITREV=1"; do
+  set -- ${c%%|*}; n=$1; shift
+  verilator --lint-only -Wall -Irtl "$@" "$T/t2be_lint.vlt" $RX $BEV --top-module dvbt_rx_axi >"$T/lint_rx_$n.log" 2>&1 \
+    && ok "lint RX with the T2 back end (${c#*|})" || { bad "lint RX with the T2 back end (${c#*|})"; head -20 "$T/lint_rx_$n.log"; }
+done
+verilator --lint-only -Wall -Irtl -GENABLE_T2_BE=0 $RX --top-module dvbt_rx_axi >"$T/lint_rx_be0.log" 2>&1 \
+  && ok "lint RX (ENABLE_T2_BE=0 given: without the T2 back end, as the lines of section 1)" || { bad "lint RX (ENABLE_T2_BE=0)"; head -20 "$T/lint_rx_be0.log"; }
+verilator --lint-only -Wall -Irtl -GENABLE_T2=0 -GENABLE_T2_BE=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_be1_not2.log" 2>&1 \
+  && ok "lint RX (ENABLE_T2_BE=1 without the T2 front end: no back end is built)" || { bad "lint RX (ENABLE_T2_BE=1, ENABLE_T2=0)"; head -20 "$T/lint_rx_be1_not2.log"; }
+if [ "${t2rx_ready:-0}" = 1 ]; then
+  t2be_ready=1
+  for b in "t2be -GENABLE_T2_BE=1 $BEV" "t2be0"; do
+    set -- $b; n=$1; shift
+    vb --Mdir "$T/$n" --top-module dvbt_rx_axi -CFLAGS "-std=c++20 -I$Z/include -I$Z/src -I$D/sim" -LDFLAGS -lpthread "$@" $RX \
+      "$D/sim/tb_t2_rx_axi_be.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/${n}_build.log" 2>&1 \
+      || { bad "build tb_t2_rx_axi_be ($n)"; t2be_ready=0; }
+  done
+  #        name   mod rate gi pp frames
+  for s in "q12   0 0 0 4 5" "q16   1 2 3 1 5" "q64   2 3 0 7 5" "q256  3 3 0 4 5" "q16l  1 2 0 4 9" "q256l 3 3 0 4 9"; do
+    set -- $s
+    "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2be_$1.cf32" --mod "$2" --rate "$3" --gi "$4" --pp "$5" --symbols 24 --frames "$6" \
+      >"$T/t2be_sig_$1.log" 2>&1 &
+  done
+  wait
+  for n in q12 q16 q64 q256 q16l q256l; do [ -s "$T/t2be_$n.cf32" ] || { bad "t2_tx_model $n (section 12)"; t2be_ready=0; }; done
+  if [ $t2be_ready = 1 ]; then
+    #      tag     build signal gi  text | bench options
+    BEC=("q12     t2be  q12   0 QPSK 1/2 GI 1/32 PP4, clean|"
+         "q16     t2be  q16   3 16-QAM 2/3 GI 1/4 PP1 (frame closing symbol), clean|"
+         "q64n    t2be  q64   0 64-QAM 3/4 GI 1/32 PP7 (frame closing symbol), white noise, 18 dB SNR|--snr 18"
+         "q256    t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, clean|"
+         "q256s   t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, sample clock +20 ppm|--sfo 20"
+         "q256sn  t2be  q256  0 256-QAM 3/4 GI 1/32 PP4, sample clock -20 ppm, 24 dB SNR|--sfo -20 --snr 24"
+         "q12sn   t2be  q12   0 QPSK 1/2 GI 1/32 PP4, sample clock +20 ppm, 3 dB SNR, 0.37 carriers of frequency offset|--sfo 20 --snr 3 --cfo 0.37"
+         "q64slow t2be  q64   0 64-QAM 3/4 GI 1/32 PP7, dclk 8.6 times the sample clock, no P2 records (T2_BE_CTRL[1] = 0)|--dclk 17 --nofwd"
+         "q12fast t2be  q12   0 QPSK 1/2 GI 1/32 PP4, dclk 20.9 times the sample clock, 30 iterations allowed|--dclk 7 --iters 30"
+         "seq16   t2be  q16l  0 16-QAM 2/3: symbol records, back end, restart by a register write, symbol records, DVB-T; writes in the middle of a record|--seq --frames 2 --delay 900 --rewrite --dvbt $NOISY"
+         "seq256  t2be  q256l 0 256-QAM 3/4 at 26 dB SNR: symbol records, back end, symbol records; writes in the middle of a record|--seq --frames 2 --delay 1300 --snr 26"
+         "seq16b  t2be  q16l  0 16-QAM 2/3: symbol records, back end, symbol records; writes right after a record|--seq --frames 2"
+         "idle    t2be  q12   0 QPSK 1/2, back end never enabled|--idle"
+         "nobe    t2be0 q12   0 QPSK 1/2, core built with ENABLE_T2_BE=0|--no-be")
+    for c in "${BEC[@]}"; do
+      set -- ${c%%|*}
+      ( cd rtl && "$T/$2/tb" "$T/t2be_$3.cf32" --ref "$T/t2rx_in.ts" --gi "$4" ${c#*|} ) >"$T/t2be_$1.log" 2>&1 &
+    done
+    wait
+    for c in "${BEC[@]}"; do
+      set -- ${c%%|*}
+      v=$(grep 'VERDICT' "$T/t2be_$1.log")
+      if echo "$v" | grep -q 'VERDICT: PASS'; then ok "T2 back end in dvbt_rx_axi, ${*:5}: ${v#*PASS  }"
+      else bad "T2 back end in dvbt_rx_axi, ${*:5} (t2be_$1.log)"; grep -E 'FAIL|stream:' "$T/t2be_$1.log" | head -8; fi
+    done
+    # without the back end the DMA words of a T2 run are those of a core that has it and never enables it
+    d0=$(grep '^dma: ' "$T/t2be_nobe.log"); d1=$(grep '^dma: ' "$T/t2be_idle.log")
+    if [ -n "$d0" ] && [ "$d0" = "$d1" ]; then ok "T2 symbol records equal with and without the back end in the build: ${d0#dma: }"
+    else bad "T2 symbol records with / without the back end in the build"; echo "  $d0"; echo "  $d1"; fi
+    # DVB-T after the back end was used: the words of section 9's DVB-T pass (same signal, core without the back end)
+    b2=$(grep '^dvbt\[B\]' "$T/t2be_seq16.log"); a1=""; [ -n "${sw_log:-}" ] && a1=$(grep '^dvbt\[A\]' "$sw_log")
+    if [ -n "$b2" ] && [ "${a1#*: }" = "${b2#*: }" ]; then ok "DVB-T words after the T2 back end equal those of the core without it (section 9): ${b2#*ts_locked=1 }"
+    else bad "DVB-T words after the T2 back end against section 9"; echo "  $a1"; echo "  $b2"; fi
+  fi
+  rm -f "$T"/t2be_*.cf32
+else
+  bad "T2 back end in dvbt_rx_axi: not run (section 8 did not build its signal generator)"
+fi
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail
