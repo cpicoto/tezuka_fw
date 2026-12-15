@@ -1,5 +1,6 @@
 #!/bin/bash
-# GET/POST /api/tx/standard (transmit daemon) and /api/standard (receive daemon), doc/dvbt_api_standard.md.
+# GET/POST /api/tx/standard (transmit daemon) and /api/standard (receive daemon), doc/dvbt_api_standard.md,
+# TX start while inhibited, and the receiver channel over a restart.
 # Runs both daemons on a PC with a file in place of /dev/mem (devmem_shim.c). Needs root: /boot is replaced
 # by an empty one for this script only (unshare). Use: make all && sudo test/api_standard.sh
 [ -n "$API_STD_NS" ] || exec env API_STD_NS=1 unshare -m bash "$0" "$@"
@@ -84,6 +85,54 @@ t "tx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/standard '
 t "tx: start in DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/start '{"freq_mhz":1265,"standard":"dvbt2"}'
 t "tx: still DVB-T" 200 "j['standard']=='dvbt' and not j['on_air']" $TXP /api/tx/status
 t "rx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $RXP /api/standard '{"standard":"dvbt2"}'
+stop
+
+echo "== TX INHIBIT (issue 68)"
+start 000700FF 0006007F
+curl -s -d '{"inhibit":true}' localhost:$TXP/api/tx/inhibit > /dev/null
+curl -s localhost:$TXP/api/tx/status > "$T/before"; : > /boot/dvbt/access.log
+t "tx: start refused while inhibited" 409 "j['ok'] is False and j['code']=='inhibited' and 'INHIBIT' in j['error']" $TXP /api/tx/start '{"freq_mhz":1266,"standard":"dvbt","source":"udp","auto_key":true}'
+t "tx: the refused start changed nothing" 200 "j['inhibit'] and not j['armed'] and all(j[k]==json.load(open('$T/before'))[k] for k in ('on_air','auto_key','freq_mhz','bw_mhz'))" $TXP /api/tx/status
+grep -q TX_START /boot/dvbt/access.log && { echo "FAIL tx: TX_START in the access log"; fail=1; } || echo "PASS tx: no TX_START in the access log"
+curl -s -d '{"inhibit":false}' localhost:$TXP/api/tx/inhibit > /dev/null
+t "tx: start accepted again" 200 "j['ok'] and j['armed'] and j['freq_mhz']==1266" $TXP /api/tx/start '{"freq_mhz":1266,"standard":"dvbt","source":"udp","auto_key":true}'
+grep -q TX_START /boot/dvbt/access.log && echo "PASS tx: TX_START logged" || { echo "FAIL tx: no TX_START in the access log"; fail=1; }
+stop
+
+echo "== receiver channel over a restart (files in place of the radio)"
+mount -t tmpfs none /sys/bus && mkdir -p /sys/bus/iio/devices/iio:device0 || exit 1
+IIO=/sys/bus/iio/devices/iio:device0
+radio_boot() {   # the radio as S99dvbt leaves it
+    echo 2400000000 > $IIO/out_altvoltage0_RX_LO_frequency; echo 6857143 > $IIO/in_voltage_sampling_frequency
+    echo 6857143 > $IIO/out_voltage_sampling_frequency; echo 6500000 > $IIO/in_voltage_rf_bandwidth
+    echo 1 > $IIO/out_altvoltage1_TX_LO_powerdown; echo slow_attack > $IIO/in_voltage0_gain_control_mode
+    echo slow_attack > $IIO/in_voltage1_gain_control_mode; echo -89 > $IIO/out_voltage0_hardwaregain; echo -89 > $IIO/out_voltage1_hardwaregain
+}
+tuned() { t "$1" 200 "(j['freq_hz'],j['bw_mhz'],j['standard'])==($2)" $RXP /api/status; }
+F=/boot/dvbt/rx_tune.json
+rm -f $F /boot/dvbt/rx_last.json; echo dvbt > /boot/dvbt/rx_standard; radio_boot
+start 000700FF 0006007F; sleep 1.5
+tuned "rx: no saved channel: the radio stays as it is" "2400000000,6,'dvbt'"
+t "rx: tune" 200 "j['ok']" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":2,"rf_port":1}'
+[ -e $F ] && { echo "FAIL rx: channel written at once"; fail=1; }
+sleep 5; [ -e $F ] && echo "PASS rx: channel saved after it settled" || { echo "FAIL rx: channel not saved"; fail=1; }
+M=$(stat -c %Y%i $F); curl -s -d '{"freq_mhz":435.25,"bw_mhz":2,"rf_port":1}' localhost:$RXP/api/config > /dev/null; sleep 5
+[ "$M" = "$(stat -c %Y%i $F)" ] && echo "PASS rx: the same channel again writes nothing" || { echo "FAIL rx: file written again"; fail=1; }
+stop; radio_boot; start 000700FF 0006007F; sleep 1.5
+tuned "rx: 435.25 MHz, 2 MHz kept over a restart" "435250000,2,'dvbt'"
+[ $((0x$(ctrl 43C30000) >> 4 & 1)) = 1 ] && echo "PASS rx: CTRL[4] set for 2 MHz" || { echo "FAIL rx: CTRL $(ctrl 43C30000)"; fail=1; }
+curl -s -d '{"freq_mhz":1255,"bw_mhz":6,"gain_mode":"manual","gain_db":31}' localhost:$RXP/api/config > /dev/null
+stop; radio_boot; start 000700FF 0006007F; sleep 1.5
+tuned "rx: a change just before the stop is kept" "1255000000,6,'dvbt'"
+[ "$(cat $IIO/in_voltage0_gain_control_mode) $(cat $IIO/in_voltage0_hardwaregain)" = "manual 31" ] && echo "PASS rx: manual gain kept" || { echo "FAIL rx: gain $(cat $IIO/in_voltage0_gain_control_mode)"; fail=1; }
+t "rx: DVB-T2 at 1.7 MHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":1.7,"standard":"dvbt2"}'
+stop; radio_boot; start 000700FF 0006007F; sleep 1.5
+tuned "rx: DVB-T2 channel kept over a restart" "435250000,1.7,'dvbt2'"
+[ "$(cat $IIO/in_voltage_sampling_frequency)" = 5535211 ] && echo "PASS rx: DVB-T2 sample rate" || { echo "FAIL rx: rate $(cat $IIO/in_voltage_sampling_frequency)"; fail=1; }
+stop; echo '{"freq_hz":12,"bw_mhz":2}' > $F; echo dvbt > /boot/dvbt/rx_standard; radio_boot
+echo '{"freq_hz":1265000000,"bw_mhz":6,"gi":0,"code":1,"constellation":0,"modulation":"QPSK"}' > /boot/dvbt/rx_last.json
+start 000700FF 0006007F; sleep 1.5
+tuned "rx: a damaged file is ignored, the last good lock is used" "1265000000,6,'dvbt'"
 stop
 [ $fail = 0 ] && echo "ALL PASS" || echo "FAILED"
 exit $fail

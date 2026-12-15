@@ -3127,6 +3127,23 @@ async function pollSdr() {
   }
 }
 
+// The transmitter mutes itself when no heartbeat comes for a while (deadman). Browsers slow the timers of a
+// hidden tab down to one run a minute, but not those of a worker, so a worker gives the beat. The page sends
+// it: a page that is closed or hangs stops sending, and the transmitter goes off the air.
+function txHeartbeatTimer(beat) {
+  try {
+    const url = URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 3000);'], { type: 'application/javascript' }));
+    const wk = new Worker(url);
+    URL.revokeObjectURL(url);
+    let fb = null;
+    wk.onmessage = beat;
+    wk.onerror = () => { if (!fb) fb = setInterval(beat, 3000); };
+    return wk;
+  } catch (e) {
+    return setInterval(beat, 3000);
+  }
+}
+
 (async () => {
   if (IS_RX_POPOUT) {
     // Pop-out RX monitor: skip camera/TX setup & use lightweight RX status poll -> zero latency spikes
@@ -3145,14 +3162,14 @@ async function pollSdr() {
   syncTxPresetsFromSdr();
   setInterval(pollSdr, 1200);
   // Control-link deadman heartbeat every 3 s while streaming
-  setInterval(() => {
+  window.txHeartbeat = txHeartbeatTimer(() => {
     if (!streaming) return;
     fetch(TX_HTTP + '/api/tx/heartbeat', {
       method: 'POST', credentials: 'same-origin',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: '{}'
     }).catch(() => {});
-  }, 3000);
+  });
 })();
 </script>
 </body>
