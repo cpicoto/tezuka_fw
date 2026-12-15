@@ -122,7 +122,9 @@ it (for example to `autorun.sh.dvbt-old`) once the image's own DVB-T is wanted; 
 Seen twice on a PlutoSky R2 on 15 Dec 2026 (issue 69). The board was not dead and the SD card was fine: U-Boot had
 started from the card, drawn its menu and stopped in the countdown. Its console goes to USB as well
 (`stdout=serial@e0001000,usbacm` in `board/tezuka/common/uboot-env.txt`), and the link to the PC gave only errors
-(`EP0/in FAIL`). Check this before suspecting the card, the power supply or the board:
+(`EP0/in FAIL`). DVB-T images with the fix for issue 69 leave USB out of `stdin`, `stdout` and `stderr` in `uEnv.txt`
+(`postimage-dvbt.sh`), so their menu shows on the serial port only; a start with the cable on a PC is still to be
+tested. With an older `uEnv.txt` on the card, check this before suspecting the card, the power supply or the board:
 
 1. On the PC look for the USB device `VID_0000&PID_0000`, "USB download gadget", and its serial port (Windows:
    `Get-PnpDevice -PresentOnly | Where-Object InstanceId -match 'VID_0000'`).
