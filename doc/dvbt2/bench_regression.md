@@ -130,10 +130,19 @@ antennas, built-in test card. The B210 recordings were decoded offline with
 | DVB-T2 2 MHz 16-QAM 2/3 | 125 frames in a row, 0 of 3125 blocks bad, 24.5 dB | 33 to 45 % of the frames dropped, MER reads 16 dB |
 | DVB-T2 1.7 MHz QPSK 2/3 | 126 frames in a row, 0 of 1134 blocks bad | locked in two of three runs, 16 % of the frames dropped |
 
-The dropped frames are from the receiver before the change for issue 60. Repeat
-the three DVB-T2 rows with the changed one, and note `frames`, `frames_skipped`,
-`frames_broken` and `resyncs` of `GET /api/status`: skipped = the processor is too
-slow, broken = symbols lost before the program saw them.
+The dropped frames are from the receiver before the change for issue 60. With the
+changed one (commit 4910a9b, 14 Dec 2026), which is the baseline from now on:
+
+| Mode | On the air | Frames decoded | Skipped | Broken | Blocks bad | Processor |
+|---|---|---|---|---|---|---|
+| DVB-T2 1.7 MHz QPSK 2/3 | 283 s | 3969 | 0 | 10, at a retune by a client; then 0 in 3800 | 0 of 35721 | 75 % of 200 % |
+| DVB-T2 2 MHz QPSK 2/3 | 140 s | 2191 | 0 | 0 | 0 of 26292 | 100 % |
+| DVB-T2 2 MHz 16-QAM 2/3 | 150 s | 2296 | 3 | 0 | 0 of 57400 | 130 to 165 % |
+
+When this is repeated, note `frames`, `frames_skipped`, `frames_broken` and
+`resyncs` of `GET /api/status`: skipped = the processor is too slow, broken =
+symbols lost before the program saw them. Close other clients of the receiver
+first, or make sure that they do not tune it.
 
 A change passes when no row gets worse. The target for the DVB-T2 rows is 0
 dropped frames.

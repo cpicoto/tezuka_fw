@@ -691,8 +691,9 @@ path has never run.
   of the DMA at a multiple of its speed. On two processors of the PC,
   without AVX2, times the speed of the signal, before and after:
   1.7 MHz QPSK 2/3 20 and 60, 2 MHz QPSK 2/3 16 and 46, 2 MHz 16-QAM 2/3
-  11 and 20. The boards are about 20 times slower than that PC. Not yet
-  measured on a board.
+  11 and 20. On the LibreSDR: 2.0, 1.5 and 1.2 times. Over the air, from
+  the PlutoSky R2: 0 of 2191 frames lost at 2 MHz QPSK, 3 of 2299 at
+  2 MHz 16-QAM, 0 of the last 3800 at 1.7 MHz QPSK.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

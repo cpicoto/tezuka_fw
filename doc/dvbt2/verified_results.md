@@ -39,15 +39,20 @@ are refused.
 
 PlutoSky R2 TX2 to LibreSDR RX1, 435.25 MHz, antennas.
 
-| Mode | Result |
-|---|---|
-| 2 MHz QPSK 2/3 | locks, 0 bad blocks, 27 to 29 % of the frames lost (issue 60) |
-| 2 MHz 16-QAM 2/3 | locks, 33 to 45 % of the frames lost; the MER reads about 8 dB low (issue 62) |
-| 1.7 MHz QPSK 2/3 | locked in 2 of 3 runs (issue 61), 16 % of the frames lost, test card visible |
+| Mode | Before the change for issue 60 | Commit 4910a9b |
+|---|---|---|
+| 2 MHz QPSK 2/3 | locks, 0 bad blocks, 27 to 29 % of the frames lost | **2191 frames decoded, 0 lost**, 0 of 26292 blocks bad, 140 s on the air, MER 25 to 26 dB |
+| 2 MHz 16-QAM 2/3 | 33 to 45 % of the frames lost; the MER reads about 8 dB low (issue 62) | 2296 frames decoded, **3 skipped (0.13 %)**, 0 of 57400 blocks bad, 150 s on the air, MER 26 dB |
+| 1.7 MHz QPSK 2/3 | locked in 2 of 3 runs (issue 61), 16 % of the frames lost, test card visible | 3969 frames decoded; **0 lost in the last 3800** (4 minutes), 0 of 35721 blocks bad. 10 frames broke before that, when a client tuned the receiver to another frequency |
 
-These figures are from before the receiver was changed for issue 60: it decoded each frame in the thread that empties the
-DMA, and nothing was received meanwhile. On the PC the same loss was reproduced and is gone at the boards' speed
-(section 5). The changed receiver has not run on a board yet.
+The old receiver decoded each frame in the thread that empties the DMA, and nothing was received meanwhile. Lost is
+counted from lock to the end of the transmission, as `frames_broken` plus `frames_skipped` of `GET /api/status`. The
+receiver used 75, 100 and 130 to 165 % of a processor (of 200 %) for 1.7 MHz QPSK, 2 MHz QPSK and 2 MHz 16-QAM. In the
+1.7 MHz run the MER read 26 to 27 dB before the receiver was tuned away and back, and 15 to 16 dB after it; cause unknown
+(issue 62). Only the counters were checked, not the picture.
+
+The same program with a made-up signal on the LibreSDR (`dvbt2_rx_load`, 120 frames, transmitter muted) decodes at 2.0,
+1.5 and 1.2 times the speed of the signal for 1.7 MHz QPSK, 2 MHz QPSK and 2 MHz 16-QAM: 16-QAM has little reserve.
 
 DVB-T on the same DVB-T2 bitstreams, same direction: 2 MHz QPSK 2/3 at 28 dB MER with 0 bad packets of 26240;
 6 MHz QPSK 2/3 at 28 dB, also played by the TBS 5530.
@@ -62,9 +67,9 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 
 | Test | Result |
 |---|---|
-| `make test` in `app/dvbt` | 8 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (41), test card player and stop detection |
+| `make test` in `app/dvbt` | 9 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (41), test card player and stop detection |
 | `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 35 checks pass |
-| `fpga/dvbt/sim/run_checks.sh` | 210 lines pass; DVB-T lines unchanged |
+| `fpga/dvbt/sim/run_checks.sh` | 211 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
 
 The software receiver through a model of the DMA (`test/dvbt2_rx_load.cpp`, part of `make test`; two processors, no AVX2,
@@ -95,11 +100,11 @@ stand for 1 and 1.5 times on a board:
 ## 7. Not verified
 
 - Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
-  the frames are lost (issue 60, measured before the change of section 5).
+  the frames are lost (issue 60, measured before the change; not repeated).
 - Reception on the LibreSDR with the decoder at normal priority: not measured again.
 - The LibreSDR as a DVB-T2 transmitter; the PlutoSky R2 as a receiver of another station's DVB-T2 signal.
 - Repeater operation with DVB-T2 on either side, over the air.
-- Runs of 10 minutes. The longest clean one is 232 s.
+- Runs of 10 minutes. The longest clean one is 4 minutes.
 - 64-QAM and 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
 - H.265 over the air to a receiver, and from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
