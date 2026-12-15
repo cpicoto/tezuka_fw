@@ -103,12 +103,15 @@ module dvbt_rx_core #(
     );
 
     // Block 1: GI Sync & Fractional CFO Corrector
+    wire signed [1:0] cp_wrap_step;
+
     gi_sync #(
         .N_FFT(2048)
     ) u_gi_sync (
         .clk           (clk),
         .rst_n         (core_rst_n),
         .gi_sel        (gi_sel),
+        .cp_wrap_step  (cp_wrap_step),
         .in_valid      (gi_in_valid),
         .in_i          (gi_in_i),
         .in_q          (gi_in_q),
@@ -162,7 +165,8 @@ module dvbt_rx_core #(
         .mer_count     (mer_count),
         .tps_bits      (tps_bits),
         .tps_weak      (tps_weak),
-        .tps_count     (tps_count)
+        .tps_count     (tps_count),
+        .cp_wrap_step  (cp_wrap_step)
     );
 
     // Block 4: 2K Symbol + Bit De-interleaver + Demux (QPSK/16-QAM/64-QAM) + 32-bit DMA Packer
