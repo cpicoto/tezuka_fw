@@ -658,7 +658,7 @@ typedef struct {
 
 static void ts_ring_init(TsInRing* r) {
     memset(r, 0, sizeof(*r));
-    pthread_mutex_init(&r->mtx, NULL);
+    rt_mutex_init(&r->mtx);
     r->awaiting_first = 1;
     r->payload_pct = -1;
 }
@@ -5738,7 +5738,7 @@ int main(int argc, char** argv) {
     vcxo_open();
 
     memset(&g_tx, 0, sizeof(g_tx));
-    pthread_mutex_init(&g_tx.lock, NULL);
+    rt_mutex_init(&g_tx.lock);
     ts_ring_init(&g_tx.ring);
     g_tx.fpga        = &fpga;
     g_tx.freq_mhz    = 0.0; // Unset until configured by operator or loaded from tx_rf.json

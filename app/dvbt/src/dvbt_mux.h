@@ -45,6 +45,7 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include "dvbt_rtmutex.h"
 #include "dvbt_si.h"
 #include "dvbt_codec.h"
 
@@ -218,12 +219,12 @@ static inline int64_t mux_now_ns(void) {
 
 static inline void mux_init(Mux* m) {
     memset(m, 0, sizeof(*m));
-    pthread_mutex_init(&m->lock, NULL);
+    rt_mutex_init(&m->lock);
     m->tsid = 435; m->onid = 435; m->network_id = 435;
     snprintf(m->network_name, sizeof(m->network_name), "TEZUKA");
     for (int i = 0; i < MUX_MAX_SRC; ++i) {
         MuxSource* s = &m->src[i];
-        pthread_mutex_init(&s->lock, NULL);
+        rt_mutex_init(&s->lock);
         s->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         s->in_pmt_ver = -1;
         s->sid = (uint16_t)(435 + i);
@@ -234,7 +235,7 @@ static inline void mux_init(Mux* m) {
     }
     {
         MuxSource* a = &m->aux.s;
-        pthread_mutex_init(&a->lock, NULL);
+        rt_mutex_init(&a->lock);
         a->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         a->in_pmt_ver = -1;
         a->is_aux = 1;

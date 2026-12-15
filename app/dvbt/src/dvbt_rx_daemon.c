@@ -4316,6 +4316,15 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     }
     fprintf(stderr, "[t2] DVB-T2 reception on (%s%s)\n", in->use_dma ? "FPGA front end" : "recorded words",
             be_on ? ", hardware back end" : "");
+    // Decode at normal priority. The software decoder can take all the processor time of both cores, and at real
+    // time priority (the image has no limit on that) nothing else on the board runs then: a transmission on the same
+    // board stops (issue 66). The DMA ring holds several hundred ms, so the reader does not need real time here.
+    int old_pol = sched_getscheduler(0);
+    struct sched_param old_sp, norm_sp;
+    memset(&norm_sp, 0, sizeof(norm_sp));
+    int was_rt = (old_pol == SCHED_FIFO || old_pol == SCHED_RR) && sched_getparam(0, &old_sp) == 0;
+    if (was_rt && sched_setscheduler(0, SCHED_OTHER, &norm_sp) != 0)
+        fprintf(stderr, "[t2] cannot leave real time priority (errno=%d)\n", errno);
     double now = now_sec(), t_stat = now, t_acq = now, t_try = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
     uint64_t last_pkts = ts->ok_pkts;
@@ -4511,6 +4520,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         }
     }
 
+    if (was_rt) (void)sched_setscheduler(0, old_pol, &old_sp);
     fprintf(stderr, "[t2] DVB-T2 reception off: %u frames (%u with bad blocks, %u broken), L1 ok %u failed %u, "
                     "%llu packets, %llu CRC errors\n",
             s->frames, s->frames_bad, s->frames_broken, s->l1_ok, s->l1_fail, (unsigned long long)s->packets,
