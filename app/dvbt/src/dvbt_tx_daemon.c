@@ -53,6 +53,7 @@
 #include "dvbt_perf.h"
 #include "dvbt_mux.h"
 #include "dvbt_aux.h"
+#include "dvbt_tx_wd.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
 #include "dvbt_codec.h"
@@ -918,7 +919,7 @@ typedef struct {
     int      catchup_ms;       // live catch-up: shed nulls only above this backlog (default 50; -C; 0 = off)
     double   keyup_ms;         // last key-up: first input packet -> RF unmuted
     double   last_unkey_ms;    // last unkey: last input packet -> RF muted
-    char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | deadman | tot
+    char     unkey_reason[16]; // eof | idle | stop | inhibit | restart | dma_error | underrun | stall | deadman | tot
     double   keyup_t0;
     int      keyup_prekey;     // last key-up was a pre-key (no input yet in this session)
     int      prekey_keep_pkts; // pre-roll kept when the input starts after a pre-key
@@ -931,6 +932,8 @@ typedef struct {
     double   last_ctrl_hb_ts;  // now_sec() of last operator/admin heartbeat, TX start, WS frame, or repeater input
     double   rpt_last_rx_ts;   // now_sec() of the last TS payload from the local receiver (UDP from 127.0.0.1);
                                // while the repeater retransmits a received signal, that input is the heartbeat
+    double   tot_hold_t0;      // restarted by the signal watchdog: the time-out timer counts from here, not from the new session
+    uint32_t tx_stalls;        // times the signal watchdog found the modulator stopped, since the start
     int      safety_tripped;   // 1 = deadman tripped, 2 = TOT tripped (cleared on explicit TX start/stop)
     double   tot_ref_t;        // TOT counts from the later of key-up and this (operating-mode changes)
 
@@ -1028,6 +1031,7 @@ static void sess_end(TxDaemon* d) {
         d->sess.t1 = now_sec();
         d->sess.active = 0;
     }
+    d->tot_hold_t0 = 0.0;
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -1428,7 +1432,8 @@ static int tx_eff_tot_sec_locked(const TxDaemon* d) {
 // Seconds the TOT has counted so far: from key-up, or from the last operating-mode change if later
 static double tx_tot_elapsed_locked(const TxDaemon* d, double now) {
     if (!(d->on_air && d->sess.active && d->sess.t0 > 0.0)) return 0.0;
-    double ref = d->sess.t0 > d->tot_ref_t ? d->sess.t0 : d->tot_ref_t;
+    double t0 = d->tot_hold_t0 > 0.0 ? d->tot_hold_t0 : d->sess.t0;
+    double ref = t0 > d->tot_ref_t ? t0 : d->tot_ref_t;
     double e = now - ref;
     return e > 0.0 ? e : 0.0;
 }
@@ -1477,6 +1482,12 @@ static int tx_safety_check_locked(const TxDaemon* d, int* out_limit_sec) {
     return 0;
 }
 
+static TxStallWd g_tx_wd;        // signal watchdog (dvbt_tx_wd.h), modulator thread only
+
+static int tx_stalled(const TxDaemon* d) {
+    return d->fpga && d->fpga->regs && tx_stall_check(&g_tx_wd, d->fpga->regs[TX_REG_SYM_COUNT], now_sec());
+}
+
 static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
     const uint8_t* p = (const uint8_t*)buf;
     while (len > 0 && !g_stop) {
@@ -1495,6 +1506,7 @@ static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
         if (!keep) return -2;
         if (trip == 1) return -3; // deadman
         if (trip == 2) return -4; // TOT
+        if (tx_stalled(d)) return -5;
 
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
         int pr = poll(&pfd, 1, 50);
@@ -1535,6 +1547,7 @@ static int tx_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDae
         if (trip == 2) return -4; // TOT
 
         int rc = iio_dma_tx_push(dma, buf, len, 50);
+        if (rc >= 0 && tx_stalled(d)) return -5;
         if (rc == 0) return 0;
         if (rc == 1) continue; // 50 ms poll timeout — re-check stop/inhibit/deadman
         return -1;
@@ -1588,12 +1601,13 @@ static void* tx_mod_thread(void* arg) {
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
-    FILE*    mux_file = NULL;     // test card in mux mode: paced by its own bit rate into source 0
-    double   mux_file_bps = 0.0;
-    int64_t  mux_file_t0 = 0;
-    long     mux_file_pushed = 0;
+    static AuxCard tx_card;       // the test card file, played at its own speed (dvbt_aux.h)
+    int      card_on = 0;         // it could be loaded; else the file goes out packet by packet (f_ts)
+    int64_t  card_slot = 0;       // output packets since key-up
     uint32_t und_win_base = 0;
     double   und_win_t0 = 0.0;
+    int      stall_n = 0;         // restarts by the signal watchdog since stall_t0
+    double   stall_t0 = 0.0;
     int      emer_logged = 0;
     int      mux_ovl_logged = 0;  // an overload episode of the main program is in the access log
     uint64_t mux_ovl_drops0 = 0;
@@ -1932,6 +1946,31 @@ static void* tx_mod_thread(void* arg) {
                     pthread_mutex_unlock(&d->lock);
                     continue;
                 }
+                // Play the card at its own speed, in a version that fits this mode. Without that a card that is
+                // bigger than the channel plays too slowly, and its PCRs are wrong in every other channel.
+                char used[540];
+                int net = dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
+                int crc = aux_card_load_fit(&tx_card, fpath, net, used, sizeof(used));
+                card_on = (crc >= 0);
+                card_slot = 0;
+                pthread_mutex_lock(&g_mux.lock);
+                int mux_cfg = g_mux.enabled;
+                pthread_mutex_unlock(&g_mux.lock);
+                if (crc == 1 && !mux_cfg) {
+                    fclose(f_ts); f_ts = NULL;
+                    rf_tx_restore_duplex_clock();
+                    pthread_mutex_lock(&d->lock);
+                    d->want_run = 0;
+                    snprintf(d->status_msg, sizeof(d->status_msg),
+                             "Error: the test card needs %.2f Mbit/s, this mode carries %.2f; use a wider or faster mode or add a smaller card",
+                             tx_card.kbps / 1000.0, (double)net / 1e6);
+                    pthread_mutex_unlock(&d->lock);
+                    fprintf(stderr, "[tx] test card %s: %.0f kbit/s does not fit %d kbit/s\n", fpath, tx_card.kbps, net / 1000);
+                    continue;
+                }
+                if (crc < 0) fprintf(stderr, "[tx] test card %s: not played at its own speed (code %d)\n", fpath, crc);
+                else fprintf(stderr, "[tx] test card %s: %.0f of %d kbit/s, loop %.2f s\n", used, tx_card.kbps, net / 1000,
+                             (double)tx_card.period27 / 27e6);
             } else {
                 // Pre-buffer ~20 ms of TS packets scaled to active muxrate for smooth CBR start
                 int cur_mux = dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
@@ -1956,13 +1995,6 @@ static void* tx_mod_thread(void* arg) {
             mux_on = g_mux.enabled;
             pthread_mutex_unlock(&g_mux.lock);
             mux_t0 = 0; mux_k = 0;
-            if (mux_on && is_file && f_ts) {        // test card: find its bit rate from its PCRs
-                mux_file = f_ts;
-                mux_file_bps = mux_ts_file_bitrate(f_ts);
-                mux_file_t0 = 0; mux_file_pushed = 0;
-            } else {
-                mux_file = NULL;
-            }
             if (mux_on) fprintf(stderr, "[mux] key-up in mux mode (%d services)\n", mux_enabled_count(&g_mux));
 
             // 1. Tune clock/LO while muted BEFORE enabling FPGA so divclk is stable
@@ -1975,6 +2007,7 @@ static void* tx_mod_thread(void* arg) {
             tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), fec_c, mod_c, gn, use_hw_tx_fec);
             und_win_base = 0;
             und_win_t0 = 0.0;
+            memset(&g_tx_wd, 0, sizeof(g_tx_wd));
             // 3. Open direct zero-copy FPGA TX DMA (~15 ms per block across all 1..8 MHz BWs & QPSK/16/64-QAM!)
             static const int gi_samps[4] = { 64, 128, 256, 512 };
             double sym_rate = (bw * (8000000.0 / 7.0)) / (2048.0 + (double)gi_samps[gi & 3]);
@@ -2107,15 +2140,8 @@ static void* tx_mod_thread(void* arg) {
                     mux_t0 = now_ns + 30000000LL; mux_k = 0; t_slot = mux_t0;
                 }
                 mux_k++;
-                if (mux_file) {                     // test card: paced by its own bit rate
-                    if (!mux_file_t0) mux_file_t0 = now_ns;
-                    long due = (long)((double)(now_ns - mux_file_t0) * 1e-9 * mux_file_bps / 1504.0);
-                    uint8_t fp[188];
-                    while (mux_file_pushed < due) {
-                        if (fread(fp, 1, 188, mux_file) != 188) { fseek(mux_file, 0, SEEK_SET); if (fread(fp, 1, 188, mux_file) != 188) break; }
-                        mux_source_push(&g_mux, 0, fp, 1, now_ns);
-                        mux_file_pushed++;
-                    }
+                if (is_file) {                      // test card: at its own speed into source 0
+                    if (card_on) aux_card_pump_src(&tx_card, &g_mux, now_ns, 0);
                 } else {                            // live main input: the ring, with arrival times
                     uint8_t ip[188];
                     int64_t ti;
@@ -2124,6 +2150,8 @@ static void* tx_mod_thread(void* arg) {
                 mux_next(&g_mux, pkt, t_slot, time(NULL));
                 if (pkt[1] == 0x1F && pkt[2] == 0xFF) d->ring.total_null_pkts++;
                 got_pkt = 2;                        // already final: skip the legacy PAT sniff / SDT rewrite
+            } else if (is_file && card_on) {
+                got_pkt = aux_card_slot(&tx_card, card_slot++, dvbt_muxrate_bps(bw, fec_c, gi, mod_c), pkt);
             } else if (is_file && f_ts) {
                 if (fread(pkt, 1, 188, f_ts) != 188) {
                     fseek(f_ts, 0, SEEK_SET);
@@ -2213,6 +2241,20 @@ static void* tx_mod_thread(void* arg) {
                         rf_tx_mute();
                         int is_dm = (wrc == -3);
                         int is_tot = (wrc == -4);
+                        int is_stall = (wrc == -5), stall_quit = 0;
+                        if (is_stall) {
+                            // restarted by the next pass of the main loop, unless it keeps happening
+                            double t_now = now_sec();
+                            if (stall_n == 0 || t_now - stall_t0 > TX_STALL_WINDOW_S) { stall_t0 = t_now; stall_n = 0; }
+                            stall_quit = (++stall_n > TX_STALL_MAX);
+                            volatile uint32_t* r = d->fpga->regs;
+                            char dt[200];
+                            snprintf(dt, sizeof(dt), "No signal from the modulator for %.1f s (%u symbols sent, %u underruns, status 0x%08x, %u blocks queued): %s",
+                                     t_now - g_tx_wd.t, r[TX_REG_SYM_COUNT], r[TX_REG_UNDERRUNS], r[TX_REG_STATUS], tx_dma.tx_queued,
+                                     stall_quit ? "stopped" : "restarting");
+                            fprintf(stderr, "[tx] %s\n", dt);
+                            dvbt_access_log("local", "system", "system", "TX_STALL", dt);
+                        }
                         pthread_mutex_lock(&d->lock);
                         int dm_lim = tx_eff_deadman_sec_locked(d);
                         int tot_lim = tx_eff_tot_sec_locked(d);
@@ -2223,8 +2265,10 @@ static void* tx_mod_thread(void* arg) {
                             d->safety_tripped = is_dm ? 1 : 2;
                             netmode_leave_locked(d, "safety");
                         }
+                        if (is_stall) d->tx_stalls++;
+                        if (stall_quit) d->want_run = 0;
                         snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
-                                 is_dm ? "deadman" : is_tot ? "tot" :
+                                 is_dm ? "deadman" : is_tot ? "tot" : is_stall ? "stall" :
                                  wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
                                  d->inhibit ? "inhibit" : d->restart_req ? "restart" : "stop");
                         d->last_unkey_ms = -1.0;
@@ -2243,6 +2287,7 @@ static void* tx_mod_thread(void* arg) {
                         pthread_mutex_lock(&d->ring.mtx);
                         d->ring.awaiting_first = 1;
                         pthread_mutex_unlock(&d->ring.mtx);
+                        double hold_t0 = d->tot_hold_t0 > 0.0 ? d->tot_hold_t0 : d->sess.t0;
                         sess_end(d);
                         tx_fpga_disable(d->fpga);
                         stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
@@ -2250,12 +2295,15 @@ static void* tx_mod_thread(void* arg) {
                         if (f_ts) { fclose(f_ts); f_ts = NULL; }
                         rf_unmuted = 0;
                         pthread_mutex_lock(&d->lock);
+                        if (is_stall && !stall_quit) d->tot_hold_t0 = hold_t0;
                         d->on_air = 0;
                         snprintf(d->dma_mode, sizeof(d->dma_mode), "idle");
                         d->dma_block_syms = 0;
                         snprintf(d->status_msg, sizeof(d->status_msg),
                                  is_dm ? "Auto-muted: browser/control session lost (deadman timeout)" :
                                  is_tot ? "Auto-muted: max TX time-out timer reached" :
+                                 stall_quit ? "Auto-muted: the modulator keeps stopping (no signal); see the access log" :
+                                 is_stall ? "Muted: the modulator stopped, restarting" :
                                  d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
                                  d->inhibit ? "TX INHIBITED (muted)" : "Idle (TX muted)");
                         pthread_mutex_unlock(&d->lock);
@@ -3995,7 +4043,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\"}",
              dev_name,
@@ -4037,7 +4085,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
-             sym_cnt, und_cnt, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
+             sym_cnt, und_cnt, d->tx_stalls, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
              (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf,
              codec_name(vid_codec), vid_st, vid_pid, (d->on_air && codec_sniff_any_hevc(&g_tx_codec)) ? "true" : "false",
              codec_name(__atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED)));
@@ -6348,6 +6396,7 @@ int main(int argc, char** argv) {
                         g_tx.last_ctrl_hb_ts = now_sec();
                         g_tx.ctrl_hb_required = 1;
                         g_tx.safety_tripped = 0;
+                        if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                     }
                     pthread_mutex_unlock(&g_tx.lock);
                     if (ws_disarmed) {
@@ -6879,6 +6928,7 @@ int main(int argc, char** argv) {
                                             (tx_rf_port_active(g_tx.fpga) == g_tx_port_live);
                             g_tx.want_run = 1;
                             g_tx.safety_tripped = 0;
+                            if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                             g_tx.last_ctrl_hb_ts = now_sec();
                             {
                                 // Pre-key window for live sources (default 0 = off: RF waits for the first video; max 15 s)
@@ -6945,6 +6995,7 @@ int main(int argc, char** argv) {
                         strcpy(g_tx.source, "udp");
                         g_tx.active_tx_callsign[0] = '\0';
                         g_tx.safety_tripped = 0;
+                        if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                         g_tx.ctrl_hb_required = 0;
                         netmode_leave_locked(&g_tx, "stop");       // a stop also ends netmode
                         ts_ring_reset_vox(&g_tx.ring);

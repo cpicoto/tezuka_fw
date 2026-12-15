@@ -1299,29 +1299,6 @@ static inline int mux_enabled_count(Mux* m) {
     return n;
 }
 
-// Bit rate of a CBR TS file from its first and last PCR on the first PCR PID (test card pacing in mux mode).
-// Leaves the file position at the start. Returns 2 Mbit/s if it cannot tell.
-static inline double mux_ts_file_bitrate(FILE* f) {
-    double rate = 2000000.0;
-    if (!f) return rate;
-    fseek(f, 0, SEEK_SET);
-    uint8_t p[188];
-    long k = 0, k0 = -1, k1 = -1;
-    int pid0 = -1;
-    uint64_t pcr0 = 0, pcr1 = 0, pcr;
-    while (fread(p, 1, 188, f) == 188) {
-        if (p[0] == 0x47 && mux_pcr_get(p, &pcr)) {
-            int pid = ((p[1] & 0x1F) << 8) | p[2];
-            if (pid0 < 0) { pid0 = pid; k0 = k; pcr0 = pcr; }
-            else if (pid == pid0) { k1 = k; pcr1 = pcr; }
-        }
-        k++;
-    }
-    if (k0 >= 0 && k1 > k0 && pcr1 > pcr0) rate = (double)(k1 - k0) * 1504.0 / ((double)(pcr1 - pcr0) / 27e6);
-    fseek(f, 0, SEEK_SET);
-    return rate;
-}
-
 // ---- status JSON ----------------------------------------------------------------------------------
 // JSON string escape (quotes, backslash, control characters); out always NUL-terminated
 static inline const char* mux_json_esc(const char* in, char* out, size_t n) {

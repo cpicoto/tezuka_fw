@@ -49,7 +49,7 @@ dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dm
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h $(T2_HDRS) $(T2_OBJS)
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 
@@ -57,7 +57,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2
+TESTS := tb_mux_overload tb_gi_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -84,6 +84,10 @@ tb_si_t2: test/tb_si_t2.c src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h $(T2_HDR
 	$(CC) $(CFLAGS) -c $< -o tb_si_t2.o
 	$(CXX) $(LDFLAGS) tb_si_t2.o $(T2_OBJS) $(LDLIBS) -o $@
 
+# The transmit test card at the speed of the file in any channel, and the signal watchdog
+tb_tx_card: test/tb_tx_card.c src/dvbt_aux.h src/dvbt_mux.h src/dvbt_si.h src/dvbt_codec.h src/dvbt_tx_wd.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
@@ -92,6 +96,7 @@ test: $(TESTS)
 	./tb_codec
 	./tb_mux_hevc
 	./tb_si_t2
+	./tb_tx_card
 
 clean:
 	rm -f $(BINS) $(TESTS) dvbt2_demod_check dvbt2_demod_be_check *.o

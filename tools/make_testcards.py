@@ -24,7 +24,9 @@ H.265 (the board passes it through, it does not encode; needs ffmpeg with libx26
 type 0x24, named test_pattern_hevc.ts, test_smpte_hevc.ts, test_motion_hevc.ts so they sit next to the
 H.264 ones in /boot/dvbt (the TX daemon plays any /boot/dvbt/test_*.ts: source "file:/boot/dvbt/<name>").
 --muxrate makes cards for another channel rate (for example 1000000 for a 1.0 Mbit/s mode); the name gets
-the rate, as in test_pattern_hevc_1000k.ts. --aux also makes the repeater's aux card (aux_testcard.ts for
+the rate, as in test_pattern_hevc_1000k.ts. The TX daemon takes the largest of these versions by itself when
+the card that was chosen does not fit the channel: --muxrate 1000000 is for DVB-T2 at 1.7 MHz QPSK 2/3 and
+--muxrate 500000 for every 1 MHz mode. --aux also makes the repeater's aux card (aux_testcard.ts for
 H.264, to the recipe in doc/dvbt_repeater_dev.md; aux_testcard_hevc.ts for H.265), which is not installed
 by --install: copy it to /boot/dvbt/aux_testcard.ts on the board to use it.
 """
@@ -59,7 +61,8 @@ def video_args(codec, muxrate):
                 "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=30:min-keyint=30:scenecut=0:ref=1"]
     # video gets the share of the channel it has at 2.01 Mbit/s (1450 of 2010 kbit/s); the rest is the
     # audio (64 kbit/s), the PES / TS headers, the tables and some null padding
-    vk = max(100, int(round(muxrate * 1450.0 / MUXRATE / 10.0)) * 10)     # kbit/s
+    # small cards: the audio, the tables and the PCRs need about 130 kbit/s whatever the rate
+    vk = max(100, int(round(min(muxrate * 1450.0 / MUXRATE, 0.92 * muxrate / 1000.0 - 130.0) / 10.0)) * 10)     # kbit/s
     if codec == "h264":
         return ["-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-preset", "medium", "-pix_fmt", "yuv420p",
                 "-bf", "0", "-g", "30", "-b:v", f"{vk}k", "-minrate", f"{vk}k", "-maxrate", f"{vk}k", "-bufsize", f"{vk}k",
