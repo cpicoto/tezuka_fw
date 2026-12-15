@@ -8,7 +8,7 @@
 // = QPSK..256-QAM, R 0..5 = 1/2..5/6) at the bandwidth given (default 6 MHz):
 //   tx   time to turn the transport stream of one T2 frame into DMA words (dvbt2_mod.h), as a
 //        share of the frame's duration. Above 100 % the transmitter cannot keep up on one core.
-//   rx   time to decode the frame's cells (dvbt2_rx.h: de-interleavers, soft de-mapper, LDPC,
+//   rx   time to decode the frame's cells (dvbt2_rx_put and dvbt2_rx_decode: de-interleavers, soft de-mapper, LDPC,
 //        BCH) with white noise `--margin` dB (default 2) above the mode's threshold, same share;
 //        mean LDPC iterations, and the blocks that did not decode.
 // The receive figure leaves out what the FPGA front end will do (FFT, equalizer).
@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> ts((size_t)fb + 188), out((size_t)fb);
             for (size_t i = 0; i < ts.size(); i++) ts[i] = (i % 188) ? (uint8_t)rng() : 0x47;
             std::vector<dvbt2_cf> cells((size_t)fc), noisy((size_t)fc);
+            std::vector<uint32_t> words((size_t)fc), plp((size_t)dvbt2_rx_plp_cells(rx));
             // transmit: packets in, words out, as the daemon does
             uint8_t pkt[188];
             for (int i = 0; i < 188; i++) pkt[i] = i ? (uint8_t)rng() : 0x47;
@@ -82,8 +83,14 @@ int main(int argc, char** argv) {
                 dvbt2_tx_frame(tx, ts.data(), cells.data());
                 for (int i = 0; i < fc; i++) { noisy[(size_t)i].re = cells[(size_t)i].re + g(rng); noisy[(size_t)i].im = cells[(size_t)i].im + g(rng); }
                 dvbt2_rx_stats_t st;
+                for (int i = 0; i < fc; i++) words[(size_t)i] = dvbt2_rx_cell(noisy[(size_t)i]);
                 double t1 = now();
-                dvbt2_rx_frame(rx, noisy.data(), (float)n0, out.data(), &st);
+                for (int l = 0, first = 0; l < m.f->symbols; l++) {
+                    const int n = dvbt2_symbol_size(m.f, l);
+                    dvbt2_rx_put(rx, l, first, n, nullptr, &words[(size_t)first], plp.data());
+                    first += n;
+                }
+                dvbt2_rx_decode(rx, plp.data(), (float)n0, out.data(), &st);
                 rx_s += now() - t1;
                 it += st.ldpc_iterations; bad += st.bad_blocks; blocks += st.blocks;
             }

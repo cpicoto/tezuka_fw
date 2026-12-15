@@ -47,6 +47,7 @@ typedef struct {
     dvbt2_cf* cells;
     uint32_t* words;        // one frame
     int* sym_cells;         // first cell of each OFDM symbol in `cells`
+    int direct;             // 1 = the frames are built in `words` at once (dvbt2_tx_frame_words); no cells
     uint32_t rd, avail;     // read position and words left in `words`
     uint32_t p1[DVBT2_SYMWORD_P1_WORDS];
     uint64_t frames;        // T2 frames built
@@ -121,7 +122,8 @@ static inline void dvbt2_mod_close(Dvbt2Mod* m) {
 }
 
 // 0, or the error of dvbt2_tx_open (-1 unsupported, -2 does not fit, -3 internal), -4 no memory
-static inline int dvbt2_mod_open(Dvbt2Mod* m, const dvbt2_cfg_t* cfg) {
+// dvbt2_mod_open_as() with 0 builds the frames by way of their cells, for comparison
+static inline int dvbt2_mod_open_as(Dvbt2Mod* m, const dvbt2_cfg_t* cfg, int allow_direct) {
     int err = 0;
     memset(m, 0, sizeof *m);
     m->tx = dvbt2_tx_open(cfg, &err);
@@ -130,16 +132,21 @@ static inline int dvbt2_mod_open(Dvbt2Mod* m, const dvbt2_cfg_t* cfg) {
     m->frame_bytes = dvbt2_tx_frame_bytes(m->tx);
     m->frame_words = dvbt2_symword_frame_words(m->f->symbols);
     m->ts = (uint8_t*)malloc((size_t)m->frame_bytes + 188);
-    m->cells = (dvbt2_cf*)malloc(sizeof(dvbt2_cf) * (size_t)m->f->frame_cells);
     m->words = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)m->frame_words);
-    m->sym_cells = (int*)malloc(sizeof(int) * (size_t)m->f->symbols);
-    if (!m->ts || !m->cells || !m->words || !m->sym_cells || m->frame_bytes != dvbt2_mod_cfg_frame_bytes(cfg)) {
-        int rc = (!m->ts || !m->cells || !m->words || !m->sym_cells) ? -4 : -3;
+    if (!m->ts || !m->words || m->frame_bytes != dvbt2_mod_cfg_frame_bytes(cfg)) {
+        int rc = (!m->ts || !m->words) ? -4 : -3;
         dvbt2_mod_close(m);
         return rc;
     }
     m->clipped += (uint64_t)dvbt2_symword_pack_p1(m->f->symbols, m->f->p1, m->p1);
-    {
+    memcpy(m->words, m->p1, sizeof m->p1);
+    m->direct = allow_direct && dvbt2_tx_words_open(m->tx, m->words + DVBT2_SYMWORD_P1_WORDS);
+    if (!m->direct) {
+        m->cells = (dvbt2_cf*)malloc(sizeof(dvbt2_cf) * (size_t)m->f->frame_cells);
+        m->sym_cells = (int*)malloc(sizeof(int) * (size_t)m->f->symbols);
+        if (!m->cells || !m->sym_cells) { dvbt2_mod_close(m); return -4; }
+    }
+    if (!m->direct) {
         // where each symbol's cells start: dvbt2_symbol_carriers says how many it takes
         dvbt2_cf car[DVBT2_K_TOTAL];
         int at = 0;
@@ -153,6 +160,8 @@ static inline int dvbt2_mod_open(Dvbt2Mod* m, const dvbt2_cfg_t* cfg) {
     dvbt2_tx_set_threads(m->tx, sysconf(_SC_NPROCESSORS_ONLN) > 1 ? 2 : 1);
     return 0;
 }
+
+static inline int dvbt2_mod_open(Dvbt2Mod* m, const dvbt2_cfg_t* cfg) { return dvbt2_mod_open_as(m, cfg, 1); }
 
 static inline uint32_t dvbt2_mod_frame_words(const Dvbt2Mod* m) { return m->frame_words; }
 static inline uint32_t dvbt2_mod_avail(const Dvbt2Mod* m) { return m->avail; }
@@ -175,11 +184,11 @@ static inline int dvbt2_mod_feed_ts(Dvbt2Mod* m, const uint8_t pkt[188]) {
     m->ts_fill += 188;
     if (m->ts_fill < m->frame_bytes) return 0;
     if (m->avail) m->overruns++;
-    dvbt2_tx_frame(m->tx, m->ts, m->cells);
+    if (m->direct) dvbt2_tx_frame_words(m->tx, m->ts, m->words + DVBT2_SYMWORD_P1_WORDS);
+    else dvbt2_tx_frame(m->tx, m->ts, m->cells);
     m->ts_fill -= m->frame_bytes;
     memmove(m->ts, m->ts + m->frame_bytes, (size_t)m->ts_fill);
-    memcpy(m->words, m->p1, sizeof m->p1);
-    dvbt2_tx_parallel(m->tx, m->f->symbols, dvbt2_mod_symbol, m);
+    if (!m->direct) dvbt2_tx_parallel(m->tx, m->f->symbols, dvbt2_mod_symbol, m);
     m->rd = 0;
     m->avail = m->frame_words;
     m->frames++;
@@ -193,6 +202,15 @@ static inline uint32_t dvbt2_mod_read(Dvbt2Mod* m, uint32_t* out, uint32_t max) 
     m->rd += n;
     m->avail -= n;
     return n;
+}
+
+// The next `n` words without a copy, or NULL when fewer are left. Valid until the next frame is built.
+static inline const uint32_t* dvbt2_mod_take(Dvbt2Mod* m, uint32_t n) {
+    const uint32_t* p = m->words + m->rd;
+    if (m->avail < n) return NULL;
+    m->rd += n;
+    m->avail -= n;
+    return p;
 }
 
 #ifdef __cplusplus

@@ -59,7 +59,7 @@ typedef struct {
 
 dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err); // errors as dvbt2_tx_open
 void dvbt2_rx_close(dvbt2_rx_t* rx);
-// Threads that share the FEC blocks of a frame (demapper, LDPC, BCH), 1 to 8, the caller's
+// Threads that share the FEC blocks of a frame (demapper, LDPC, BCH), 1 or 2, the caller's
 // included. Default 1. The output does not depend on it.
 void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads);
 int dvbt2_rx_frame_bytes(const dvbt2_rx_t* rx);
@@ -70,6 +70,25 @@ const dvbt2_frame_t* dvbt2_rx_layout(const dvbt2_rx_t* rx);
 // transport stream (sync bytes restored); the stream continues from call to call and does not
 // start on a packet boundary in general. Returns the number of FEC blocks not decoded.
 int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats);
+
+// ---- The same in two steps, which is what dvbt2_rx_frame does inside: the cells go to their
+// places in the FEC blocks as they arrive, symbol by symbol, and the frame is then decoded from
+// there. Cells are integers here, re in bits 15:0 and im in bits 31:16, DVBT2_RX_ONE = 1.0. ----
+#define DVBT2_RX_ONE 4096
+static inline uint32_t dvbt2_rx_cell(dvbt2_cf c) {
+    float re = c.re * (float)DVBT2_RX_ONE, im = c.im * (float)DVBT2_RX_ONE;
+    re = re > 32767.0f ? 32767.0f : re; re = re > -32767.0f ? re : -32767.0f;
+    im = im > 32767.0f ? 32767.0f : im; im = im > -32767.0f ? im : -32767.0f;
+    return ((uint32_t)(int)(re + 32768.5f) - 32768u) % 65536u | ((uint32_t)(int)(im + 32768.5f) - 32768u) << 16;
+}
+// Size of the buffer for one frame, in words
+int dvbt2_rx_plp_cells(const dvbt2_rx_t* rx);
+// The n data cells of symbol `sym`, the first of which is cell `first` of the frame (the sum of
+// dvbt2_symbol_size() over the symbols before). Cell i is cells[pick[i]], or cells[i] when pick
+// is NULL. May be called while another frame is being decoded.
+void dvbt2_rx_put(const dvbt2_rx_t* rx, int sym, int first, int n, const uint16_t* pick, const uint32_t* cells, uint32_t* plp);
+// Decodes the frame in `plp`; all its symbols must have been put there. Otherwise as dvbt2_rx_frame.
+int dvbt2_rx_decode(dvbt2_rx_t* rx, const uint32_t* plp, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats);
 
 // ---- The end of the chain alone, for FEC blocks decoded elsewhere (the hardware back end of
 // fpga/dvbt/docs/t2_rx_back_end.md: everything up to and including LDPC is in the FPGA) ----

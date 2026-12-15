@@ -70,6 +70,20 @@ were bad when the transmitter was switched off, the same number in each of the t
 (35037 packets at 2 MHz, 98167 at 6 MHz) and 64-QAM 2/3 (59266 and 178427), 27 to 28 dB MER: the receiver found each
 mode by itself, and again only 7 or 8 packets at the end of each run were bad.
 
+**Less processor time** (15 Dec 2026). Transmit writes every cell straight to its place in the frame, receive does the
+same in reverse with 16-bit integers, and the coders work on packed bits (`src/dvbt2_fast.h`). `dvbt2_bench` on the
+LibreSDR, transmitter off, 1.7 MHz 16-QAM 2/3, guard interval 1/8, 60 frames of 63.5 ms, one processor core:
+
+| | before | after |
+|---|---|---|
+| transmit coding | 27.5 ms (43 %) | 2.9 ms (5 %) |
+| receive decoding, after the equalizer | 47.5 ms (75 %) | 11.9 ms (19 %) |
+| whole receiver on one thread (`dvbt2_rx_load`, 25 dB) | 1.0 times real time | 2.4 times real time |
+
+`dvbt2_fast_check` compares with the old path: the same transmit words in all 289 configurations tried, and as many bad
+blocks as the library down to 1 dB below the threshold (3 more of 612 at most, and 2 fewer of 1224). The short form also
+passed on both boards. Not yet measured on the air.
+
 ## 4. Bitstreams
 
 The `dvbt.xsa` files of the PlutoSky R2 and the LibreSDR now contain DVB-T2 transmit and the DVB-T2 receive front end

@@ -392,26 +392,41 @@ inline void q8AddNeon(int8_t* dst, const int8_t* inc, int n) {
 #endif
 } // namespace
 
-DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float, int* unsat) const {
+DECT2_SIMD_MEMBER_BODY bool LdpcCode::q8CoreBody(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const {
     constexpr int Z = 360;
+    static_assert(kQ8Row == Z + 1);
 #if defined(__ARM_NEON) && !defined(DECT2_NO_SIMD)
     constexpr int ZS = kQStride;     // row stride of the messages: whole 16-lane blocks
 #else
     constexpr int ZS = Z;
 #endif
-    const int q = q_, G = groups_;
-    // the scale: the mean magnitude of the input becomes about 8 (the min-sum decoder does not care about the scale, only about the resolution)
-    const float sum = q8Sum(llr.data(), n_);
-    const float scale = sum > 0 ? 16.f * (float)n_ / sum : 1.f;
-    // G * Z = k_: the information bits first, then the parity bits, which the layers want row by row
-    std::vector<int8_t> inf((size_t)n_), par((size_t)q * (Z + 1));
-    auto P = [&](int r) { return par.data() + (size_t)r * (Z + 1) + 1; };
-    q8Quant(llr.data(), inf.data(), n_, scale);
-    const int8_t* qp = inf.data() + k_;
-    for (int r = 0; r < q; r++) {
-        int8_t* p = P(r);
-        p[-1] = kQMax;
-        for (int m = 0; m < Z; m++) p[m] = qp[r + q * m];
+    const int q = q_;
+    auto P = [&](int r) { return par + (size_t)r * (Z + 1) + 1; };
+    for (int r = 0; r < q; r++) P(r)[-1] = kQMax;
+    // checks that fail, layer by layer (the 360 checks of a layer together: the sign bits of its variables, rotated, xor-ed); `all` false stops at the first
+    int8_t acc[Z];
+    auto syndrome = [&](bool all) {
+        int n = 0;
+        for (int r = 0; r < q; r++) {
+            const auto& cn = layers_[(size_t)r];
+            std::copy(P(r), P(r) + Z, acc);
+            if (r > 0) q8Xor(acc, P(r - 1), Z);
+            else { q8Xor(acc + 1, P(q - 1), Z - 1); }
+            for (const auto& c : cn) {
+                const int8_t* src = inf + (size_t)c.group * Z;
+                q8Xor(acc + c.shift, src, Z - c.shift);
+                q8Xor(acc, src + (Z - c.shift), c.shift);
+            }
+            for (int m = 0; m < Z; m++) n += acc[(size_t)m] < 0;
+            if (n && !all) return n;
+        }
+        return n;
+    };
+    // a frame whose hard decisions already satisfy every check (a clean signal) is done before the first iteration, and needs none of the memory below
+    if (syndrome(false) == 0) {
+        if (iters) *iters = 0;
+        if (unsat) *unsat = 0;
+        return true;
     }
     std::vector<size_t> base((size_t)q + 1, 0);
     for (int r = 0; r < q; r++) base[(size_t)r + 1] = base[(size_t)r] + (layers_[(size_t)r].size() + 2) * ZS;
@@ -423,28 +438,6 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
     std::vector<int8_t> L(maxNc * ZS, 0), inc(maxNc * ZS, 0), min1(Z), min2(Z), idx1(Z), sg(Z);
     int it = 0, bad = 0, stallPrev = -1;
     bool ok = false;
-    // checks that fail, layer by layer (the 360 checks of a layer together: the sign bits of its variables, rotated, xor-ed); `all` false stops at the first
-    std::vector<int8_t> acc(Z);
-    auto syndrome = [&](bool all) {
-        int n = 0;
-        for (int r = 0; r < q; r++) {
-            const auto& cn = layers_[(size_t)r];
-            std::copy(P(r), P(r) + Z, acc.begin());
-            if (r > 0) q8Xor(acc.data(), P(r - 1), Z);
-            else { q8Xor(acc.data() + 1, P(q - 1), Z - 1); }
-            for (const auto& c : cn) {
-                const int8_t* src = inf.data() + (size_t)c.group * Z;
-                q8Xor(acc.data() + c.shift, src, Z - c.shift);
-                q8Xor(acc.data(), src + (Z - c.shift), c.shift);
-            }
-            for (int m = 0; m < Z; m++) n += acc[(size_t)m] < 0;
-            if (n && !all) return n;
-        }
-        return n;
-    };
-    // a frame whose hard decisions already satisfy every check (a clean signal) is done before the first iteration
-    if (syndrome(false) == 0) ok = true;
-    else
     for (; it < maxIter; it++) {
         for (int r = 0; r < q; r++) {
             const auto& cn = layers_[(size_t)r];
@@ -454,7 +447,7 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
                 int8_t* Lj = L.data() + (size_t)j * ZS;
                 const int8_t* mj = mr + (size_t)j * ZS;
                 if (j < (int)cn.size()) {
-                    const int8_t* src = inf.data() + (size_t)cn[(size_t)j].group * Z;
+                    const int8_t* src = inf + (size_t)cn[(size_t)j].group * Z;
                     const int s = cn[(size_t)j].shift;
                     for (int m = s; m < Z; m++) Lj[m] = (int8_t)(src[m - s] - mj[m]);
                     for (int m = 0; m < s; m++) Lj[m] = (int8_t)(src[m - s + Z] - mj[m]);
@@ -468,7 +461,7 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
             for (int j = 0; j < nc; j++) {
                 const int8_t* incj = inc.data() + (size_t)j * ZS;
                 if (j < (int)cn.size()) {
-                    int8_t* dst = inf.data() + (size_t)cn[(size_t)j].group * Z;
+                    int8_t* dst = inf + (size_t)cn[(size_t)j].group * Z;
                     const int s = cn[(size_t)j].shift;
                     q8AddNeon(dst, incj + s, Z - s);
                     q8AddNeon(dst + (Z - s), incj, s);
@@ -484,7 +477,7 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
                 int8_t* incj = inc.data() + (size_t)j * ZS;
                 q8Apply(L.data() + (size_t)j * ZS, mr + (size_t)j * ZS, incj, min1.data(), min2.data(), idx1.data(), sg.data(), (int8_t)j, Z);
                 if (j < (int)cn.size()) {
-                    int8_t* dst = inf.data() + (size_t)cn[(size_t)j].group * Z;
+                    int8_t* dst = inf + (size_t)cn[(size_t)j].group * Z;
                     const int s = cn[(size_t)j].shift;
                     q8Add(dst, incj + s, Z - s);
                     q8Add(dst + (Z - s), incj, s);
@@ -502,20 +495,51 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
         if (ldpcStallStop() && (it + 1) >= 8 && (it + 1) % 4 == 0 && ldpcStalled(syndrome(true), stallPrev, m_)) { it++; break; }
         if (deadlinePassed()) { it++; break; }
     }
-    hard.assign((size_t)n_, 0);
-    for (int i = 0; i < G * Z; i++) hard[(size_t)i] = inf[(size_t)i] < 0;
-    for (int r = 0; r < q; r++) for (int m = 0; m < Z; m++) hard[(size_t)(k_ + r + q * m)] = P(r)[m] < 0;
     if (iters) *iters = it;
     if (!ok) bad = syndrome(true);
     if (unsat) *unsat = bad;
     return ok;
 }
 
+DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float, int* unsat) const {
+    constexpr int Z = 360;
+    const int q = q_;
+    // the scale: the mean magnitude of the input becomes about 16 (the min-sum decoder does not care about the scale, only about the resolution)
+    const float sum = q8Sum(llr.data(), n_);
+    const float scale = sum > 0 ? 16.f * (float)n_ / sum : 1.f;
+    // the information bits first, then the parity bits, which the layers want row by row
+    std::vector<int8_t> inf((size_t)n_), par((size_t)q * kQ8Row);
+    q8Quant(llr.data(), inf.data(), n_, scale);
+    const int8_t* qp = inf.data() + k_;
+    for (int r = 0; r < q; r++) {
+        int8_t* p = par.data() + (size_t)r * kQ8Row + 1;
+        for (int m = 0; m < Z; m++) p[m] = qp[r + q * m];
+    }
+    const bool ok = q8CoreBody(inf.data(), par.data(), maxIter, iters, unsat);
+    hard.assign((size_t)n_, 0);
+    for (int i = 0; i < k_; i++) hard[(size_t)i] = inf[(size_t)i] < 0;
+    for (int r = 0; r < q; r++) {
+        const int8_t* p = par.data() + (size_t)r * kQ8Row + 1;
+        for (int m = 0; m < Z; m++) hard[(size_t)(k_ + r + q * m)] = p[m] < 0;
+    }
+    return ok;
+}
+
 #if defined(DECT2_X86_DISPATCH)
+DECT2_AVX2_TARGET bool LdpcCode::q8CoreAvx2(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const {
+    return q8CoreBody(inf, par, maxIter, iters, unsat);
+}
 DECT2_AVX2_TARGET bool LdpcCode::decodeQ8Avx2(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float alpha, int* unsat) const {
     return decodeQ8Body(llr, maxIter, hard, iters, alpha, unsat);
 }
 #endif
+
+bool LdpcCode::decodeQ8(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const {
+#if defined(DECT2_X86_DISPATCH)
+    if (cpuHasAvx2()) return q8CoreAvx2(inf, par, maxIter, iters, unsat);
+#endif
+    return q8CoreBody(inf, par, maxIter, iters, unsat);
+}
 
 bool LdpcCode::decodeFast8(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float alpha) const {
     int unsat = 0, it8 = 0;

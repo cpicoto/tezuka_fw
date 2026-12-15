@@ -116,7 +116,7 @@ typedef struct {
 
 // A frame on its way through the decoder
 typedef struct {
-    dvbt2_cf* cells;
+    uint32_t* cells;            // dvbt2_rx_plp_cells() of them, see dvbt2_rx_put
     uint8_t* ts;
     float n0;
     dvbt2_rx_stats_t rs;
@@ -127,9 +127,12 @@ typedef struct {
     dvbt2_rx_t* rx;
     const dvbt2_frame_t* f;     // layout of the signal, 0 until the mode is known
     dvbt2_frame_t* probe;       // layout good enough for the P2 symbols
-    uint32_t rec[DVBT2_RXWORD_RECORD];
+    dvbt2_carrier_lists_t* lists;       // of `probe` (P2 only) and of `f`
+    uint32_t rec[1 + DVBT2_EQ_CARRIERS];        // a record, and room for the equalizer to read on
     int rec_n;
     int rec_full;               // 1 = rec holds the whole record that went before
+    uint32_t eq[DVBT2_EQ_CARRIERS];             // its carriers, equalized
+    uint32_t p2w[DVBT2_N_P2 * DVBT2_C_P2];      // data cells of the P2 symbols, as dvbt2_rx_put takes them
     dvbt2_cf car[DVBT2_K_TOTAL];
     uint8_t csi[DVBT2_K_TOTAL];
     dvbt2_cf p2[DVBT2_N_P2 * DVBT2_C_P2];
@@ -183,7 +186,7 @@ static inline void dvbt2_demod_ts(dvbt2_demod_t* d, const uint8_t* p, size_t n) 
 
 static inline void dvbt2_demod_decode(dvbt2_rx_t* rx, dvbt2_demod_job_t* j) {
     memset(&j->rs, 0, sizeof j->rs);
-    dvbt2_rx_frame(rx, j->cells, j->n0, j->ts, &j->rs);
+    dvbt2_rx_decode(rx, j->cells, j->n0, j->ts, &j->rs);
 }
 
 // The decoder's thread. d->rx does not change while a frame is waiting (dvbt2_demod_unlock waits).
@@ -252,11 +255,11 @@ static inline void dvbt2_demod_jobs_free(dvbt2_demod_t* d) {
 // Places for the frames of the mode just opened. Returns 0, or -1 without memory.
 static inline int dvbt2_demod_jobs_alloc(dvbt2_demod_t* d) {
     int want = 1 + d->async;
-    if (want > 3 && d->f->frame_cells > 600000) want = 3; // long frames of wide channels: 5 MB a place and more
+    if (want > 3 && d->f->frame_cells > 600000) want = 3; // long frames of wide channels: 2.5 MB a place and more
     d->sent = d->done = d->taken = 0;
     for (d->jobs = 0; d->jobs < want; d->jobs++) {
         dvbt2_demod_job_t* j = &d->job[d->jobs];
-        j->cells = (dvbt2_cf*)malloc(sizeof(dvbt2_cf) * (size_t)d->f->frame_cells);
+        j->cells = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)dvbt2_rx_plp_cells(d->rx));
         j->ts = (uint8_t*)malloc((size_t)dvbt2_rx_frame_bytes(d->rx));
         if (!j->cells || !j->ts) break;
     }
@@ -304,6 +307,7 @@ static inline void dvbt2_demod_close(dvbt2_demod_t* d) {
     pthread_mutex_destroy(&d->mu);
     free(d->l1_seen);
     free(d->probe);
+    free(d->lists);
     free(d->fifo);
     free(d);
 }
@@ -316,10 +320,12 @@ static inline dvbt2_demod_t* dvbt2_demod_open(void) {
     pthread_cond_init(&d->from_decoder, 0);
     d->probe = (dvbt2_frame_t*)calloc(1, sizeof *d->probe);
     d->l1_seen = (dvbt2_demod_l1_t*)calloc(DVBT2_DEMOD_L1_KEEP, sizeof *d->l1_seen);
-    if (!d->probe || !d->l1_seen || dvbt2_rxword_probe(d->probe)) {
+    d->lists = (dvbt2_carrier_lists_t*)calloc(1, sizeof *d->lists);
+    if (!d->probe || !d->l1_seen || !d->lists || dvbt2_rxword_probe(d->probe)) {
         dvbt2_demod_close(d);
         return 0;
     }
+    dvbt2_carrier_lists_set(d->probe, d->lists);    // the P2 symbols are the same in every mode
     return d;
 }
 
@@ -425,8 +431,8 @@ static inline int dvbt2_demod_l1(dvbt2_demod_t* d, float n0, dvbt2_cfg_t* cfg, d
 
 // One record. Returns 1 when a frame went through the decoder.
 static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
-    dvbt2_rxword_info_t info;
     const dvbt2_frame_t* lay;
+    const dvbt2_carriers_t* c;
     double noise = 0;
     dvbt2_demod_job_t* j;
     int sym, np;
@@ -451,10 +457,17 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
     if (!d->frame_ok) return 0;
     lay = d->f ? d->f : d->probe;
     if (sym >= DVBT2_N_P2 && (!d->f || sym >= d->f->symbols)) return 0;
-    if (dvbt2_rxword_unpack(d->rec, d->car, d->csi, &info)) return 0;
-    np = dvbt2_rxword_equalize(lay, sym, d->car, d->csi, &d->theta, 0, &noise);
+    c = dvbt2_carriers_of(lay, d->lists, sym);
+    np = dvbt2_rxword_equalize_words(c, lay->pn[sym], d->rec + 1, &d->theta, d->eq, &noise);
     if (sym < DVBT2_N_P2) {
-        dvbt2_symbol_cells(lay, sym, d->car, &d->p2[(size_t)sym * DVBT2_C_P2]);
+        // for the decoder, and for L1 as floating point
+        uint32_t* w = &d->p2w[(size_t)sym * DVBT2_C_P2];
+        dvbt2_cf* p = &d->p2[(size_t)sym * DVBT2_C_P2];
+        for (int i = 0; i < c->nd; i++) {
+            w[i] = d->eq[c->data[i]];
+            p[i].re = (float)(int16_t)(w[i] & 0xffffu) * (1.0f / DVBT2_EQ_ONE);
+            p[i].im = (float)(int16_t)(w[i] >> 16) * (1.0f / DVBT2_EQ_ONE);
+        }
         if (sym != DVBT2_N_P2 - 1) return 0;
         {
             // L1 of this frame, before its data symbols: it gives the mode when there is none,
@@ -480,6 +493,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
                     if (!d->rx) { d->frame_ok = 0; return 0; }
                     if (d->threads > 0) dvbt2_rx_set_threads(d->rx, d->threads);
                     d->f = dvbt2_rx_layout(d->rx);
+                    dvbt2_carrier_lists_set(d->f, d->lists);
                     if (dvbt2_demod_jobs_alloc(d)) { dvbt2_demod_unlock(d); d->frame_ok = 0; return 0; }
                     d->st.symbols = d->f->symbols;
                     d->st.locked = 1;
@@ -493,12 +507,15 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
             d->frame_ok = 0;
             return 0;
         }
-        memcpy(d->job[d->sent % (uint32_t)d->jobs].cells, d->p2, sizeof d->p2);
+        j = &d->job[d->sent % (uint32_t)d->jobs];
+        for (int l = 0; l < DVBT2_N_P2; l++)
+            dvbt2_rx_put(d->rx, l, l * DVBT2_C_P2, DVBT2_C_P2, 0, &d->p2w[(size_t)l * DVBT2_C_P2], j->cells);
         d->got = DVBT2_N_P2 * DVBT2_C_P2;
         return 0;
     }
     j = &d->job[d->sent % (uint32_t)d->jobs];
-    d->got += (size_t)dvbt2_symbol_cells(d->f, sym, d->car, &j->cells[d->got]);
+    dvbt2_rx_put(d->rx, sym, (int)d->got, c->nd, c->data, d->eq, j->cells);
+    d->got += (size_t)c->nd;
     d->noise_sum += noise;
     d->noise_pilots += np;
     if (sym != d->f->symbols - 1) return 0;

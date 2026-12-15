@@ -88,25 +88,28 @@ static inline uint32_t dvbt2_symword_iq(double i, double q, int* clipped) {
     return ((uint32_t)(uint16_t)(int16_t)vq << 16) | (uint32_t)(uint16_t)(int16_t)vi;
 }
 
+// One cell, a carrier value with 1.0 = DVBT2_SYMWORD_CARRIER_ONE. Single precision and a plain
+// cast: this runs for every carrier of every symbol (5.5 million a second at 6 MHz), and lrint()
+// on doubles was the largest single cost of the transmit chain
+static inline uint32_t dvbt2_symword_cell(dvbt2_cf c, int* clipped) {
+    const float one = (float)DVBT2_SYMWORD_CARRIER_ONE;
+    float fi = one * c.re, fq = one * c.im;
+    int vi = (int)(fi + (fi >= 0.0f ? 0.5f : -0.5f)), vq = (int)(fq + (fq >= 0.0f ? 0.5f : -0.5f));
+    if (vi > 32767) { vi = 32767; (*clipped)++; }
+    if (vi < -32768) { vi = -32768; (*clipped)++; }
+    if (vq > 32767) { vq = 32767; (*clipped)++; }
+    if (vq < -32768) { vq = -32768; (*clipped)++; }
+    return ((uint32_t)(uint16_t)(int16_t)vq << 16) | (uint32_t)(uint16_t)(int16_t)vi;
+}
+
 // Symbol record of OFDM symbol `sym_idx` (0 = first P2) from the carriers of
 // dvbt2_symbol_carriers(). Writes DVBT2_SYMWORD_SYM_WORDS words; returns the number of I or Q
 // values that had to be clipped (0 for any T2 constellation and pilot boost: the largest
 // value is 7/3, 28000).
 static inline int dvbt2_symword_pack_symbol(int sym_idx, const dvbt2_cf* car, uint32_t* out) {
-    // single precision and a plain cast: this runs for every carrier of every symbol (5.5 million
-    // a second at 6 MHz), and lrint() on doubles was the largest single cost of the transmit chain
-    const float one = (float)DVBT2_SYMWORD_CARRIER_ONE;
     int clipped = 0;
     out[0] = dvbt2_symword_hdr_sym(sym_idx);
-    for (int k = 0; k < DVBT2_K_TOTAL; k++) {
-        float fi = one * car[k].re, fq = one * car[k].im;
-        int vi = (int)(fi + (fi >= 0.0f ? 0.5f : -0.5f)), vq = (int)(fq + (fq >= 0.0f ? 0.5f : -0.5f));
-        if (vi > 32767) { vi = 32767; clipped++; }
-        if (vi < -32768) { vi = -32768; clipped++; }
-        if (vq > 32767) { vq = 32767; clipped++; }
-        if (vq < -32768) { vq = -32768; clipped++; }
-        out[1 + k] = ((uint32_t)(uint16_t)(int16_t)vq << 16) | (uint32_t)(uint16_t)(int16_t)vi;
-    }
+    for (int k = 0; k < DVBT2_K_TOTAL; k++) out[1 + k] = dvbt2_symword_cell(car[k], &clipped);
     return clipped;
 }
 

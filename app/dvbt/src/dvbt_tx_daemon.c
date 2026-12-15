@@ -2211,7 +2211,11 @@ static void* tx_mod_thread(void* arg) {
                 ns = dvbt_tx_fec_feed_ts(&fec, pkt, sym_tmp);
             }
             for (int s = 0; s < ns; ++s) {
-                if (t2_on) {
+                if (t2_on && t2_fill == 0 && (push_buf = dvbt2_mod_take(&t2, t2_blk_words)) != NULL) {
+                    push_ready = 1;             // a whole block: straight from the frame to the DMA memory
+                    push_bytes = t2_blk_words * (uint32_t)sizeof(uint32_t);
+                } else if (t2_on) {
+                    push_buf = t2_batch;
                     t2_fill += dvbt2_mod_read(&t2, t2_batch + t2_fill, t2_blk_words - t2_fill);
                     if (t2_fill >= t2_blk_words) {
                         push_ready = 1;

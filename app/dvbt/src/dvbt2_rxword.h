@@ -256,6 +256,131 @@ static inline int dvbt2_rxword_equalize(const dvbt2_frame_t* f, int sym, dvbt2_c
     return n;
 }
 
+// ---- The same equalizer for the receive daemon: from the words of a record straight to integer
+// cells (re in bits 15:0, im in bits 31:16, DVBT2_EQ_ONE = 1.0), with the lists of pilots and data
+// carriers made once. The estimate is the arithmetic of dvbt2_rxword_equalize(). ----
+#define DVBT2_EQ_ONE 4096
+
+typedef struct {
+    int n, nd;                      // pilots, data carriers
+    uint16_t at[DVBT2_K_TOTAL];     // the pilots: carrier and reference (for pn = 0)
+    uint16_t data[DVBT2_K_TOTAL];   // the data carriers
+    float ref[DVBT2_K_TOTAL];
+} dvbt2_carriers_t;
+
+typedef struct { dvbt2_carriers_t p2, fc, data[4]; } dvbt2_carrier_lists_t;
+
+static inline void dvbt2_carriers_set(const dvbt2_frame_t* f, const uint8_t* map, dvbt2_carriers_t* c) {
+    c->n = c->nd = 0;
+    for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+        float a;
+        switch (map[k]) {
+        case DVBT2_CAR_DATA: c->data[c->nd++] = (uint16_t)k; continue;
+        case DVBT2_CAR_P2: a = f->p2_amp; break;
+        case DVBT2_CAR_SCATTERED: a = f->sp_amp; break;
+        case DVBT2_CAR_CONTINUAL: a = f->cp_amp; break;
+        default: continue;
+        }
+        c->at[c->n] = (uint16_t)k;
+        c->ref[c->n++] = f->prbs[k] ? -a : a;
+    }
+}
+
+static inline void dvbt2_carrier_lists_set(const dvbt2_frame_t* f, dvbt2_carrier_lists_t* c) {
+    dvbt2_carriers_set(f, f->map_p2, &c->p2);
+    if (f->n_fc) dvbt2_carriers_set(f, f->map_fc, &c->fc);
+    for (int i = 0; i < f->dy && i < 4; i++) dvbt2_carriers_set(f, f->map_data[i], &c->data[i]);
+}
+
+static inline const dvbt2_carriers_t* dvbt2_carriers_of(const dvbt2_frame_t* f, const dvbt2_carrier_lists_t* c, int sym) {
+    if (sym < DVBT2_N_P2) return &c->p2;
+    return f->n_fc && sym == f->symbols - 1 ? &c->fc : &c->data[sym % f->dy];
+}
+
+// Every carrier times its factor of `r`, which holds the gain times 2^shift
+DVBT2_VEC_FN static void dvbt2_rot_words(const dvbt2_rot_t* r, int shift, const uint32_t* w, int16_t* out) {
+    const int32_t half = 1 << (shift - 1);
+    for (int b = 0; b < DVBT2_ROT_N; b++) {
+        const float fr = r->far_[2 * b], fi = r->far_[2 * b + 1];
+        const uint32_t* x = w + 16 * b;
+        int16_t* o = out + 32 * b;
+        int32_t gr[16], gi[16];
+        for (int i = 0; i < 16; i++) {
+            const float nr = r->near_[2 * i], ni = r->near_[2 * i + 1];
+            gr[i] = (int32_t)(fr * nr - fi * ni + 65536.5f) - 65536;
+            gi[i] = (int32_t)(fr * ni + fi * nr + 65536.5f) - 65536;
+        }
+        for (int i = 0; i < 16; i++) {  // the last block has 9 carriers: both buffers have room for 16
+            const int32_t re = (int32_t)(x[i] << 20) >> 20, im = (int32_t)(x[i] << 8) >> 20;
+            int32_t a = (re * gr[i] - im * gi[i] + half) >> shift, c = (re * gi[i] + im * gr[i] + half) >> shift;
+            a = a > 32767 ? 32767 : a; a = a < -32767 ? -32767 : a;
+            c = c > 32767 ? 32767 : c; c = c < -32767 ? -32767 : c;
+            o[2 * i] = (int16_t)a;
+            o[2 * i + 1] = (int16_t)c;
+        }
+    }
+}
+
+#define DVBT2_EQ_CARRIERS (16 * DVBT2_ROT_N)    // size of the buffers: the carriers, and up to the next 16
+
+// Carriers w[0..DVBT2_K_TOTAL) of a record (its words from 1 on; readable up to DVBT2_EQ_CARRIERS) to
+// out[0..DVBT2_EQ_CARRIERS). `c`: the carriers of the symbol, `pn` its f->pn. theta, noise and the
+// result as dvbt2_rxword_equalize().
+static inline int dvbt2_rxword_equalize_words(const dvbt2_carriers_t* c, int pn, const uint32_t* w, float* theta, uint32_t* out, double* noise) {
+    const int n = c->n;
+    const float flip = pn ? -1.0f : 1.0f, scale = 1.0f / 1024.0f;
+    int16_t* o = (int16_t*)(void*)out;
+    dvbt2_rot_t rot;
+    float s[2][2] = {{0, 0}, {0, 0}}, wk[2] = {0, 0}, ww[2] = {0, 0}, sum = 0;
+    double d = 0, c0, s0, c1, s1, cr, ci, den, big, m[2] = {0, 0};
+    int i, shift;
+    dvbt2_rot_set(&rot, (double)*theta, 1, 0);
+    for (i = 0; i < n; i++) {
+        const int at = c->at[i], h = at >= 852;
+        const uint32_t v = w[at];
+        const float *fa = &rot.far_[2 * (at >> 4)], *ne = &rot.near_[2 * (at & 15)];
+        const float gr = fa[0] * ne[0] - fa[1] * ne[1], gi = fa[0] * ne[1] + fa[1] * ne[0];
+        const float re = (float)((int32_t)(v << 20) >> 20) * scale, im = (float)((int32_t)(v << 8) >> 20) * scale;
+        const float ref = c->ref[i] * flip, wa = dvbt2_rxword_csi((uint8_t)(v >> 24)) * ref, wp = wa * ref;
+        s[h][0] += wa * (re * gr - im * gi);
+        s[h][1] += wa * (re * gi + im * gr);
+        ww[h] += wp;
+        wk[h] += wp * (float)(at - 852);
+    }
+    if (ww[0] > 0 && ww[1] > 0) {
+        m[0] = (double)wk[0] / ww[0];
+        m[1] = (double)wk[1] / ww[1];
+        d = atan2((double)s[1][1] * s[0][0] - (double)s[1][0] * s[0][1], (double)s[1][0] * s[0][0] + (double)s[1][1] * s[0][1]) /
+            (m[1] - m[0]);
+    }
+    c0 = cos(d * m[0]);
+    s0 = sin(d * m[0]);
+    c1 = cos(d * m[1]);
+    s1 = sin(d * m[1]);
+    cr = s[0][0] * c0 + s[0][1] * s0 + s[1][0] * c1 + s[1][1] * s1;
+    ci = s[0][1] * c0 - s[0][0] * s0 + s[1][1] * c1 - s[1][0] * s1;
+    den = (double)ww[0] + ww[1];
+    if (den > 0) { cr /= den; ci /= den; }
+    den = cr * cr + ci * ci;
+    if (!(den > 0)) { cr = 1; ci = 0; den = 1; }
+    // the whole slope and 1 / c out of every carrier. The factors have 15 bits: the carriers have 12
+    cr *= (double)DVBT2_EQ_ONE / 1024.0 / den;
+    ci *= (double)DVBT2_EQ_ONE / 1024.0 / den;
+    big = fabs(cr) + fabs(ci);
+    for (shift = 13; shift > 1 && big * (double)(1 << shift) > 32000.0; shift--) {}
+    if (big * 2.0 > 32000.0) { cr *= 16000.0 / big; ci *= 16000.0 / big; } // no signal
+    dvbt2_rot_set(&rot, (double)*theta + d, cr * (double)(1 << shift), -ci * (double)(1 << shift));
+    dvbt2_rot_words(&rot, shift, w, o);
+    for (i = 0; i < n; i++) {
+        const int at = c->at[i];
+        const float er = (float)o[2 * at] * (1.0f / DVBT2_EQ_ONE) - c->ref[i] * flip, ei = (float)o[2 * at + 1] * (1.0f / DVBT2_EQ_ONE);
+        sum += er * er + ei * ei;
+    }
+    *noise = sum;
+    *theta += (float)d;
+    return n;
+}
+
 // Noise variance per real dimension of the equalized cells (the n0 of dvbt2_rx_frame) from the
 // noise sums and pilot counts of the data and frame closing symbols of one frame. Returns
 // `fallback` when there is nothing to go by.

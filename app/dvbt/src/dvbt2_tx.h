@@ -58,6 +58,16 @@ const dvbt2_frame_t* dvbt2_tx_layout(const dvbt2_tx_t* tx);
 // layout->frame_cells cells, frequency interleaved, ready for dvbt2_symbol_carriers().
 void dvbt2_tx_frame(dvbt2_tx_t* tx, const uint8_t* ts, dvbt2_cf* cells);
 
+// The same frame as the symbol records of dvbt2_symword.h (layout->symbols records of
+// DVBT2_SYMWORD_SYM_WORDS words, what dvbt2_symbol_carriers() and dvbt2_symword_pack_symbol()
+// make of the cells), without the cells in between: about a third of the processor time.
+// dvbt2_tx_words_open() prepares it and fills `words` with everything that is the same in every
+// frame; dvbt2_tx_frame_words() then needs that same buffer, unchanged, at every call. Returns 0
+// when this configuration has to go through dvbt2_tx_frame() (rotated constellations, more than
+// 8 frames per superframe, or encoders that failed their check). One stream uses one of the two.
+int dvbt2_tx_words_open(dvbt2_tx_t* tx, uint32_t* words);
+void dvbt2_tx_frame_words(dvbt2_tx_t* tx, const uint8_t* ts, uint32_t* words);
+
 #ifdef __cplusplus
 }
 #endif
