@@ -400,9 +400,13 @@ The matrix to fill in for S0 and again for S1 to S5, one row per receiver:
 
 | Receiver (chip) | 6 MHz | 2K | 16k frames | Short frames | TI off | 256-QAM | Rotation | HEVC | Tunes 435 MHz | 1.7 MHz | T2-Lite |
 |---|---|---|---|---|---|---|---|---|---|---|---|
+| TBS 5530 (Sony CXD2878), 14 Dec 2026 | yes | yes | yes | | yes | | | | yes | yes | |
 | (user's receiver 1) | | | | | | | | | | | |
 | (user's receiver 2) | | | | | | | | | | | |
 | (Linux USB tuner) | | | | | | | | | | | |
+
+Results so far, the procedure and the scripts: [bench_regression.md](bench_regression.md).
+Empty fields are not tested.
 
 What S0 decides before any firmware is written: whether 2K is acceptable
 to real receivers at all (if not, the commercial receivers cannot check
