@@ -384,8 +384,10 @@
     </div>
 
     <div class="form-row">
-      <label for="f-bw"><span>DVB-T Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
+      <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
+        <option value="1">1 MHz</option>
+        <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
         <option value="4">4 MHz</option>
         <option value="6" selected>6 MHz</option>
@@ -409,7 +411,7 @@
       <label for="f-std"><span>Standard</span></label>
       <select id="f-std" title="DVB-T2 needs a bitstream with the DVB-T2 front end">
         <option value="dvbt" selected>DVB-T</option>
-        <option value="dvbt2" disabled>DVB-T2 (not in this bitstream)</option>
+        <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
       </select>
     </div>
 
@@ -698,6 +700,11 @@ async function syncRxPresetsFromSdr() {
 }
 
 function applyPreset(p, autoApply) {
+  // presets have no standard: one wider than DVB-T2 can do here is a DVB-T channel
+  if (Number(p.bw_mhz) > 2.1 && document.getElementById('f-std').value === 'dvbt2') {
+    document.getElementById('f-std').value = 'dvbt';
+    syncStdForm();
+  }
   document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
   document.getElementById('f-bw').value = String(p.bw_mhz);
   if (autoApply) applyConfig();
@@ -747,7 +754,7 @@ document.getElementById('btn-add-preset').addEventListener('click', () => {
     document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
     return;
   }
-  const bw = parseInt(document.getElementById('f-bw').value, 10);
+  const bw = parseFloat(document.getElementById('f-bw').value);
   const nameInput = document.getElementById('f-preset-name');
   const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
   const cur = loadCustomPresets();
@@ -945,7 +952,7 @@ async function applyConfig() {
   msg.textContent = 'Applying configuration...';
   const payload = {
     freq_mhz: freqVal,
-    bw_mhz: parseInt(document.getElementById('f-bw').value, 10),
+    bw_mhz: parseFloat(document.getElementById('f-bw').value),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
     standard: document.getElementById('f-std').value,
     gain_mode: document.getElementById('f-gmode').value,
@@ -1023,6 +1030,18 @@ setInterval(pollFwd, 2000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
+function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
+document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });
 let stdInit = false;
 function updateStandard(s) {
   const sel = document.getElementById('f-std'), t2 = s.t2 || {};
@@ -1030,7 +1049,7 @@ function updateStandard(s) {
   opt.disabled = !t2.supported;
   opt.textContent = t2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
   // the daemon's standard once, then the form is the user's
-  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; }
+  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; syncStdForm(); }
 }
 
 function updateDetected(s) {
@@ -1348,11 +1367,14 @@ async function pollStatus() {
       document.getElementById('s-rf').style.color = s.input_strong ? 'var(--red)' : '';
       document.getElementById('s-rf').title = s.input_strong ? (s.input_note || 'Input very strong') : '';
       if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}`;
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
-        if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
+        if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
+        const bwSel = document.getElementById('f-bw');
+        if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
+        else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
         else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
         else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
         else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';

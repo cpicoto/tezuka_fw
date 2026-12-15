@@ -28,6 +28,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "dvbt2_symword.h"
 #include "dvbt2_tx.h"
@@ -45,6 +46,7 @@ typedef struct {
     int ts_fill;
     dvbt2_cf* cells;
     uint32_t* words;        // one frame
+    int* sym_cells;         // first cell of each OFDM symbol in `cells`
     uint32_t rd, avail;     // read position and words left in `words`
     uint32_t p1[DVBT2_SYMWORD_P1_WORDS];
     uint64_t frames;        // T2 frames built
@@ -114,6 +116,7 @@ static inline void dvbt2_mod_close(Dvbt2Mod* m) {
     free(m->ts);
     free(m->cells);
     free(m->words);
+    free(m->sym_cells);
     memset(m, 0, sizeof *m);
 }
 
@@ -129,17 +132,41 @@ static inline int dvbt2_mod_open(Dvbt2Mod* m, const dvbt2_cfg_t* cfg) {
     m->ts = (uint8_t*)malloc((size_t)m->frame_bytes + 188);
     m->cells = (dvbt2_cf*)malloc(sizeof(dvbt2_cf) * (size_t)m->f->frame_cells);
     m->words = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)m->frame_words);
-    if (!m->ts || !m->cells || !m->words || m->frame_bytes != dvbt2_mod_cfg_frame_bytes(cfg)) {
-        int rc = (!m->ts || !m->cells || !m->words) ? -4 : -3;
+    m->sym_cells = (int*)malloc(sizeof(int) * (size_t)m->f->symbols);
+    if (!m->ts || !m->cells || !m->words || !m->sym_cells || m->frame_bytes != dvbt2_mod_cfg_frame_bytes(cfg)) {
+        int rc = (!m->ts || !m->cells || !m->words || !m->sym_cells) ? -4 : -3;
         dvbt2_mod_close(m);
         return rc;
     }
     m->clipped += (uint64_t)dvbt2_symword_pack_p1(m->f->symbols, m->f->p1, m->p1);
+    {
+        // where each symbol's cells start: dvbt2_symbol_carriers says how many it takes
+        dvbt2_cf car[DVBT2_K_TOTAL];
+        int at = 0;
+        memset(m->cells, 0, sizeof(dvbt2_cf) * (size_t)m->f->frame_cells);
+        for (int l = 0; l < m->f->symbols; l++) {
+            m->sym_cells[l] = at;
+            at += dvbt2_symbol_carriers(m->f, l, m->cells + at, car);
+        }
+    }
+    // both cores of the Zynq; on one core a frame takes most of its own duration in 16-QAM at 2 MHz
+    dvbt2_tx_set_threads(m->tx, sysconf(_SC_NPROCESSORS_ONLN) > 1 ? 2 : 1);
     return 0;
 }
 
 static inline uint32_t dvbt2_mod_frame_words(const Dvbt2Mod* m) { return m->frame_words; }
 static inline uint32_t dvbt2_mod_avail(const Dvbt2Mod* m) { return m->avail; }
+
+// The words of one OFDM symbol; the symbols are independent
+static inline void dvbt2_mod_symbol(void* ctx, int l, int thread) {
+    Dvbt2Mod* m = (Dvbt2Mod*)ctx;
+    dvbt2_cf car[DVBT2_K_TOTAL];
+    int clip;
+    (void)thread;
+    (void)dvbt2_symbol_carriers(m->f, l, m->cells + m->sym_cells[l], car);
+    clip = dvbt2_symword_pack_symbol(l, car, m->words + DVBT2_SYMWORD_P1_WORDS + (size_t)l * DVBT2_SYMWORD_SYM_WORDS);
+    if (clip) __atomic_fetch_add(&m->clipped, (uint64_t)clip, __ATOMIC_RELAXED);
+}
 
 // One 188-byte packet. Returns 1 when it completed a T2 frame: dvbt2_mod_frame_words() words
 // are then waiting in dvbt2_mod_read(). Returns 0 otherwise.
@@ -151,18 +178,8 @@ static inline int dvbt2_mod_feed_ts(Dvbt2Mod* m, const uint8_t pkt[188]) {
     dvbt2_tx_frame(m->tx, m->ts, m->cells);
     m->ts_fill -= m->frame_bytes;
     memmove(m->ts, m->ts + m->frame_bytes, (size_t)m->ts_fill);
-    {
-        dvbt2_cf car[DVBT2_K_TOTAL];
-        const dvbt2_cf* p = m->cells;
-        uint32_t* w = m->words;
-        memcpy(w, m->p1, sizeof m->p1);
-        w += DVBT2_SYMWORD_P1_WORDS;
-        for (int l = 0; l < m->f->symbols; l++) {
-            p += dvbt2_symbol_carriers(m->f, l, p, car);
-            m->clipped += (uint64_t)dvbt2_symword_pack_symbol(l, car, w);
-            w += DVBT2_SYMWORD_SYM_WORDS;
-        }
-    }
+    memcpy(m->words, m->p1, sizeof m->p1);
+    dvbt2_tx_parallel(m->tx, m->f->symbols, dvbt2_mod_symbol, m);
     m->rd = 0;
     m->avail = m->frame_words;
     m->frames++;

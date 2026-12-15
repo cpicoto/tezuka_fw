@@ -175,7 +175,7 @@
         <label><span>Input standard</span></label>
         <select id="f-rx-std" title="DVB-T2 input needs an FPGA image with the DVB-T2 receive front end">
           <option value="dvbt">DVB-T</option>
-          <option value="dvbt2" disabled>DVB-T2 (not in this bitstream)</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
         </select>
       </div>
       <div class="row">
@@ -192,11 +192,13 @@
       <div class="row">
         <label><span>RX Bandwidth</span></label>
         <select id="f-rx-bw">
-          <option value="2">2 MHz</option>
+          <option value="1">1 MHz</option>
+          <option value="1.7">1.7 MHz</option>
+          <option value="2" selected>2 MHz</option>
           <option value="6">6 MHz</option>
         </select>
       </div>
-      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock, so only 2 and 6 MHz work while transmitting. A DVB-T2 input needs an FPGA image with the DVB-T2 receive front end, and is decoded in software: the modes this processor keeps up with are limited.</div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock: 2 and 6 MHz work together in any combination, 1 and 1.7 MHz only with the same bandwidth on both sides. DVB-T2 works at 1, 1.7 and 2 MHz. A DVB-T2 input is decoded in software: use QPSK.</div>
     </div>
 
     <div class="card">
@@ -216,16 +218,18 @@
       </div>
       <div class="row">
         <label><span>Output standard</span><span class="mono" id="lbl-std-note"></span></label>
-        <select id="f-std" title="Standard of the transmitted signal (the received signal is always DVB-T)">
+        <select id="f-std" title="Standard of the transmitted signal; the received signal has its own (Input standard)">
           <option value="dvbt">DVB-T</option>
-          <option value="dvbt2" disabled>DVB-T2 (needs a newer FPGA image)</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
         </select>
       </div>
       <div class="pair row">
         <div>
           <label><span>TX Bandwidth</span></label>
           <select id="f-tx-bw">
-            <option value="2">2 MHz</option>
+            <option value="1">1 MHz</option>
+            <option value="1.7">1.7 MHz</option>
+            <option value="2" selected>2 MHz</option>
             <option value="6">6 MHz</option>
           </select>
         </div>
@@ -531,19 +535,32 @@ FIELDS.forEach((id) => $(id).addEventListener('change', () => { syncStd(); saveP
 
 // ---- Output standard --------------------------------------------------------------------------
 // The transmitter can send DVB-T or, on an FPGA image that has it, DVB-T2 (one PLP, 2K). The receive
-// side has its own standard (Input standard), also DVB-T2 only on an image that has that front end. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
+// side has its own standard (Input standard), also DVB-T2 only on an image that has that front end.
+// In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC;
 // bandwidth and guard interval are shared.
 let t2Supported = false;
 function isT2() { return $('f-std').value === 'dvbt2'; }
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
 function syncStd() {
-  const t2 = isT2();
+  const t2 = isT2(), rx2 = $('f-rx-std').value === 'dvbt2';
+  limitBwForT2($('f-tx-bw'), t2);
+  limitBwForT2($('f-rx-bw'), rx2);
   $('f-mod').style.display = t2 ? 'none' : '';
   $('f-fec').style.display = t2 ? 'none' : '';
   $('f-t2-mod').style.display = t2 ? '' : 'none';
   $('f-t2-rate').style.display = t2 ? '' : 'none';
   $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
   $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'FEC';
-  $('lbl-std-note').textContent = t2 ? 'DVB-T in, DVB-T2 out' : '';
+  $('lbl-std-note').textContent = (t2 || rx2) ? `${rx2 ? 'DVB-T2' : 'DVB-T'} in, ${t2 ? 'DVB-T2' : 'DVB-T'} out` : '';
 }
 // DVB-T2 rates come from the transmitter daemon (GET /api/tx/modes): they depend on the T2 frame layout,
 // which the daemon works out. Kept per bandwidth and guard interval; 0 while not known.
@@ -560,7 +577,8 @@ async function loadT2Modes() {
     if (Array.isArray(j.modes)) t2Modes = { key, list: j.modes, pending: '' };
   } catch (e) {}                       // a daemon without /api/tx/modes: the rate comes from its status once started
   if (t2Modes.pending === key) t2Modes.pending = '';
-  updateRateLabels();
+  // only with the list: updateRateLabels() asks again while it is missing (render() does that at the poll rate)
+  if (t2Modes.key === key) updateRateLabels();
 }
 function t2MuxBps() {
   const m = $('f-t2-mod').value, r = $('f-t2-rate').value;
@@ -706,6 +724,11 @@ function validate() {
   if (Math.abs(txF - rxF) < (rxBw + txBw) / 2) {
     return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${((rxBw + txBw) / 2).toFixed(1)} MHz apart.`;
   }
+  const duplex = (b) => b === 2 || b === 6;
+  if (!(duplex(rxBw) && duplex(txBw)) && (rxBw !== txBw || (rxBw === 1.7 && $('f-rx-std').value !== $('f-std').value))) {
+    return rxBw === txBw ? '1.7 MHz has another sample clock in DVB-T2 than in DVB-T: use the same standard on both sides, or 2 MHz.'
+      : `RX ${rxBw} MHz and TX ${txBw} MHz need different sample clocks: use the same bandwidth, or 2 and 6 MHz.`;
+  }
   if (isT2() && !t2Supported) return 'DVB-T2 output needs an FPGA image with the DVB-T2 mode: choose DVB-T, or update the image.';
   return '';
 }
@@ -722,7 +745,7 @@ $('btn-start').addEventListener('click', async () => {
     // 1. Receiver: retune only if something changed (a retune restarts acquisition)
     const st = await api(RX_BASE, '/api/status');
     const curPort = st.rf_port === 2 ? 2 : 1;
-    const curBw = (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
+    const curBw = Number(st.bw_mhz) > 0 ? Number(st.bw_mhz) : (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
     const rxStd = ($('f-rx-std').value === 'dvbt2' && st.t2 && st.t2.supported) ? 'dvbt2' : 'dvbt';
     if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort || (st.standard || 'dvbt') !== rxStd) {
       setMsg('Tuning the receiver...');
@@ -1013,11 +1036,11 @@ function render() {
   if (s) {
     tsLocked = !!s.ts_locked;
     setBadge('b-rx', tsLocked ? 'RX: TS LOCKED' : 'RX: NO LOCK', tsLocked ? 'ok' : 'warn');
-    const bw = (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
+    const bw = Number(s.bw_mhz) > 0 ? Number(s.bw_mhz) : (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
     $('lbl-rx-now').textContent = s.freq_hz > 0 ? `RX${s.rf_port === 2 ? 2 : 1} · ${(s.freq_hz / 1e6).toFixed(3)} MHz · ${bw} MHz` : '--';
     if (!formInit && s.freq_hz > 0 && !havePrefs) {
       $('f-rx-freq').value = (s.freq_hz / 1e6).toFixed(3);
-      $('f-rx-bw').value = String(bw);
+      $('f-rx-bw').value = String([1, 1.7, 2, 6].includes(bw) ? bw : bw <= 3 ? 2 : 6);
     }
     const o2 = $('f-rx-port').querySelector('option[value="2"]');
     o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
@@ -1026,7 +1049,8 @@ function render() {
     const tps = s.tps || {}, d = s.decoder || {}, rt2 = s.t2 || {}, rxT2 = s.standard === 'dvbt2';
     const o2s = $('f-rx-std').querySelector('option[value="dvbt2"]');
     o2s.disabled = !rt2.supported; o2s.textContent = rt2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
-    if (!rt2.supported) $('f-rx-std').value = 'dvbt';
+    if (!formInit && !havePrefs && rt2.supported && s.standard === 'dvbt2') $('f-rx-std').value = 'dvbt2';
+    if (!rt2.supported && $('f-rx-std').value !== 'dvbt') { $('f-rx-std').value = 'dvbt'; syncStd(); }
     $('k-mode').textContent = rxT2 ? 'Received mode (DVB-T2)' : 'Received mode (DVB-T)';
     $('s-mode').textContent = rxT2
       ? (rt2.locked ? `${rt2.modulation || '?'} ${rt2.rate || '?'} GI ${rt2.gi || '?'} PP${rt2.pp}` : 'searching...')
@@ -1061,7 +1085,7 @@ function render() {
       t.inhibit ? 'warn' : t.on_air ? 'err' : t.armed ? 'warn' : 'ok');
     if (!formInit && !havePrefs) {
       if (t.freq_mhz >= 70) $('f-tx-freq').value = Number(t.freq_mhz).toFixed(3);
-      if (t.bw_mhz === 2 || t.bw_mhz === 6) $('f-tx-bw').value = String(t.bw_mhz);
+      if ([1, 1.7, 2, 6].includes(t.bw_mhz)) $('f-tx-bw').value = String(t.bw_mhz);
       if (t.fec_rate) $('f-fec').value = t.fec_rate;
       if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
       if (t.modulation) $('f-mod').value = t.modulation;

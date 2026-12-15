@@ -359,8 +359,8 @@ Any paired device.
 transmitter is keyed). `output` is what the transmitter is set to: the
 standard, its modulation and code rate (the T2 constellation and LDPC rate
 in DVB-T2), guard interval, bandwidth, the transport stream rate, and
-whether the FPGA image has the DVB-T2 mode. `input_standard` is always
-`"dvbt"`.
+whether the FPGA image has the DVB-T2 mode. `input_standard` is what the
+receiver is set to, `dvbt` or `dvbt2`.
 
 ### Changes to existing endpoints
 

@@ -154,7 +154,7 @@
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
         <select id="f-std" title="Transmission standard">
           <option value="dvbt" selected>DVB-T</option>
-          <option value="dvbt2" disabled>DVB-T2 (needs a newer FPGA image)</option>
+          <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
         </select>
         <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
           <option value="QPSK">QPSK</option>
@@ -470,8 +470,19 @@ function t2FormKey() {
   return [document.getElementById('f-bw').value, document.getElementById('f-gi').value,
           document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value].join('|');
 }
+// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// (the daemons refuse them, t2_bandwidths_mhz in their replies).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 2.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+}
 function syncStd() {
   const t2 = isT2();
+  limitBwForT2(document.getElementById('f-bw'), t2);
   document.getElementById('f-t2-mod').style.display = t2 ? '' : 'none';
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
   document.getElementById('f-mod').disabled = t2;
@@ -492,10 +503,12 @@ function syncT2Status(s) {
     savedStdApplied = true;
     const sv = savedTxPrefs || {};
     document.getElementById('f-std').value = sv.standard || s.standard || 'dvbt';
+    if (!savedTxPrefs && [...document.getElementById('f-bw').options].some(o => o.value === String(s.bw_mhz))) document.getElementById('f-bw').value = String(s.bw_mhz);
     const m = sv.t2_modulation || (s.t2 && s.t2.modulation), r = sv.t2_rate || (s.t2 && s.t2.rate);
     if (m && [...document.getElementById('f-t2-mod').options].some(o => o.value === m)) document.getElementById('f-t2-mod').value = m;
     if (r && [...document.getElementById('f-t2-rate').options].some(o => o.value === r)) document.getElementById('f-t2-rate').value = r;
     syncStd();
+    updateMuxLabel();
   }
   if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
     const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate].join('|');
@@ -541,7 +554,7 @@ function updateMuxLabel() {
   if (hint) {
     const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
     const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
-    hint.textContent = `Video CBR ≤ ${recStr}`;
+    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() ? ' · DVB-T2: 1, 1.7 and 2 MHz on this board' : '');
     hint.style.color = 'var(--muted)';
   }
 }
@@ -729,10 +742,10 @@ function setTxPreset(f, bw, fec, gi = 0, mod = 'QPSK', p = null) {
   } else {
     stdSel.value = 'dvbt';
   }
-  syncStd();
   document.getElementById('f-freq').value = Number(f).toFixed(3);
   const bwSel = document.getElementById('f-bw');
   if ([...bwSel.options].some(o => o.value === String(bw))) bwSel.value = String(bw);
+  syncStd();   // after the bandwidth: a DVB-T2 preset saved with a wider channel goes to 2 MHz
   document.getElementById('f-fec').value = fec || '2/3';
   document.getElementById('f-gi').value = String(gi || 0);
   const modSel = document.getElementById('f-mod');

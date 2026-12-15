@@ -5,9 +5,13 @@
 //        -I app/zynqrx/include -I app/zynqrx/src
 #include "dvbt2_tx.h"
 
+#include <atomic>
 #include <complex>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #include "dect2/t2fec.h"
@@ -54,13 +58,11 @@ struct FastEnc {
     uint64_t bchTab[256][3];
     uint64_t spread[256];                 // a byte as 8 bytes of one bit each, first bit first in memory
     std::vector<uint8_t> prbsBytes;       // BB scrambler, packed
-    std::vector<W360> info, par;
+    struct Work { std::vector<W360> info, par; };   // one per thread
 
     void init(const dvbt2_frame_t& f, const LdpcCode& ldpc, int kbch) {
         q = ldpc.q(); groups = ldpc.groups(); kLdpc = ldpc.k(); kBch = kbch;
         layers = ldpc.layers();
-        info.resize((size_t)groups);
-        par.resize((size_t)q);
         for (int v = 0; v < 256; v++) {
             // BCH: the register after the 8 bits of v, from zero (dvbt2_bch_encode, a byte at a time)
             uint64_t s0 = 0, s1 = 0, s2 = 0;
@@ -99,7 +101,11 @@ struct FastEnc {
     }
 
     // LDPC parity: bits[0..kLdpc) in, bits[kLdpc..n) out, one byte per bit
-    void ldpc(uint8_t* bits) {
+    void ldpc(uint8_t* bits, Work& wk) const {
+        wk.info.resize((size_t)groups);
+        wk.par.resize((size_t)q);
+        std::vector<W360>& info = wk.info;
+        std::vector<W360>& par = wk.par;
         for (int g = 0; g < groups; g++) {
             const uint8_t* b = bits + g * 360;
             W360& x = info[(size_t)g];
@@ -141,9 +147,64 @@ struct FastEnc {
     }
 };
 
+// One helper thread next to the caller's. run() hands out the items 0..n-1 to both and returns when all are
+// done. The thread inherits the scheduling of the thread that opened the transmitter (real time in the daemon).
+struct Helper {
+    std::thread th;
+    std::mutex m;
+    std::condition_variable cv_go, cv_done;
+    std::atomic<int> next{0};
+    dvbt2_tx_item_fn fn = nullptr;
+    void* ctx = nullptr;
+    int n = 0;
+    unsigned gen = 0, seen = 0;     // under m; seen == gen: the helper has finished the last job
+    bool stop = false;
+
+    void items(int t) { for (int i; (i = next.fetch_add(1)) < n;) fn(ctx, i, t); }
+    void start() {
+        if (th.joinable()) return;
+        th = std::thread([this] {
+            std::unique_lock<std::mutex> l(m);
+            for (;;) {
+                cv_go.wait(l, [this] { return stop || seen != gen; });
+                if (stop) return;
+                l.unlock();
+                items(1);
+                l.lock();
+                seen = gen;
+                cv_done.notify_one();
+            }
+        });
+    }
+    void run(int count, dvbt2_tx_item_fn f, void* c) {
+        if (!th.joinable()) { for (int i = 0; i < count; i++) f(c, i, 0); return; }
+        {
+            std::lock_guard<std::mutex> l(m);
+            fn = f; ctx = c; n = count;
+            next = 0;
+            gen++;
+        }
+        cv_go.notify_one();
+        items(0);
+        std::unique_lock<std::mutex> l(m);
+        cv_done.wait(l, [this] { return seen == gen; });
+    }
+    void end() {
+        if (!th.joinable()) return;
+        { std::lock_guard<std::mutex> l(m); stop = true; }
+        cv_go.notify_one();
+        th.join();
+        stop = false;
+    }
+    ~Helper() { end(); }
+};
+
 } // namespace
 
 struct dvbt2_tx {
+    struct Scratch { FastEnc::Work enc; std::vector<uint8_t> bits; std::vector<uint16_t> labels; std::vector<cf32> block; };
+    Scratch scratch[2];                // the caller's thread, the helper
+    Helper helper;
     FastEnc fast;
     std::vector<uint8_t> bytes;
     dvbt2_frame_t frame;
@@ -154,9 +215,7 @@ struct dvbt2_tx {
     int pkt_pos = 0;      // byte position in the current 188-byte packet at the next input byte
     uint8_t crc = 0;      // CRC-8 of the packet in progress (sent in place of the next sync byte)
     uint8_t crc_tab[256];
-    std::vector<uint8_t> bits;
-    std::vector<uint16_t> labels;
-    std::vector<cf32> block, plp, plp_il;
+    std::vector<cf32> plp, plp_il;
     std::vector<dvbt2_cf> mapped;
 };
 
@@ -213,7 +272,7 @@ extern "C" dvbt2_tx_t* dvbt2_tx_open(const dvbt2_cfg_t* cfg, int* err) {
             }
             b.assign(a.begin(), a.begin() + kbch);
             tx->fast.bch(tx->bytes.data(), &a[(size_t)kbch]);
-            tx->fast.ldpc(a.data());
+            tx->fast.ldpc(a.data(), tx->scratch[0].enc);
             bch.encode(b, kbch);
             b.resize((size_t)n);
             ldpc.encode(b);
@@ -221,7 +280,11 @@ extern "C" dvbt2_tx_t* dvbt2_tx_open(const dvbt2_cfg_t* cfg, int* err) {
         }
         tx->fast.ok = same;
     }
-    tx->labels.resize((size_t)tx->dims.cellsPerBlock);
+    for (auto& sc : tx->scratch) {
+        sc.bits.resize((size_t)tx->dims.nLdpc);
+        sc.labels.resize((size_t)tx->dims.cellsPerBlock);
+    }
+    tx->bytes.resize((size_t)cfg->fec_blocks * (size_t)(tx->dims.kBch / 8));
     tx->plp.resize((size_t)tx->frame.plp_cells);
     tx->mapped.resize((size_t)tx->frame.frame_cells);
     if (err) *err = 0;
@@ -231,77 +294,76 @@ extern "C" dvbt2_tx_t* dvbt2_tx_open(const dvbt2_cfg_t* cfg, int* err) {
 extern "C" void dvbt2_tx_close(dvbt2_tx_t* tx) { delete tx; }
 extern "C" int dvbt2_tx_fast(const dvbt2_tx_t* tx) { return tx->fast.ok ? 1 : 0; }
 extern "C" void dvbt2_tx_set_fast(dvbt2_tx_t* tx, int on) { if (!on) tx->fast.ok = false; }
+extern "C" void dvbt2_tx_set_threads(dvbt2_tx_t* tx, int threads) {
+    if (threads < 2) { tx->helper.end(); return; }
+    try { tx->helper.start(); } catch (...) {}   // no thread to be had: go on with one
+}
+extern "C" void dvbt2_tx_parallel(dvbt2_tx_t* tx, int n, dvbt2_tx_item_fn fn, void* ctx) { tx->helper.run(n, fn, ctx); }
 extern "C" int dvbt2_tx_frame_bytes(const dvbt2_tx_t* tx) { return tx->frame.cfg.fec_blocks * tx->dfl / 8; }
 extern "C" const dvbt2_frame_t* dvbt2_tx_layout(const dvbt2_tx_t* tx) { return &tx->frame; }
 
-extern "C" void dvbt2_tx_frame(dvbt2_tx_t* tx, const uint8_t* ts, dvbt2_cf* cells) {
+// One FEC block from its BB frame (tx->bytes, scrambled): BCH, LDPC, bit interleaver, mapper. The blocks of a
+// frame do not depend on each other.
+static void encodeBlock(void* ctx, int b, int t) {
+    dvbt2_tx* tx = static_cast<dvbt2_tx*>(ctx);
+    dvbt2_tx::Scratch& s = tx->scratch[t];
     const int kbch = tx->dims.kBch, n = tx->dims.nLdpc, cpb = tx->dims.cellsPerBlock, bpc = tx->dims.bitsPerCell;
-    const int blocks = tx->frame.cfg.fec_blocks, dfl_bytes = tx->dfl / 8;
-    const uint8_t* prbs = bbRandomiser();
-    const BchCode& bch = bchFor(tx->fec);
-    const LdpcCode& ldpc = ldpcFor(tx->fec);
     const std::vector<int>& map = bitInterleaverMap(tx->fec);
-    std::vector<uint8_t>& v = tx->bits;
+    std::vector<uint8_t>& v = s.bits;
+    const uint8_t* by = &tx->bytes[(size_t)b * (size_t)(kbch / 8)];
+    v.resize((size_t)n);
+    for (int i = 0; i < kbch / 8; i++) memcpy(&v[(size_t)i * 8], &tx->fast.spread[by[i]], 8);
+    if (tx->fast.ok) {
+        tx->fast.bch(by, &v[(size_t)kbch]);
+        tx->fast.ldpc(v.data(), s.enc);
+    } else {
+        v.resize((size_t)kbch);
+        bchFor(tx->fec).encode(v, kbch);
+        v.resize((size_t)n);
+        ldpcFor(tx->fec).encode(v);
+    }
+    for (int c = 0; c < cpb; c++) {
+        unsigned l = 0;
+        for (int p = 0; p < bpc; p++) l = (l << 1) | v[(size_t)map[(size_t)(c * bpc + p)]];
+        s.labels[(size_t)c] = (uint16_t)l;
+    }
+    qamMapBlock(tx->fec, s.labels, s.block);
+    std::copy(s.block.begin(), s.block.end(), tx->plp.begin() + (size_t)b * (size_t)cpb);
+}
 
+extern "C" void dvbt2_tx_frame(dvbt2_tx_t* tx, const uint8_t* ts, dvbt2_cf* cells) {
+    const int kbch = tx->dims.kBch;
+    const int blocks = tx->frame.cfg.fec_blocks, dfl_bytes = tx->dfl / 8;
+    const uint8_t* pb = tx->fast.prbsBytes.data();
+
+    // the BB frames, scrambled, as bytes: in order, the packet CRCs run on from block to block
     for (int b = 0; b < blocks; b++) {
         // BBHEADER, normal mode: TS, single stream, CCM, no ISSY, no null-packet deletion
         BbHeader h;
+        uint8_t hdr[80];
         h.dfl = tx->dfl;
         h.syncd = tx->pkt_pos ? (188 - tx->pkt_pos) * 8 : 0; // bits to the first packet start
-        v.resize((size_t)n);
-        buildBbHeader(h, v.data());
-        if (tx->fast.ok) {
-            // the same steps as below on bytes: BB frame, scrambler, BCH, LDPC
-            uint8_t* by = tx->bytes.data();
-            const uint8_t* pb = tx->fast.prbsBytes.data();
-            for (int i = 0; i < 10; i++) {
-                unsigned x = 0;
-                for (int k = 0; k < 8; k++) x = (x << 1) | v[(size_t)(i * 8 + k)];
-                by[i] = (uint8_t)(x ^ pb[i]);
-            }
-            for (int i = 0; i < dfl_bytes; i++) {
-                uint8_t byte = *ts++;
-                if (tx->pkt_pos == 0) {
-                    byte = tx->crc;
-                    tx->crc = 0;
-                } else {
-                    tx->crc = tx->crc_tab[tx->crc ^ byte];
-                }
-                if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
-                by[10 + i] = (uint8_t)(byte ^ pb[10 + i]);
-            }
-            for (int i = 0; i < kbch / 8; i++) memcpy(&v[(size_t)i * 8], &tx->fast.spread[by[i]], 8);
-            tx->fast.bch(by, &v[(size_t)kbch]);
-            tx->fast.ldpc(v.data());
-        } else {
-            // data field: the TS bytes, each sync byte replaced by the CRC-8 of the packet before it
-            std::fill(v.begin() + 80, v.begin() + kbch, 0);
-            uint8_t* o = v.data() + 80;
-            for (int i = 0; i < dfl_bytes; i++) {
-                uint8_t byte = *ts++;
-                if (tx->pkt_pos == 0) {
-                    byte = tx->crc;
-                    tx->crc = 0;
-                } else {
-                    tx->crc = tx->crc_tab[tx->crc ^ byte];
-                }
-                if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
-                for (int k = 7; k >= 0; k--) *o++ = (byte >> k) & 1;
-            }
-            for (int i = 0; i < kbch; i++) v[(size_t)i] ^= prbs[i];
-            v.resize((size_t)kbch);
-            bch.encode(v, kbch);
-            v.resize((size_t)n);
-            ldpc.encode(v);
+        buildBbHeader(h, hdr);
+        uint8_t* by = &tx->bytes[(size_t)b * (size_t)(kbch / 8)];
+        for (int i = 0; i < 10; i++) {
+            unsigned x = 0;
+            for (int k = 0; k < 8; k++) x = (x << 1) | hdr[i * 8 + k];
+            by[i] = (uint8_t)(x ^ pb[i]);
         }
-        for (int c = 0; c < cpb; c++) {
-            unsigned l = 0;
-            for (int p = 0; p < bpc; p++) l = (l << 1) | v[(size_t)map[(size_t)(c * bpc + p)]];
-            tx->labels[(size_t)c] = (uint16_t)l;
+        // data field: the TS bytes, each sync byte replaced by the CRC-8 of the packet before it
+        for (int i = 0; i < dfl_bytes; i++) {
+            uint8_t byte = *ts++;
+            if (tx->pkt_pos == 0) {
+                byte = tx->crc;
+                tx->crc = 0;
+            } else {
+                tx->crc = tx->crc_tab[tx->crc ^ byte];
+            }
+            if (++tx->pkt_pos == 188) tx->pkt_pos = 0;
+            by[10 + i] = (uint8_t)(byte ^ pb[10 + i]);
         }
-        qamMapBlock(tx->fec, tx->labels, tx->block);
-        std::copy(tx->block.begin(), tx->block.end(), tx->plp.begin() + (size_t)b * (size_t)cpb);
     }
+    tx->helper.run(blocks, encodeBlock, tx);
     cellInterleave(tx->fec, blocks, tx->frame.cfg.ti_blocks, tx->plp, tx->plp_il);
     dvbt2_frame_map(&tx->frame, tx->frame_idx, reinterpret_cast<const dvbt2_cf*>(tx->plp_il.data()), tx->mapped.data());
     dvbt2_freq_interleave(&tx->frame, tx->mapped.data(), cells);

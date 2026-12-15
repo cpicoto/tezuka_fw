@@ -43,6 +43,12 @@ int dvbt2_tx_fast(const dvbt2_tx_t* tx);
 void dvbt2_tx_set_fast(dvbt2_tx_t* tx, int on);
 int dvbt2_tx_frame_bytes(const dvbt2_tx_t* tx);
 
+// 2: share the work of a frame with a helper thread, which lives until dvbt2_tx_close (default 1: no thread)
+void dvbt2_tx_set_threads(dvbt2_tx_t* tx, int threads);
+// fn(ctx, item, thread) for the items 0..n-1, on both threads when there are two
+typedef void (*dvbt2_tx_item_fn)(void* ctx, int item, int thread);
+void dvbt2_tx_parallel(dvbt2_tx_t* tx, int n, dvbt2_tx_item_fn fn, void* ctx);
+
 // Sizes, carrier maps and the P1 symbol of this configuration
 const dvbt2_frame_t* dvbt2_tx_layout(const dvbt2_tx_t* tx);
 
