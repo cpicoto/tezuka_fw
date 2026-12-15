@@ -230,17 +230,19 @@ transmitted, all services included, without the null packets (`?nulls=1` keeps t
 only while the transmitter is on the air. HiDesReceiver reads it with its "Repeater output"
 source, lists the programs and re-sends each one on its own UDP port for OBS. Up to 4 clients.
 
-## Known limit: 2 MHz 64-QAM 7/8 on 23 cm
+## Known limit: 2 MHz 64-QAM 5/6 and 7/8 on 23 cm
 
 At 1265 MHz, a 2 MHz 64-QAM 7/8 signal decodes with about 8 uncorrectable packets per second, in
-blocks of 8, although the receiver shows a normal MER (about 26 dB) and stays locked. Use 64-QAM 5/6
-or a lower mode at 2 MHz on 23 cm, or 6 MHz bandwidth for 7/8.
+blocks of 8, although the receiver shows a normal MER (about 26 dB) and stays locked. 64-QAM 5/6
+has errors too. Use 64-QAM 3/4 or a lower mode at 2 MHz on 23 cm, or 6 MHz bandwidth for 7/8.
 
 Bench result (PlutoSky R2 and LibreSDR, dvbt.7 with the 64-QAM full-rate TX bitstream, December 2026):
 
 | Frequency | Bandwidth | Mode | Result |
 |---|---|---|---|
 | 1265 MHz | 2 MHz | 64-QAM 7/8, GI 1/32 | about 8 bad packets per second, MER 25 to 27 dB |
+| 1265 MHz | 2 MHz | 64-QAM 5/6 | 27 to 82 bad packets in 15 s (bench matrix of issue 14, before that bitstream) |
+| 1265 MHz | 2 MHz | 64-QAM 3/4, GI 1/32 | 1 bad packet in 15 s, 324 corrected: little margin left (same matrix) |
 | 435.25 MHz | 2 MHz | 64-QAM 7/8, GI 1/32 | clean (0 bad packets, MER 26 dB) |
 | 1265 MHz | 6 MHz | 64-QAM 7/8, GI 1/32 | clean |
 
