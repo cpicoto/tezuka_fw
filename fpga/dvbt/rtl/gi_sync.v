@@ -25,6 +25,9 @@ module gi_sync #(
     //   2'b00 = 1/32 (64), 2'b01 = 1/16 (128), 2'b10 = 1/8 (256), 2'b11 = 1/4 (512)
     input  wire [1:0]  gi_sel,
 
+    // Closed-loop circular CP wrap step from pilot_eq (+1 / -1 / 0 samples)
+    input  wire signed [1:0] cp_wrap_step,
+
     // Raw baseband IQ input (signed 16-bit)
     input  wire        in_valid,
     input  wire signed [15:0] in_i,
@@ -51,19 +54,17 @@ module gi_sync #(
     reg [11:0] n_sym;
     reg [6:0]  cp_backoff;
 
-    // The FFT window starts cp_backoff samples before the end of the guard interval. An early
-    // start of d samples turns carrier k by 2 pi k d / 2048, and pilot_eq interpolates the
-    // channel between scattered pilots 12 carriers apart within one symbol: the turn between
-    // two pilots, 2 pi 12 d / 2048, must stay small. The same 8 samples (0.29 rad between
-    // pilots) in every mode; a backoff growing with the guard interval (GI/8, up to 64 samples
-    // and 2.4 rad at GI 1/4) cost 1.5 dB of MER at GI 1/8 and 13 dB at GI 1/4.
+    // The FFT window starts cp_backoff samples before the end of the guard interval for
+    // multipath ISI protection; Stage 9 below circularly shifts the 2048-sample FFT window
+    // by cp_wrap (steered to zero scattered-pilot phase slope by pilot_eq) so any TX edge
+    // taper (win_sel = 0/1/2) or multipath delay centroid sees 0.0 deg carrier phase slope
+    // across all four guard intervals.
     always @(*) begin
-        cp_backoff = 7'd8;
         case (gi_sel)
-            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; end
-            2'b01: begin gi_len = 10'd128; n_sym = 12'd2176; end
-            2'b10: begin gi_len = 10'd256; n_sym = 12'd2304; end
-            default: begin gi_len = 10'd512; n_sym = 12'd2560; end
+            2'b00: begin gi_len = 10'd64;  n_sym = 12'd2112; cp_backoff = 7'd16; end
+            2'b01: begin gi_len = 10'd128; n_sym = 12'd2176; cp_backoff = 7'd16; end
+            2'b10: begin gi_len = 10'd256; n_sym = 12'd2304; cp_backoff = 7'd32; end
+            default: begin gi_len = 10'd512; n_sym = 12'd2560; cp_backoff = 7'd48; end
         endcase
     end
 
@@ -822,18 +823,84 @@ module gi_sync #(
         end
     endfunction
 
+    // Stage 9: Adaptive circular shift by cp_wrap (0..60 samples) before RX FFT.
+    (* ram_style = "distributed" *) reg [31:0] cp_buf [0:63];
+    reg [1:0]  cp_prev_gi;
+    reg [5:0]  cp_wrap;
+    reg [10:0] cp_in_cnt;
+    reg [6:0]  cp_sym_bo;
+    reg        cp_drain;
+    reg [6:0]  cp_drain_cnt;
+
+    wire [31:0] rot_out_iq = {sat16(rnd_y), sat16(rnd_x)};
+    wire [6:0]  cur_bo     = rot_s[16] ? {1'b0, cp_wrap} : cp_sym_bo;
+    wire [10:0] cur_in_pos = rot_s[16] ? 11'd0           : cp_in_cnt;
+
     always @(posedge clk) begin
         if (!rst_n) begin
             m_axis_tvalid <= 1'b0;
             m_axis_tdata  <= 32'd0;
             m_axis_tlast  <= 1'b0;
             sym_start     <= 1'b0;
+            cp_prev_gi    <= 2'd0;
+            cp_wrap       <= 6'd16;
+            cp_in_cnt     <= 11'd0;
+            cp_sym_bo     <= 7'd16;
+            cp_drain      <= 1'b0;
+            cp_drain_cnt  <= 7'd0;
         end else begin
-            m_axis_tvalid <= rot_v[16];
-            m_axis_tlast  <= rot_l[16];
-            sym_start     <= rot_s[16];
+            m_axis_tvalid <= 1'b0;
+            m_axis_tlast  <= 1'b0;
+            sym_start     <= 1'b0;
+
+            cp_prev_gi <= gi_sel;
+            if (!locked || (gi_sel != cp_prev_gi)) begin
+                cp_wrap <= cp_backoff[5:0];
+            end else if (cp_wrap_step == 2'sd1) begin
+                if (cp_wrap < 6'd60)
+                    cp_wrap <= cp_wrap + 6'd1;
+            end else if (cp_wrap_step == -2'sd1) begin
+                if (cp_wrap > 6'd0)
+                    cp_wrap <= cp_wrap - 6'd1;
+            end
+
             if (rot_v[16]) begin
-                m_axis_tdata <= {sat16(rnd_y), sat16(rnd_x)};
+                if (rot_s[16]) begin
+                    cp_sym_bo <= {1'b0, cp_wrap};
+                    cp_in_cnt <= 11'd1;
+                    cp_drain  <= 1'b0;
+                end else begin
+                    cp_in_cnt <= cp_in_cnt + 11'd1;
+                end
+
+                if (cur_bo == 7'd0) begin
+                    m_axis_tvalid <= 1'b1;
+                    m_axis_tdata  <= rot_out_iq;
+                    sym_start     <= rot_s[16];
+                    m_axis_tlast  <= rot_l[16];
+                end else begin
+                    if (cur_in_pos < {4'd0, cur_bo}) begin
+                        cp_buf[cur_in_pos[5:0]] <= rot_out_iq;
+                    end else begin
+                        m_axis_tvalid <= 1'b1;
+                        m_axis_tdata  <= rot_out_iq;
+                        sym_start     <= (cur_in_pos == {4'd0, cur_bo});
+                    end
+
+                    if (rot_l[16]) begin
+                        cp_drain     <= 1'b1;
+                        cp_drain_cnt <= 7'd0;
+                    end
+                end
+            end else if (cp_drain) begin
+                m_axis_tvalid <= 1'b1;
+                m_axis_tdata  <= cp_buf[cp_drain_cnt[5:0]];
+                if ((cp_drain_cnt + 7'd1) >= cp_sym_bo) begin
+                    m_axis_tlast <= 1'b1;
+                    cp_drain     <= 1'b0;
+                end else begin
+                    cp_drain_cnt <= cp_drain_cnt + 7'd1;
+                end
             end
         end
     end

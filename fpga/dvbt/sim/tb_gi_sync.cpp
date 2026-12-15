@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
     dut->clk      = 0;
     dut->rst_n    = 0;
     dut->gi_sel   = gi_sel & 0x3;
+    dut->cp_wrap_step = 0;
     dut->in_valid = 0;
     dut->in_i     = 0;
     dut->in_q     = 0;

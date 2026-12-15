@@ -70,7 +70,10 @@ module pilot_eq #(
     // and a counter that advances with each new set (see "TPS telemetry" below).
     output reg  [67:0] tps_bits,
     output reg  [6:0]  tps_weak,
-    output reg  [15:0] tps_count
+    output reg  [15:0] tps_count,
+
+    // Closed-loop circular CP wrap step to gi_sync (+1 / -1 / 0 samples per symbol)
+    output reg  signed [1:0] cp_wrap_step
 );
 
     localparam integer K_MAX = 1704;
@@ -256,21 +259,30 @@ module pilot_eq #(
     reg [47:0] icfo_rd_data;
     reg [31:0] fft_rd_data;
 
-    // Shared 4-DSP complex multiplier (ST_ICFO_ACC and ST_RUN_EQ are mutually exclusive: -4 DSPs)
+    // Shared 4-DSP complex multiplier (ST_ICFO_ACC, ST_RUN_SP slope, and ST_RUN_EQ are mutually exclusive: 0 extra DSPs)
     reg        eq2_v, eq2_is_data, eq2_sym_last;
     reg        eq2_is_tps;
     reg [4:0]  eq2_tps_idx;
     reg signed [15:0] eq2_yr, eq2_yi;
     reg signed [15:0] eq2_hr, eq2_hi;
 
-    wire signed [15:0] cmul_ar = eq2_v ? eq2_yr : p1_cr;
-    wire signed [15:0] cmul_ai = eq2_v ? eq2_yi : p1_ci;
-    wire signed [15:0] cmul_br = eq2_v ? eq2_hr : p1_pr;
-    wire signed [15:0] cmul_bi = eq2_v ? eq2_hi : p1_pi;
+    // Scattered-pilot frequency-domain phase-slope estimator (H[p] * conj(H[p-1]))
+    // Drives gi_sync Stage 9 circular CP wrap to zero phase slope for any TX taper/multipath.
+    reg signed [29:0] sp_slope_re, sp_slope_im;
+    reg signed [2:0]  sp_slope_vote;
+    wire              sp_slope_en = ((state == ST_RUN_SP) && sp_ext_p1_v && (sp_ext_p1_idx >= 8'd2)) ||
+                                    ((state == ST_RUN_SP_TAIL) && (tail_step == 3'd0));
+
+    wire signed [15:0] cmul_ar = eq2_v ? eq2_yr : (sp_slope_en ? spw1[15:0]  : p1_cr);
+    wire signed [15:0] cmul_ai = eq2_v ? eq2_yi : (sp_slope_en ? spw1[31:16] : p1_ci);
+    wire signed [15:0] cmul_br = eq2_v ? eq2_hr : (sp_slope_en ? spw2[15:0]  : p1_pr);
+    wire signed [15:0] cmul_bi = eq2_v ? eq2_hi : (sp_slope_en ? spw2[31:16] : p1_pi);
     /* verilator lint_off UNUSEDSIGNAL */
     wire signed [32:0] cmul_re_full = (cmul_ar * cmul_br) + (cmul_ai * cmul_bi);
     wire signed [32:0] cmul_im_full = (cmul_ai * cmul_br) - (cmul_ar * cmul_bi);
     /* verilator lint_on UNUSEDSIGNAL */
+    wire signed [29:0] sp_slope_thr  = (sp_slope_re >>> 6) + (sp_slope_re >>> 7); // ~3/128 rad (+/-0.64 samp deadband)
+    wire signed [29:0] sp_slope_fast = (sp_slope_re >>> 3);                       // 1/8 rad (+/-3.4 samp fast pull-in)
 
     wire signed [23:0] old_re = icfo_rd_data[23:0];
     wire signed [23:0] old_im = icfo_rd_data[47:24];
@@ -758,16 +770,21 @@ module pilot_eq #(
             icfo_shift     <= 7'sd0;
             l_mod4_out     <= 2'd0;
             agc_shift_out  <= 5'd14;
+            sp_slope_re    <= 30'sd0;
+            sp_slope_im    <= 30'sd0;
+            sp_slope_vote  <= 3'sd0;
+            cp_wrap_step   <= 2'sd0;
         end else begin
-            sym_ready   <= 1'b0;
-            acc_p1_en   <= 1'b0;
-            srch_pipe_v <= 1'b0;
-            sp_p1_v     <= 1'b0;
-            sp_ext_p1_v <= 1'b0;
-            eq1_v       <= 1'b0;
-            eq2_v       <= 1'b0;
-            out_valid   <= 1'b0;
-            out_last    <= 1'b0;
+            sym_ready    <= 1'b0;
+            acc_p1_en    <= 1'b0;
+            srch_pipe_v  <= 1'b0;
+            sp_p1_v      <= 1'b0;
+            sp_ext_p1_v  <= 1'b0;
+            eq1_v        <= 1'b0;
+            eq2_v        <= 1'b0;
+            out_valid    <= 1'b0;
+            out_last     <= 1'b0;
+            cp_wrap_step <= 2'sd0;
 
             // ----------------------------------------------------------------
             // Incoming FFT Write Port (always active)
@@ -914,11 +931,13 @@ module pilot_eq #(
                 // ------------------------------------------------------------
                 ST_RUN_IDLE: begin
                     if (sym_ready) begin
-                        l_mod4_out <= cur_l_mod4;
-                        sm_sel     <= sp_smooth;
-                        sp_ext_p   <= 8'd0;
-                        sp_ext_k   <= sp_first_k;
-                        state      <= ST_RUN_SP;
+                        l_mod4_out  <= cur_l_mod4;
+                        sm_sel      <= sp_smooth;
+                        sp_ext_p    <= 8'd0;
+                        sp_ext_k    <= sp_first_k;
+                        sp_slope_re <= 30'sd0;
+                        sp_slope_im <= 30'sd0;
+                        state       <= ST_RUN_SP;
                     end
                 end
 
@@ -936,6 +955,10 @@ module pilot_eq #(
                     end
 
                     if (sp_ext_p1_v) begin
+                        if (sp_ext_p1_idx >= 8'd2) begin
+                            sp_slope_re <= sp_slope_re + {{9{cmul_re_full[32]}}, cmul_re_full[32:12]};
+                            sp_slope_im <= sp_slope_im + {{9{cmul_im_full[32]}}, cmul_im_full[32:12]};
+                        end
                         // w_k = +1 (prbs_neg=0) or -1 (prbs_neg=1); sp_mem write driven above
                         spw1 <= sp_raw_new;
                         spw2 <= spw1;
@@ -959,8 +982,41 @@ module pilot_eq #(
                 // ------------------------------------------------------------
                 ST_RUN_SP_TAIL: begin
                     case (tail_step)
-                        3'd0: tail_step <= 3'd1; // fft_rd_addr_comb = k=0 (CP0)
+                        3'd0: begin
+                            // Accumulate final adjacent pilot pair H[last]*conj(H[last-1])
+                            sp_slope_re <= sp_slope_re + {{9{cmul_re_full[32]}}, cmul_re_full[32:12]};
+                            sp_slope_im <= sp_slope_im + {{9{cmul_im_full[32]}}, cmul_im_full[32:12]};
+                            tail_step   <= 3'd1; // fft_rd_addr_comb = k=0 (CP0)
+                        end
                         3'd1: begin
+                            // Closed-loop zero-slope circular CP wrap update (0 extra DSPs)
+                            if (sp_slope_re > 30'sd256) begin
+                                if (sp_slope_im > sp_slope_fast) begin
+                                    cp_wrap_step  <= -2'sd1;
+                                    sp_slope_vote <= 3'sd0;
+                                end else if (sp_slope_im < -sp_slope_fast) begin
+                                    cp_wrap_step  <= 2'sd1;
+                                    sp_slope_vote <= 3'sd0;
+                                end else if (sp_slope_im > sp_slope_thr) begin
+                                    if (sp_slope_vote >= 3'sd2) begin
+                                        cp_wrap_step  <= -2'sd1;
+                                        sp_slope_vote <= 3'sd0;
+                                    end else begin
+                                        sp_slope_vote <= sp_slope_vote + 3'sd1;
+                                    end
+                                end else if (sp_slope_im < -sp_slope_thr) begin
+                                    if (sp_slope_vote <= -3'sd2) begin
+                                        cp_wrap_step  <= 2'sd1;
+                                        sp_slope_vote <= 3'sd0;
+                                    end else begin
+                                        sp_slope_vote <= sp_slope_vote - 3'sd1;
+                                    end
+                                end else if (sp_slope_vote > 3'sd0) begin
+                                    sp_slope_vote <= sp_slope_vote - 3'sd1;
+                                end else if (sp_slope_vote < 3'sd0) begin
+                                    sp_slope_vote <= sp_slope_vote + 3'sd1;
+                                end
+                            end
                             cp0_h     <= prbs_neg[0] ? {-fft_rd_im, -fft_rd_re} : {fft_rd_im, fft_rd_re};
                             tail_step <= 3'd2;   // fft_rd_addr_comb = k=1704 (CP1704)
                         end
