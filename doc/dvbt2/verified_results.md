@@ -33,7 +33,7 @@ are refused.
 |---|---|---|
 | Our encoder on the PC, sent by a B210, 6 MHz QPSK 2/3 | demodulator and stream in 0.4 s | picture and sound recorded |
 | Same, 1.7 MHz | 0.35 s | picture and sound recorded |
-| **PlutoSky R2 live, 1.7 MHz QPSK 2/3** | all tries, 0.34 to 0.38 s (6 in the first run, 3 in the second) | **picture and sound**: 25 s recorded, 13980 packets, no continuity or packet error |
+| **PlutoSky R2 live, 1.7 MHz QPSK 2/3** | every tune in three runs, 0.32 to 0.38 s | **picture and sound**: 225 s recorded without a break, 134550 packets, no continuity or packet error |
 
 ## 3. Receive on our boards
 
@@ -69,23 +69,23 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
   carries 1.51. The daemon now plays the card at its own speed and takes a smaller version when needed
   (`test_pattern_1000k.ts`, made with `tools/make_testcards.py --muxrate 1000000`). Without one it refuses to transmit
   and says why. The 500 kbit/s cards have a gap of at most 100 ms in the picture each time the card starts over.
-- **The transmission stops when the board's own receiver is switched to DVB-T2 (issue 66): seen twice, not fixed on the
-  air yet.** In the second run the transmitter had underruns from 1 s after the switch and muted itself after 2 s,
-  with the reason `underrun`. In the first run it stayed "on air" without a signal.
-  Likely cause: the receiver decoded at real-time priority on both processor cores, slower than the signal, so nothing of
-  normal priority ran any more, not even tasks that hold a lock the transmitter waits for. Changed since: the DVB-T2
-  decoder runs at normal priority, and the transmitter's locks pass on its priority (on a PC a real-time thread waited
-  821 ms for the old lock and 21 ms for the new one). **Not repeated on the air with this change.**
+- **The transmission stopped when the board's own receiver was switched to DVB-T2 (issue 66): fixed, verified on the
+  air.** Seen twice, within 1 to 2 s of the switch. The DVB-T2 decoder ran at real-time priority on both processor cores
+  and could hold up tasks the transmitter waits for. It now runs at normal priority, and the transmitter's locks pass on
+  its priority. With both changes a PlutoSky R2 transmitted for 232 s, 217 s of it after the switch, with 0 underruns.
+  Which of the two changes cured it was not tested separately.
 - If the signal still stops, the daemon now notices within 0.5 s, mutes and starts again; after more than 3 stops in 60 s
   it stays off (`unkey_reason` `stall`, counter `fpga.stalls`). Tested as a separate function with made-up counter values
   only.
 
 ## 7. Not verified
 
-- Transmitting and receiving DVB-T2 on the same board at the same time (issue 66).
+- Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
+  the frames are lost (issue 60).
+- Reception on the LibreSDR with the decoder at normal priority: not measured again.
 - The LibreSDR as a DVB-T2 transmitter; the PlutoSky R2 as a receiver of another station's DVB-T2 signal.
 - Repeater operation with DVB-T2 on either side, over the air.
-- Runs of 10 minutes. The longest clean one is 108 s.
+- Runs of 10 minutes. The longest clean one is 232 s.
 - 64-QAM and 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
 - H.265 over the air to a receiver, and from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.

@@ -154,15 +154,24 @@ board's own test card, antennas.
 | Symbols sent | 54778 in 62.7 s, as expected |
 | Receiver of the board switched to DVB-T2 at 61.5 s | **fail**: 15 underruns, muted 2 s later |
 
-The priority of the receiver's decoder and the transmitter's locks were changed after that
-([verified_results.md](verified_results.md), section 6). For the repeat:
+**Third run, same day, program version 07f7d5b (232 s on the air):**
+
+| Check | Result |
+|---|---|
+| Receiver of the board switched to DVB-T2 at 15.5 s | **pass**: still on the air 217 s later |
+| Underruns, stops, FPGA header and sequence errors | 0 |
+| Symbols sent | 202861, 874 a second |
+| Recorded by VLC on the tuner | 225 s without a break, 134550 packets without an error |
+
+To repeat it:
 
 1. Put the smaller cards on the board (`python tools/make_testcards.py --muxrate
    1000000 --host <board> --out cards --install`). Without them the daemon refuses this mode.
 2. Expect a picture in VLC.
-3. With the tuner locked, switch the board's receiver to DVB-T2. Pass: the signal
-   stays, or it is back within about a second with `fpga.stalls` counted and
-   `TX_STALL` in the access log. `stall` as `unkey_reason` is a fail.
+3. Set the board's receiver to DVB-T 6 MHz before keying. With the tuner locked,
+   switch it to DVB-T2 1.7 MHz. Pass: the signal stays on, with no underruns and
+   `fpga.stalls` 0. Going back to DVB-T on the air is refused (409), as it needs
+   another sample clock.
 4. Compare `symbols` in the session record of `/api/tx/status` with the time on
    air (1.7 MHz, GI 1/32: 874 symbols a second).
 
