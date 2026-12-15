@@ -133,6 +133,22 @@ antennas, built-in test card. The B210 recordings were decoded offline with
 A change passes when no row gets worse. The target for the DVB-T2 rows is 0
 dropped frames.
 
+### PlutoSky R2 into the commercial tuner
+
+14 Dec 2026, one run: TX2, 435.25 MHz, DVB-T2 1.7 MHz QPSK 2/3, -10 dB, the
+board's own test card, antennas.
+
+| Check | Result |
+|---|---|
+| Demodulator and transport stream lock | 6 of 6 tries, 0.34 to 0.38 s |
+| Program and service name found | yes |
+| Picture | **no**: the test card needs more than the channel carries (issue 67) |
+| Signal for the whole run | **no**: it stopped after 59 s, when the board's receiver was switched to DVB-T2, while the page still said on air (issue 66) |
+
+Until those are fixed: leave the receiver of the transmitting board alone, and
+compare `symbols` in the session record of `/api/tx/status` with the time on air
+(1.7 MHz, GI 1/32: 874 symbols a second).
+
 ## 5. Traps found on this bench
 
 - **1.7 MHz must be given to VLC in hertz:** `bandwidth=1700000`. The TBS driver
@@ -150,6 +166,6 @@ dropped frames.
 
 ## 6. Not covered yet
 
-The live PlutoSky R2 or LibreSDR as the source for the commercial tuner (the
-signals here were encoded on the PC), other constellations, code rates, guard
+A picture on the commercial tuner with the PlutoSky R2 as the source (only lock
+and program name so far), the LibreSDR as the source, other constellations, code rates, guard
 intervals and frame lengths, time interleaving, HEVC, T2-Lite, 10 minute runs.
