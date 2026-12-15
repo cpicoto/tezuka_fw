@@ -791,8 +791,8 @@ were compared with the wrapper's table but the two have never run
 together. The tcl and xdc changes have not been read by Vivado.
 
 First bitstreams with DVB-T2 (14 Dec 2026, Vivado 2023.2, sources dd622f1,
-`ENABLE_T2=1`, `ENABLE_T2_BE=0`, hardware DVB-T FEC on; not committed as
-`dvbt.xsa`, not run on a board):
+`ENABLE_T2=1`, `ENABLE_T2_BE=0`, hardware DVB-T FEC on; run on both boards the
+same day and committed as their `dvbt.xsa`, see `verified_results.md`):
 
 | Board | LUT | Block RAM tiles | DSP | WNS | WHS |
 |---|---|---|---|---|---|

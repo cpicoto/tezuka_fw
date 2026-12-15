@@ -145,9 +145,17 @@ board's own test card, antennas.
 | Picture | **no**: the test card needs more than the channel carries (issue 67) |
 | Signal for the whole run | **no**: it stopped after 59 s, when the board's receiver was switched to DVB-T2, while the page still said on air (issue 66) |
 
-Until those are fixed: leave the receiver of the transmitting board alone, and
-compare `symbols` in the session record of `/api/tx/status` with the time on air
-(1.7 MHz, GI 1/32: 874 symbols a second).
+Both are changed in software since that run, not yet repeated on the air
+([verified_results.md](verified_results.md), section 6). For the repeat:
+
+1. Put the smaller cards on the board (`python tools/make_testcards.py --muxrate
+   1000000 --host <board> --out cards --install`). Without them the daemon refuses this mode.
+2. Expect a picture in VLC.
+3. With the tuner locked, switch the board's receiver to DVB-T2. Pass: the signal
+   stays, or it is back within about a second with `fpga.stalls` counted and
+   `TX_STALL` in the access log. `stall` as `unkey_reason` is a fail.
+4. Compare `symbols` in the session record of `/api/tx/status` with the time on
+   air (1.7 MHz, GI 1/32: 874 symbols a second).
 
 ## 5. Traps found on this bench
 

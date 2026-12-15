@@ -405,7 +405,8 @@ The matrix to fill in for S0 and again for S1 to S5, one row per receiver:
 | (user's receiver 2) | | | | | | | | | | | |
 | (Linux USB tuner) | | | | | | | | | | | |
 
-Results so far, the procedure and the scripts: [bench_regression.md](bench_regression.md).
+What is verified and what is not: [verified_results.md](verified_results.md). Procedure and scripts of the
+bench: [bench_regression.md](bench_regression.md).
 Empty fields are not tested.
 
 What S0 decides before any firmware is written: whether 2K is acceptable

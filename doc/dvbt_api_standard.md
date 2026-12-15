@@ -166,10 +166,15 @@ one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and sta
 | Value | Meaning |
 |---|---|
 | `underrun` | the processor could not make the signal fast enough; the board muted itself. Choose a lower modulation or a narrower channel |
+| `stall` | the signal stopped inside the board. The board mutes and starts again by itself; after more than 3 stops in 60 s it stays off. `fpga.stalls` counts the stops |
 | `deadman` | the controlling program was not heard for `safety.deadman_sec` |
 | `tot` | the time limit `safety.max_tx_sec` was reached |
 | `eof`, `idle` | the video stream ended or paused |
 | `stop`, `inhibit`, `disarm`, `restart`, `dma_error` | as named |
+
+The built-in test card and `file:/boot/dvbt/test_*.ts` are played at the speed they were made for. If the card does not
+fit the mode, the board takes the largest `<name>_<kbit/s>k.ts` next to it that fits. If there is none, it does not
+transmit and the status message says what is needed (with the multiplexer on, the card is left out instead).
 
 An encoder that sends more than `muxrate_bps` does not stop the transmitter, but packets are dropped and the
 picture breaks up.

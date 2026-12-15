@@ -39,8 +39,34 @@ WW7ATS DVB-T project, maintained by Wade, W7ITL (`ne0phaze`), at
 - **Analog Devices**: the AD9361 HDL, libiio and the `ad9361-phy` driver.
 - **GNU Radio `gr-dtv`** contributors: the ETSI EN 300 744 reference used to
   verify the cores.
-- **FFmpeg** developers: the RTMP and MPEG-TS remuxer (`ffmpeg_remux`).
+- **FFmpeg** developers: the RTMP and MPEG-TS remuxer (`ffmpeg_remux`). With
+  **x264** and **x265** it also makes the test cards.
 - **mpegts.js** contributors: in-browser MPEG-TS playback (tezuka's copy).
 - **minih264e** contributors: the H.264 encoder core in `wasm_h264/`.
+
+## DVB-T2
+
+The DVB-T2 transmitter and receiver (`src/dvbt2_*`, `fpga/dvbt/rtl/dvbt2_*`)
+stand on the DVB-T cores and daemons above and on these projects:
+
+- **`gr-dvbt2` by Ron Economos (`drmpeg`)**: the LDPC, BCH, bit interleaver and
+  constellation tables in `app/zynqrx/src/t2fec_tables.cpp` are extracted from
+  it (GPL-3.0).
+- **GNU Radio `gr-dtv`** contributors, whose DVB-T2 blocks are also drmpeg's
+  work: the reference every stage of our transmitter was compared with, the
+  source of the L1 signalling tables in `src/dvbt2_frame.h`, and the
+  transmitter of the GNU Radio bench signals.
+- **OnAir**, through **`zynqrx` (`F5OEO`, with contributions from
+  F4HSL-Yves)** in `app/zynqrx`: the T2 coding library we compile into the
+  daemons: LDPC encoder and NEON decoder, BCH, interleavers, mapper and soft
+  demapper (GPL-3.0).
+- **Verilator**: the simulations of the FPGA cores.
+- **Ettus Research UHD**: the USRP B210 used as test transmitter and recorder.
+- **VideoLAN VLC**: tuning, playback and recording on the commercial receiver.
+
+The documentation of `aicodix/ira` and `xdsopl/LDPC` (Ahmet Inan) helped to plan
+the hardware LDPC decoder. No code was taken from them.
+
+The waveform follows ETSI EN 302 755 and TS 102 831.
 
 All of it is GPL-3.0-or-later, like tezuka_fw.
