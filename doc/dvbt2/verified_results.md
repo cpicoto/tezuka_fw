@@ -4,7 +4,7 @@ State of 14 Dec 2026, branch `feat/dvbt2`. Each line says how it was checked: on
 the air. Procedures: [bench_regression.md](bench_regression.md) and [validation_plan.md](validation_plan.md).
 
 **In short:** the DVB-T2 signal is correct: it equals GNU Radio's, and a commercial DVB-T2 tuner locks to it, also
-when a PlutoSky R2 makes it live. Receiving it on our own boards works but is not good enough yet: frames are lost.
+when a PlutoSky R2 makes it live, and shows its picture. Receiving it on our own boards works but is not good enough yet: frames are lost.
 DVB-T2 on the boards is limited to 1, 1.7 and 2 MHz wide channels.
 
 All of it is 2K, SISO, one PLP, 16200-bit frames.
@@ -33,7 +33,7 @@ are refused.
 |---|---|---|
 | Our encoder on the PC, sent by a B210, 6 MHz QPSK 2/3 | demodulator and stream in 0.4 s | picture and sound recorded |
 | Same, 1.7 MHz | 0.35 s | picture and sound recorded |
-| **PlutoSky R2 live, 1.7 MHz QPSK 2/3** | 6 of 6 tries, 0.34 to 0.38 s | program and service name found, **no picture** (issue 67) |
+| **PlutoSky R2 live, 1.7 MHz QPSK 2/3** | all tries, 0.34 to 0.38 s (6 in the first run, 3 in the second) | **picture and sound**: 25 s recorded, 13980 packets, no continuity or packet error |
 
 ## 3. Receive on our boards
 
@@ -63,25 +63,26 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 | `fpga/dvbt/sim/run_checks.sh` | 210 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
 
-## 6. Fixed after the last run on the air, not yet tried on a board
+## 6. Faults found on the air
 
-- **The signal stopped while the page said "on air"** (issue 66). It happened 2 s after the board's own receiver was
-  switched to DVB-T2. The cause is **not known** and it was not reproduced. The daemon now notices within 0.5 s that the
-  modulator stands still, mutes, and starts again by itself. After more than 3 stops in 60 s it stays off and says so
-  (`unkey_reason` `stall`, counter `fpga.stalls`).
-- **No picture at 1.7 MHz** (issue 67). The built-in test card needs 1.6 Mbit/s, the channel carries 1.51. The daemon
-  now plays the card at the right speed in every mode, and takes a smaller version of it when there is one
+- **No picture at 1.7 MHz (issue 67): fixed, verified on the air.** The built-in test card needs 1.6 Mbit/s, the channel
+  carries 1.51. The daemon now plays the card at its own speed and takes a smaller version when needed
   (`test_pattern_1000k.ts`, made with `tools/make_testcards.py --muxrate 1000000`). Without one it refuses to transmit
-  and says why. Checked on the PC with the real cards at 0.62, 1.51, 1.99 and 5.97 Mbit/s: no continuity errors, clock
-  (PCR) errors below 40 ns, decoded by ffmpeg without errors. The 500 kbit/s cards have a gap of at most 100 ms in the
-  picture each time the card starts over.
-
-The stop detection itself was tested as a separate function with made-up counter values. The restart has not run on a
-board.
+  and says why. The 500 kbit/s cards have a gap of at most 100 ms in the picture each time the card starts over.
+- **The transmission stops when the board's own receiver is switched to DVB-T2 (issue 66): seen twice, not fixed on the
+  air yet.** In the second run the transmitter had underruns from 1 s after the switch and muted itself after 2 s,
+  with the reason `underrun`. In the first run it stayed "on air" without a signal.
+  Likely cause: the receiver decoded at real-time priority on both processor cores, slower than the signal, so nothing of
+  normal priority ran any more, not even tasks that hold a lock the transmitter waits for. Changed since: the DVB-T2
+  decoder runs at normal priority, and the transmitter's locks pass on its priority (on a PC a real-time thread waited
+  821 ms for the old lock and 21 ms for the new one). **Not repeated on the air with this change.**
+- If the signal still stops, the daemon now notices within 0.5 s, mutes and starts again; after more than 3 stops in 60 s
+  it stays off (`unkey_reason` `stall`, counter `fpga.stalls`). Tested as a separate function with made-up counter values
+  only.
 
 ## 7. Not verified
 
-- A picture on the commercial tuner with a board as the transmitter.
+- Transmitting and receiving DVB-T2 on the same board at the same time (issue 66).
 - The LibreSDR as a DVB-T2 transmitter; the PlutoSky R2 as a receiver of another station's DVB-T2 signal.
 - Repeater operation with DVB-T2 on either side, over the air.
 - Runs of 10 minutes. The longest clean one is 108 s.

@@ -145,7 +145,16 @@ board's own test card, antennas.
 | Picture | **no**: the test card needs more than the channel carries (issue 67) |
 | Signal for the whole run | **no**: it stopped after 59 s, when the board's receiver was switched to DVB-T2, while the page still said on air (issue 66) |
 
-Both are changed in software since that run, not yet repeated on the air
+**Second run, same day, with the changed test card player (62.7 s on the air):**
+
+| Check | Result |
+|---|---|
+| Lock | 3 of 3 tunes, 0.34 to 0.36 s |
+| Picture and sound | yes: 25 s recorded by VLC, 1280x720 H.264 and MP2, 13980 packets without an error |
+| Symbols sent | 54778 in 62.7 s, as expected |
+| Receiver of the board switched to DVB-T2 at 61.5 s | **fail**: 15 underruns, muted 2 s later |
+
+The priority of the receiver's decoder and the transmitter's locks were changed after that
 ([verified_results.md](verified_results.md), section 6). For the repeat:
 
 1. Put the smaller cards on the board (`python tools/make_testcards.py --muxrate
@@ -174,6 +183,5 @@ Both are changed in software since that run, not yet repeated on the air
 
 ## 6. Not covered yet
 
-A picture on the commercial tuner with the PlutoSky R2 as the source (only lock
-and program name so far), the LibreSDR as the source, other constellations, code rates, guard
+The LibreSDR as the source, other constellations, code rates, guard
 intervals and frame lengths, time interleaving, HEVC, T2-Lite, 10 minute runs.
