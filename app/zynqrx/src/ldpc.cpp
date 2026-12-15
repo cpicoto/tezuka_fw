@@ -297,6 +297,23 @@ bool LdpcCode::decodeFast(const std::vector<float>& llr, int maxIter, std::vecto
 namespace {
 constexpr int kQMax = 96, kQMsg = 31;
 
+// sum of the magnitudes of the input, and the input scaled, limited to +-kQMsg and rounded. No branch on the sign: it is random, and a
+// mispredicted branch per value took longer than the iterations of a clean frame.
+DECT2_FLOAT_LOOP float q8Sum(const float* x, int n) {
+    float s = 0;
+    for (int i = 0; i < n; i++) s += __builtin_fabsf(x[i]);
+    return s;
+}
+DECT2_FLOAT_LOOP void q8Quant(const float* __restrict x, int8_t* __restrict o, int n, float scale) {
+    const float lim = (float)kQMsg;
+    for (int i = 0; i < n; i++) {
+        float t = x[i] * scale;
+        t = t < lim ? t : lim;
+        t = t > -lim ? t : -lim;
+        o[i] = (int8_t)((int)(t + (lim + 1.5f)) - (kQMsg + 1)); // the sum is positive: truncation is floor
+    }
+}
+
 DECT2_SIMD_BODY void q8Accumulate(const int8_t* __restrict Lj, int8_t* __restrict min1, int8_t* __restrict min2, int8_t* __restrict idx1,
                                   int8_t* __restrict sg, int8_t j, int Z) {
     for (int m = 0; m < Z; m++) {
@@ -384,18 +401,17 @@ DECT2_SIMD_MEMBER_BODY bool LdpcCode::decodeQ8Body(const std::vector<float>& llr
 #endif
     const int q = q_, G = groups_;
     // the scale: the mean magnitude of the input becomes about 8 (the min-sum decoder does not care about the scale, only about the resolution)
-    float sum = 0;
-    for (int i = 0; i < n_; i++) sum += std::fabs(llr[(size_t)i]);
+    const float sum = q8Sum(llr.data(), n_);
     const float scale = sum > 0 ? 16.f * (float)n_ / sum : 1.f;
-    // round to nearest without the library call (nearbyint is a libm function on a Cortex-A9, once per input value): half away from zero
-    auto quant = [&](float v) { float t = v * scale; t += t < 0 ? -0.5f : 0.5f; return (int8_t)(t > kQMsg ? kQMsg : (t < -kQMsg ? -kQMsg : (int)t)); };
-    std::vector<int8_t> inf((size_t)G * Z), par((size_t)q * (Z + 1));
+    // G * Z = k_: the information bits first, then the parity bits, which the layers want row by row
+    std::vector<int8_t> inf((size_t)n_), par((size_t)q * (Z + 1));
     auto P = [&](int r) { return par.data() + (size_t)r * (Z + 1) + 1; };
-    for (int i = 0; i < G * Z; i++) inf[(size_t)i] = quant(llr[(size_t)i]);
+    q8Quant(llr.data(), inf.data(), n_, scale);
+    const int8_t* qp = inf.data() + k_;
     for (int r = 0; r < q; r++) {
         int8_t* p = P(r);
         p[-1] = kQMax;
-        for (int m = 0; m < Z; m++) p[m] = quant(llr[(size_t)(k_ + r + q * m)]);
+        for (int m = 0; m < Z; m++) p[m] = qp[r + q * m];
     }
     std::vector<size_t> base((size_t)q + 1, 0);
     for (int r = 0; r < q; r++) base[(size_t)r + 1] = base[(size_t)r] + (layers_[(size_t)r].size() + 2) * ZS;

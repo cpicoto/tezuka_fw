@@ -131,12 +131,13 @@ one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and sta
 - `standard`, and `bw_mhz`, the channel width. Use `bw_mhz`. Do not derive the width from `fs_hz`: at 1 to 2 MHz
   the radio runs at three times the rate (`fpga.decim3`).
 - `t2`: `supported`, `active`, `locked`, `modulation`, `rate`, `gi`, `pp`, `rotated`, `mer_db`,
-  `frame_sync`, `frames`, `frames_bad`, `frames_broken`, `blocks`, `bad_blocks`, `ldpc_iterations` and more.
+  `frame_sync`, `frames`, `frames_bad`, `frames_broken`, `frames_skipped`, `blocks`, `bad_blocks`, `ldpc_iterations` and more.
   `modulation` and `rate` are empty while not locked. `mer_db` is -99 without a reading.
 - In DVB-T2 `tps` and `decoder` do not describe the signal. `locks` and `fpga.gi_locked` / `fpga.eq_locked` follow the
   DVB-T2 receiver (frames found, L1 read), so that a program that only knows DVB-T sees the lock. A DVB-T2
   signal is received when `ts_locked` and `t2.locked` are both true.
-- `t2.frames_broken` going up while locked usually means that the mode is too fast for the processor.
+- `t2.frames_skipped` going up while locked means that the mode is too fast for the processor: the decoder is
+  busy and whole frames are left out. `t2.frames_broken` counts frames with symbols missing.
 
 ## Errors
 

@@ -53,6 +53,14 @@ extern "C" {
 #define DVBT2_RXWORD_MAGIC      0xD2Eu
 #define DVBT2_RXWORD_RECORD     (1 + DVBT2_K_TOTAL)     // words per symbol record
 
+// Single precision loops for the vector unit: 32-bit ARM compilers use NEON for floating point only
+// where they may ignore denormals, which do not matter here
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define DVBT2_VEC_FN __attribute__((noinline, optimize("O3", "unsafe-math-optimizations")))
+#else
+#define DVBT2_VEC_FN
+#endif
+
 typedef struct {
     int sym;            // index of the symbol in its T2 frame
     int is_p2;          // 1 = P2 symbol
@@ -63,6 +71,13 @@ static inline int dvbt2_rxword_is_header(uint32_t w) {
     return (w >> 20) == DVBT2_RXWORD_MAGIC && ((w >> 17) & 7u) == 0;
 }
 
+// A header with all its fields as the core sets them, for finding one among the words of carriers
+static inline int dvbt2_rxword_is_header_strict(uint32_t w) {
+    const uint32_t sym = w & 0xfffu, used = (w >> 12) & 0xfu;
+    if (!dvbt2_rxword_is_header(w) || ((w >> 16) & 1u) != (sym < DVBT2_N_P2)) return 0;
+    return sym < DVBT2_N_P2 ? used >= 1 && used <= 8 : used == 8;
+}
+
 static inline int dvbt2_rxword_s12(uint32_t v) {
     v &= 0xfffu;
     return (v & 0x800u) ? (int)v - 4096 : (int)v;
@@ -71,15 +86,17 @@ static inline int dvbt2_rxword_s12(uint32_t v) {
 // Unpack one record (DVBT2_RXWORD_RECORD words). `car` receives the 1705 carriers as sent
 // (scale 1/1024, not yet corrected), `csi` their CSI bytes. Returns 0, or -1 when rec[0] is
 // not a record header.
-static inline int dvbt2_rxword_unpack(const uint32_t* rec, dvbt2_cf* car, uint8_t* csi, dvbt2_rxword_info_t* info) {
-    int k;
-    if (!dvbt2_rxword_is_header(rec[0])) return -1;
-    for (k = 0; k < DVBT2_K_TOTAL; k++) {
-        uint32_t w = rec[1 + k];
-        car[k].re = (float)dvbt2_rxword_s12(w) * (1.0f / 1024.0f);
-        car[k].im = (float)dvbt2_rxword_s12(w >> 12) * (1.0f / 1024.0f);
-        csi[k] = (uint8_t)(w >> 24);
+DVBT2_VEC_FN static void dvbt2_rxword_unpack_cells(const uint32_t* w, float* car, uint8_t* csi) {
+    for (int k = 0; k < DVBT2_K_TOTAL; k++) {
+        car[2 * k] = (float)((int32_t)(w[k] << 20) >> 20) * (1.0f / 1024.0f);
+        car[2 * k + 1] = (float)((int32_t)(w[k] << 8) >> 20) * (1.0f / 1024.0f);
     }
+    for (int k = 0; k < DVBT2_K_TOTAL; k++) csi[k] = (uint8_t)(w[k] >> 24);
+}
+
+static inline int dvbt2_rxword_unpack(const uint32_t* rec, dvbt2_cf* car, uint8_t* csi, dvbt2_rxword_info_t* info) {
+    if (!dvbt2_rxword_is_header(rec[0])) return -1;
+    dvbt2_rxword_unpack_cells(rec + 1, &car[0].re, csi);
     if (info) {
         info->sym = (int)(rec[0] & 0xfffu);
         info->is_p2 = (int)((rec[0] >> 16) & 1u);
@@ -91,7 +108,10 @@ static inline int dvbt2_rxword_unpack(const uint32_t* rec, dvbt2_cf* car, uint8_
 // Channel power of a carrier, linear, relative within the frame
 static inline float dvbt2_rxword_csi(uint8_t csi) {
     static const float frac[4] = {1.0f, 1.1892071f, 1.4142136f, 1.6817928f};
-    return ldexpf(frac[csi & 3], csi >> 2);
+    const uint32_t e = (uint32_t)(127 + (csi >> 2)) << 23; // 2^(csi >> 2)
+    float p;
+    memcpy(&p, &e, sizeof p);
+    return frac[csi & 3] * p;
 }
 
 // A frame layout that will do until L1 is decoded: the P2 symbols, which carry L1, are the
@@ -104,6 +124,53 @@ static inline int dvbt2_rxword_probe(dvbt2_frame_t* f) {
     c.data_symbols = 16;
     c.fec_blocks = 1;
     return dvbt2_frame_init(f, &c);
+}
+
+// gain * exp(-j theta (k - 852)) at every 16th carrier (re, im), for DVBT2_K_TOTAL carriers, and
+// exp(-j theta i), i = 0..15: their product is the rotation of any carrier
+#define DVBT2_ROT_N ((DVBT2_K_TOTAL + 15) / 16)
+typedef struct { float far_[2 * DVBT2_ROT_N], near_[32]; } dvbt2_rot_t;
+
+static inline void dvbt2_rot_set(dvbt2_rot_t* r, double theta, double gr, double gi) {
+    double c = cos(theta), s = -sin(theta), re = 1, im = 0, t;
+    int i;
+    for (i = 0; i < 16; i++) {
+        r->near_[2 * i] = (float)re;
+        r->near_[2 * i + 1] = (float)im;
+        t = re * c - im * s;
+        im = re * s + im * c;
+        re = t;
+    }
+    c = re; // 16 carriers on
+    s = im;
+    re = cos(theta * 852.0);
+    im = sin(theta * 852.0);
+    t = re * gr - im * gi;
+    im = re * gi + im * gr;
+    re = t;
+    for (i = 0; i < DVBT2_ROT_N; i++) {
+        r->far_[2 * i] = (float)re;
+        r->far_[2 * i + 1] = (float)im;
+        t = re * c - im * s;
+        im = re * s + im * c;
+        re = t;
+    }
+}
+
+DVBT2_VEC_FN static void dvbt2_rot_apply(const dvbt2_rot_t* r, float* car) {
+    int b, i;
+    for (b = 0; b < DVBT2_ROT_N; b++) {
+        const float fr = r->far_[2 * b], fi = r->far_[2 * b + 1];
+        const int n = b == DVBT2_ROT_N - 1 ? DVBT2_K_TOTAL - 16 * b : 16;
+        float* x = car + 32 * b;
+        for (i = 0; i < n; i++) {
+            const float nr = r->near_[2 * i], ni = r->near_[2 * i + 1];
+            const float gr = fr * nr - fi * ni, gi = fr * ni + fi * nr;
+            const float re = x[2 * i], im = x[2 * i + 1];
+            x[2 * i] = re * gr - im * gi;
+            x[2 * i + 1] = re * gi + im * gr;
+        }
+    }
 }
 
 // Software's part of the equalizer, for the carriers of symbol `sym` as unpacked: finds the
@@ -121,79 +188,69 @@ static inline int dvbt2_rxword_probe(dvbt2_frame_t* f) {
 static inline int dvbt2_rxword_equalize(const dvbt2_frame_t* f, int sym, dvbt2_cf* car, const uint8_t* csi,
                                         float* theta, float* cpe, double* noise) {
     const uint8_t* map;
-    double s[2][2] = {{0, 0}, {0, 0}}, wk[2] = {0, 0}, ww[2] = {0, 0};
-    double pr, pi_, sr, si, d, cr, ci, den, t, ir, ii;
-    int k, n = 0, pn = f->pn[sym];
+    uint16_t at[DVBT2_K_TOTAL]; // the pilots: carrier and reference
+    float ref[DVBT2_K_TOTAL];
+    dvbt2_rot_t rot;
+    float s[2][2] = {{0, 0}, {0, 0}}, wk[2] = {0, 0}, ww[2] = {0, 0}, sum = 0;
+    double d, c0, s0, c1, s1, cr, ci, den, m[2] = {0, 0};
+    int i, k, n = 0, pn = f->pn[sym];
     if (sym < DVBT2_N_P2)
         map = f->map_p2;
     else if (f->n_fc && sym == f->symbols - 1)
         map = f->map_fc;
     else
         map = f->map_data[sym % f->dy];
-    // pass 1: take out the slope of the previous symbol, sum the pilots of each half of the band
-    pr = cos((double)*theta * 852.0);
-    pi_ = sin((double)*theta * 852.0);
-    sr = cos((double)*theta);
-    si = -sin((double)*theta);
     for (k = 0; k < DVBT2_K_TOTAL; k++) {
-        double a, w, vr = car[k].re * pr - car[k].im * pi_, vi = car[k].re * pi_ + car[k].im * pr;
-        car[k].re = (float)vr;
-        car[k].im = (float)vi;
-        t = pr * sr - pi_ * si;
-        pi_ = pr * si + pi_ * sr;
-        pr = t;
+        float a;
+        if (map[k] == DVBT2_CAR_DATA) continue;
         switch (map[k]) {
         case DVBT2_CAR_P2: a = f->p2_amp; break;
         case DVBT2_CAR_SCATTERED: a = f->sp_amp; break;
         case DVBT2_CAR_CONTINUAL: a = f->cp_amp; break;
         default: continue;
         }
-        if (f->prbs[k] ^ pn) a = -a;
-        w = dvbt2_rxword_csi(csi[k]);
-        s[k >= 852][0] += w * a * vr;
-        s[k >= 852][1] += w * a * vi;
-        ww[k >= 852] += w * a * a;
-        wk[k >= 852] += w * a * a * (k - 852);
+        at[n] = (uint16_t)k;
+        ref[n++] = (f->prbs[k] ^ pn) ? -a : a;
+    }
+    // the pilots of each half of the band, without the slope of the previous symbol
+    dvbt2_rot_set(&rot, (double)*theta, 1, 0);
+    for (i = 0; i < n; i++) {
+        const int h = at[i] >= 852;
+        const float *fa = &rot.far_[2 * (at[i] >> 4)], *ne = &rot.near_[2 * (at[i] & 15)];
+        const float gr = fa[0] * ne[0] - fa[1] * ne[1], gi = fa[0] * ne[1] + fa[1] * ne[0];
+        const float re = car[at[i]].re, im = car[at[i]].im;
+        const float wa = dvbt2_rxword_csi(csi[at[i]]) * ref[i], wp = wa * ref[i];
+        s[h][0] += wa * (re * gr - im * gi);
+        s[h][1] += wa * (re * gi + im * gr);
+        ww[h] += wp;
+        wk[h] += wp * (float)((int)at[i] - 852);
     }
     if (ww[0] > 0 && ww[1] > 0) {
-        wk[0] /= ww[0];
-        wk[1] /= ww[1];
-        d = atan2(s[1][1] * s[0][0] - s[1][0] * s[0][1], s[1][0] * s[0][0] + s[1][1] * s[0][1]) / (wk[1] - wk[0]);
+        m[0] = (double)wk[0] / ww[0];
+        m[1] = (double)wk[1] / ww[1];
+        d = atan2((double)s[1][1] * s[0][0] - (double)s[1][0] * s[0][1], (double)s[1][0] * s[0][0] + (double)s[1][1] * s[0][1]) /
+            (m[1] - m[0]);
     } else {
         d = 0;
     }
-    cr = s[0][0] * cos(d * wk[0]) + s[0][1] * sin(d * wk[0]) + s[1][0] * cos(d * wk[1]) + s[1][1] * sin(d * wk[1]);
-    ci = s[0][1] * cos(d * wk[0]) - s[0][0] * sin(d * wk[0]) + s[1][1] * cos(d * wk[1]) - s[1][0] * sin(d * wk[1]);
-    den = ww[0] + ww[1];
+    c0 = cos(d * m[0]);
+    s0 = sin(d * m[0]);
+    c1 = cos(d * m[1]);
+    s1 = sin(d * m[1]);
+    cr = s[0][0] * c0 + s[0][1] * s0 + s[1][0] * c1 + s[1][1] * s1;
+    ci = s[0][1] * c0 - s[0][0] * s0 + s[1][1] * c1 - s[1][0] * s1;
+    den = (double)ww[0] + ww[1];
     if (den > 0) { cr /= den; ci /= den; }
     den = cr * cr + ci * ci;
-    if (den <= 0) { cr = 1; ci = 0; den = 1; }
-    ir = cr / den;                 // 1 / c
-    ii = -ci / den;
-    // pass 2: the rest of the slope and 1 / c; noise on the pilots
-    pr = cos(d * 852.0);
-    pi_ = sin(d * 852.0);
-    sr = cos(d);
-    si = -sin(d);
-    *noise = 0;
-    for (k = 0; k < DVBT2_K_TOTAL; k++) {
-        double a, gr = pr * ir - pi_ * ii, gi = pr * ii + pi_ * ir;
-        double vr = car[k].re * gr - car[k].im * gi, vi = car[k].re * gi + car[k].im * gr;
-        car[k].re = (float)vr;
-        car[k].im = (float)vi;
-        t = pr * sr - pi_ * si;
-        pi_ = pr * si + pi_ * sr;
-        pr = t;
-        switch (map[k]) {
-        case DVBT2_CAR_P2: a = f->p2_amp; break;
-        case DVBT2_CAR_SCATTERED: a = f->sp_amp; break;
-        case DVBT2_CAR_CONTINUAL: a = f->cp_amp; break;
-        default: continue;
-        }
-        if (f->prbs[k] ^ pn) a = -a;
-        *noise += (vr - a) * (vr - a) + vi * vi;
-        n++;
+    if (!(den > 0)) { cr = 1; ci = 0; den = 1; }
+    // the whole slope and 1 / c out of every carrier; noise on the pilots
+    dvbt2_rot_set(&rot, (double)*theta + d, cr / den, -ci / den);
+    dvbt2_rot_apply(&rot, &car[0].re);
+    for (i = 0; i < n; i++) {
+        const float er = car[at[i]].re - ref[i], ei = car[at[i]].im;
+        sum += er * er + ei * ei;
     }
+    *noise = sum;
     *theta += (float)d;
     if (cpe) *cpe = (float)atan2(ci, cr);
     return n;

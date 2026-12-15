@@ -30,3 +30,10 @@ inline bool cpuHasAvx2() {
 #define DECT2_AVX2_DISPATCH(ret, name, params, args) \
     ret name params { return name##Body args; }
 #endif
+
+// For loops on floats: GCC uses NEON for floating point on 32-bit ARM only where it may flush denormals to zero
+#if defined(__arm__) && defined(__GNUC__) && !defined(__clang__)
+#define DECT2_FLOAT_LOOP __attribute__((noinline, optimize("O3", "unsafe-math-optimizations")))
+#else
+#define DECT2_FLOAT_LOOP
+#endif

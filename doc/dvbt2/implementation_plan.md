@@ -675,6 +675,24 @@ path has never run.
   `dvbt2_bench --threads N` times it. Output identical with 1, 2 and 4
   threads. On the PC two threads take 25 % of real time where one takes
   45 % (16-QAM 2/3, 6 MHz).
+- Receive without losing frames (issue 60, 14 Dec 2026). The receiver did
+  everything in one thread, one step after the other: words out of the
+  uncached DMA memory one by one, pilot fit, L1 of every frame, then the
+  whole frame's FEC blocks. While a frame was decoded nothing was received.
+  Now the FEC blocks are decoded in a thread of their own with up to 4
+  frames waiting (`dvbt2_demod_set_async`); records are copied out of the
+  DMA memory whole; L1 goes through its decoder only when its cells differ
+  from those of a frame before; pilot fit, QPSK and 16-QAM demapper and the
+  LDPC input are loops for the vector unit, without divisions (the
+  Cortex-A9 has no divider) and without branches on the random signs.
+  A decoder that is too slow now skips whole frames (`frames_skipped`)
+  and one gap in the words costs one frame (`resyncs`).
+  `test/dvbt2_rx_load.cpp` (in `make test`) plays a signal through a model
+  of the DMA at a multiple of its speed. On two processors of the PC,
+  without AVX2, times the speed of the signal, before and after:
+  1.7 MHz QPSK 2/3 20 and 60, 2 MHz QPSK 2/3 16 and 46, 2 MHz 16-QAM 2/3
+  11 and 20. The boards are about 20 times slower than that PC. Not yet
+  measured on a board.
 - Open in the daemon: the T2 path from key-up to DMA has never executed.
   A frame is modulated in one burst on the real-time thread while the DMA
   queue (80 ms) drains, so the burst must stay well under that; on the PC

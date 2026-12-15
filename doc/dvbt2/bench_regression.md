@@ -130,6 +130,11 @@ antennas, built-in test card. The B210 recordings were decoded offline with
 | DVB-T2 2 MHz 16-QAM 2/3 | 125 frames in a row, 0 of 3125 blocks bad, 24.5 dB | 33 to 45 % of the frames dropped, MER reads 16 dB |
 | DVB-T2 1.7 MHz QPSK 2/3 | 126 frames in a row, 0 of 1134 blocks bad | locked in two of three runs, 16 % of the frames dropped |
 
+The dropped frames are from the receiver before the change for issue 60. Repeat
+the three DVB-T2 rows with the changed one, and note `frames`, `frames_skipped`,
+`frames_broken` and `resyncs` of `GET /api/status`: skipped = the processor is too
+slow, broken = symbols lost before the program saw them.
+
 A change passes when no row gets worse. The target for the DVB-T2 rows is 0
 dropped frames.
 

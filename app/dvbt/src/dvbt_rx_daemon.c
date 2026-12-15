@@ -1296,6 +1296,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              "\"data_symbols\":%d,\"fec_blocks\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
              "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
              "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
+             "\"frames_skipped\":%u,\"records\":%llu,\"resyncs\":%u,\"l1_decodes\":%u,"
              "\"l1_ok\":%u,\"l1_fail\":%u,\"mode_changes\":%u,\"blocks\":%llu,\"bad_blocks\":%llu,"
              "\"ldpc_iterations\":%.2f,\"bch_corrected\":%llu,\"stray_words\":%llu,"
              "\"hw_backend\":{\"supported\":%s,\"active\":%s,\"mode_ok\":%s,\"ldpc_fail\":%llu,"
@@ -1307,7 +1308,8 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->l1.frame_idx : 0,
              lk ? d->cfg.cell_id : 0, lk ? d->cfg.network_id : 0, lk ? d->cfg.t2_system_id : 0,
              (lk && d->frames) ? (double)d->mer_db : -99.0, s.icfo, s.frame_sync ? "true" : "false", s.p1_count,
-             s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken, d->l1_ok, d->l1_fail,
+             s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken,
+             d->frames_skipped, (unsigned long long)d->records, d->resyncs, d->l1_decodes, d->l1_ok, d->l1_fail,
              d->mode_changes, (unsigned long long)d->blocks, (unsigned long long)d->bad_blocks,
              d->blocks ? (double)d->ldpc_iterations / (double)d->blocks : 0.0,
              (unsigned long long)d->bch_corrected, (unsigned long long)d->stray_words,
@@ -1577,7 +1579,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              (w->fpga && w->fpga->tps_ok) ? "true" : "false");
     {   // DVB-T2 fields, in place of the closing brace
         size_t len = strlen(out);
-        if (len > 0 && out[len - 1] == '}' && len + 1300 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
+        if (len > 0 && out[len - 1] == '}' && len + 1500 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
     }
 }
 
@@ -4225,14 +4227,18 @@ static size_t read_soft_pairs(RxInput* in, int8_t* dst_xy, size_t max_pairs, int
 // DVB-T2 reception (g_rx_standard == 1)
 // ============================================================================
 // The FPGA (CTRL[16]) sends one record of 1706 words per OFDM symbol; dvbt2_demod.h turns them into
-// transport stream packets (pilot fit, L1, LDPC, BCH), all in this thread. When the decoder is slower
-// than the signal the DMA ring overflows, records are lost and the frames they belong to are dropped.
+// transport stream packets. This thread takes the records out of the DMA (pilot fit, L1); the FEC blocks
+// of the complete frames are decoded in a thread of their own, so that the DMA is served meanwhile. When
+// the decoder is slower than the signal whole frames are left out (frames_skipped). frames_broken counts
+// frames with records missing: those were lost before this program saw them.
 // The FPGA does not decode P1, so this loop searches: the guard interval while the guard interval
 // correlator does not lock, then the whole carriers of frequency offset (T2_CFG) while L1 does not
 // decode. Runs until the standard is set back to DVB-T (or the input file ends) and returns with the
 // DMA and the core as they were.
 #define T2_DMA_BLK    ((uint32_t)DVBT2_RXWORD_RECORD * 4U * 48U)   // 48 symbols a block: 327 kB, 15 ms at 6 MHz
 #define T2_DMA_BLOCKS 8
+#define T2_DEC_QUEUE  4       // frames (about 64 ms each) that may wait for the decoder
+#define T2_DEC_NICE   5       // the decoder gives way to the thread that empties the DMA
 #define T2_GI_TRY_S   0.6     // guard interval correlator not locked this long: next guard interval
 #define T2_L1_TRY_S   1.2     // locked but no L1 this long: next frequency offset
 #define T2_LOSS_S     1.5     // no L1 this long while decoding: the signal is gone
@@ -4281,6 +4287,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     {   // the FEC blocks of a frame over the processors there are (two on the Zynq)
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         dvbt2_demod_set_threads(d, ncpu >= 4 ? 4 : ncpu >= 2 ? 2 : 1);
+        dvbt2_demod_set_nice(d, T2_DEC_NICE);
+        dvbt2_demod_set_async(d, T2_DEC_QUEUE, !in->use_dma);   // a recording waits for the decoder
     }
     int have_fpga = (fpga && fpga->regs) ? 1 : 0;
     int icfo = 0, icfo_step = 0, was_locked = 0, eof = 0;
@@ -4361,6 +4369,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             if (cnt == 0) eof = 1;
         }
         do {
+            if (eof) dvbt2_demod_finish(d);
             n = be_on ? dvbt2_demod_be_push(d, w, cnt, tsbuf, sizeof(tsbuf)) : dvbt2_demod_push(d, w, cnt, tsbuf, sizeof(tsbuf));
             cnt = 0;
             for (size_t o = 0; o < n; o += 188) {
@@ -4521,9 +4530,9 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     }
 
     if (was_rt) (void)sched_setscheduler(0, old_pol, &old_sp);
-    fprintf(stderr, "[t2] DVB-T2 reception off: %u frames (%u with bad blocks, %u broken), L1 ok %u failed %u, "
+    fprintf(stderr, "[t2] DVB-T2 reception off: %u frames (%u with bad blocks), %u broken, %u skipped, L1 ok %u failed %u, "
                     "%llu packets, %llu CRC errors\n",
-            s->frames, s->frames_bad, s->frames_broken, s->l1_ok, s->l1_fail, (unsigned long long)s->packets,
+            s->frames, s->frames_bad, s->frames_broken, s->frames_skipped, s->l1_ok, s->l1_fail, (unsigned long long)s->packets,
             (unsigned long long)s->crc_errors);
     if (be_hw || be_file)
         fprintf(stderr, "[t2] hardware back end: %llu FEC blocks (%llu not decoded, %llu with LDPC parity checks failing, "

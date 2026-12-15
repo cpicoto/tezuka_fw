@@ -1070,7 +1070,8 @@ function updateDetected(s) {
       note.textContent = s.ts_locked
         ? `DVB-T2 locked: ${t2.data_symbols} data symbols and ${t2.fec_blocks} FEC blocks per frame` +
           (isFinite(it) ? `, ${it.toFixed(1)} LDPC iterations per block` : '') +
-          (t2.frames_broken ? `, ${t2.frames_broken} frames dropped (the decoder may be slower than the signal)` : '') + '.'
+          (t2.frames_skipped ? `, ${t2.frames_skipped} frames skipped: this mode is too fast for the processor` : '') +
+          (t2.frames_broken ? `, ${t2.frames_broken} frames with symbols missing` : '') + '.'
         : 'DVB-T2: L1 read; the frames do not decode cleanly yet.';
     } else {
       set('d-mod', '--'); set('d-rate', '--'); set('d-mode', '2K');

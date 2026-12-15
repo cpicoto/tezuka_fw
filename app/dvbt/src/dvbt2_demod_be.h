@@ -121,6 +121,7 @@ static inline void dvbt2_demod_be_enter(dvbt2_demod_t* d, dvbt2_be_cfg_fn fn, vo
     d->be_last_frame = -1;
     d->be_frame_bad = 0;
     d->rec_n = 0;
+    d->rec_full = 0;
     d->frame_ok = 0;
     d->expect_sym = 0;
     if (d->be_max_iter <= 0) d->be_max_iter = DVBT2_BE_MAX_ITER;
@@ -142,6 +143,7 @@ static inline void dvbt2_demod_be_leave(dvbt2_demod_t* d) {
     d->st.be_active = 0;
     d->be_cfg.valid = 0;
     d->rec_n = 0;
+    d->rec_full = 0;
     d->frame_ok = 0;
     d->expect_sym = 0;
 }

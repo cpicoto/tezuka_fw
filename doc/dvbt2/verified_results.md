@@ -45,6 +45,10 @@ PlutoSky R2 TX2 to LibreSDR RX1, 435.25 MHz, antennas.
 | 2 MHz 16-QAM 2/3 | locks, 33 to 45 % of the frames lost; the MER reads about 8 dB low (issue 62) |
 | 1.7 MHz QPSK 2/3 | locked in 2 of 3 runs (issue 61), 16 % of the frames lost, test card visible |
 
+These figures are from before the receiver was changed for issue 60: it decoded each frame in the thread that empties the
+DMA, and nothing was received meanwhile. On the PC the same loss was reproduced and is gone at the boards' speed
+(section 5). The changed receiver has not run on a board yet.
+
 DVB-T on the same DVB-T2 bitstreams, same direction: 2 MHz QPSK 2/3 at 28 dB MER with 0 bad packets of 26240;
 6 MHz QPSK 2/3 at 28 dB, also played by the TBS 5530.
 
@@ -62,6 +66,16 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 | `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 35 checks pass |
 | `fpga/dvbt/sim/run_checks.sh` | 210 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
+
+The software receiver through a model of the DMA (`test/dvbt2_rx_load.cpp`, part of `make test`; two processors, no AVX2,
+600 frames at 25 dB). The boards are about 20 times slower than this PC, so 20 and 30 times the speed of the signal there
+stand for 1 and 1.5 times on a board:
+
+| Mode | Before: fastest | Before: frames decoded at 20 / 30 times | Now: fastest | Now: at 20 / 30 times |
+|---|---|---|---|---|
+| 1.7 MHz QPSK 2/3 | 20 times | 100 % / 49 % | 60 times | 100 % / 100 % |
+| 2 MHz QPSK 2/3 | 16 times | 77 % / 42 % | 46 times | 100 % / 99.5 % |
+| 2 MHz 16-QAM 2/3 | 11 times | 49 % / 32 % | 20 times | 100 % / 70 % |
 
 ## 6. Faults found on the air
 
@@ -81,7 +95,7 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 ## 7. Not verified
 
 - Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
-  the frames are lost (issue 60).
+  the frames are lost (issue 60, measured before the change of section 5).
 - Reception on the LibreSDR with the decoder at normal priority: not measured again.
 - The LibreSDR as a DVB-T2 transmitter; the PlutoSky R2 as a receiver of another station's DVB-T2 signal.
 - Repeater operation with DVB-T2 on either side, over the air.
