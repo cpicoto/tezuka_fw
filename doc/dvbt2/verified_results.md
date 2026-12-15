@@ -44,6 +44,8 @@ PlutoSky R2 TX2 to LibreSDR RX1, 435.25 MHz, antennas.
 | 2 MHz QPSK 2/3 | locks, 0 bad blocks, 27 to 29 % of the frames lost | **2191 frames decoded, 0 lost**, 0 of 26292 blocks bad, 140 s on the air, MER 25 to 26 dB |
 | 2 MHz 16-QAM 2/3 | 33 to 45 % of the frames lost; the MER reads about 8 dB low (issue 62) | 2296 frames decoded, **3 skipped (0.13 %)**, 0 of 57400 blocks bad, 150 s on the air, MER 26 dB |
 | 1.7 MHz QPSK 2/3 | locked in 2 of 3 runs (issue 61), 16 % of the frames lost, test card visible | 3969 frames decoded; **0 lost in the last 3800** (4 minutes), 0 of 35721 blocks bad. 10 frames broke before that, when a client tuned the receiver to another frequency |
+| 1.7 MHz 64-QAM 2/3 | not tried | too fast for the board: 364 frames decoded, **82 skipped (18 %)**, 0 of 10556 blocks bad, 30 s, MER 26 dB |
+| 2 MHz 64-QAM 2/3 | not tried | too fast for the board: 230 decoded, **234 skipped (50 %)**, 0 of 8510 blocks bad, 30 s, MER 15 dB |
 
 The old receiver decoded each frame in the thread that empties the DMA, and nothing was received meanwhile. Lost is
 counted from lock to the end of the transmission, as `frames_broken` plus `frames_skipped` of `GET /api/status`. The
@@ -56,6 +58,17 @@ The same program with a made-up signal on the LibreSDR (`dvbt2_rx_load`, 120 fra
 
 DVB-T on the same DVB-T2 bitstreams, same direction: 2 MHz QPSK 2/3 at 28 dB MER with 0 bad packets of 26240;
 6 MHz QPSK 2/3 at 28 dB, also played by the TBS 5530.
+
+**The other way round, live from the WW7ATS app** (15 Dec 2026): LibreSDR TX1 at -10 dB to PlutoSky R2 RX2, 435.25 MHz,
+DVB-T2 1.7 MHz 16-QAM 2/3, guard interval 1/8, H.265 1920x1080 from a camera through the multiplexer. The PlutoSky R2
+decoded 2978 frames with none lost and 0 of 50626 blocks bad, at 24 to 25 dB MER; its two receive threads took 89 % of a
+processor (of 200 %). Its receiver page played the camera picture. The transmitter had 0 underruns and 0 stalls in the first 154 s.
+
+DVB-T again with the programs of 4910a9b, before the merge into the DVB-T branch: 2 MHz QPSK 2/3 twice, 75339 and 75903
+packets at 26 dB MER, and 6 MHz QPSK 2/3, 175269 packets at 27 dB. No packet was bad while the signal was on. 8 packets
+were bad when the transmitter was switched off, the same number in each of the three runs. Then 15 s each of 16-QAM 2/3
+(35037 packets at 2 MHz, 98167 at 6 MHz) and 64-QAM 2/3 (59266 and 178427), 27 to 28 dB MER: the receiver found each
+mode by itself, and again only 7 or 8 packets at the end of each run were bad.
 
 ## 4. Bitstreams
 
@@ -102,11 +115,10 @@ stand for 1 and 1.5 times on a board:
 - Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
   the frames are lost (issue 60, measured before the change; not repeated).
 - Reception on the LibreSDR with the decoder at normal priority: not measured again.
-- The LibreSDR as a DVB-T2 transmitter; the PlutoSky R2 as a receiver of another station's DVB-T2 signal.
 - Repeater operation with DVB-T2 on either side, over the air.
 - Runs of 10 minutes. The longest clean one is 4 minutes.
-- 64-QAM and 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
-- H.265 over the air to a receiver, and from OBS.
+- 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
+- H.265 over the air to a commercial receiver, and from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
 - Set-top boxes and any commercial receiver other than the TBS 5530.
 
