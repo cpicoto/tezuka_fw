@@ -99,8 +99,9 @@ After a change to the bitstream also run `make -C output/plutoskyr2_dvbt board-f
 Boards are root/analog over SSH; the ramdisk regenerates its SSH host key on every boot, so expect a new
 key each time (PuTTY: `plink -batch -hostkey <fingerprint>`, `pscp -scp`; dropbear has no SFTP).
 
-**Before any restart, unplug the board's USB cable from the PC** (power it from a charger). With the cable on a
-PC the board can hang in the U-Boot menu and look dead; see "Only the PWR light is on" below.
+**With a `uEnv.txt` older than v0.3.24-dvbt.10 on the card, power the board from a charger, not from a PC, before any
+restart.** The USB cable is also the board's power supply. On a PC such a board can hang in the U-Boot menu and look
+dead; see "Only the PWR light is on" below. The first restart after installing the new files already uses the new one.
 
 1. Mute check: both `out_voltage*_hardwaregain` at -89 dB and `out_altvoltage1_TX_LO_powerdown` = 1.
 2. Compare the md5 of the files in `images/tezuka.zip` (`sdimg/`) with `/boot` on the board; copy only
@@ -123,14 +124,15 @@ Seen twice on a PlutoSky R2 on 15 Dec 2026 (issue 69). The board was not dead an
 started from the card, drawn its menu and stopped in the countdown. Its console goes to USB as well
 (`stdout=serial@e0001000,usbacm` in `board/tezuka/common/uboot-env.txt`), and the link to the PC gave only errors
 (`EP0/in FAIL`). DVB-T images with the fix for issue 69 leave USB out of `stdin`, `stdout` and `stderr` in `uEnv.txt`
-(`postimage-dvbt.sh`), so their menu shows on the serial port only; a start with the cable on a PC is still to be
-tested. With an older `uEnv.txt` on the card, check this before suspecting the card, the power supply or the board:
+(`postimage-dvbt.sh`), so their menu shows on the serial port only. Tested on 15 Dec 2026 with v0.3.24-dvbt.10 on a
+PlutoSky R2 powered by a PC: 10 of 10 software restarts and one power-on came up without a hang. How often the old
+setting hung was never measured, so this supports the fix but does not prove it. With an older `uEnv.txt` on the card, check this before suspecting the card, the power supply or the board:
 
 1. On the PC look for the USB device `VID_0000&PID_0000`, "USB download gadget", and its serial port (Windows:
    `Get-PnpDevice -PresentOnly | Where-Object InstanceId -match 'VID_0000'`).
 2. Open that port at 115200 with DTR on and read for about 15 s: the U-Boot menu appears. Send one Enter for
    "Boot normaly". Linux was on the network about 25 s later.
-3. Or unplug the USB cable from the PC and switch the power off and on (expected to work, not tested yet).
+3. Or move the USB cable from the PC to a charger, which also restarts the board (expected to work, not tested yet).
 
 ## Traps that already cost a build
 
