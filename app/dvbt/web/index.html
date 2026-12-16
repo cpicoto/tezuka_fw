@@ -473,6 +473,49 @@
     <div class="msg" id="fwd-msg"></div>
 
     <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Spectrum Service for the Repeater</h2>
+    <div class="mono" style="line-height:1.5;margin-bottom:8px;">
+      Sends a picture of the spectrum at antenna input 1 (RX1) as a video service (UDP transport stream). On the
+      repeater board, turn on the second service of the multiplexer: it listens on port 5002.
+    </div>
+    <div class="form-row">
+      <label for="f-sp-name"><span>Receiver name</span><span id="lbl-sp-state">--</span></label>
+      <input type="text" id="f-sp-name" maxlength="32" placeholder="Site A" spellcheck="false">
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:2;">
+        <label for="f-sp-host"><span>Repeater address</span></label>
+        <input type="text" id="f-sp-host" maxlength="63" placeholder="IP address or host name" spellcheck="false">
+      </div>
+      <div style="flex:1;">
+        <label for="f-sp-port"><span>UDP port</span></label>
+        <input type="number" id="f-sp-port" min="1" max="65535" step="1">
+      </div>
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:1;">
+        <label for="f-sp-low"><span>From (MHz)</span></label>
+        <input type="number" id="f-sp-low" min="0" max="6000" step="any" placeholder="received channel">
+      </div>
+      <div style="flex:1;">
+        <label for="f-sp-high"><span>To (MHz)</span></label>
+        <input type="number" id="f-sp-high" min="0" max="6000" step="any" placeholder="received channel">
+      </div>
+    </div>
+    <div class="form-row">
+      <label for="f-sp-sweep"><span><input type="checkbox" id="f-sp-sweep" style="width:auto;"> Retune to cover the whole band while no signal is received</span></label>
+    </div>
+    <div class="form-row">
+      <label for="f-sp-marks"><span>Markers, one per line: name, frequency in MHz, colour if wanted</span></label>
+      <textarea id="f-sp-marks" rows="4" style="width:100%;" placeholder="1L 434.25&#10;PSRG.dmr 440.8 #ff8800" spellcheck="false"></textarea>
+    </div>
+    <div class="btn-group" style="margin-top: 10px;">
+      <button class="primary" id="btn-sp-on" type="button" style="flex:1;">Save &amp; Start</button>
+      <button id="btn-sp-off" type="button" style="flex:1;">Stop</button>
+    </div>
+    <div class="msg" id="sp-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
     <h2>Direct Stream URLs</h2>
     <div class="mono" style="word-break:break-all;">
       HTTP TS: <span id="url-http"></span><br>
@@ -1124,6 +1167,60 @@ document.getElementById('btn-fwd-on').addEventListener('click', () => {
 document.getElementById('btn-fwd-off').addEventListener('click', () => postFwd({ enabled: false }));
 pollFwd();
 setInterval(pollFwd, 2000);
+
+// ---- Spectrum service: GET / POST /api/spectrum_service ----------------------------------------------
+let spFormInit = false;
+const spEl = (k) => document.getElementById('f-sp-' + k);
+function renderSp(j) {
+  if (!spFormInit) {
+    spEl('name').value = j.name;
+    spEl('host').value = j.host;
+    spEl('port').value = j.port;
+    spEl('low').value = j.low_mhz || '';
+    spEl('high').value = j.high_mhz || '';
+    spEl('sweep').checked = j.sweep;
+    spEl('marks').value = j.markers.map((m) => `${m.label} ${m.freq_mhz} ${m.color}`).join('\n');
+    spFormInit = true;
+  }
+  const st = document.getElementById('lbl-sp-state'), s = j.status || {};
+  const bad = s.error || (s.spectrum_age_s < 0 || s.spectrum_age_s > 5 ? 'no spectrum from Maia SDR' : '');
+  st.textContent = !j.enabled ? 'off' : !s.running ? 'starting' : bad ? bad : `sending, ${s.covered_pct} % of the band seen`;
+  st.style.color = !j.enabled || !s.running ? '' : bad ? 'var(--red, #e55)' : 'var(--green, #5c5)';
+}
+async function pollSp() {
+  try {
+    const r = await fetch(RX_BASE + '/api/spectrum_service', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 404) { document.getElementById('lbl-sp-state').textContent = 'not available on this firmware'; return; }
+    if (r.ok) renderSp(await r.json());
+  } catch (e) {}
+}
+async function postSp(body) {
+  const msg = document.getElementById('sp-msg');
+  try {
+    const r = await fetch(RX_BASE + '/api/spectrum_service', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
+    const j = await r.json();
+    msg.textContent = j.ok ? (j.enabled ? 'Saved. The spectrum service is on.' : 'The spectrum service is off.') : `Error: ${j.error || 'failed'}`;
+    if (j.ok) renderSp(j);
+  } catch (e) { msg.textContent = 'Request failed: ' + e.message; }
+}
+document.getElementById('btn-sp-on').addEventListener('click', () => {
+  const markers = [];
+  for (const line of spEl('marks').value.split('\n').map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(/^(.+?)\s+([0-9.]+)(?:\s+(#[0-9a-fA-F]{6}))?$/);
+    if (!m) { document.getElementById('sp-msg').textContent = `Marker not understood: ${line}`; return; }
+    markers.push(Object.assign({ label: m[1], freq_mhz: Number(m[2]) }, m[3] ? { color: m[3] } : {}));
+  }
+  postSp({
+    enabled: true, name: spEl('name').value.trim(), host: spEl('host').value.trim(), port: Number(spEl('port').value) || 5002,
+    low_mhz: Number(spEl('low').value) || 0, high_mhz: Number(spEl('high').value) || 0, sweep: spEl('sweep').checked, markers
+  });
+});
+document.getElementById('btn-sp-off').addEventListener('click', () => postSp({ enabled: false }));
+pollSp();
+setInterval(pollSp, 3000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.

@@ -19,7 +19,7 @@
 #      section 8): rtl/{dvbt2_rx_be.v, dvbt2_be_*.v, dvbt2_ldpc_*.v} with their .vh and
 #      .mem files, and its decoder clock dclk on the 100 MHz sys_cpu_clk.
 #      Built with Vivado 2023.2 for both 7020 boards (15 Dec 2026), without the
-#      Maia core (DVBT_NO_MAIA=1), and run on the LibreSDR (16 Dec 2026).
+#      Maia core (DVBT_NO_MAIA=1), and run on both boards (16 Dec 2026).
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
 #      Bit-Reversed Order, Scaled fixed-point 16-bit).
 #   3. Instantiates dvbt_rx_axi inline on RX Channel 0 between

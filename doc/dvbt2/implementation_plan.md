@@ -822,7 +822,7 @@ Both meet timing, so the T2 receive front end fits on the LibreSDR too.
 The hardware back end does not fit beside the DVB-T receiver (it needs
 20 DSP and 41 tiles; the LibreSDR has 20 and 38 left): it stays for a
 separate `dvbt2` bitstream, which exists since 15 Dec 2026 (without the
-Maia core) and ran on the LibreSDR on 16 Dec: see
+Maia core) and ran on both boards on 16 Dec: see
 [hardware_decoder.md](hardware_decoder.md). On the LibreSDR design `report_exceptions`
 shows the transport stream FIFO rule of `dvbt_cdc.xdc` applied, and the
 `dclk` connection of `integrate_dvbt_rx.tcl` ran.

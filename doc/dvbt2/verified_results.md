@@ -332,6 +332,21 @@ FPGA file with the DVB-T2 decoder: LibreSDR RX1, signal from the PlutoSky R2 TX2
   in 6 MHz DVB-T2 64-QAM 2/3.
 - This file has no Maia SDR core.
 
+The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX1 at -10 dB, 435.25 MHz, MER about 22.7 dB:
+
+| Mode | Blocks | Bad blocks |
+|---|---|---|
+| 6 MHz QPSK 2/3; 16-QAM 2/3 | 15749; 25286 | 0 |
+| 6 MHz 64-QAM 2/3; 5/6 | 37829; 48882 | 36; 255 |
+| 6 MHz 256-QAM 3/5; 3/4 | 67405; about 56000 | 87; about 460 |
+| 2 MHz 64-QAM 5/6; 256-QAM 2/3 | 18012; 17248 | 0 |
+
+- The bad blocks came in bursts of 11 to 27 together with a dip of the MER to 15 to 17 dB. The same dip shows in DVB-T, so
+  it is short interference at this receiver and not the decoder.
+- The installed image, started normally with the decoder chosen (`dvbt_t2fpga on`): PlutoSky R2 to LibreSDR, 6 MHz
+  256-QAM 2/3, H.265 720p, 258 s: 4048 frames, 643548 blocks, 4515105 packets, 0 bad.
+- A damaged decoder file: the board restarted by itself, came up with the normal FPGA file and reported `failed`.
+
 ## 7. Not verified
 
 - A board that receives on 1265 MHz while it transmits on 435.25 MHz on the neighbouring connector: MER 6 dB instead

@@ -149,7 +149,7 @@ typedef struct {
     uint8_t  running;          // 1 = running (running_status 4), 0 = not running (1)
     uint8_t  eit_pf;           // EIT present/following signalled
     char     provider[33];     // NUL-padded to 32 bytes on air (repeater requirement, like the original SDT)
-    char     name[33];
+    char     name[49];         // the same up to 31 characters; a longer one is sent with its own length
 } SiService;
 
 static inline size_t si_padded32(uint8_t* d, const char* s) {
@@ -161,6 +161,13 @@ static inline size_t si_padded32(uint8_t* d, const char* s) {
     return 32;
 }
 
+static inline size_t si_service_name(uint8_t* d, const char* s) {
+    size_t n = strlen(s);
+    if (n < 32) return si_padded32(d, s);
+    for (size_t i = 0; i < n; ++i) d[i] = (s[i] >= 0x20 && s[i] <= 0x7E) ? (uint8_t)s[i] : '_';
+    return n;
+}
+
 static inline size_t si_build_sdt(uint8_t* out, size_t cap, unsigned tsid, unsigned onid, unsigned version,
                                   const SiService* sv, int n) {
     size_t pos = si_long_header(out, 0x42, 0xF0, tsid, version, 0, 0);
@@ -168,7 +175,7 @@ static inline size_t si_build_sdt(uint8_t* out, size_t cap, unsigned tsid, unsig
     si_put16(&out[pos], onid); pos += 2;
     out[pos++] = 0xFF;
     for (int i = 0; i < n; ++i) {
-        const size_t dl = 2 + 1 + 1 + 32 + 1 + 32;    // service_descriptor
+        const size_t nl = strlen(sv[i].name) < 32 ? 32 : strlen(sv[i].name), dl = 2 + 1 + 1 + 32 + 1 + nl;    // service_descriptor
         if (pos + 5 + dl + 4 > cap) return 0;
         si_put16(&out[pos], sv[i].sid); pos += 2;
         out[pos++] = (uint8_t)(0xFC | (sv[i].eit_pf ? 0x01 : 0x00));
@@ -177,7 +184,7 @@ static inline size_t si_build_sdt(uint8_t* out, size_t cap, unsigned tsid, unsig
         out[pos++] = 0x48; out[pos++] = (uint8_t)(dl - 2);
         out[pos++] = 0x01;                                          // digital television service
         out[pos++] = 32; pos += si_padded32(&out[pos], sv[i].provider);
-        out[pos++] = 32; pos += si_padded32(&out[pos], sv[i].name);
+        out[pos++] = (uint8_t)nl; pos += si_service_name(&out[pos], sv[i].name);
     }
     return si_finish(out, pos, 1, cap);
 }

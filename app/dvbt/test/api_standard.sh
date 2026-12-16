@@ -226,6 +226,20 @@ t "fpga: decoder chosen, restart needed" 200 "j['available'] and j['enabled'] an
 t "fpga: decoder loaded" 200 "j['active'] and not j['restart_needed']" $TXP /api/admin/t2_decoder
 t "fpga: back to Maia" 200 "not j['enabled'] and j['restart_needed']" $TXP /api/admin/t2_decoder '{"enabled":false}'
 [ ! -e /boot/dvbt/t2_decoder ] && echo "PASS fpga: switch file removed" || { echo "FAIL fpga: switch file left"; fail=1; }
+
+# Settings of the spectrum service (doc/dvbt_spectrum_service.md)
+S=/api/spectrum_service
+t "spectrum: off by default" 200 "not j['enabled'] and j['low_mhz']==0 and j['markers']==[]" $RXP $S
+t "spectrum: no start without a host" 400 "'host' in j['error']" $RXP $S '{"enabled":true}'
+t "spectrum: band and markers" 200 "j['enabled'] and j['name']=='Site A' and j['high_mhz']==442 and [m['label'] for m in j['markers']]==['1L','PSRG.dmr'] and j['markers'][1]['color']=='#ff8800'" $RXP $S \
+    '{"enabled":true,"name":"Site A","host":"192.0.2.7","low_mhz":432,"high_mhz":442,"markers":[{"label":"1L","freq_mhz":434.25},{"freq_mhz":440.8,"label":"PSRG.dmr","color":"#FF8800"}]}'
+t "spectrum: one key alone" 200 "j['program_number']==7 and j['name']=='Site A' and len(j['markers'])==2 and j['enabled']" $RXP $S '{"program_number":7}'
+for b in '{"low_mhz":442,"high_mhz":432}' '{"name":"a\"b"}' '{"markers":[{"label":"x"}]}' '{"pmt_pid":4001}' '{"host":"a;b"}' '{"fps":50}' 'x' '{"markers":[{"label":"x","freq_mhz":1'; do
+    t "spectrum: refused $b" 400 "not j['ok']" $RXP $S "$b"
+done
+t "spectrum: refused requests changed nothing" 200 "j['program_number']==7 and j['high_mhz']==442 and len(j['markers'])==2" $RXP $S
+stop; start 000700FF 0006007F
+t "spectrum: kept over a restart" 200 "j['enabled'] and j['program_number']==7 and j['markers'][0]['freq_mhz']==434.25" $RXP $S
 stop
 [ $fail = 0 ] && echo "ALL PASS" || echo "FAILED"
 exit $fail

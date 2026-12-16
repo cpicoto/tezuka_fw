@@ -115,6 +115,10 @@ WW7T directory). Empty service name: the station callsign. Up to 32 printable
 ASCII characters. Saved on the SD card (`/boot/dvbt/mux.json`) with the other
 multiplexer settings, so it survives a reboot.
 
+The second service can be a receiver's spectrum, see
+[dvbt_spectrum_service.md](dvbt_spectrum_service.md). Its name
+(`s1_name` in `POST /api/mux/config`) may have up to 48 characters.
+
 ## Auxiliary stream and test card
 
 An auxiliary MPEG-TS stream can be merged into the transmitted service: its

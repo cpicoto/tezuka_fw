@@ -100,7 +100,7 @@ typedef struct {
     uint16_t sid, lcn, pid_base;
     int      priority;               // 1 = never rate-capped (service 1)
     int      cap_kbps;               // > 0: token-bucket cap for non-priority sources
-    char     name[33];               // service name ("" -> derived from the callsign)
+    char     name[49];               // service name ("" -> derived from the callsign)
     char     provider[33];
     char     ev_name[48], ev_text[96];
     char     audio_lang[4][4];
@@ -1342,7 +1342,7 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
          (unsigned long long)m->data_pkts);
     for (int i = 0; i < m->n_src; ++i) {
         MuxSource* s = &m->src[i];
-        char nm0[33], nm[200], kd[64];
+        char nm0[49], nm[300], kd[64];
         mux_service_name(m, s, i, nm0, sizeof(nm0));
         mux_json_esc(nm0, nm, sizeof(nm));
         mux_json_esc(s->kind, kd, sizeof(kd));

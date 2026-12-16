@@ -52,6 +52,7 @@
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
+#include "dvbt_spectrum_cfg.h"
 #include "dvbt_codec.h"
 #include "dvbt2_demod.h"
 #include "dvbt2_demod_be.h"
@@ -1897,6 +1898,58 @@ static int fwd_json_bool(const char* b, const char* k, int* out) {
     return -1;
 }
 
+// ---- Spectrum service (dvbt_spectrum.c, doc/dvbt_spectrum_service.md) -------------------------------------
+// This daemon only keeps its settings file; dvbt_spectrum reads the file when it changes, and leaves its state
+// in SPEC_STATUS_FILE.
+static void spec_json(char* out, size_t sz) {
+    SpecCfg c;
+    char st[512] = "";
+    (void)spec_cfg_load(&c);
+    FILE* f = fopen(spec_status_path(), "r");
+    if (f) {
+        size_t n = fread(st, 1, sizeof(st) - 1, f);
+        fclose(f);
+        st[n] = '\0';
+        st[strcspn(st, "\n")] = '\0';
+    }
+    size_t n = (size_t)snprintf(out, sz, "{\"ok\":true,");
+    n += spec_cfg_json(&c, out + n, sz - n - 600);
+    snprintf(out + n, sz - n, ",\"status\":%s}", st[0] == '{' ? st : "null");
+}
+
+static int spec_config_apply(const char* body, char* err, size_t err_sz) {
+    static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    SpecCfg c;
+    char t[3000] = "{";
+    pthread_mutex_lock(&mtx);
+    (void)spec_cfg_load(&c);
+    int rc = spec_cfg_apply(&c, body, err, err_sz);
+    if (rc == 0) {
+        size_t n = 1 + spec_cfg_json(&c, t + 1, sizeof(t) - 4);
+        n += (size_t)snprintf(t + n, sizeof(t) - n, "}\n");
+        if (dvbt_atomic_write_file(spec_cfg_path(), 0644, t, n) != 0) { snprintf(err, err_sz, "cannot save the settings"); rc = -2; }
+    }
+    pthread_mutex_unlock(&mtx);
+    return rc;
+}
+
+// Is there a signal? For dvbt_spectrum, which retunes (if asked to) only when there is none.
+static void spec_rx_state(void) {
+    static int was = -1;
+    double t = now_sec();
+    pthread_mutex_lock(&g_web.stats_lock);
+    int rx = g_web.ts_locked;
+    pthread_mutex_unlock(&g_web.stats_lock);
+    pthread_mutex_lock(&g_tps.mtx);
+    rx |= g_tps.last.valid && (t - g_tps.t_valid) <= TPS_EXPIRE_S;
+    pthread_mutex_unlock(&g_tps.mtx);
+    pthread_mutex_lock(&g_t2_mtx);
+    rx |= g_t2_snap.active && (g_t2_snap.st.locked || g_t2_snap.frame_sync);
+    pthread_mutex_unlock(&g_t2_mtx);
+    if (rx == was) return;
+    if (dvbt_atomic_write_file(SPEC_RX_FILE, 0644, rx ? "1\n" : "0\n", 2) == 0) was = rx;
+}
+
 // Merge the keys given ({"enabled","host","port","slot","key"}). 0 = ok, else -1 with a message.
 // from_file: no validation message needed and nothing is saved.
 static int fwd_config_apply(const char* b, int from_file, char* err, size_t err_sz) {
@@ -2513,6 +2566,30 @@ static void* http_worker_fn(void* arg) {
                         dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_FORWARD_CONFIG", dt);
                         fwd_status_json(fj, sizeof(fj), w->ts_locked);
                         send_rc = send_json_resp(cfd, 200, "OK", fj, keep_alive, 1);
+                    }
+                }
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/spectrum_service") == 0) {
+                char sj[3600];
+                spec_json(sj, sizeof(sj));
+                send_rc = send_json_resp(cfd, 200, "OK", sj, keep_alive, 1);
+            } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/spectrum_service") == 0) {
+                // The spectrum picture as a transport stream for the repeater. Same role as /api/forward.
+                if (!dvbt_role_can_tx(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_SPECTRUM_BLOCKED", "Insufficient role for the spectrum service");
+                    send_rc = send_json_resp(cfd, 403, "Forbidden",
+                                             "{\"ok\":false,\"error\":\"Operator or Admin role required\"}",
+                                             keep_alive, 1);
+                } else {
+                    char serr[160] = "", sj[3600];
+                    int rc = spec_config_apply(hdr_end + 4, serr, sizeof(serr));
+                    if (rc != 0) {
+                        snprintf(sj, sizeof(sj), "{\"ok\":false,\"error\":\"%s\"}", serr);
+                        send_rc = rc == -1 ? send_json_resp(cfd, 400, "Bad Request", sj, keep_alive, 1)
+                                           : send_json_resp(cfd, 500, "Internal Server Error", sj, keep_alive, 1);
+                    } else {
+                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_SPECTRUM_CONFIG", "Spectrum service settings");
+                        spec_json(sj, sizeof(sj));
+                        send_rc = send_json_resp(cfd, 200, "OK", sj, keep_alive, 1);
                     }
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/repeat") == 0) {
@@ -3997,6 +4074,7 @@ static void* rx_housekeeping_fn(void* arg) {
         }
         double now = now_sec();
         rx_tune_flush(0);
+        spec_rx_state();
         int idle = (now - g_rx_last_stats) > 1.5;
         uint64_t okp = 0, badp = 0, rsf = 0;
         pthread_mutex_lock(&g_web.stats_lock);

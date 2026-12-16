@@ -17,7 +17,7 @@ DVBT_MPEGTS_JS = $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/common/overlay_datv/
 
 # The local site is rsynced as-is: drop binaries from a manual build in app/dvbt.
 define DVBT_CLEAN_STALE_BUILDS
-	rm -f $(@D)/dvbt_rx_daemon $(@D)/dvbt_tx_daemon $(@D)/dvbt_ssdpd $(@D)/dvbt2_bench $(@D)/*.o
+	rm -f $(@D)/dvbt_rx_daemon $(@D)/dvbt_tx_daemon $(@D)/dvbt_ssdpd $(@D)/dvbt2_bench $(@D)/dvbt_spectrum $(@D)/*.o
 endef
 DVBT_POST_RSYNC_HOOKS += DVBT_CLEAN_STALE_BUILDS
 
@@ -40,6 +40,7 @@ define DVBT_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/dvbt_tx_daemon $(TARGET_DIR)/usr/bin/dvbt_tx_daemon
 	$(INSTALL) -D -m 0755 $(@D)/dvbt_ssdpd $(TARGET_DIR)/usr/bin/dvbt_ssdpd
 	$(INSTALL) -D -m 0755 $(@D)/dvbt2_bench $(TARGET_DIR)/usr/bin/dvbt2_bench
+	$(INSTALL) -D -m 0755 $(@D)/dvbt_spectrum $(TARGET_DIR)/usr/bin/dvbt_spectrum
 	ln -sf ffmpeg $(TARGET_DIR)/usr/bin/ffmpeg_remux
 	$(INSTALL) -d -m 0755 $(TARGET_DIR)/root/dvbt-web
 	$(INSTALL) -m 0644 $(@D)/web/index.html $(@D)/web/tx_standalone.html \

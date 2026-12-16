@@ -81,6 +81,8 @@ start() {
 		nice -n -10 /usr/bin/dvbt_rx_daemon -D -f $RX_BASE -g 0 -r 1/2 -w 8088 -W /root/dvbt-web \
 			> /tmp/dvbt_rx.log 2>&1 < /dev/null &
 		printf "rx "
+		# The spectrum as a service for the repeater: asleep until it is turned on. It must not take time from the receiver.
+		nice -n 10 /usr/bin/dvbt_spectrum > /tmp/dvbt_spectrum.log 2>&1 < /dev/null &
 	fi
 	echo "OK"
 	# Clients must pair with the board (http://<board>:8089/pair shows the code).
@@ -92,11 +94,11 @@ start() {
 
 stop() {
 	printf "Stopping DVB-T: "
-	killall -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd ffmpeg_remux 2> /dev/null
+	killall -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum ffmpeg_remux 2> /dev/null
 	pkill -f "OPENSSL-LISTEN:8488" 2> /dev/null
 	pkill -f "OPENSSL-LISTEN:8489" 2> /dev/null
 	sleep 1
-	killall -9 -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd ffmpeg_remux 2> /dev/null
+	killall -9 -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum ffmpeg_remux 2> /dev/null
 	tx_mute
 	echo "OK"
 }

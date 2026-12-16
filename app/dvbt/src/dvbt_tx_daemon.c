@@ -3457,7 +3457,7 @@ static void mux_config_apply(Mux* m, const char* b) {
 #define MUXK(name) (snprintf(key, sizeof(key), "s%d_" name, i), key)
         if (json_get_bool(b, MUXK("enabled"), &iv) == 0) s->enabled = iv;
         if (i > 0 && json_get_double(b, MUXK("port"), &dv) == 0 && dv >= 1024 && dv < 65536) s->port = (int)dv;
-        if (json_get_str_dec(b, MUXK("name"), sv, sizeof(sv)) == 0) snprintf(s->name, sizeof(s->name), "%.32s", sv);
+        if (json_get_str_dec(b, MUXK("name"), sv, sizeof(sv)) == 0) snprintf(s->name, sizeof(s->name), "%.48s", sv);
         if (json_get_str_dec(b, MUXK("provider"), sv, sizeof(sv)) == 0) snprintf(s->provider, sizeof(s->provider), "%.32s", sv);
         if (json_get_double(b, MUXK("lcn"), &dv) == 0 && dv >= 1 && dv <= 999) s->lcn = (uint16_t)dv;
         if (json_get_double(b, MUXK("cap_kbps"), &dv) == 0 && dv >= 0 && dv <= 20000) s->cap_kbps = (int)dv;
@@ -3561,7 +3561,7 @@ static int repeater_config_json(Mux* m, char* out, size_t sz) {
     pthread_mutex_lock(&m->lock);
     MuxSource* s0 = &m->src[0];
     pthread_mutex_lock(&s0->lock);
-    char nm[33];
+    char nm[49];
     mux_service_name(m, s0, 0, nm, sizeof(nm));
     int n = snprintf(out, sz,
         "{\"ok\":true,\"service_name\":\"%s\",\"provider_name\":\"%s\",\"service_name_on_air\":\"%s\","
@@ -4921,7 +4921,7 @@ static int feed_status_json(char* out, size_t sz, const char* key, int key_slot)
     for (int i = 1; i < MUX_MAX_SRC; ++i) {
         const FeedSlot* f = &g_feed[i];
         MuxSource* s = &g_mux.src[i];
-        char nm[200], pe[100], sn0[33], sn[200];
+        char nm[200], pe[100], sn0[49], sn[300];
         mux_service_name(&g_mux, s, i, sn0, sizeof(sn0));
         pthread_mutex_lock(&s->lock);
         double ovl_s = 0.0;
