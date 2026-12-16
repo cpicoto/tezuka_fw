@@ -2,11 +2,14 @@
 """Plays a bench signal on a USRP B210. WITH --transmit THIS PUTS A SIGNAL ON THE AIR.
 
   b210_play.py FILE.cs16                                             check only, transmitter not used
-  b210_play.py FILE.cs16 --transmit --mhz F --gain G --sec N [--record RXGAIN]
+  b210_play.py FILE.cs16 --transmit --mhz F --gain G --sec N [--record RXGAIN] [--lo-offset MHZ]
 
 Sends from the TX/RX port of RF A, 300 s at most, looping the file. The licensed operator decides
 frequency, level and time: none of them has a default. --record also receives 3 s on RX2 of RF A
-into FILE.own.cs16, to decode with t2_rx_model. The name must end in _6.cs16 or _1.7.cs16.
+into FILE.own.cs16, to decode with t2_rx_model. --lo-offset puts the local oscillator beside the
+signal: the bench B210 leaks a carrier there, 5 dB under a 1.7 MHz signal at gain 72 and only 1 dB at
+gain 50, which keeps our receiver from locking (issue 61). The carrier is then at F + MHZ instead: it is
+still on the air, so that frequency needs the operator's OK too. The name must end in _6.cs16 or _1.7.cs16.
 B210_FPGA names the FPGA image of a clone board (a stock B210 needs none).
 Windows: run with the UHD environment's python and its Library/bin on PATH.
 """
@@ -27,10 +30,13 @@ ap.add_argument("--mhz", type=float)
 ap.add_argument("--gain", type=float)
 ap.add_argument("--sec", type=float)
 ap.add_argument("--record", type=float, metavar="RXGAIN")
+ap.add_argument("--lo-offset", type=float, default=0.0, metavar="MHZ")
 a = ap.parse_args()
 m = re.search(r"_(6|1\.7)\.cs16$", a.file)
 if not m:
     sys.exit("the file name must end in _6.cs16 or _1.7.cs16")
+if not -5 <= a.lo_offset <= 5:
+    sys.exit("--lo-offset is -5 to 5 MHz")
 if a.transmit and (None in (a.mhz, a.gain, a.sec) or not 0 < a.sec <= 300 or not 0 <= a.gain <= 89):
     sys.exit("--transmit needs --mhz, --gain 0..89 and --sec up to 300")
 fs, mult, filt = {"6": (48e6 / 7, 8, 6e6), "1.7": (131e6 / 71, 32, 2e6)}[m[1]]
@@ -71,11 +77,12 @@ def record():
 
 
 tune = uhd.types.TuneRequest(a.mhz * 1e6)
+txtune = uhd.types.TuneRequest(a.mhz * 1e6, a.lo_offset * 1e6) if a.lo_offset else tune
 u.set_tx_rate(fs, 0)
-u.set_tx_bandwidth(filt, 0)
+u.set_tx_bandwidth(filt + 2e6 * abs(a.lo_offset), 0)
 u.set_tx_antenna("TX/RX", 0)
 u.set_tx_gain(a.gain, 0)
-u.set_tx_freq(tune, 0)
+u.set_tx_freq(txtune, 0)
 if a.record is not None:
     u.set_rx_rate(fs, 0)
     u.set_rx_bandwidth(filt, 0)
@@ -94,7 +101,7 @@ md = uhd.types.TXMetadata()
 md.start_of_burst, md.end_of_burst, md.has_time_spec = True, False, False
 ev = uhd.types.TXAsyncMetadata()
 blk, pos, sent, under, t0 = st.get_max_num_samps() * 32, 0, 0, 0, time.time()
-print(f"ON AIR {a.mhz} MHz, gain {a.gain}, {a.sec:.0f} s", flush=True)
+print(f"ON AIR {a.mhz} MHz, gain {a.gain}, {a.sec:.0f} s" + (f", carrier leak at {a.mhz + a.lo_offset} MHz" if a.lo_offset else ""), flush=True)
 try:
     while sent < a.sec * fs and time.time() - t0 < a.sec + 2:
         c = z[pos:pos + blk]

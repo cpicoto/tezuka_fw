@@ -203,6 +203,8 @@ To repeat it:
 - VLC does not say whether the tuner locked. 0 bytes recorded is not proof of no
   lock. Use the driver log.
 - The B210 must be plugged straight into the PC, not into a chain of hubs.
+- The bench B210 sends a carrier in the middle of the channel, 5 dB under a 1.7 MHz signal at gain 72 and 1 dB under it
+  at gain 50. The TBS 5530 locks all the same, our receiver does not (issue 61). Use `--lo-offset`.
 
 ## 6. Not covered yet
 

@@ -132,7 +132,17 @@ reported): 0 of 8 starts, and no lock in 25 s before them. L1 decoded once, at -
 level was good and steady (RSSI 42 to 44, 84 without a signal), but the core found about three times as many P1 symbols
 as there are frames, the fraction of the frequency offset moved by several hundredths of a carrier, and later the guard
 interval lock was not found either. The same file decodes in the simulated receiver at 26 dB SNR, also at -2.42 carriers.
-Cause unknown (issue 61).
+
+The cause is the B210: without its own receiver running it sends a carrier in the middle of the channel. Raw samples taken
+on the LibreSDR (three runs of 20 s), put through the simulated receiver as they are and with only that carrier removed:
+
+| B210 | Carrier against the signal | As recorded | Carrier removed |
+|---|---|---|---|
+| gain 72 | -4.8 dB | locks with restarts, MER 7 to 8 dB | locks in 0.55 s, no restarts, MER **28.1 dB** |
+| gain 50 | -1.0 dB | no lock | locks in 0.5 s, MER 19.4 dB |
+| gain 72, its receiver running (its output drops by 33 dB) | -26.3 dB | locks in 0.55 s, MER 5.9 dB | the same, 6.3 dB |
+
+`b210_play.py --lo-offset` puts that carrier beside the channel. Not yet tried on the air.
 
 **MER, receiver against offline** (issue 62). The same samples through the simulated FPGA front end with the receive
 software of the daemon, and through `t2_rx_model`:
