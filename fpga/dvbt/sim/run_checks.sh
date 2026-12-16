@@ -15,7 +15,8 @@
 #   8. DVB-T2 receive front end (docs/t2_rx_front_end.md): rtl/dvbt2_rx_core.v with T2 samples (clean,
 #      noise, frequency, timing and sample clock offsets, echo, 2 MHz path), its DMA words through
 #      dvbt2_rxword.h and the software back end to the transport stream; decoding thresholds next to
-#      the reference receiver's
+#      the reference receiver's; then front end and search software in a closed loop (tb_t2_rx_lock:
+#      offset, guard interval, signal lost and found again)
 #   9. The same front end as it is built into the receiver (rtl/dvbt_rx_axi.v, CTRL[16], registers
 #      0x4C..0x5C): registers over AXI-Lite, DMA words through app/dvbt/src/dvbt2_demod.h to the
 #      transport stream; DVB-T, then DVB-T2, then DVB-T again in one run; a core built without the
@@ -387,6 +388,34 @@ if [ $t2rx_ready = 1 ]; then
       ok "T2 RX threshold, ${T2TXT[$n]}: RTL decodes down to $rtl dB SNR, t2_rx_model down to $mdl dB (loss $(awk -v r="$rtl" -v m="$mdl" 'BEGIN { printf "%.2f", r - m }') dB)"
     else bad "T2 RX threshold, ${T2TXT[$n]}: RTL $rtl dB, t2_rx_model $mdl dB (loss above 1 dB, or no decode at the start SNR)"; fi
   done
+
+  # Front end and search software (app/dvbt/src/dvbt2_search.h) in a closed loop, with an FFT that counts
+  # samples as the Xilinx xfft does: lock within 5 s from any offset and guard interval, and the full MER
+  # after the signal was away. The search as it was before (--old) must fail both, or the bench shows nothing.
+  if vb --Mdir "$T/t2lock" --top-module dvbt2_rx_core -CFLAGS "-std=c++20 -O3 -I$Z/include -I$Z/src" -LDFLAGS -lpthread $T2RX \
+       "$D/sim/tb_t2_rx_lock.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$T/t2lock_build.log" 2>&1; then
+    for c in "a 0 0 4" "b 1 2 1"; do
+      set -- $c
+      "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2lock_$1.cf32" --mod "$2" --rate 2 --gi "$3" --pp "$4" --symbols 60 --frames 6 \
+        >"$T/t2lock_sig_$1.log" 2>&1 || bad "t2_tx_model t2lock_$1"
+    done
+    t2lock() {   # <signal> <expected: PASS or FAIL> <what> <bench options...>
+      local n=$1 want=$2 what=$3; shift 3
+      local l="$T/t2lock_$(echo "$what" | tr -c 'a-z0-9\n' _).log"
+      "$T/t2lock/tb" "$T/t2lock_$n.cf32" "$@" --max-lock 5 --min-mer 23 >"$l" 2>&1
+      if grep -q "VERDICT: $want" "$l"; then
+        ok "T2 lock, $what: $(grep -o 'after [0-9.-]* s' "$l" | tr '\n' ' ')/ MER $(grep -o 'end [0-9.-]* dB' "$l" | sed 's/end //' | tr '\n' ' ')"
+      else bad "T2 lock, $what ($l)"; cat "$l"; fi
+    }
+    t2lock a PASS "offset -5.8 carriers, starts on the next guard interval" --cfo -5.826 --gi 1 --seconds 6
+    t2lock b PASS "16-qam, offset 4.4 carriers, starts on the next guard interval" --cfo 4.4 --gi 3 --seconds 6
+    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 2
+    t2lock a PASS "signal away for 4, 44 and 163 ms" --off 7655 --off 80586 --off 300060 --on 4 --seconds 4
+    t2lock b PASS "16-qam, signal away for 10, 6 and 5 ms" --off 17800 --off 10923 --off 8646 --on 4 --seconds 4
+    t2lock a FAIL "the old search, offset -5.8 carriers (must fail)" --cfo -5.826 --gi 1 --seconds 6 --old
+    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 2 --old
+    rm -f "$T"/t2lock_*.cf32
+  else bad "build tb_t2_rx_lock"; fi
 
   # gr-dtv's transmitter, when GNU Radio is there
   if python3 -c 'from gnuradio import dtv' >/dev/null 2>&1; then

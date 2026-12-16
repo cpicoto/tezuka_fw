@@ -249,10 +249,22 @@ front end built into the receiver as before it.
 - **Whole carriers of frequency offset.** `gi_sync` finds the fraction of a carrier spacing
   only. The P1 is detected but not decoded, so the core does not find the whole carriers.
   Software has to: with a wrong `icfo` the pilots of the P2 symbols do not add up, L1 does not
-  decode, and the pilot error of `dvbt2_rxword_equalize()` is as large as the signal. A search
-  over `icfo` on that figure is the way; it is not written. One carrier is 3.35 kHz at 6.857 MHz
-  sample rate.
-- **Guard interval** is not detected either: software tries the four values of `gi_sel`.
+  decode, and the pilot error of `dvbt2_rxword_equalize()` is as large as the signal. The search
+  is in `app/dvbt/src/dvbt2_search.h`: three frames whose L1 does not decode end a try, and the
+  offsets are tried outwards from the last good one. One carrier is 3.35 kHz at 6.857 MHz sample
+  rate, 0.9 kHz in a 1.7 MHz channel.
+- **Half a carrier.** Within 0.002 carriers of an exact half (at 25 dB SNR; 0.007 at 6 dB) the
+  fraction of `gi_sync` jumps between +0.5 and -0.5 and frames are lost until the offset drifts
+  away from there. Not handled.
+- **FFT out of step.** In T2 mode the FFT window is behind the symbol counter, and `gi_sync`
+  drops its lock at a point where 13 samples of a window have gone to the FFT already. The xfft
+  counts samples, ignores TLAST and is not reset by the loss of lock, so every later window
+  starts 13 samples early, 13 more after each further loss: MER 15 to 16 dB at most after one
+  loss, 13 after two, 11 after three. Only `enable` = 0 clears it. Software does that when it
+  sees the lock go, or the MER fall and stay low (`t2_align_poll()` in `dvbt2_search.h`). A
+  later core should finish the window, or reset the FFT, when it loses lock.
+- **Guard interval** is not detected either: software tries the four values of `gi_sel`
+  (same file).
 - **Channel must hold still for a frame.** The estimate is from the P2 symbols only. Nothing
   follows a channel that changes within a frame (mobile reception, fast fading).
 - **Echoes.** The interpolation between pilots 3 carriers apart is linear, as in `t2_rx_model`.
@@ -320,8 +332,6 @@ For hardware:
   follow the names `vivado/dvbt_cdc.xdc` matches (`cdc_*_shadow`, `iq_*`, `cdc_snap_*_iq`,
   `axi_*_snap`); that they are in fact covered has to be checked with `report_exceptions` /
   `report_cdc` in the first build. Whether the multipliers fit on each board is open (see above).
-- The receive daemon: `CTRL` bit 16 and the registers above, `dvbt2_demod.h` on the DMA stream,
-  the search over `gi_sel` and `icfo`.
 - A test on air or over a cable against a real T2 modulator, including the sample clock offset
   between two boards and real frame lengths.
 

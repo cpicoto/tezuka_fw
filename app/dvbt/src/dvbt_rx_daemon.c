@@ -55,6 +55,7 @@
 #include "dvbt_codec.h"
 #include "dvbt2_demod.h"
 #include "dvbt2_demod_be.h"
+#include "dvbt2_search.h"
 #include <netdb.h>
 
 #ifdef __ARM_NEON
@@ -4326,8 +4327,6 @@ static size_t read_soft_pairs(RxInput* in, int8_t* dst_xy, size_t max_pairs, int
 #define T2_DMA_BLOCKS 8
 #define T2_DEC_QUEUE  4       // frames (about 64 ms each) that may wait for the decoder
 #define T2_DEC_NICE   5       // the decoder gives way to the thread that empties the DMA
-#define T2_GI_TRY_S   0.6     // guard interval correlator not locked this long: next guard interval
-#define T2_L1_TRY_S   1.2     // locked but no L1 this long: next frequency offset
 #define T2_LOSS_S     1.5     // no L1 this long while decoding: the signal is gone
 // With the hardware back end the stream is thinner (8 P2 records and the FEC blocks per frame, not
 // every symbol): smaller blocks, so that a block does not wait for several frames
@@ -4361,6 +4360,15 @@ static void t2be_on_config(void* user, const dvbt2_be_cfg_t* c) {
     if (x->hw) t2be_enable(x->fpga, c);
 }
 
+// Restart of the core and its FFT in T2 mode (enable 0 for 2 ms). As fpga_restart_core, but the
+// settings written back are those of now, should another thread have changed them meanwhile.
+static void t2_restart_core(FpgaCtrl* f) {
+    f->regs[REG_CTRL] = f->regs[REG_CTRL] & ~1U;
+    struct timespec ts_off = {0, 2000000L};
+    nanosleep(&ts_off, NULL);
+    fpga_apply_ctrl(f, f->gi_sel, f->decim3);
+}
+
 static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t restore_blk) {
     static uint8_t tsbuf[188 * 256];
     static uint32_t filebuf[8192];
@@ -4378,7 +4386,11 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         dvbt2_demod_set_async(d, T2_DEC_QUEUE, !in->use_dma);   // a recording waits for the decoder
     }
     int have_fpga = (fpga && fpga->regs) ? 1 : 0;
-    int icfo = 0, icfo_step = 0, was_locked = 0, eof = 0;
+    int was_locked = 0, eof = 0;
+    t2_search_t srch;
+    t2_align_t align;
+    memset(&srch, 0, sizeof(srch));
+    memset(&align, 0, sizeof(align));
     // Hardware back end: be_hw = the bitstream has it, be_file = the input file is a recording of
     // its stream; be_on = the stream is the back end's now. Without either, nothing here differs
     // from before.
@@ -4420,8 +4432,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     int was_rt = (old_pol == SCHED_FIFO || old_pol == SCHED_RR) && sched_getparam(0, &old_sp) == 0;
     if (was_rt && sched_setscheduler(0, SCHED_OTHER, &norm_sp) != 0)
         fprintf(stderr, "[t2] cannot leave real time priority (errno=%d)\n", errno);
-    double now = now_sec(), t_stat = now, t_acq = now, t_try = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
+    double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
+    t2_search_start(&srch, 0, now);
+    t2_align_restarted(&align, now);
     uint64_t last_pkts = ts->ok_pkts;
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
@@ -4485,7 +4499,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 dvbt2_demod_be_leave(d);
                 be_on = 0;
                 was_locked = 0;
-                t_try = now;
+                t2_search_try(&srch, s->l1_fail, now);
                 t_l1 = now;
             }
         } else if (be_hw && s->locked) {
@@ -4501,20 +4515,26 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 be_ctx.fallback = 0;
                 be_on = 1;
                 t_be_on = now;
-                t_try = now;
                 t_l1 = now;
             }
         }
         if (s->l1_ok != prev_l1_ok) { prev_l1_ok = s->l1_ok; t_l1 = now; }
         if (s->frames != prev_frames) {
-            if (s->frames_bad == prev_bad) t_frame = now;   // a frame with every block decoded
+            if (s->frames_bad == prev_bad) {    // a frame with every block decoded
+                t_frame = now;
+                srch.good = srch.icfo;
+            }
             prev_frames = s->frames;
             prev_bad = s->frames_bad;
         }
         if (s->locked && !was_locked)
             fprintf(stderr, "[t2] L1 decoded at t=%.3f: guard 1/%d, PP%d, %d data symbols, PLP mod %d rate %d, %d FEC blocks, offset %d carriers\n",
                     now, 32 >> (s->cfg.gi & 3), s->cfg.pp, s->cfg.data_symbols, s->cfg.plp_mod, s->cfg.plp_cod,
-                    s->cfg.fec_blocks, icfo);
+                    s->cfg.fec_blocks, srch.icfo);
+        if (was_locked && !s->locked && !be_on && have_fpga) {  // dropped by dvbt2_demod.h after frames without L1
+            t2_search_start(&srch, s->l1_fail, now);
+            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+        }
         was_locked = s->locked;
         double slow = (have_fpga && fpga->decim3) ? 3.0 : 1.0;
         if (s->locked && have_fpga && now - t_l1 >= T2_LOSS_S * slow) {
@@ -4526,43 +4546,48 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             }
             dvbt2_demod_unlock(d);
             was_locked = 0;
-            t_try = now;
+            t2_search_start(&srch, s->l1_fail, now);
+            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         }
         // search, every 50 ms
         if (have_fpga && now - t_acq >= 0.05) {
             t_acq = now;
             int gi_l = (int)(fpga->regs[REG_STATUS] & 1U);
-            int next_gi = 0;
-            if (s->locked || be_on) {   // be_on: on its way to lock on the back end's stream, or back out of it above
-                t_try = now;
-            } else if (g_gi_search_restart) {       // retuned: start over on this guard interval
+            if (g_gi_search_restart) {      // retuned: start over on this guard interval
                 g_gi_search_restart = 0;
-                icfo = 0;
-                icfo_step = 0;
-                fpga->regs[REG_T2_CFG] = 256U << 8;
+                if (be_on) {
+                    t2be_disable(fpga);
+                    dvbt2_demod_be_leave(d);
+                    be_on = 0;
+                }
                 dvbt2_demod_reset(d);
                 prev_l1_ok = 0; prev_frames = 0; prev_bad = 0;
-                t_try = now;
-            } else if (!gi_l && now - t_try >= T2_GI_TRY_S * slow) {
-                next_gi = 1;
-            } else if (gi_l && now - t_try >= T2_L1_TRY_S * slow) {
-                // the offsets in the order 0, +1, -1, +2, -2, ...; all tried: next guard interval
-                int max = g_t2_icfo_max;
-                if (++icfo_step > 2 * max) {
-                    icfo_step = 0;
-                    next_gi = 1;
+                was_locked = 0;
+                t_l1 = now;
+                align.broken = 0;
+                align.gap = 0.0;
+                t2_search_start(&srch, 0, now);
+                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                t2_restart_core(fpga);      // what it had of the other channel must not stay in the FFT
+                t2_align_restarted(&align, now);
+            } else if (t2_align_poll(&align, gi_l, s->locked, s->frames_broken, s->mer_db, now)) {
+                if (s->locked) fprintf(stderr, "[t2] guard interval lock lost: receiver core restarted\n");
+                t2_restart_core(fpga);
+                t2_align_restarted(&align, now);
+                t2_search_try(&srch, s->l1_fail, now);
+            } else if (s->locked || be_on) {    // be_on: on its way to lock on the back end's stream, or back out of it above
+                t2_search_try(&srch, s->l1_fail, now);
+            } else {
+                int todo = t2_search_poll(&srch, gi_l, s->l1_fail, g_t2_icfo_max, slow, now);
+                if (todo != T2_SEARCH_STAY) fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                if (todo == T2_SEARCH_GI) {
+                    int ng = (fpga->gi_sel + 1) & 3;
+                    fpga_apply_gi(fpga, ng);    // restarts the core
+                    t2_align_restarted(&align, now);
+                    pthread_mutex_lock(&g_web.stats_lock);
+                    g_web.gi_sel = ng;
+                    pthread_mutex_unlock(&g_web.stats_lock);
                 }
-                icfo = (icfo_step & 1) ? (icfo_step + 1) / 2 : -(icfo_step / 2);
-                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)icfo & 0xffU);
-                t_try = now;
-            }
-            if (next_gi) {
-                int ng = (fpga->gi_sel + 1) & 3;
-                fpga_apply_gi(fpga, ng);
-                pthread_mutex_lock(&g_web.stats_lock);
-                g_web.gi_sel = ng;
-                pthread_mutex_unlock(&g_web.stats_lock);
-                t_try = now;
             }
         }
         if (now - t_stat >= 0.5 || eof) {
@@ -4602,7 +4627,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             pthread_mutex_unlock(&g_web.stats_lock);
             pthread_mutex_lock(&g_t2_mtx);
             g_t2_snap.st = *s;
-            g_t2_snap.icfo = icfo;
+            g_t2_snap.icfo = srch.icfo;
             g_t2_snap.be_on = be_on;
             if (be_hw) t2be_read_status(fpga, &g_t2_snap.be_hw_broken, &g_t2_snap.be_hw_p2_dropped, &g_t2_snap.be_hw_flags);
             if (have_fpga) {
