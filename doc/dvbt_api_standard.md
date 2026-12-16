@@ -45,7 +45,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 ```json
 {"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
  "t2_bandwidths_mhz":[1,1.7,2,3,4,5,6,7,8],
- "t2_modulation":"QPSK","t2_rate":"2/3","t2_pp":0,"t2_frame_ms":64,
+ "t2_modulation":"QPSK","t2_rate":"2/3","t2_pp":0,"t2_frame_ms":64,"t2_ti":0,
  "modulation":"QPSK","fec_rate":"2/3","bw_mhz":2,"gi_str":"1/32",
  "muxrate_bps":1986945,"on_air":false}
 ```
@@ -54,6 +54,9 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
   `standard` says which one is used. `bw_mhz` and `gi_str` apply to both.
 - `muxrate_bps` is the transport stream rate of the standard in use.
 - `t2_pp` 0 means that the pilot pattern follows the guard interval.
+- `t2_ti` 1 interleaves over the whole T2 frame: a short burst of interference is spread over all of it.
+  The delay stays the same, and receivers find it in the signalling. Where `t2_frame_ms` asks for more than
+  524288 cells per frame (about 100 ms at 6 MHz), the frame is made shorter: commercial tuners cannot store more.
 
 ### `POST /api/tx/standard`
 
@@ -68,6 +71,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 | `t2_rate` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5`, `5/6` | optional |
 | `t2_pp` | 0 (automatic), 1 to 5, 7 | optional |
 | `t2_frame_ms` | 10 to 250 | optional |
+| `t2_ti` | 0 (off), 1 (on) | optional |
 | `bw_mhz` | 1, 1.7, 2, 3 to 8 (DVB-T2: 1, 1.7, 2) | optional |
 
 A field that is left out stays as it is. The reply is the one of `GET`. The whole request is checked first:
@@ -96,7 +100,7 @@ and do not compute it. `live` is false for a bandwidth the board refuses in DVB-
 
 ### `POST /api/tx/start`
 
-Takes `standard`, `t2_modulation`, `t2_rate`, `t2_pp` and `t2_frame_ms` next to its other fields.
+Takes `standard`, `t2_modulation`, `t2_rate`, `t2_pp`, `t2_frame_ms` and `t2_ti` next to its other fields.
 **This call keys or arms the transmitter.**
 
 Without `standard` the saved one is used: a program that does not send it transmits DVB-T2 when the
@@ -105,7 +109,8 @@ board was left in DVB-T2. Always send it.
 Unlike `/api/tx/standard`, an invalid `t2_modulation` or `t2_rate` here is ignored and the saved value stays.
 
 `/api/tx/status` has `standard`, `muxrate_bps` and
-`"t2":{"supported","modulation","rate","pp","frame_ms","data_symbols","fec_blocks"}`.
+`"t2":{"supported","modulation","rate","pp","frame_ms","data_symbols","fec_blocks","ti"}`; `ti` is 1 with time
+interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 
 ## Receiver
 

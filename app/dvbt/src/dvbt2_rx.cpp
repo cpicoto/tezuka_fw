@@ -29,6 +29,9 @@ namespace {
 
 const float kKnown = 30.0f; // LLR of a bit known to be 0 (shortening)
 const float kClamp = 20.0f;
+// The L1 codes: at low signal the bits are right long before the last check is, so the CRC is tried
+// after a few iterations, and only then come all of them
+const int kL1Iter[2] = {8, 50};
 
 float clampLlr(float v) { return v > kClamp ? kClamp : (v < -kClamp ? -kClamp : v); }
 
@@ -116,10 +119,15 @@ extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2
         dvbt2_puncture(mark.data(), dvbt2_punc_pre, 31 * 360 + 328, 36);
         for (int i = 0; i < 12960; i++) llr[(size_t)(3240 + i)] = mark[(size_t)i] == 2 ? 0.0f : clampLlr(2.0f * pre[(size_t)c++].re / n0);
     }
-    k.pre->decodeFast(llr, 50, hard, &info->pre_iterations);
-    std::vector<uint8_t> cw(hard.begin(), hard.begin() + 3240);
-    info->pre_bch = k.bch->decode(cw);
-    if (!crc32Ok(cw, 168)) return 1;
+    std::vector<uint8_t> cw;
+    bool good = false;
+    for (int t = 0; t < 2 && !good; t++) {
+        k.pre->decodeFast(llr, kL1Iter[t], hard, &info->pre_iterations);
+        cw.assign(hard.begin(), hard.begin() + 3240);
+        info->pre_bch = k.bch->decode(cw);
+        good = crc32Ok(cw, 168);
+    }
+    if (!good) return 1;
 
     int pos = 0, type, bwt, rep, papr, l1cod, l1fec, postSize, postInfo, txid, regen, postExt, numRf, postScr, lite;
     type = (int)getBits(cw.data(), pos, 8);
@@ -189,14 +197,18 @@ extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2
         dvbt2_puncture(mark.data(), order, nPunc, 25);
         for (int i = 0; i < 9000; i++) llr[(size_t)(7200 + i)] = mark[(size_t)i] == 2 ? 0.0f : lb[(size_t)c++];
     }
-    k.post->decodeFast(llr, 50, hard, &info->post_iterations);
-    cw.assign(hard.begin(), hard.begin() + 7200);
-    info->post_bch = k.bch->decode(cw);
-    if (cfg->l1_scrambled) {
-        int sr = 0x4A80;
-        for (int i = 0; i < 350; i++) cw[(size_t)i] ^= (uint8_t)dvbt2_prbs15(&sr);
+    good = false;
+    for (int t = 0; t < 2 && !good; t++) {
+        k.post->decodeFast(llr, kL1Iter[t], hard, &info->post_iterations);
+        cw.assign(hard.begin(), hard.begin() + 7200);
+        info->post_bch = k.bch->decode(cw);
+        if (cfg->l1_scrambled) {
+            int sr = 0x4A80;
+            for (int i = 0; i < 350; i++) cw[(size_t)i] ^= (uint8_t)dvbt2_prbs15(&sr);
+        }
+        good = crc32Ok(cw, DVBT2_L1POST_INFO);
     }
-    if (!crc32Ok(cw, DVBT2_L1POST_INFO)) return 2;
+    if (!good) return 2;
 
     pos = 0;
     int subSlices = (int)getBits(cw.data(), pos, 15);

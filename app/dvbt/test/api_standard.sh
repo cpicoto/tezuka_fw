@@ -47,6 +47,9 @@ sleep 0.5
 t "tx: the switch changed no keying state" 200 "all(j[k]==json.load(open('$T/before'))[k] for k in ('running','on_air','armed','auto_key','inhibit','source','freq_mhz','bw_mhz','atten_db')) and not j['on_air'] and j['standard']=='dvbt2'" $TXP /api/tx/status
 t "tx: unknown standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/standard '{"standard":"dvbs2"}'
 t "tx: no standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/standard '{"t2_rate":"1/2"}'
+t "tx: time interleaving on" 200 "j['t2_ti']==1" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":1}'
+t "tx: time interleaving off" 200 "j['t2_ti']==0" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":0}'
+t "tx: bad time interleaving refused" 400 "j['code']=='bad_mode'" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":2}'
 t "tx: bad rate refused" 400 "j['code']=='bad_mode'" $TXP /api/tx/standard '{"standard":"dvbt","t2_modulation":"64QAM","t2_rate":"7/8"}'
 t "tx: a refused request changed nothing" 200 "j['standard']=='dvbt2' and j['t2_modulation']=='QPSK' and j['t2_rate']=='3/5'" $TXP /api/tx/standard
 t "tx: start with an unknown standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/start '{"freq_mhz":1265,"standard":"x"}'

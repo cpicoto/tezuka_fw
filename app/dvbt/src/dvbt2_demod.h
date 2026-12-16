@@ -138,6 +138,7 @@ typedef struct {
     dvbt2_cf p2[DVBT2_N_P2 * DVBT2_C_P2];
     size_t got;
     int expect_sym, frame_ok, l1_miss;
+    int hold;                   // see dvbt2_demod_hold
     dvbt2_demod_l1_t* l1_seen;  // DVBT2_DEMOD_L1_KEEP of them
     int l1_next;                // the one to overwrite next
     // frames: job[sent % jobs] is being filled, those from `done` to `sent` wait for the decoder or
@@ -347,6 +348,10 @@ static inline void dvbt2_demod_set_async(dvbt2_demod_t* d, int frames, int wait)
     d->async_wait = wait;
 }
 
+// 1 = without a mode, frames that begin now are passed over: they were received with settings that
+// have been changed since. An L1 that does not decode takes 90 ms and more on the Zynq, a frame 64 ms.
+static inline void dvbt2_demod_hold(dvbt2_demod_t* d, int on) { d->hold = on; }
+
 // How much the decoder's thread gives way to others (nice value), before dvbt2_demod_set_async works
 static inline void dvbt2_demod_set_nice(dvbt2_demod_t* d, int add) { d->nice_ = add; }
 
@@ -455,6 +460,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
         d->frame_ok = 0;
     }
     d->expect_sym = sym + 1;
+    if (sym == 0 && d->hold && !d->f) d->frame_ok = 0;
     if (!d->frame_ok) return 0;
     lay = d->f ? d->f : d->probe;
     if (sym >= DVBT2_N_P2 && (!d->f || sym >= d->f->symbols)) return 0;

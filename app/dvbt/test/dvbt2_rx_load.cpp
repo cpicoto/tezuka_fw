@@ -2,7 +2,7 @@
 // (issue 60: receivers lost frames while every frame that was decoded was good).
 //
 //   dvbt2_rx_load [--bw MHz] [--mode M R] [--snr dB] [--frames N] [--speed X] [--threads N]
-//                 [--queue N] [--lose N] [--max-lost N] [--hit N]
+//                 [--queue N] [--lose N] [--max-lost N] [--hit N] [--ti 0|1]
 //
 // Makes the words of the FPGA front end for a signal of its own (dvbt2_tx.h, pilots, noise, a
 // drifting FFT window), then
@@ -61,7 +61,7 @@ struct Sink { // the transport stream given out, packet by packet: a counter in 
 
 int main(int argc, char** argv) {
     double bw = 1.7, snr = 25, speed = 1;
-    int mod = 0, cod = 2, frames = 100, threads = 2, queue = 4, lose = 0, max_lost = 0, hit = 0, fail = 0;
+    int mod = 0, cod = 2, frames = 100, threads = 2, queue = 4, lose = 0, max_lost = 0, hit = 0, ti = 0, fail = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) exit(2); return atof(argv[++i]); };
@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = (int)val();
         else if (a == "--queue") queue = (int)val();
         else if (a == "--lose") lose = (int)val();
+        else if (a == "--ti") ti = (int)val();
         else if (a == "--hit") hit = (int)val();
         else if (a == "--max-lost") max_lost = (int)val();
         else { fprintf(stderr, "see the head of test/dvbt2_rx_load.cpp for the options\n"); return 2; }
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
     dvbt2_cfg_t c;
     int err = 0;
     if (dvbt2_mod_default_cfg(&c, mod, cod, 0, 0, bw, 0)) return 2;
+    dvbt2_mod_set_ti(&c, ti);
     dvbt2_tx_t* tx = dvbt2_tx_open(&c, &err);
     static dvbt2_frame_t f;
     if (!tx || dvbt2_frame_init(&f, &c)) return 2;

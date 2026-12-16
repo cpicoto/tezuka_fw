@@ -47,6 +47,7 @@ Transmitter page does. The DVB-T2 fields of that request:
 | `t2_rate` | `"1/2"`, `"3/5"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"` | LDPC code rate |
 | `t2_pp` | 0..5, 7 | pilot pattern; 0 = by guard interval (PP4, PP4, PP2, PP1) |
 | `t2_frame_ms` | 10..250 | T2 frame duration aimed at (default 64) |
+| `t2_ti` | 0, 1 | time interleaving over the T2 frame (default 0) |
 
 Bandwidth (`bw_mhz`) and guard interval (`gi_sel`) are shared with DVB-T;
 `modulation` and `fec_rate` are the DVB-T settings and are kept but not used

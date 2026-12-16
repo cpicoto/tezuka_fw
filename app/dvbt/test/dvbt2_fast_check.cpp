@@ -141,6 +141,24 @@ int main(int argc, char** argv) {
         }
     }
     printf("transmit: %d of %d configurations give the same words\n", good, configs);
+    {   // the time interleaver setting of the daemon: one block, and no more cells than a tuner stores
+        int n = 0, bad = 0, most = 0;
+        static const double bws[] = {1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, ms[] = {15, 64, 200, 250};
+        for (double bw : bws) for (double m : ms) for (int mod = 0; mod < 4; mod++) for (int gi = 0; gi < 4; gi++) {
+            dvbt2_cfg_t c;
+            int err = 0;
+            if (dvbt2_mod_default_cfg(&c, mod, 2, gi, 0, bw, m)) continue;
+            dvbt2_mod_set_ti(&c, 1);
+            const int cells = c.fec_blocks * (16200 / (2 * (mod + 1)));
+            dvbt2_tx_t* t = dvbt2_tx_open(&c, &err);
+            n++;
+            if (!t || c.ti_blocks != 1 || c.fec_blocks < 1 || cells > (1 << 19) || c.fec_blocks > dvbt2_tx_max_fec_blocks(&c)) bad++;
+            if (cells > most) most = cells;
+            if (t) dvbt2_tx_close(t);
+        }
+        printf("%s  time interleaving in %d modes: one block of at most %d cells\n", bad ? "FAIL" : "PASS", n, most);
+        if (bad) g_fail = 1;
+    }
 
     // thresholds in dB (EN 302 755, 16200-bit frames, flat channel)
     static const double thr[4][6] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3},

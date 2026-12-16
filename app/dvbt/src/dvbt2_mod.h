@@ -95,6 +95,23 @@ static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi
     return c->fec_blocks >= 1 ? 0 : (c->fec_blocks == 0 ? -2 : -1);
 }
 
+// Time interleaving over the whole T2 frame, or off. It spreads a short burst of interference over all
+// FEC blocks of the frame and does not change the delay, since a frame is built in one go anyway.
+// The frame is made short enough for one interleaver block of 2^19 cells: EN 302 755 allows several
+// blocks in a longer frame, but a TBS 5530 decodes nothing then (16 Dec 2026).
+static inline void dvbt2_mod_set_ti(dvbt2_cfg_t* c, int on) {
+    static const int bits[4] = {2, 4, 6, 8};
+    const int most = (1 << 19) / (16200 / bits[c->plp_mod & 3]);
+    c->ti_blocks = on ? 1 : 0;
+    if (!on) return;
+    while (c->fec_blocks > most && c->data_symbols > 16) {
+        const int n = (int)((long)c->data_symbols * most / c->fec_blocks) & ~1;
+        c->data_symbols = n < c->data_symbols ? (n > 16 ? n : 16) : c->data_symbols - 2;
+        c->fec_blocks = 1;
+        c->fec_blocks = dvbt2_tx_max_fec_blocks(c);
+    }
+}
+
 // Samples of one T2 frame at the 8/7 x bandwidth sample rate
 static inline long dvbt2_mod_cfg_frame_samples(const dvbt2_cfg_t* c) {
     return (long)DVBT2_P1_LEN + (long)(DVBT2_N_P2 + c->data_symbols) * (long)(DVBT2_FFT + (DVBT2_FFT >> (5 - c->gi)));

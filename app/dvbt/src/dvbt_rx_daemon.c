@@ -1384,7 +1384,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
     snprintf(out, sz,
              ",\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"active\":%s,\"locked\":%s,"
              "\"modulation\":\"%s\",\"rate\":\"%s\",\"gi\":\"1/%d\",\"pp\":%d,\"rotated\":%s,"
-             "\"data_symbols\":%d,\"fec_blocks\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
+             "\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
              "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
              "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
              "\"frames_skipped\":%u,\"records\":%llu,\"resyncs\":%u,\"l1_decodes\":%u,"
@@ -1396,7 +1396,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              g_rx_standard == 1 ? "dvbt2" : "dvbt", (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
              lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[(unsigned)d->cfg.plp_cod % 6] : "",
              lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
-             lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->l1.frame_idx : 0,
+             lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->cfg.ti_blocks : 0, lk ? d->l1.frame_idx : 0,
              lk ? d->cfg.cell_id : 0, lk ? d->cfg.network_id : 0, lk ? d->cfg.t2_system_id : 0,
              (lk && d->frames) ? (double)d->mer_db : -99.0, s.icfo, s.frame_sync ? "true" : "false", s.p1_count,
              s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken,
@@ -4496,6 +4496,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 cnt = blen / 4;
                 have_blk = 1;
                 t2_search_block(&srch, ring_empty);
+                dvbt2_demod_hold(d, t2_search_old(&srch));
                 ring_empty = 0;
             } else if (rc < 0 && !g_stop) {
                 struct timespec sl = {0, 20000000L};

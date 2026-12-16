@@ -16,6 +16,7 @@
 //
 // The DMA ring can hold more than those frames when the reader is late. A try therefore begins to
 // count when the data is surely newer than the change: t2_search_block() is told of every block.
+// Frames before that need no decoding (t2_search_old()), and two failed ones after it are enough.
 //
 // An L1 that decodes soon after a change may still be of the offset before it: the frame was on
 // its way. Such a lock is in doubt until T2_SURE_N more L1 have decoded; if one fails before that,
@@ -41,6 +42,7 @@
 #define T2_GI_TRY_S   0.2     // guard interval correlator not locked this long: next guard interval
 #define T2_L1_TRY_S   1.2     // locked but no L1, not even a failed one, this long: next frequency offset
 #define T2_L1_TRY_N   3       // frames whose L1 failed: next frequency offset
+#define T2_L1_TRY_NEW 2       // the same when t2_search_block() tells which frames are new
 #define T2_SURE_N     3       // L1 decoded after the first one: the offset is the right one
 #define T2_ALIGN_MER  18.0f   // dB; an FFT out of step cannot reach this
 #define T2_ALIGN_DROP 3.0f    // dB; a fall of the MER to below T2_ALIGN_MER by this much is suspicious
@@ -81,6 +83,9 @@ static inline void t2_search_block(t2_search_t* s, int waited) {
     s->old_blocks--;
 }
 
+// 1 = the block that has just come may hold words from before the last change
+static inline int t2_search_old(const t2_search_t* s) { return s->old_blocks > 0; }
+
 // The search starts over, at the last good offset. Write s->icfo.
 static inline void t2_search_start(t2_search_t* s, uint32_t l1_fail, double now) {
     s->base = s->doubt ? s->prev : s->good;
@@ -101,7 +106,7 @@ static inline int t2_search_poll(t2_search_t* s, int gi_locked, uint32_t l1_fail
         return T2_SEARCH_GI;
     }
     if (s->old_blocks > 0) s->fail0 = l1_fail;
-    if (l1_fail - s->fail0 < T2_L1_TRY_N && now - s->t0 < T2_L1_TRY_S * slow) return T2_SEARCH_STAY;
+    if (l1_fail - s->fail0 < (uint32_t)(s->ring > 0 ? T2_L1_TRY_NEW : T2_L1_TRY_N) && now - s->t0 < T2_L1_TRY_S * slow) return T2_SEARCH_STAY;
     t2_search_try(s, l1_fail, now);
     last = 2 * (max + (s->base < 0 ? -s->base : s->base));
     while (++s->step <= last) {

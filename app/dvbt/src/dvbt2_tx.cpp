@@ -48,6 +48,13 @@ struct dvbt2_tx {
     t2fast::ColumnMap columns;
     t2fast::Places places;             // PLP cell -> 1 + its word in the frame
     std::vector<uint32_t> point;       // the word of each constellation point
+    // with time interleaving (places.wide), see symbolWords():
+    std::vector<uint8_t> labels;       // of the PLP cells of the frame, in the order of the FEC blocks
+    std::vector<uint16_t> cell_to;     // the cells in the order of the frame: the word in the symbol record,
+    std::vector<int32_t> cell_from;    // and the label
+    std::vector<int> sym_first;        // the first of them in each symbol
+    std::vector<uint16_t> in_order;    // 0, 1, 2, ...
+    uint8_t same_label[256];           // 0, 1, 2, ...
     std::vector<uint32_t> l1_at;       // words that depend on the frame index, and for each index their values
     std::vector<std::vector<uint32_t>> l1_words;
     uint32_t* words = nullptr;         // the frame being built
@@ -318,13 +325,29 @@ extern "C" int dvbt2_tx_words_open(dvbt2_tx_t* tx, uint32_t* words) {
     }
     if (clipped) return 0;
     tx->places.init(place, first);
+    if (tx->places.wide) {
+        std::vector<int32_t> from(total, -1);
+        for (size_t i = 0; i < plp; i++) from[(size_t)place[i]] = (int32_t)i;
+        tx->cell_to.clear();
+        tx->cell_from.clear();
+        tx->sym_first.assign(1, 0);
+        for (size_t i = 0; i < total; i++) {
+            if (from[i] >= 0) { tx->cell_to.push_back((uint16_t)(i % DVBT2_SYMWORD_SYM_WORDS)); tx->cell_from.push_back(from[i]); }
+            if ((i + 1) % DVBT2_SYMWORD_SYM_WORDS == 0) tx->sym_first.push_back((int)tx->cell_to.size());
+        }
+        tx->labels.assign(plp, 0);
+        tx->in_order.resize((size_t)cpb);
+        for (int c = 0; c < cpb; c++) tx->in_order[(size_t)c] = (uint16_t)c;
+        for (int v = 0; v < 256; v++) tx->same_label[(size_t)v] = (uint8_t)v;
+    }
     tx->point = point;
     return 1;
 }
 
-// n labels (one bit from each of the B runs, the first on top), to the places of every `step`th cell
-template <int B, class At>
-static void putLabels(const uint8_t* const* run, int n, const uint32_t* point, const At* at, int step, uint32_t* words) {
+// n labels (one bit from each of the B runs, the first on top), to the places of every `step`th cell. W is the
+// word of a cell, or its label where point[] is 0, 1, 2, ...
+template <int B, class At, class W>
+static void putLabels(const uint8_t* const* run, int n, const W* point, const At* at, int step, W* words) {
     uint8_t label[256];
     for (int o = 0; o < n; o += 256) {
         const int m = std::min(256, n - o);
@@ -337,10 +360,9 @@ static void putLabels(const uint8_t* const* run, int n, const uint32_t* point, c
     }
 }
 
-template <class At>
-static void putBlock(const dvbt2_tx* tx, dvbt2_tx::Scratch& s, const At* at, uint32_t* words) {
+template <class At, class W>
+static void putBlock(const dvbt2_tx* tx, dvbt2_tx::Scratch& s, const W* point, const At* at, W* words) {
     const int kl = tx->dims.kLdpc, q = tx->code.q;
-    const uint32_t* point = tx->point.data();
     uint8_t* v = s.bits.data();
     if (tx->fec.mod == 0) {
         // two bits a cell, in the order of the codeword
@@ -381,8 +403,31 @@ static void blockWords(void* ctx, int b, int t) {
     dvbt2_tx::Scratch& s = tx->scratch[t];
     const size_t at = (size_t)b * (size_t)tx->dims.cellsPerBlock;
     codeBlock(tx, b, s);
-    if (tx->places.wide) putBlock(tx, s, &tx->places.far_[at], tx->words);
-    else putBlock(tx, s, &tx->places.near_[at], tx->words + tx->places.low[(size_t)b]);
+    if (tx->places.wide) putBlock(tx, s, (const uint8_t*)tx->same_label, tx->in_order.data(), &tx->labels[at]);
+    else putBlock(tx, s, tx->point.data(), &tx->places.near_[at], tx->words + tx->places.low[(size_t)b]);
+}
+
+// With time interleaving the cells of a FEC block lie all over the frame, and nearly every one of them misses the
+// cache when it is written there: 6 MHz 64-QAM took longer than the frame lasts. So the blocks leave their labels,
+// which are small enough for the cache, and the words are then written in their order, a symbol at a time.
+static void symbolWords(void* ctx, int l, int) {
+    dvbt2_tx* tx = static_cast<dvbt2_tx*>(ctx);
+    const uint32_t* point = tx->point.data();
+    const uint8_t* label = tx->labels.data();
+    uint32_t* w = tx->words + (size_t)l * DVBT2_SYMWORD_SYM_WORDS;
+    const uint16_t* to = tx->cell_to.data();
+    const int32_t* from = tx->cell_from.data();
+    int i = tx->sym_first[(size_t)l];
+    const int e = tx->sym_first[(size_t)l + 1];
+    // the Cortex-A9 fetches nothing ahead by itself
+    for (; i + 40 < e; i += 8) {
+        __builtin_prefetch(&from[i + 64]);
+        __builtin_prefetch(&to[i + 64]);
+        __builtin_prefetch(&w[to[i + 32]], 1);
+        for (int k = 0; k < 8; k++) __builtin_prefetch(&label[from[i + 32 + k]]);
+        for (int k = 0; k < 8; k++) w[to[i + k]] = point[label[from[i + k]]];
+    }
+    for (; i < e; i++) w[to[i]] = point[label[from[i]]];
 }
 
 extern "C" void dvbt2_tx_frame_words(dvbt2_tx_t* tx, const uint8_t* ts, uint32_t* words) {
@@ -390,6 +435,7 @@ extern "C" void dvbt2_tx_frame_words(dvbt2_tx_t* tx, const uint8_t* ts, uint32_t
     bbFrames(tx, ts);
     tx->words = words;
     tx->helper.run(tx->frame.cfg.fec_blocks, blockWords, tx);
+    if (tx->places.wide) tx->helper.run(tx->frame.symbols, symbolWords, tx);
     for (size_t i = 0; i < l1.size(); i++) words[tx->l1_at[i]] = l1[i];
     tx->frame_idx = (tx->frame_idx + 1) % tx->frame.cfg.num_t2_frames;
 }

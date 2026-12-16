@@ -183,6 +183,7 @@ static int tx_fpga_has_t2(const TxFpga* f) { return (f && f->regs && (f->cap_ver
 static volatile int g_tx_standard = 0;    // 0 = DVB-T, 1 = DVB-T2
 static volatile int g_t2_mod = 1;         // 0 QPSK, 1 16-QAM, 2 64-QAM, 3 256-QAM
 static volatile int g_t2_cod = 2;         // 0..5 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6
+static volatile int g_t2_ti = 0;          // 1 = time interleaving over the T2 frame
 static volatile int g_t2_pp = 0;          // pilot pattern 1..7, 0 = by guard interval
 static volatile int g_t2_frame_ms = 64;   // T2 frame duration aimed at
 static int g_tx_t2_live = 0;              // latched at key-up, as g_tx_port_live
@@ -209,10 +210,11 @@ static int t2_cfg_for(double bw_mhz, int gi, dvbt2_cfg_t* out) {
     static dvbt2_cfg_t last;
     static double last_bw = 0.0;
     static int last_key = -1, last_rc = -1;
-    int key = (g_t2_mod & 3) | ((g_t2_cod & 7) << 2) | ((g_t2_pp & 7) << 5) | ((gi & 3) << 8) | ((g_t2_frame_ms & 0x3FF) << 10);
+    int key = (g_t2_mod & 3) | ((g_t2_cod & 7) << 2) | ((g_t2_pp & 7) << 5) | ((gi & 3) << 8) | ((g_t2_frame_ms & 0x3FF) << 10) | ((g_t2_ti & 1) << 20);
     pthread_mutex_lock(&mtx);
     if (key != last_key || bw_mhz != last_bw) {
         last_rc = dvbt2_mod_default_cfg(&last, g_t2_mod, g_t2_cod, gi & 3, g_t2_pp, bw_mhz, (double)g_t2_frame_ms);
+        if (last_rc == 0) dvbt2_mod_set_ti(&last, g_t2_ti);
         last_key = key;
         last_bw = bw_mhz;
     }
@@ -2523,12 +2525,12 @@ static void tx_rf_prefs_save(const TxDaemon* d) {
     const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
                      "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d,"
-                     "\"standard\":\"%s\",\"t2_mod\":%d,\"t2_cod\":%d,\"t2_pp\":%d,\"t2_frame_ms\":%d,\"bw_mhz\":%.2g}\n",
+                     "\"standard\":\"%s\",\"t2_mod\":%d,\"t2_cod\":%d,\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,\"bw_mhz\":%.2g}\n",
                      d->atten_db, d->iq_gain_db, rk,
                      g_tx_rf_port == 2 ? 2 : 1,
                      (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
                      d->deadman_sec, d->max_tx_sec,
-                     g_tx_standard == 1 ? "dvbt2" : "dvbt", g_t2_mod, g_t2_cod, g_t2_pp, g_t2_frame_ms, d->bw_mhz);
+                     g_tx_standard == 1 ? "dvbt2" : "dvbt", g_t2_mod, g_t2_cod, g_t2_pp, g_t2_frame_ms, g_t2_ti, d->bw_mhz);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0600, buf, (size_t)n);
     }
@@ -2556,6 +2558,7 @@ static void tx_rf_prefs_load(TxDaemon* d) {
         if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 5.0) g_t2_cod = (int)v;
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
         if (json_get_double(buf, "t2_frame_ms", &v) == 0 && v >= 10.0 && v <= 250.0) g_t2_frame_ms = (int)v;
+        if (json_get_double(buf, "t2_ti", &v) == 0) g_t2_ti = v == 1.0;
     }
     double att = d->atten_db, iqg = d->iq_gain_db;
     char rk[48] = "";
@@ -3602,11 +3605,11 @@ static void tx_standard_json(TxDaemon* d, char* out, size_t sz) {
     snprintf(out, sz,
              "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s],"
              "\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ","
-             "\"t2_modulation\":\"%s\",\"t2_rate\":\"%s\",\"t2_pp\":%d,\"t2_frame_ms\":%d,"
+             "\"t2_modulation\":\"%s\",\"t2_rate\":\"%s\",\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,"
              "\"modulation\":\"%s\",\"fec_rate\":\"%s\",\"bw_mhz\":%.2g,\"gi_str\":\"%s\","
              "\"muxrate_bps\":%d,\"on_air\":%s}",
              t2 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "",
-             t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), g_t2_pp, g_t2_frame_ms,
+             t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), g_t2_pp, g_t2_frame_ms, g_t2_ti,
              mod_code_to_str(d->mod_code), fec_code_to_str(d->fec_code), d->bw_mhz, gi_sel_to_str(d->gi_sel),
              dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code), d->on_air ? "true" : "false");
     pthread_mutex_unlock(&d->lock);
@@ -3622,18 +3625,19 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
         snprintf(out, sz, "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}");
         return 400;
     }
-    int mod = g_t2_mod, cod = g_t2_cod, pp = g_t2_pp, fms = g_t2_frame_ms, bad = 0;
+    int mod = g_t2_mod, cod = g_t2_cod, pp = g_t2_pp, fms = g_t2_frame_ms, ti = g_t2_ti, bad = 0;
     if (json_get_str(body, "t2_modulation", v, sizeof(v)) == 0) { mod = t2_parse_mod(v); bad |= mod < 0; }
     if (json_get_str(body, "t2_rate", v, sizeof(v)) == 0) { cod = t2_parse_cod(v); bad |= cod < 0; }
     if (json_get_double(body, "t2_pp", &n) == 0) { pp = (int)n; bad |= !(n >= 0.0 && n <= 7.0 && n != 6.0); }
     if (json_get_double(body, "t2_frame_ms", &n) == 0) { fms = (int)n; bad |= !(n >= 10.0 && n <= 250.0); }
+    if (json_get_double(body, "t2_ti", &n) == 0) { ti = n == 1.0; bad |= !(n == 0.0 || n == 1.0); }
     double bw = -1.0;
     if (json_get_double(body, "bw_mhz", &bw) == 0) bad |= !(bw >= 0.95 && bw <= 8.05);
     else bw = -1.0;
     int rc = 200;
     pthread_mutex_lock(&d->lock);
     bw = bw < 0.0 ? d->bw_mhz : normalize_bw_mhz(bw);
-    int diff = fabs(bw - d->bw_mhz) > 0.01 || std != g_tx_standard || mod != g_t2_mod || cod != g_t2_cod || pp != g_t2_pp || fms != g_t2_frame_ms;
+    int diff = fabs(bw - d->bw_mhz) > 0.01 || std != g_tx_standard || mod != g_t2_mod || cod != g_t2_cod || pp != g_t2_pp || fms != g_t2_frame_ms || ti != g_t2_ti;
     dvbt2_cfg_t c;
     if (bad || (std == 1 && dvbt2_mod_default_cfg(&c, mod, cod, d->gi_sel & 3, pp, bw, (double)fms) != 0)) {
         snprintf(out, sz, "{\"ok\":false,\"code\":\"bad_mode\",\"error\":\"This DVB-T2 mode is not available (GET /api/tx/modes?standard=dvbt2 lists them).\"}");
@@ -3654,6 +3658,7 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
         g_t2_cod = cod;
         g_t2_pp = pp;
         g_t2_frame_ms = fms;
+        g_t2_ti = ti;
         tx_rf_prefs_save(d);
         *changed = 1;
     }
@@ -3688,6 +3693,7 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
         for (int m = 0; m < 4; ++m) for (int c = 0; c < 6 && (size_t)n + 160 < sz; ++c) {
             dvbt2_cfg_t tc;
             if (dvbt2_mod_default_cfg(&tc, m, c, gi, g_t2_pp, bw, (double)g_t2_frame_ms) != 0) continue;
+            dvbt2_mod_set_ti(&tc, g_t2_ti);
             n += snprintf(out + n, sz - (size_t)n, "%s{\"modulation\":\"%s\",\"rate\":\"%s\",\"muxrate_bps\":%d,\"pp\":%d,\"data_symbols\":%d,\"fec_blocks\":%d}",
                           cnt++ ? "," : "", t2_mod_str(m), t2_cod_str(c), (int)(dvbt2_mod_ts_bps(&tc, bw) + 0.5), tc.pp, tc.data_symbols, tc.fec_blocks);
         }
@@ -4050,7 +4056,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
-             "\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d},"
+             "\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d},"
              "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d,\"op_mode\":\"%s\",\"netmode_rem_s\":%.0f},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
@@ -4075,7 +4081,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
              g_tx_standard == 1 ? "dvbt2" : "dvbt", tx_fpga_has_t2(d->fpga) ? "true" : "false", t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod),
-             t2_ok ? t2s.pp : g_t2_pp, g_t2_frame_ms, t2_ok ? t2s.data_symbols : 0, t2_ok ? t2s.fec_blocks : 0,
+             t2_ok ? t2s.pp : g_t2_pp, g_t2_frame_ms, t2_ok ? t2s.data_symbols : 0, t2_ok ? t2s.fec_blocks : 0, t2_ok ? t2s.ti_blocks : g_t2_ti,
              eff_dm, dm_armed ? "true" : "false", dm_rem, eff_tot, tot_rem, on_air_s, d->safety_tripped,
              d->netmode ? "net" : "repeater", nm_rem,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,
@@ -6933,9 +6939,9 @@ int main(int argc, char** argv) {
                             if (att < -89.0) att = -89.0;
                             if (iqg < -12.0) iqg = -12.0;
                             if (iqg > 20.0)  iqg = 20.0;
-                            // DVB-T2: "standard" ("dvbt" / "dvbt2"), "t2_modulation", "t2_rate", "t2_pp", "t2_frame_ms".
+                            // DVB-T2: "standard" ("dvbt" / "dvbt2"), "t2_modulation", "t2_rate", "t2_pp", "t2_frame_ms", "t2_ti".
                             // Values that are absent or not valid leave the setting as it is.
-                            int prev_t2key = g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9);
+                            int prev_t2key = g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20);
                             {
                                 char t2s_[16] = "";
                                 double t2v;
@@ -6944,8 +6950,9 @@ int main(int argc, char** argv) {
                                 if (json_get_str(body, "t2_rate", t2s_, sizeof(t2s_)) == 0 && t2_parse_cod(t2s_) >= 0) g_t2_cod = t2_parse_cod(t2s_);
                                 if (json_get_double(body, "t2_pp", &t2v) == 0 && t2v >= 0.0 && t2v <= 7.0 && t2v != 6.0) g_t2_pp = (int)t2v;
                                 if (json_get_double(body, "t2_frame_ms", &t2v) == 0 && t2v >= 10.0 && t2v <= 250.0) g_t2_frame_ms = (int)t2v;
+                                if (json_get_double(body, "t2_ti", &t2v) == 0 && (t2v == 0.0 || t2v == 1.0)) g_t2_ti = (int)t2v;
                             }
-                            int t2_changed = prev_t2key != (g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9));
+                            int t2_changed = prev_t2key != (g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20));
                             double prev_bw = g_tx.bw_mhz;
                             int prev_fec   = g_tx.fec_code;
                             int prev_gi    = g_tx.gi_sel;

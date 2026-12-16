@@ -47,6 +47,10 @@ dvbt2_bench: test/dvbt2_bench.cpp $(T2_HDRS) src/dvbt2_rx.h $(T2_OBJS) dvbt2_rx.
 dvbt2_rx_load: test/dvbt2_rx_load.cpp src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h $(T2_HDRS) $(T2_OBJS) dvbt2_rx.o
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
 
+# L1 at low signal and at a wrong frequency offset, and the frames that are passed over
+tb_t2_l1: test/tb_t2_l1.cpp src/dvbt2_demod.h src/dvbt2_rxword.h src/dvbt2_rx.h $(T2_HDRS) $(T2_OBJS) dvbt2_rx.o
+	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
+
 # The one-pass DVB-T2 paths against the library they replace, transmit word by word
 dvbt2_fast_check: test/dvbt2_fast_check.cpp src/dvbt2_rx.h $(T2_HDRS) $(T2_OBJS) dvbt2_rx.o
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
@@ -65,7 +69,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -108,6 +112,7 @@ test: $(TESTS)
 	./tb_gi_search
 	./tb_control_claim
 	./tb_t2_search
+	./tb_t2_l1
 	./tb_mux_feeds
 	./tb_feed
 	./tb_codec
@@ -119,6 +124,7 @@ test: $(TESTS)
 	./dvbt2_rx_load --bw 2 --mode 0 0 --snr 4 --frames 80 --queue 0 --speed 2
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --lose 4 --max-lost 40
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --hit 20 --max-lost 8
+	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --ti 1
 
 clean:
 	rm -f $(BINS) $(TESTS) dvbt2_demod_check dvbt2_demod_be_check *.o

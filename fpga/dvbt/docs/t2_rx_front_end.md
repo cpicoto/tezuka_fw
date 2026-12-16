@@ -249,8 +249,8 @@ front end built into the receiver as before it.
 - **Whole carriers of frequency offset.** `gi_sync` finds the fraction of a carrier spacing
   only. The P1 is detected but not decoded, so the core does not find the whole carriers.
   Software has to: with a wrong `icfo` the pilots of the P2 symbols do not add up, L1 does not
-  decode, and the pilot error of `dvbt2_rxword_equalize()` is as large as the signal. The search
-  is in `app/dvbt/src/dvbt2_search.h`: three frames whose L1 does not decode end a try, and the
+  decode. The search is in `app/dvbt/src/dvbt2_search.h`: frames received before a step are passed
+  over, two whose L1 does not decode after it end a try (about 0.5 s a step at 2 MHz), and the
   offsets are tried outwards from the last good one. A lock right after a step is in doubt until three
   more L1 have decoded, since its frame may have been received before the step. One carrier is 3.35 kHz at 6.857 MHz sample
   rate, 0.9 kHz in a 1.7 MHz channel.

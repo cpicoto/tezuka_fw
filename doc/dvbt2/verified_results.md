@@ -233,7 +233,7 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 
 | Test | Result |
 |---|---|
-| `make test` in `app/dvbt` | 12 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (45), test card player and stop detection |
+| `make test` in `app/dvbt` | 13 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (45), test card player and stop detection |
 | `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 82 checks pass |
 | `fpga/dvbt/sim/run_checks.sh` | 217 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
@@ -270,13 +270,33 @@ stand for 1 and 1.5 times on a board:
   settle one step beside the right offset and then miss again and again. 3 of 3 starts before, with 250 to 570 bad blocks in 11 s;
   14 of 14 good starts after, no bad block.
 - **H.264 from NVENC was refused by RTMP (issue 33): fixed,** verified on the air.
+- **Slow search for the frequency offset (issue 49): fixed.** A DVB-T2 receiver whose frequency is off tries one carrier
+  after the other. Frames that were received before a step are now passed over instead of being decoded. At 2 MHz:
+  7 s instead of 18 to lock 8 kHz off, 20 to 23 s instead of 38 and more at 20 kHz (search range 40), and no frame is lost
+  after the lock. Locked over the air from -30 to +40 kHz; within 1 to 3 s for offsets of 2 kHz and less.
+- **A cleared device name became `(null)` (issue 3): fixed.**
+
+### Time interleaving (issue 65)
+
+`t2_ti` 1 switches it on (off by default). LibreSDR at 435.25 MHz, 16 Dec 2026, H.265 program, 0 underruns in all runs:
+
+| Mode | Receiver | Result |
+|---|---|---|
+| 2 MHz QPSK 2/3, 16-QAM 2/3, 64-QAM 3/4 | PlutoSky R2 | 40 s each, 0 bad blocks |
+| 6 MHz QPSK 2/3, 16-QAM 2/3 and 3/4, 64-QAM 2/3 and 3/4 | TBS 5530 | 0 continuity errors after the lock |
+| 8 MHz 16-QAM 2/3, 64-QAM 2/3 (26.5 Mbit/s) | TBS 5530 | 0 continuity errors after the lock |
+
+- The TBS 5530 decodes two and three interleaver blocks per frame, but nothing at all when the frame has more than 2^19
+  cells, in whatever number of blocks. The daemon therefore shortens the frame (to about 100 ms at 6 MHz).
+- Interleaved frames at first took longer to build than they last at 6 MHz 64-QAM: the board muted itself after 15
+  underruns, as it should. They now take 43 % of the time of a frame instead of 102 %.
+- No test of what it gains against interference.
 
 ## 7. Not verified
 
 - A board that receives on 1265 MHz while it transmits on 435.25 MHz on the neighbouring connector: MER 6 dB instead
   of 26 on the PlutoSky R2, in DVB-T as well (issue 18). The LibreSDR repeater above is not affected.
 - 10-minute runs with a weak signal.
-- Time interleaving over the air: the encoder has it and equals GNU Radio's, the daemon has no setting for it.
 - H.265 from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
 - Set-top boxes and any commercial receiver other than the TBS 5530.
