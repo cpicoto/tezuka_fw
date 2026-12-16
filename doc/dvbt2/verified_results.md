@@ -371,7 +371,7 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
     tuning, so it is probably far from the channel and folded in by the receiver. Its real frequency is not known.
   - Reception and spectrum logged together for 180 s on the PlutoSky R2: each of the 6 two-tone signals and 9 carriers
     falls together with a jump of the corrections or with damaged packets (20 of 2223041 in all).
-  - The LibreSDR receiving its own transmission meanwhile: 2518495 packets, 0 corrections, so what it sends is clean.
+  - The LibreSDR receiving its own transmission in the run before, with the same bursts at the PlutoSky: 2518495 packets, 0 corrections, so what it sends is clean.
   - The DVB-T2 runs were not logged with the spectrum; that their bursts have the same cause follows from the intervals.
   - A remedy is a channel without such signals, a filter or a better antenna position, or a stronger signal. DVB-T2 time
     interleaving may help, but the hardware decoder does not do it. None of this was tried.
