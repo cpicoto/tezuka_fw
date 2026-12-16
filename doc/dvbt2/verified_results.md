@@ -146,6 +146,20 @@ on the LibreSDR (three runs of 20 s), put through the simulated receiver as they
 20 starts locked**, after 0.5 to 1.6 s, MER 35 to 36 dB, no FEC block bad. The B210 reported 4 underruns in the 180 s, and 4
 of the starts had one broken frame.
 
+**PlutoSky R2 as the receiver** (image v0.3.24-dvbt.10-11-gf9bdd0b on both boards, LibreSDR TX1 at -10 dB to PlutoSky R2
+RX2, 435.25 MHz, antennas, RSSI 63). Every start retunes the receiver away and back; counts are up to 2 s after the lock:
+
+| DVB-T2 mode | Starts locked | Lock after | MER | Frames with bad blocks | Broken frames |
+|---|---|---|---|---|---|
+| 1.7 MHz QPSK 2/3 | 20 of 20 | 0.35 to 0.97 s | 21.6 to 22.5 dB | 5 of 722 | 5 |
+| 2 MHz 16-QAM 2/3 | 10 of 10 | 0.55 to 0.90 s | 21.4 to 22.2 dB | 1 of 359 | 5 |
+| 2 MHz 64-QAM 2/3 | 10 of 10 | 0.56 to 1.08 s | 21.4 to 21.9 dB, one reading of 3 dB | 4 of 344, 11 more skipped | 8 |
+
+Some frames have a few bad blocks, also without a retune: 1 block in 402 frames of QPSK in 25 s. At 22 dB QPSK should
+have none, and the same path had none in 905 and 2978 frames earlier that day, with the older receive software. Cause not
+known: interference in short bursts would fit, a fault in the new software is not ruled out. The transmitter had 0
+underruns.
+
 **MER, receiver against offline** (issue 62). The same samples through the simulated FPGA front end with the receive
 software of the daemon, and through `t2_rx_model`:
 
