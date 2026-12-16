@@ -35,6 +35,41 @@ static double find(int good, int real, int max, int* dup) {
     return -1.0;
 }
 
+// The same with results that arrive `lag` frames after the offset they were received with: the daemon's
+// loop, 8 frames without L1 drop the mode. Seconds until the last wrong frame, -1 = not on `real` after 60 s.
+static double settle(int good, int real, int lag, int ring, int phase) {
+    t2_search_t s;
+    int hist[8], locked = 0, was = 0, miss = 0, k, frame = 0;
+    uint32_t ok = 0, fail = 0, ok_was = 0;
+    double last = 0;
+    memset(&s, 0, sizeof(s));
+    s.good = good;
+    s.ring = ring;
+    t2_search_start(&s, 0, 0.0);
+    for (k = 0; k < 8; ++k) hist[k] = 99;
+    for (k = 1; k < 60 * 200; ++k) {                // steps of 5 ms
+        const double now = k * 0.005;
+        if ((k + phase) % 13 == 0) {                // a frame, every 65 ms
+            hist[frame & 7] = s.icfo;
+            if (frame >= lag) {
+                if (hist[(frame - lag) & 7] == real) { ++ok; miss = 0; locked = 1; }
+                else { ++fail; last = now; if (locked && ++miss >= 8) locked = miss = 0; }
+            }
+            ++frame;
+            t2_search_block(&s, lag == 0);          // about a block per frame
+        }
+        if (k % 10) continue;                       // the loop, every 50 ms
+        if (ok != ok_was) { ok_was = ok; if (locked) t2_search_good(&s); }
+        if (locked && !was) t2_search_locked(&s, ok, fail);
+        else if (locked) t2_search_confirm(&s, ok, fail);
+        if (was && !locked) t2_search_start(&s, fail, now);
+        was = locked;
+        if (locked) t2_search_try(&s, fail, now);
+        else if (t2_search_poll(&s, 1, fail, 8, 3.0, now) == T2_SEARCH_GI) { /* one guard interval here */ }
+    }
+    return s.icfo == real && s.good == real && last < 59.0 ? last : -1.0;
+}
+
 int main(void) {
     int good, real, dup, bad = 0, dups = 0, n = 0, k;
     double worst = 0, t;
@@ -47,6 +82,19 @@ int main(void) {
         }
     CHECK(bad == 0 && dups == 0, "every offset of -8..8 is found from every other, none tried twice (%d missed, %d twice)", bad, dups);
     CHECK(worst < 5.0, "the farthest one takes %.2f s", worst);
+
+    for (int lag = 0; lag <= 7; ++lag) {
+        const int ring = lag > 3 ? 8 : 0;           // up to 3 frames also without being told of the blocks
+        worst = 0;
+        for (bad = 0, good = -8; good <= 8; ++good)
+            for (real = -8; real <= 8; ++real)
+                for (k = 0; k < 130; k += 7) {
+                    t = settle(good, real, lag, ring, k);
+                    if (t < 0) ++bad;
+                    if (t > worst) worst = t;
+                }
+        CHECK(bad == 0 && worst < 13.0, "results %d frames late: the right offset is kept (%d wrong), after %.2f s at most", lag, bad, worst);
+    }
 
     t2_search_t s;
     memset(&s, 0, sizeof(s));

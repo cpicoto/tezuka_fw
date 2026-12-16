@@ -4463,6 +4463,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     int was_rt = (old_pol == SCHED_FIFO || old_pol == SCHED_RR) && sched_getparam(0, &old_sp) == 0;
     if (was_rt && sched_setscheduler(0, SCHED_OTHER, &norm_sp) != 0)
         fprintf(stderr, "[t2] cannot leave real time priority (errno=%d)\n", errno);
+    srch.ring = in->use_dma ? (int)dma_blocks : 0;
     double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
     t2_search_start(&srch, 0, now);
@@ -4479,6 +4480,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     g_t2_snap.be_on = be_on;
     pthread_mutex_unlock(&g_t2_mtx);
 
+    int ring_empty = 0;     // the reader had to wait for the block
     while (!g_stop && g_rx_standard == 1 && !eof) {
         const uint32_t* w = NULL;
         size_t cnt = 0, n;
@@ -4486,11 +4488,15 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         int have_blk = 0;
         if (in->use_dma) {
             const void* ptr = NULL;
+            const double t_wait = now_sec();
             int rc = iio_dma_rx_acquire(&in->dma, &bid, &ptr, &blen, 40);
+            if (rc != 0 || now_sec() - t_wait > 0.002) ring_empty = 1;
             if (rc == 0 && ptr && blen > 0) {
                 w = (const uint32_t*)ptr;
                 cnt = blen / 4;
                 have_blk = 1;
+                t2_search_block(&srch, ring_empty);
+                ring_empty = 0;
             } else if (rc < 0 && !g_stop) {
                 struct timespec sl = {0, 20000000L};
                 nanosleep(&sl, NULL);
@@ -4553,15 +4559,20 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         if (s->frames != prev_frames) {
             if (s->frames_bad == prev_bad) {    // a frame with every block decoded
                 t_frame = now;
-                srch.good = srch.icfo;
+                t2_search_good(&srch);
             }
             prev_frames = s->frames;
             prev_bad = s->frames_bad;
         }
-        if (s->locked && !was_locked)
+        if (s->locked && !was_locked) {
+            t2_search_locked(&srch, s->l1_ok, s->l1_fail);
             fprintf(stderr, "[t2] L1 decoded at t=%.3f: guard 1/%d, PP%d, %d data symbols, PLP mod %d rate %d, %d FEC blocks, offset %d carriers\n",
                     now, 32 >> (s->cfg.gi & 3), s->cfg.pp, s->cfg.data_symbols, s->cfg.plp_mod, s->cfg.plp_cod,
                     s->cfg.fec_blocks, srch.icfo);
+        } else if (s->locked && have_fpga && t2_search_confirm(&srch, s->l1_ok, s->l1_fail)) {
+            fprintf(stderr, "[t2] that L1 was received before the last step of the search: back to %d carriers\n", srch.icfo);
+            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+        }
         if (was_locked && !s->locked && !be_on && have_fpga) {  // dropped by dvbt2_demod.h after frames without L1
             t2_search_start(&srch, s->l1_fail, now);
             fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);

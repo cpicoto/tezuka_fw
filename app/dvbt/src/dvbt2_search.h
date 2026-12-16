@@ -14,6 +14,15 @@
 // decides when no frame comes at all. The search starts from the last offset
 // that gave good frames.
 //
+// The DMA ring can hold more than those frames when the reader is late. A try therefore begins to
+// count when the data is surely newer than the change: t2_search_block() is told of every block.
+//
+// An L1 that decodes soon after a change may still be of the offset before it: the frame was on
+// its way. Such a lock is in doubt until T2_SURE_N more L1 have decoded; if one fails before that,
+// the offset before the change was the right one. Taking the new one instead was a fault that could
+// go on for ever: the wrong offset was also kept as the last good one, and the next search, which
+// started there, missed by one again (seen at 1265 MHz, where the offset is not 0).
+//
 // FFT out of step (issue 62). In T2 mode the FFT window is behind the symbol
 // counter, and the core drops its guard interval lock at a point where 13
 // samples of a window have gone to the FFT already. The FFT counts samples and
@@ -32,6 +41,7 @@
 #define T2_GI_TRY_S   0.2     // guard interval correlator not locked this long: next guard interval
 #define T2_L1_TRY_S   1.2     // locked but no L1, not even a failed one, this long: next frequency offset
 #define T2_L1_TRY_N   3       // frames whose L1 failed: next frequency offset
+#define T2_SURE_N     3       // L1 decoded after the first one: the offset is the right one
 #define T2_ALIGN_MER  18.0f   // dB; an FFT out of step cannot reach this
 #define T2_ALIGN_DROP 3.0f    // dB; a fall of the MER to below T2_ALIGN_MER by this much is suspicious
 #define T2_ALIGN_OWN  0.75    // s; frames broken this soon after a restart are the restart's doing
@@ -44,6 +54,11 @@ typedef struct {
     int icfo;           // the offset being tried: to be written to T2_CFG
     uint32_t fail0;     // L1 failures before this try
     double t0;          // start of this try
+    int prev, changed;  // the offset before the last change, and whether there was one
+    int doubt;          // locked, but perhaps with a frame of the offset before
+    uint32_t ok0, bad0; // L1 decoded and failed at the lock in doubt
+    int ring;           // blocks the DMA ring holds, 0 = t2_search_block() is not used
+    int old_blocks;     // blocks to come that may be older than the last change
 } t2_search_t;
 
 enum { T2_SEARCH_STAY = 0, T2_SEARCH_ICFO = 1, T2_SEARCH_GI = 2 };   // GI: next guard interval, and write icfo
@@ -51,9 +66,26 @@ enum { T2_SEARCH_STAY = 0, T2_SEARCH_ICFO = 1, T2_SEARCH_GI = 2 };   // GI: next
 // A new try of the present offset
 static inline void t2_search_try(t2_search_t* s, uint32_t l1_fail, double now) { s->fail0 = l1_fail; s->t0 = now; }
 
+// The offset was changed
+static inline void t2_search_step_(t2_search_t* s, int icfo) {
+    s->prev = s->icfo;
+    s->changed = 1;
+    s->icfo = icfo;
+    s->old_blocks = s->ring > 0 ? s->ring + 1 : 0;
+}
+
+// A block came from the DMA. waited: the ring was empty before it, so the next one is new throughout
+static inline void t2_search_block(t2_search_t* s, int waited) {
+    if (s->old_blocks <= 0) return;
+    if (waited && s->old_blocks > 2) s->old_blocks = 2;
+    s->old_blocks--;
+}
+
 // The search starts over, at the last good offset. Write s->icfo.
 static inline void t2_search_start(t2_search_t* s, uint32_t l1_fail, double now) {
-    s->base = s->icfo = s->good;
+    s->base = s->doubt ? s->prev : s->good;
+    s->doubt = s->changed = 0;
+    if (s->icfo != s->base) t2_search_step_(s, s->base);
     s->step = 0;
     t2_search_try(s, l1_fail, now);
 }
@@ -68,19 +100,45 @@ static inline int t2_search_poll(t2_search_t* s, int gi_locked, uint32_t l1_fail
         t2_search_try(s, l1_fail, now);
         return T2_SEARCH_GI;
     }
+    if (s->old_blocks > 0) s->fail0 = l1_fail;
     if (l1_fail - s->fail0 < T2_L1_TRY_N && now - s->t0 < T2_L1_TRY_S * slow) return T2_SEARCH_STAY;
     t2_search_try(s, l1_fail, now);
     last = 2 * (max + (s->base < 0 ? -s->base : s->base));
     while (++s->step <= last) {
         const int v = s->base + ((s->step & 1) ? (s->step + 1) / 2 : -(s->step / 2));
         if (v < -max || v > max) continue;
-        s->icfo = v;
+        t2_search_step_(s, v);
         return T2_SEARCH_ICFO;
     }
     s->step = 0;        // all tried
-    s->icfo = s->base;
+    t2_search_step_(s, s->base);
     return T2_SEARCH_GI;
 }
+
+// L1 has decoded and there is a mode now. Call it before the next t2_search_try().
+static inline void t2_search_locked(t2_search_t* s, uint32_t l1_ok, uint32_t l1_fail) {
+    s->doubt = s->changed && (s->old_blocks > 0 || l1_fail - s->fail0 < T2_L1_TRY_N);
+    s->changed = 0;
+    s->ok0 = l1_ok;
+    s->bad0 = l1_fail;
+}
+
+// While locked: 1 = the lock was of the offset before the change. Write s->icfo, which is that one again.
+static inline int t2_search_confirm(t2_search_t* s, uint32_t l1_ok, uint32_t l1_fail) {
+    if (!s->doubt) return 0;
+    if (l1_fail != s->bad0) {
+        t2_search_step_(s, s->prev);
+        s->good = s->icfo;      // its L1 decoded
+        s->doubt = s->changed = 0;
+        return 1;
+    }
+    if (s->old_blocks > 0) s->ok0 = l1_ok;
+    if (l1_ok - s->ok0 >= T2_SURE_N) s->doubt = 0;
+    return 0;
+}
+
+// A frame with every block decoded
+static inline void t2_search_good(t2_search_t* s) { if (!s->doubt) s->good = s->icfo; }
 
 typedef struct {
     int gi_was;         // guard interval lock at the last poll

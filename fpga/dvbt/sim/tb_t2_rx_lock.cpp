@@ -144,9 +144,11 @@ int main(int argc, char** argv) {
             nextPoll = n + (long)(0.05 * fs);
             const double now = (double)n / fs;
             if (s->l1_ok != l1Prev) { l1Prev = s->l1_ok; tL1 = now; }
-            if (s->frames - s->frames_bad != good) { good = s->frames - s->frames_bad; srch.good = srch.icfo; if (tGood < 0) tGood = now; }
+            if (s->frames - s->frames_bad != good) { good = s->frames - s->frames_bad; t2_search_good(&srch); if (tGood < 0) tGood = now; }
             if (s->frames != fr) { fr = s->frames; if ((double)(plan[leg].first - k) < 0.5 * fs) { merSum += s->mer_db; merN++; } }
             if (wasLocked && !s->locked) t2_search_start(&srch, s->l1_fail, now);
+            if (s->locked && !wasLocked) t2_search_locked(&srch, s->l1_ok, s->l1_fail);
+            else if (s->locked) t2_search_confirm(&srch, s->l1_ok, s->l1_fail);
             wasLocked = s->locked;
             if (s->locked && now - tL1 >= loss) { dvbt2_demod_unlock(d); wasLocked = 0; t2_search_start(&srch, s->l1_fail, now); }
             if (old) {
