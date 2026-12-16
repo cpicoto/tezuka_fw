@@ -48,7 +48,7 @@ device_name_v () {
   REPLY=${FWENV[device_name]:-$STATIC_DEVICE_NAME_DEFAULT}
   if [ "$REPLY" != "$DEVICE_NAME_LAST" ]; then
     printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.tmp" && mv -f "$DEVICE_NAME_FILE.tmp" "$DEVICE_NAME_FILE"
-    if [ -n "${FWENV[device_name]}" ]; then printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.own"
+    if [ "$REPLY" != "$STATIC_DEVICE_NAME_DEFAULT" ]; then printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.own"
     else rm -f "$DEVICE_NAME_FILE.own"; fi
     DEVICE_NAME_LAST=$REPLY
   fi
