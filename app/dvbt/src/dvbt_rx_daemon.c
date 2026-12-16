@@ -493,6 +493,11 @@ static void tps_poll(FpgaCtrl* f, int eq_locked, double now) {
 // decodes, its code rate (the 1/2 <-> 2/3 search is switched off while TPS gives the
 // rate). When TPS has been gone for TPS_EXPIRE_S with the equalizer unlocked, the
 // configured search comes back. Returns 1 when it changed the FPGA settings.
+//
+// A TS lock is not proof of the right mode. The bits of a 64-QAM 1/2 signal that a 16-QAM demapper
+// sees are exactly those of 16-QAM 3/4 (the bit demultiplexer drops the two that puncturing would), so
+// a receiver still on 16-QAM locks and decodes without errors, with less margin and the MER near 13 dB.
+// So the constellation is followed while locked too; the code rate alone is not touched then.
 static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
     if (!f || !f->regs || !f->tps_ok) return 0;
     pthread_mutex_lock(&g_tps.mtx);
@@ -524,7 +529,8 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
         fpga_apply_ctrl(f, t.gi, f->decim3);
         return 1;
     }
-    if (!tps_supported(&t) || ts_locked) return 0;
+    int wrong_constel = g_fec_qam && g_constel != t.constellation;
+    if (!tps_supported(&t) || (ts_locked && !wrong_constel)) return 0;
     int want23   = (t.rate_hp == 1) ? 1 : 0;
     int want_hw  = (t.rate_hp >= 2) ? t.rate_hp : -1;   // 3/4 .. 7/8: CTRL[13:11] (CAP_VER[5])
     if (f->fec_auto || g_fec_rate_23 != want23 || g_fec_code_tps != want_hw || g_constel != t.constellation) {
@@ -536,7 +542,7 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
         g_fec_code_tps = want_hw;
         g_constel = t.constellation;
         fpga_apply_ctrl(f, f->gi_sel, f->decim3);
-        // The FEC is still searching (not TS-locked): changing its rate settings mid-search can
+        // The FEC is still searching, or locked on the wrong mode: changing its rate settings mid-search can
         // leave it without sync until the 3 s re-lock watchdog fires, so start it afresh
         fpga_restart_fec(f);
         pthread_mutex_lock(&g_tps.mtx);
@@ -5107,10 +5113,14 @@ int main(int argc, char** argv) {
                 tps_poll(&fpga, hw_eq_l, now);
                 if (web_port > 0) {
                     int tps_gi = -1;
-                    if (tps_auto_apply(&fpga, hw_ts_l, &tps_gi, now) && tps_gi >= 0) {
-                        pthread_mutex_lock(&g_web.stats_lock);
-                        g_web.gi_sel = tps_gi;
-                        pthread_mutex_unlock(&g_web.stats_lock);
+                    if (tps_auto_apply(&fpga, hw_ts_l, &tps_gi, now)) {
+                        if (tps_gi >= 0) {
+                            pthread_mutex_lock(&g_web.stats_lock);
+                            g_web.gi_sel = tps_gi;
+                            pthread_mutex_unlock(&g_web.stats_lock);
+                        }
+                        t_ts_lock_start = 0.0;   // another mode: save it as the last good lock in its turn
+                        last_recorded = 0;
                     }
                 }
 

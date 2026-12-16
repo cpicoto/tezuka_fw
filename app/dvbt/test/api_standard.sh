@@ -1,6 +1,6 @@
 #!/bin/bash
 # GET/POST /api/tx/standard (transmit daemon) and /api/standard (receive daemon), doc/dvbt_api_standard.md,
-# TX start while inhibited, and the receiver channel over a restart.
+# TX start while inhibited, the receiver following the transmitter's constellation, and its channel over a restart.
 # Runs both daemons on a PC with a file in place of /dev/mem (devmem_shim.c). Needs root: /boot is replaced
 # by an empty one for this script only (unshare). Use: make all && sudo test/api_standard.sh
 [ -n "$API_STD_NS" ] || exec env API_STD_NS=1 unshare -m bash "$0" "$@"
@@ -97,6 +97,32 @@ grep -q TX_START /boot/dvbt/access.log && { echo "FAIL tx: TX_START in the acces
 curl -s -d '{"inhibit":false}' localhost:$TXP/api/tx/inhibit > /dev/null
 t "tx: start accepted again" 200 "j['ok'] and j['armed'] and j['freq_mhz']==1266" $TXP /api/tx/start '{"freq_mhz":1266,"standard":"dvbt","source":"udp","auto_key":true}'
 grep -q TX_START /boot/dvbt/access.log && echo "PASS tx: TX_START logged" || { echo "FAIL tx: no TX_START in the access log"; fail=1; }
+stop
+
+echo "== constellation from TPS (issue 19): a 64-QAM 1/2 signal also decodes as 16-QAM 3/4"
+tps() {   # STATUS constellation rate: three TPS frames, GI 1/32
+    for n in 1 2 3; do
+        poke 43C30008=$1 $(python3 - $2 $3 $n <<'P'
+import sys
+c, r, n = (int(x) for x in sys.argv[1:]); f = lambda v, w: [v >> i & 1 for i in range(w - 1, -1, -1)]
+b = f(0x35EE, 16) + f(23, 6) + f(0, 2) + f(c, 2) + f(0, 3) + f(r, 3) + f(0, 3) + f(0, 2) + f(0, 2) + [0] * 14
+p = 0
+for x in b:
+    fb = p >> 13 & 1 ^ x; p = (p << 1 & 0x3FFF) ^ (0x377 if fb else 0)
+v = int("0" + "".join(map(str, b + f(p, 14))), 2)
+print("43C30040=%X 43C30044=%X 43C30048=%X" % (v & 0xFFFFFFFF, v >> 32 & 0xFFFFFFFF, v >> 64 | n + 10 * c + 100 * r << 16))
+P
+        ); sleep 0.3
+    done
+}
+mode() { local c=$((0x$(ctrl 43C30000))); echo "$((c >> 14 & 3)) $((c >> 11 & 7))"; }
+is() { [ "$2" = "$3" ] && echo "PASS $1" || { echo "FAIL $1: $2, not $3"; fail=1; }; }
+echo dvbt > /boot/dvbt/rx_standard; start 000700FF 0006007F
+tps 3 1 4; is "rx: 16-QAM 7/8 set from TPS" "$(mode)" "1 4"
+tps 210003 2 0; is "rx: locked as 16-QAM 3/4, TPS says 64-QAM 1/2: follows TPS" "$(mode)" "2 0"
+tps 10003 2 0; is "rx: no further change" "$(mode) $(grep -c 'setting the decoder to 64-QAM' "$T/rx.log")" "2 0 1"
+t "rx: reports 64-QAM 1/2" 200 "(j['decoder']['modulation'],j['decoder']['code_rate'])==('64-QAM','1/2') and j['tps']['modulation']=='64-QAM' and j['tps']['applied']" $RXP /api/status
+tps 10003 2 1; is "rx: same constellation while locked: the code rate stays" "$(mode) $((0x$(ctrl 43C30000) >> 7 & 1))" "2 0 0"
 stop
 
 echo "== receiver channel over a restart (files in place of the radio)"
