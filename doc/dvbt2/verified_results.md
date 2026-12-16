@@ -1,10 +1,11 @@
 # DVB-T2: what has been verified
 
-State of 14 Dec 2026, branch `feat/dvbt2`. Each line says how it was checked: on the PC, in simulation, or over
+State of 15 Dec 2026, branch `feat/plutoskyr2-dvbt`. Each line says how it was checked: on the PC, in simulation, or over
 the air. Procedures: [bench_regression.md](bench_regression.md) and [validation_plan.md](validation_plan.md).
 
 **In short:** the DVB-T2 signal is correct: it equals GNU Radio's, and a commercial DVB-T2 tuner locks to it, also
-when a PlutoSky R2 makes it live, and shows its picture. Receiving it on our own boards works but is not good enough yet: frames are lost.
+when a PlutoSky R2 makes it live, and shows its picture. Our own boards receive it without losing a frame in runs of
+10 minutes, up to 16-QAM 2/3 at 2 MHz with a signal of about 25 dB MER. 64-QAM was too fast for them when last tried.
 DVB-T2 on the boards is limited to 1, 1.7 and 2 MHz wide channels.
 
 All of it is 2K, SISO, one PLP, 16200-bit frames.
@@ -87,7 +88,28 @@ program uses 2 dB.
 
 `dvbt2_fast_check` compares with the old path: the same transmit words in all 289 configurations tried, and as many bad
 blocks as the library down to 1 dB below the threshold (3 more of 612 at most, and 2 fewer of 1224). The short form also
-passed on both boards. Not yet measured on the air.
+passed on both boards.
+
+**10 minutes each with the faster programs** (15 Dec 2026, image v0.3.24-dvbt.10 on both boards, built-in test card,
+435.25 MHz, -10 dB, antennas). PlutoSky R2 TX2 to LibreSDR RX1, 608 s on the air per run:
+
+| DVB-T2 mode | Lock after | Frames decoded | Lost | Bad blocks | MER | Receiver, % of one core | Before |
+|---|---|---|---|---|---|---|---|
+| 1.7 MHz QPSK 2/3 | 5 s | 9592 | **0** | 0 of 86328 | 23 to 26 dB | 28 | 75 |
+| 2 MHz QPSK 2/3 | 8 s | 9414 | **0** | 0 of 112968 | 24 to 26 dB | 35 | 100 |
+| 2 MHz 16-QAM 2/3 | 3 s | 9484 | **0** | 0 of 237100 | 24 to 26 dB | 62 | 130 to 165 |
+
+The transmitter had 0 underruns and 0 stalls in all three. Counted from lock to the last reading before the
+transmitter was switched off, with a reading every 2 s; lock times are no finer than that.
+
+The other way round, LibreSDR TX1 to PlutoSky R2 RX2, same frequency and level:
+
+| Signal | On the air | Result |
+|---|---|---|
+| DVB-T2 2 MHz QPSK 2/3 | 61 s | 905 frames decoded, 0 lost, 0 of 10860 blocks bad, about 24 dB MER, 40 % of one core |
+| DVB-T 2 MHz QPSK 2/3 | 31 s | 39041 packets, about 25.5 dB MER; none bad while the signal was on, 7 when it was switched off |
+
+Only the counters were checked in these five runs, not the picture.
 
 ## 4. Bitstreams
 
@@ -133,9 +155,8 @@ stand for 1 and 1.5 times on a board:
 
 - Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
   the frames are lost (issue 60, measured before the change; not repeated).
-- Reception on the LibreSDR with the decoder at normal priority: not measured again.
 - Repeater operation with DVB-T2 on either side, over the air.
-- Runs of 10 minutes. The longest clean one is 4 minutes.
+- 10-minute runs with a weak signal, and 64-QAM with the faster programs.
 - 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
 - H.265 over the air to a commercial receiver, and from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
