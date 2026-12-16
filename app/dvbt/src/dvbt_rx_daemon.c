@@ -870,14 +870,19 @@ static int rx_tune_same(const RxTune* a, const RxTune* b) {
            a->manual == b->manual && a->gain_db == b->gain_db;
 }
 static void rx_tune_note(long long freq_hz, double bw_mhz, int port, const char* gain_mode, int gain_db) {
+    char s[64];
+    if (freq_hz <= 0 && sysfs_read_str("out_altvoltage0_RX_LO_frequency", s, sizeof(s)) == 0)
+        freq_hz = strtoll(s, NULL, 10);   // never tuned since the start: where the radio is
     if (freq_hz < 70000000LL || freq_hz > 6000000000LL) return;
     RxTune t = {freq_hz, rx_bw_nearest(bw_mhz), port == 2 ? 2 : 1, 0, 0};
     for (int i = 1; i < 3; ++i)
         if (gain_mode && strcmp(gain_mode, g_rx_tune_gm[i]) == 0) t.manual = i;
     if (t.manual == 1) t.gain_db = gain_db;   // otherwise the AGC sets it
     pthread_mutex_lock(&g_rx_tune_mtx);
-    g_rx_tune = t;
-    g_rx_tune_t = rx_tune_same(&t, &g_rx_tune_saved) ? 0.0 : now_sec();
+    if (!rx_tune_same(&t, &g_rx_tune)) {   // the same request again does not start the wait again
+        g_rx_tune = t;
+        g_rx_tune_t = rx_tune_same(&t, &g_rx_tune_saved) ? 0.0 : now_sec();
+    }
     pthread_mutex_unlock(&g_rx_tune_mtx);
 }
 // Write a change that has settled; force: write it now (the daemon stops)
@@ -4993,7 +4998,10 @@ int main(int argc, char** argv) {
     RxTune tune;
     if (fpga_base != 0 && !tune_arg && rx_tune_load(&tune)) {
         if (tune.port == 2 && fpga.chan_sel_ok) { g_rf_port = 2; fpga.chan2 = 1; }
-        int rc = ad9361_configure((double)tune.freq_hz / 1e6, tune.bw_mhz, 0, g_rx_tune_gm[tune.manual], tune.gain_db);
+        // in DVB-T2 at once with its own clock: a transmitter on the air at that clock does not block it
+        double unused;
+        const int t2 = fpga.t2_ok && t2_bw_live(tune.bw_mhz) && (g_rx_standard == 1 || rx_std_load(&unused));
+        int rc = ad9361_configure((double)tune.freq_hz / 1e6, tune.bw_mhz, t2, g_rx_tune_gm[tune.manual], tune.gain_db);
         // -2: only the receiver was restarted, and the transmitter is on the air at another sample clock
         if (rc >= -1) {
             fpga.decim3 = rx_bw_decim3(tune.bw_mhz);

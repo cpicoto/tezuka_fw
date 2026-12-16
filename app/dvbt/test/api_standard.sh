@@ -23,10 +23,13 @@ start() {   # RX CAP, TX CAP
     truncate -s 0 "$T/mem"; truncate -s 2G "$T/mem"
     poke 43C30004=44564254 43C30020=$1 43C40004=44565458 43C40024=$2
     LD_PRELOAD="$T/shim.so" ./dvbt_tx_daemon -p $TXP -f 0x43C40000 -H web/tx_standalone.html > "$T/tx.log" 2>&1 & TX=$!
-    LD_PRELOAD="$T/shim.so" ./dvbt_rx_daemon -i - -o /dev/null -f 0x43C30000 -g 0 -r 1/2 -B 2 -w $RXP -W web \
-        < <(while head -c 65536 /dev/zero; do sleep 0.02; done 2>/dev/null) > "$T/rx.log" 2>&1 & RX=$!   # no DMA on a PC: input without a signal
+    start_rx
     for _ in $(seq 50); do curl -s -m 1 localhost:$TXP/api/tx/status > /dev/null && curl -s -m 1 localhost:$RXP/api/status > /dev/null && return; sleep 0.1; done
     echo "FAIL daemons did not start"; tail -n 8 "$T/tx.log"; tail -n 8 "$T/rx.log"; exit 1
+}
+start_rx() {
+    LD_PRELOAD="$T/shim.so" ./dvbt_rx_daemon -i - -o /dev/null -f 0x43C30000 -g 0 -r 1/2 -B 2 -w $RXP -W web \
+        < <(while head -c 65536 /dev/zero; do sleep 0.02; done 2>/dev/null) > "$T/rx.log" 2>&1 & RX=$!   # no DMA on a PC: input without a signal
 }
 stop() { kill $TX $RX; wait $TX $RX 2>/dev/null; }
 # t NAME HTTP-CODE PYTHON-EXPRESSION-ON-j PORT PATH [BODY]
@@ -206,6 +209,13 @@ t "rx: DVB-T2 at 1.7 MHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":435.25,"bw
 stop; radio_boot; start 000700FF 0006007F; sleep 1.5
 tuned "rx: DVB-T2 channel kept over a restart" "435250000,1.7,'dvbt2'"
 [ "$(cat $IIO/in_voltage_sampling_frequency)" = 5535211 ] && echo "PASS rx: DVB-T2 sample rate" || { echo "FAIL rx: rate $(cat $IIO/in_voltage_sampling_frequency)"; fail=1; }
+kill $RX; wait $RX 2>/dev/null; radio_boot   # the receiver alone restarts while the transmitter is on the air at the DVB-T2 clock
+echo 5535211 > $IIO/in_voltage_sampling_frequency; echo 5535211 > $IIO/out_voltage_sampling_frequency; echo 0 > $IIO/out_altvoltage1_TX_LO_powerdown
+start_rx; sleep 2
+[ "$(cat $IIO/out_altvoltage0_RX_LO_frequency) $(cat $IIO/out_voltage_sampling_frequency)" = "435250000 5535211" ] && echo "PASS rx: DVB-T2 channel set while transmitting at its clock" || { echo "FAIL rx: LO $(cat $IIO/out_altvoltage0_RX_LO_frequency) rate $(cat $IIO/out_voltage_sampling_frequency)"; grep tune "$T/rx.log"; fail=1; }
+stop; rm -f $F; echo dvbt > /boot/dvbt/rx_standard; radio_boot; start 000700FF 0006007F; sleep 1
+for _ in 1 2 3 4 5 6; do curl -s -d '{"bw_mhz":3}' localhost:$RXP/api/config > /dev/null; sleep 1; done
+grep -q '"freq_hz":2400000000,"bw_mhz":3,' $F && echo "PASS rx: width alone saved, also when the request repeats every second" || { echo "FAIL rx: saved: $(cat $F 2>&1)"; fail=1; }
 stop; echo '{"freq_hz":12,"bw_mhz":2}' > $F; echo dvbt > /boot/dvbt/rx_standard; radio_boot
 echo '{"freq_hz":1265000000,"bw_mhz":6,"gi":0,"code":1,"constellation":0,"modulation":"QPSK"}' > /boot/dvbt/rx_last.json
 start 000700FF 0006007F; sleep 1.5
