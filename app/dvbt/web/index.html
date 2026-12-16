@@ -798,7 +798,7 @@ async function syncRxPresetsFromSdr() {
 
 function applyPreset(p, autoApply) {
   // presets have no standard: one wider than DVB-T2 can do here is a DVB-T channel
-  if (Number(p.bw_mhz) > 2.1 && document.getElementById('f-std').value === 'dvbt2') {
+  if (Number(p.bw_mhz) > 6.1 && document.getElementById('f-std').value === 'dvbt2') {
     document.getElementById('f-std').value = 'dvbt';
     syncStdForm();
   }
@@ -1127,15 +1127,15 @@ setInterval(pollFwd, 2000);
 
 // The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
 // This only shows what it found; the page never sends them.
-// DVB-T2 is received in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
 // (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
 function limitBwForT2(sel, t2) {
   [...sel.options].forEach((o) => {
-    const no = t2 && Number(o.value) > 2.1;
+    const no = t2 && Number(o.value) > 6.1;
     o.disabled = no;
     o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
   });
-  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+  if (t2 && Number(sel.value) > 6.1) sel.value = '6';
 }
 function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
 document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });

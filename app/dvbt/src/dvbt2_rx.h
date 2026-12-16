@@ -62,6 +62,11 @@ void dvbt2_rx_close(dvbt2_rx_t* rx);
 // Threads that share the FEC blocks of a frame (demapper, LDPC, BCH), 1 or 2, the caller's
 // included. Default 1. The output does not depend on it.
 void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads);
+// How many complete frames wait behind the one being decoded. A block that cannot be repaired costs as
+// much time as hundreds of good ones, so one burst of interference could hold up the decoder for more
+// than a second and cost the good frames after it. With frames waiting it gives up on a block sooner.
+// May be called while a frame is being decoded.
+void dvbt2_rx_set_waiting(dvbt2_rx_t* rx, int frames);
 int dvbt2_rx_frame_bytes(const dvbt2_rx_t* rx);
 const dvbt2_frame_t* dvbt2_rx_layout(const dvbt2_rx_t* rx);
 

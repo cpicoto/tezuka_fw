@@ -641,7 +641,7 @@ function updateMuxLabel() {
   if (hint) {
     const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
     const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
-    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() && Number(document.getElementById('f-bw').value) > 2.1 ? ' · our boards receive DVB-T2 up to 2 MHz, TV receivers 1.7 and 5 to 8 MHz' : '');
+    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() && Number(document.getElementById('f-bw').value) > 3.1 ? ' · our boards receive this width in QPSK only, up to 6 MHz' : '');
     hint.style.color = 'var(--muted)';
   }
 }

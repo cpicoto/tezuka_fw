@@ -638,15 +638,15 @@ FIELDS.forEach((id) => $(id).addEventListener('change', () => { syncStd(); saveP
 // bandwidth and guard interval are shared.
 let t2Supported = false;
 function isT2() { return $('f-std').value === 'dvbt2'; }
-// DVB-T2 is received in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
+// DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
 // (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
 function limitBwForT2(sel, t2) {
   [...sel.options].forEach((o) => {
-    const no = t2 && Number(o.value) > 2.1;
+    const no = t2 && Number(o.value) > 6.1;
     o.disabled = no;
     o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
   });
-  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
+  if (t2 && Number(sel.value) > 6.1) sel.value = '6';
 }
 function syncStd() {
   const t2 = isT2(), rx2 = $('f-rx-std').value === 'dvbt2';

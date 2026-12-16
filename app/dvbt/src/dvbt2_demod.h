@@ -206,6 +206,7 @@ static void* dvbt2_demod_thread(void* arg) {
         dvbt2_demod_decode(rx, j);
         pthread_mutex_lock(&d->mu);
         d->done++;
+        dvbt2_rx_set_waiting(rx, (int)(d->sent - d->done) - 1);
         pthread_cond_signal(&d->from_decoder);
     }
     pthread_mutex_unlock(&d->mu);
@@ -533,6 +534,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
             dvbt2_demod_decode(d->rx, j);
             d->done++;
         }
+        dvbt2_rx_set_waiting(d->rx, (int)(d->sent - d->done) - 1);
         pthread_cond_signal(&d->to_decoder);
         pthread_mutex_unlock(&d->mu);
         dvbt2_demod_take(d, 0);

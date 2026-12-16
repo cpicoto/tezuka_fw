@@ -115,8 +115,8 @@ Frequency, gain and RF input stay. Both reply:
 
 ### Limits
 
-- Use the list of DVB-T2 bandwidths from the board, with `[1, 1.7, 2]` as the fallback. Receivers list 1, 1.7 and 2 MHz;
-  transmitters up to 8 MHz on firmware after v0.3.24-dvbt.10. The two lists differ, so keep them apart.
+- Use the list of DVB-T2 bandwidths from the board, with `[1, 1.7, 2]` as the fallback. On firmware after
+  v0.3.24-dvbt.10 receivers list up to 6 MHz and transmitters up to 8 MHz. The two lists differ, so keep them apart.
 - Support is `t2_supported` (or `t2.supported` in a status). Do not go by a firmware version. Transmit and
   receive support are reported separately.
 - Firmware without this API answers 404 to `/api/tx/standard` and `/api/standard`, and its status has no

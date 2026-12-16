@@ -2,7 +2,7 @@
 // (issue 60: receivers lost frames while every frame that was decoded was good).
 //
 //   dvbt2_rx_load [--bw MHz] [--mode M R] [--snr dB] [--frames N] [--speed X] [--threads N]
-//                 [--queue N] [--lose N] [--max-lost N]
+//                 [--queue N] [--lose N] [--max-lost N] [--hit N]
 //
 // Makes the words of the FPGA front end for a signal of its own (dvbt2_tx.h, pilots, noise, a
 // drifting FFT window), then
@@ -13,6 +13,8 @@
 // --queue N: frames that wait for the decoder while the next ones are received
 //      (dvbt2_demod_set_async), 0 = decode in the thread that reads the DMA.
 // --lose N: in part 2 every Nth block loses 700 words from its middle: the reception after that.
+// --hit N: in part 2 every Nth frame is noise (a burst of interference): the frames after it must not be
+//      lost while the decoder tries to repair it.
 // Exit code 0 when every transport stream byte given out is right, no block failed, and at most
 // --max-lost frames (default 0) were lost.
 // To see a board's load on a PC: X = the PC's speed over the board's, on two processors
@@ -59,7 +61,7 @@ struct Sink { // the transport stream given out, packet by packet: a counter in 
 
 int main(int argc, char** argv) {
     double bw = 1.7, snr = 25, speed = 1;
-    int mod = 0, cod = 2, frames = 100, threads = 2, queue = 4, lose = 0, max_lost = 0, fail = 0;
+    int mod = 0, cod = 2, frames = 100, threads = 2, queue = 4, lose = 0, max_lost = 0, hit = 0, fail = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) exit(2); return atof(argv[++i]); };
@@ -71,6 +73,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = (int)val();
         else if (a == "--queue") queue = (int)val();
         else if (a == "--lose") lose = (int)val();
+        else if (a == "--hit") hit = (int)val();
         else if (a == "--max-lost") max_lost = (int)val();
         else { fprintf(stderr, "see the head of test/dvbt2_rx_load.cpp for the options\n"); return 2; }
     }
@@ -169,7 +172,11 @@ int main(int argc, char** argv) {
                     const bool hole = lose && sent % lose == lose - 1;
                     for (size_t i = 0; i < n; i++) {
                         if (hole && i >= BLK / 2 && i < BLK / 2 + 700) continue;
-                        b[m++] = words[(o + i) % loop];
+                        uint32_t w = words[(o + i) % loop];
+                        const size_t at = (o + i) % fw;
+                        if (hit && (o + i) / fw % (size_t)hit == (size_t)hit - 1 && at >= 8 * (size_t)DVBT2_RXWORD_RECORD && at % DVBT2_RXWORD_RECORD)
+                            w ^= (uint32_t)((o + i) * 2654435761u >> 7) & 0xffffffu;
+                        b[m++] = w;
                     }
                     len[(size_t)(wr % NBLK)] = m;
                     lk.lock();
@@ -201,8 +208,9 @@ int main(int argc, char** argv) {
                frames, s->frames, 100.0 * s->frames / frames, s->frames_broken, s->frames_skipped, s->resyncs,
                (unsigned long long)s->bad_blocks, (unsigned long long)s->blocks, s->l1_decodes, s->l1_ok);
         printf("    %ld packets given out, %ld wrong, %ld gaps, MER %.1f dB\n", sink.packets, sink.wrong, sink.gaps, s->mer_db);
-        if (s->bad_blocks || sink.packets == 0) { printf("FAIL  blocks not decoded\n"); fail = 1; }
-        if (sink.wrong > (long)s->frames_broken + (long)s->frames_skipped + lost) { printf("FAIL  wrong packets\n"); fail = 1; }
+        const bool hits = part == 2 && hit;
+        if ((s->bad_blocks && !hits) || sink.packets == 0) { printf("FAIL  blocks not decoded\n"); fail = 1; }
+        if (!hits && sink.wrong > (long)s->frames_broken + (long)s->frames_skipped + lost) { printf("FAIL  wrong packets\n"); fail = 1; }
         if (missing > (part == 1 ? 0 : max_lost)) { printf("FAIL  %ld frames lost\n", missing); fail = 1; }
         dvbt2_demod_close(d);
     }

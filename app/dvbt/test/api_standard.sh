@@ -64,8 +64,8 @@ t "rx: tuning kept" 200 "j['standard']=='dvbt2' and all(j[k]==json.load(open('$T
 t "rx: unknown standard refused" 400 "j['code']=='bad_standard'" $RXP /api/standard '{"standard":"dvbs2"}'
 curl -s -d '{"freq_mhz":435.25,"bw_mhz":null}' localhost:$RXP/api/config > /dev/null
 t "rx: a bandwidth of null keeps the one in use" 200 "j['bw_mhz']==2" $RXP /api/status
-t "rx: DVB-T2 at 6 MHz refused" 409 "j['code']=='t2_bandwidth'" $RXP /api/standard '{"standard":"dvbt2","bw_mhz":6}'
-t "rx: config in DVB-T2 at 6 MHz refused" 409 "j['code']=='t2_bandwidth'" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":6}'
+t "rx: DVB-T2 at 8 MHz refused" 409 "j['code']=='t2_bandwidth' and j['t2_bandwidths_mhz']==[1,1.7,2,3,4,5,6]" $RXP /api/standard '{"standard":"dvbt2","bw_mhz":8}'
+t "rx: config in DVB-T2 at 7 MHz refused" 409 "j['code']=='t2_bandwidth'" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":7}'
 t "rx: config with an unknown standard refused" 400 "j['code']=='bad_standard'" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":2,"standard":"x"}'
 curl -s -d '{"freq_mhz":435.25,"bw_mhz":1.7}' localhost:$RXP/api/config > /dev/null   # no radio on a PC: ok is false, the figures are set
 t "rx: 1.7 MHz in DVB-T2 takes 3 x 131/71 MS/s" 200 "j['bw_mhz']==1.7 and j['fs_hz']==5535211 and j['fpga']['decim3']" $RXP /api/status

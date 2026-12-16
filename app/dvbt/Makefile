@@ -118,6 +118,7 @@ test: $(TESTS)
 	./dvbt2_rx_load --mode 0 2 --frames 80
 	./dvbt2_rx_load --bw 2 --mode 0 0 --snr 4 --frames 80 --queue 0 --speed 2
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --lose 4 --max-lost 40
+	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --hit 20 --max-lost 8
 
 clean:
 	rm -f $(BINS) $(TESTS) dvbt2_demod_check dvbt2_demod_be_check *.o

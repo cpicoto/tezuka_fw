@@ -166,8 +166,12 @@ int BchCode::decode(std::vector<uint8_t>& bits) const {
     const int N = (1 << m_) - 1;
     std::vector<int> S(2 * t_ + 1, 0);
     for (int j = 1; j <= 2 * t_; j++) {
-        int s = 0;
-        for (int i = 0; i < deg_; i++) if (rem[i]) s ^= (int)exp_[((long long)i * j) % N];
+        int s = 0, e = 0; // e = i * j modulo N
+        for (int i = 0; i < deg_; i++) {
+            if (rem[i]) s ^= (int)exp_[e];
+            e += j;
+            if (e >= N) e -= N;
+        }
         S[j] = s;
     }
     // Berlekamp-Massey
@@ -185,10 +189,18 @@ int BchCode::decode(std::vector<uint8_t>& bits) const {
     }
     if (L > t_) return -1;
     // Chien search: error at coefficient position p iff C(alpha^-p) == 0
+    // term i is C[i] alpha^(-p i): its exponent goes down by i from one position to the next. No division in the
+    // loop: the Zynq's processor has no instruction for it, and a block that cannot be repaired took 40 ms here.
     std::vector<int> pos;
-    for (int p = 0; p < n; p++) {
-        int acc = 0;
-        for (int i = 0; i <= L; i++) if (C[i]) acc ^= (int)exp_[(log_[C[i]] + (long long)(N - (p % N)) * i) % N];
+    int term[32], step[32], terms = 0, c0 = C[0];
+    for (int i = 1; i <= L && terms < 32; i++) if (C[i]) { term[terms] = (int)log_[C[i]]; step[terms++] = i; }
+    for (int p = 0; p < n && (int)pos.size() < L; p++) {
+        uint32_t acc = (uint32_t)c0;
+        for (int i = 0; i < terms; i++) {
+            acc ^= exp_[term[i]];
+            const int e = term[i] - step[i];
+            term[i] = e < 0 ? e + N : e;
+        }
         if (acc == 0) pos.push_back(p);
     }
     if ((int)pos.size() != L) return -1;

@@ -6,6 +6,7 @@
 #include "dvbt2_rx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstring>
@@ -296,8 +297,11 @@ struct dvbt2_rx {
     // the frame in the decoder
     const uint32_t* in = nullptr;
     float in_n0 = 0;
+    std::atomic<int> waiting{0};        // dvbt2_rx_set_waiting
+    std::atomic<int> hopeless{0};       // blocks of this frame that were no better than noise
 };
 
+extern "C" void dvbt2_rx_set_waiting(dvbt2_rx_t* rx, int frames) { rx->waiting.store(frames < 0 ? 0 : frames, std::memory_order_relaxed); }
 extern "C" void dvbt2_rx_set_threads(dvbt2_rx_t* rx, int threads) { rx->threads = threads < 1 ? 1 : threads > 2 ? 2 : threads; }
 
 // Which function of which axis each label bit is, from the constellation itself
@@ -615,6 +619,10 @@ static void decodeBlock(void* ctx, int b, int t) {
     uint8_t* cw = &rx->cw[(size_t)b * (size_t)(kl / 8)];
     int it = 0;
     bool packed = false;
+    // less effort with frames waiting, and in a frame where several blocks were no better than noise
+    const int hopeless = rx->hopeless.load(std::memory_order_relaxed);
+    const int late = std::max(rx->waiting.load(std::memory_order_relaxed), hopeless < 2 ? 0 : hopeless < 6 ? 1 : 2);
+    const int rounds = late == 0 ? 30 : late == 1 ? 15 : 6;
     if (rx->fast) {
         int16_t* soft = s.soft.data();
         int8_t *inf = s.inf.data(), *par = s.par.data();
@@ -635,7 +643,12 @@ static void decodeBlock(void* ctx, int b, int t) {
                 for (int r = 0; r < q; r++) quant8(soft + kl + 360 * r, par + r * LdpcCode::kQ8Row + 1, 360, mul);
             }
             int unsat = 0;
-            packed = ldpc.decodeQ8(inf, par, 30, &it, &unsat);
+            packed = ldpc.decodeQ8(inf, par, rounds, &it, &unsat);
+            // no time for more, or far from a codeword (noise alone leaves half of the checks wrong, a block that
+            // the float decoder can still repair a few in a hundred): the BCH code finds it bad
+            const bool noise = !packed && unsat > (n - kl) / 4;
+            if (noise) rx->hopeless.fetch_add(1, std::memory_order_relaxed);
+            if (noise || late) packed = true;
             if (packed) packSigns(inf, cw, kl / 8);
             else {
                 // the float decoder, as after the library's 8-bit one
@@ -660,8 +673,8 @@ static void decodeBlock(void* ctx, int b, int t) {
         qamDemapBlock(rx->fec, s.cells.data(), s.n0.data(), cpb, s.llr_lab.data());
         for (int p = 0; p < n; p++) s.llr[(size_t)map[(size_t)p]] = s.llr_lab[(size_t)p];
         // the 8-bit layered decoder first, as on the Zynq; the float one when that does not converge
-        bool ok = ldpc.decodeFast8(s.llr, 30, s.hard, &it);
-        if (!ok) ldpc.decodeFast(s.llr, 30, s.hard, &it);
+        bool ok = ldpc.decodeFast8(s.llr, rounds, s.hard, &it);
+        if (!ok && !late) ldpc.decodeFast(s.llr, 30, s.hard, &it);
     }
     if (!packed) {
         for (int i = 0; i < kl / 8; i++) {
@@ -687,6 +700,7 @@ extern "C" int dvbt2_rx_decode(dvbt2_rx_t* rx, const uint32_t* plp, float n0, ui
     }
     rx->in = plp + 1;
     rx->in_n0 = n0 < 1e-4f ? 1e-4f : n0;
+    rx->hopeless.store(0, std::memory_order_relaxed);
     if (rx->threads > 1 && blocks > 1) { if (!rx->helper.running()) { try { rx->helper.start(); } catch (...) {} } } // no thread to be had: go on with one
     else rx->helper.end();
     rx->helper.run(blocks, decodeBlock, rx);

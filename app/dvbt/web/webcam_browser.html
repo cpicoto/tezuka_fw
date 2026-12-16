@@ -836,7 +836,7 @@ function updateBitrateBounds(autoRecommend = false) {
   const hint = $('lbl-mod-hint');
   if (hint) {
     if (t2) {
-      hint.textContent = 'DVB-T2: another board receives it up to 2 MHz, TV receivers at 1.7 and 5 to 8 MHz.';
+      hint.textContent = 'DVB-T2: another board receives it up to 3 MHz, and up to 6 MHz in QPSK. TV receivers: 1.7 and 5 to 8 MHz.';
       hint.style.color = 'var(--muted)';
     } else if (mod === '16QAM') {
       hint.textContent = '16-QAM: 2× bitrate · needs ~15–18 dB MER & linear PA (watch clip_count / IQ gain)';

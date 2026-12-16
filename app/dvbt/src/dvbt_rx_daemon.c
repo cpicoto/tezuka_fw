@@ -773,10 +773,11 @@ static long rx_bw_clock_hz(double bw, int t2) {   // of the AD9363
 }
 static long rx_bw_filter_hz(double bw) { return (long)(bw * 1e6 + 500000.5); }
 static double rx_bw_from_filter(long hz) { return hz > 0 ? rx_bw_nearest((double)hz / 1e6 - 0.5) : 6.0; }
-// DVB-T2 is decoded in software: measured on both Zynq-7020 boards (dvbt2_bench, both cores), QPSK runs up
-// to about 2 MHz and nothing from 3 MHz up
-#define T2_LIVE_BW_JSON "[1,1.7,2]"
-static int t2_bw_live(double bw) { return bw < 2.1; }
+// DVB-T2 is decoded in software. Measured on a PlutoSky R2 (dvbt2_rx_load, both cores), speed over that of the
+// signal: 3 MHz 2.2 (QPSK), 1.9 (16-QAM), 1.1 (64-QAM); 4 MHz 1.7 and 1.5; 5 MHz 1.5 (QPSK); 6 MHz 1.3 (QPSK).
+// A mode that is too fast loses frames (frames_skipped) and the pages say so.
+#define T2_LIVE_BW_JSON "[1,1.7,2,3,4,5,6]"
+static int t2_bw_live(double bw) { return bw < 6.1; }
 
 static int rx_last_num(const char* s, const char* key, long long* out) {
     char pat[32];
@@ -1429,7 +1430,7 @@ static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, -1 = n
 #define RX_ERR_BAD_STD "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}"
 #define RX_ERR_RADIO   "{\"ok\":false,\"code\":\"radio\",\"error\":\"The radio did not take the new sample rate.\"}"
 #define RX_ERR_NO_T2   "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 receive mode.\"}"
-#define RX_ERR_T2_BW   "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 works at 1, 1.7 and 2 MHz on this board: wider channels are too fast for its processor.\"}"
+#define RX_ERR_T2_BW   "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 is received at 1, 1.7 and 2 to 6 MHz on this board: wider channels are too fast for its processor.\"}"
 #define RX_ERR_CLOCK   "{\"ok\":false,\"code\":\"tx_active\",\"error\":\"The transmitter is on the air and shares the sample clock: this receive bandwidth has to wait until it stops.\"}"
 
 static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_flag, const char* err_msg) {

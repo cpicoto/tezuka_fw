@@ -22,9 +22,11 @@ daemon, because receiving takes much more processor time than transmitting. Wide
 
 - **Transmit: 1, 1.7 and 2 to 8 MHz.** Measured on both Zynq-7020 boards, share of one core: 16-QAM 2/3 takes
   21 to 25 % at 6 MHz, and the fastest mode, 256-QAM 5/6, 39 % at 6 MHz and 47 % at 8 MHz.
-- **Receive: 1, 1.7 and 2 MHz**, up to 16-QAM 2/3 at 2 MHz.
+- **Receive: 1, 1.7 and 2 to 6 MHz**, with a limit on the mode. Every mode at 1 to 2 MHz, up to 16-QAM at 3 MHz, QPSK
+  at 4 to 6 MHz. A faster mode than that is received with gaps: whole frames are left out, counted in
+  `t2.frames_skipped` of the receiver's status.
 
-Firmware up to v0.3.24-dvbt.10 transmits at 1, 1.7 and 2 MHz only. Go by the list.
+Firmware up to v0.3.24-dvbt.10 does 1, 1.7 and 2 MHz only, in both directions. Go by the list.
 
 After a restart a DVB-T transmitter is at 2 MHz and a DVB-T receiver at 6 MHz.
 
@@ -118,7 +120,7 @@ receiver starts looking for the signal again. Both calls reply:
 
 ```json
 {"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
- "t2_bandwidths_mhz":[1,1.7,2],"bw_mhz":2}
+ "t2_bandwidths_mhz":[1,1.7,2,3,4,5,6],"bw_mhz":2}
 ```
 
 ### `POST /api/config`
