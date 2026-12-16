@@ -111,6 +111,22 @@ The other way round, LibreSDR TX1 to PlutoSky R2 RX2, same frequency and level:
 
 Only the counters were checked in these five runs, not the picture.
 
+**Lock and MER, 15 December** (receive software 80782e3 on the LibreSDR, same bitstream; PlutoSky R2 TX2 to LibreSDR
+RX1, 435.25 MHz, -10 dB). Each start: the receiver tuned to 437.25 MHz for 3 s and back while the transmitter stayed
+on; time from the tune request to the first frame with every block good, read every 0.15 s from a status that the
+receiver renews every 0.5 s; MER 2.5 s later. In the "detuned" starts the receiver was set 1.3, 3.5 and 5.2 kHz off, either
+side, so that the search had up to 5 carriers to find.
+
+| DVB-T2 mode | Starts | Locked | Lock after | MER | Detuned starts | Lock after | MER |
+|---|---|---|---|---|---|---|---|
+| 1.7 MHz QPSK 2/3 | 20 | **20** | 0.5 to 0.7 s, the first 2.9 s | 26 to 28 dB | - | - | - |
+| 2 MHz QPSK 2/3 | 4 | 4 | 1.1 to 1.3 s | 26.5 to 27 dB | 6, all locked | 1.9 to 4.2 s | 28 to 29 dB |
+| 2 MHz 16-QAM 2/3 | 4 | 4 | 1.3 to 3.1 s | 26 to 27 dB | 6, all locked | 1.9 to 4.0 s | 28 to 29 dB |
+| 2 MHz 64-QAM 2/3 | 4 | 4 | 1.3 to 3.3 s | 27 to 28 dB | 6, all locked | 2.3 to 4.0 s | 28 to 29 dB |
+
+None of the 50 starts gave the 15 to 16 dB of issue 62, and no FEC block was bad. The B210 as the source was not tried
+with this software. 64-QAM remains too fast for the board to decode every frame.
+
 ## 4. Bitstreams
 
 The `dvbt.xsa` files of the PlutoSky R2 and the LibreSDR now contain DVB-T2 transmit and the DVB-T2 receive front end
