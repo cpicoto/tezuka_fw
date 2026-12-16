@@ -82,6 +82,20 @@ static void test_rtmp(void) {
                  "h264_mp4toannexb,h264_metadata=aud=insert:tick_rate=60000/1001:fixed_frame_rate_flag=1") == 0,
           "H.264 RTMP filter chain changed: %s", codec_rtmp_bsf(VC_H264));
     CHECK(strcmp(codec_rtmp_bsf(VC_UNKNOWN), codec_rtmp_bsf(VC_H264)) == 0, "unknown codec must start as H.264");
+    CHECK(!strstr(codec_rtmp_bsf_level(VC_H264, 1), "fixed_frame_rate_flag") && strstr(codec_rtmp_bsf_level(VC_H264, 1), "tick_rate") &&
+          !strstr(codec_rtmp_bsf_level(VC_H264, 2), "tick_rate") && codec_rtmp_bsf_level(VC_HEVC, 2) == codec_rtmp_bsf(VC_HEVC),
+          "H.264 RTMP filter chains after a refusal");
+    {
+        CodecLogScan r;
+        const char* bad = "  Stream #0:0: Video: h264 (High), yuv420p\n[h264_metadata @ 0x493550] low_delay_hrd_flag does not match inferred value: 1, but should be 0.\n"
+                          "[h264_metadata @ 0x493550] Failed to write extradata.\n";
+        codec_log_reset(&r);
+        CHECK(codec_log_feed(&r, bad, 60) == VC_H264 && !r.refused, "ffmpeg log: no refusal yet");
+        codec_log_feed(&r, bad + 60, (int)strlen(bad) - 60);
+        CHECK(r.refused, "ffmpeg log: refusal of the H.264 timing change");
+        codec_log_reset(&r);
+        CHECK(!r.refused, "ffmpeg log: reset");
+    }
     CHECK(strcmp(codec_rtmp_bsf(VC_HEVC), "hevc_mp4toannexb,hevc_metadata=aud=insert") == 0,
           "HEVC RTMP filter chain: %s", codec_rtmp_bsf(VC_HEVC));
     CHECK(codec_rtmp_supported(VC_H264) && codec_rtmp_supported(VC_HEVC) && !codec_rtmp_supported(VC_MPEG2) &&

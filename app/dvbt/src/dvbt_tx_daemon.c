@@ -3162,6 +3162,7 @@ static void* rtmp_remux_thread(void* arg) {
     fprintf(stderr, "[rtmp] Onboard zero-transcode CBR RTMP remuxer listening on rtmp://0.0.0.0:%d/live/<key> -> %s\n",
             d->rtmp_port, tcp_url);
 
+    int bsf_level = 0;   // how much of the H.264 timing ffmpeg is asked to change, see codec_rtmp_bsf_level()
     while (!g_stop) {
         pthread_mutex_lock(&d->lock);
         int disarmed = d->sdr_disarmed;
@@ -3182,7 +3183,7 @@ static void* rtmp_remux_thread(void* arg) {
         // with the codec of the last publisher (H.264 at boot), read ffmpeg's log through a pipe, and when
         // it names another codec start again with that codec's filters (the publisher reconnects once).
         int cur_codec = __atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED);
-        const char* bsf_v = codec_rtmp_bsf(cur_codec);
+        const char* bsf_v = codec_rtmp_bsf_level(cur_codec, bsf_level);
         CodecLogScan log_scan;
         codec_log_reset(&log_scan);
         int log_fd[2] = {-1, -1};
@@ -3261,6 +3262,11 @@ static void* rtmp_remux_thread(void* arg) {
                 fprintf(stderr, "[rtmp] publisher sent %s, remuxer was started for %s: next start uses %s filters\n",
                         codec_name(seen), codec_name(cur_codec), codec_name(seen));
                 __atomic_store_n(&g_rtmp_codec, seen, __ATOMIC_RELAXED);
+            }
+            if (log_scan.refused && cur_codec == VC_H264 && bsf_level < CODEC_RTMP_BSF_LEVELS - 1) {
+                bsf_level++;
+                fprintf(stderr, "[rtmp] ffmpeg cannot change the timing in this H.264 stream: next start uses %s\n",
+                        codec_rtmp_bsf_level(VC_H264, bsf_level));
             }
         }
         if (log_fd[0] >= 0) close(log_fd[0]);

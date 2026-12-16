@@ -95,9 +95,19 @@ static inline const char* codec_stream_type_name(unsigned t) {
 #define CODEC_RTMP_BSF_H264 "h264_mp4toannexb,h264_metadata=aud=insert:tick_rate=60000/1001:fixed_frame_rate_flag=1"
 #define CODEC_RTMP_BSF_HEVC "hevc_mp4toannexb,hevc_metadata=aud=insert"
 
-static inline const char* codec_rtmp_bsf(int vc) {
-    return vc == VC_HEVC ? CODEC_RTMP_BSF_HEVC : CODEC_RTMP_BSF_H264;
+// Some encoders (NVENC, for one) write a VUI with fixed_frame_rate_flag 0 and no HRD. ffmpeg's h264_metadata
+// then sets the flag but not low_delay_hrd_flag, which must be its opposite, and refuses the stream
+// ("low_delay_hrd_flag does not match inferred value"). After such a refusal the remuxer is started with less
+// to change: level 1 leaves the flag alone, level 2 changes no timing at all.
+#define CODEC_RTMP_BSF_H264_1 "h264_mp4toannexb,h264_metadata=aud=insert:tick_rate=60000/1001"
+#define CODEC_RTMP_BSF_H264_2 "h264_mp4toannexb,h264_metadata=aud=insert"
+#define CODEC_RTMP_BSF_LEVELS 3
+
+static inline const char* codec_rtmp_bsf_level(int vc, int level) {
+    if (vc == VC_HEVC) return CODEC_RTMP_BSF_HEVC;
+    return level <= 0 ? CODEC_RTMP_BSF_H264 : level == 1 ? CODEC_RTMP_BSF_H264_1 : CODEC_RTMP_BSF_H264_2;
 }
+static inline const char* codec_rtmp_bsf(int vc) { return codec_rtmp_bsf_level(vc, 0); }
 
 // codecs the RTMP remuxer has a filter chain for
 static inline int codec_rtmp_supported(int vc) { return vc == VC_H264 || vc == VC_HEVC; }
@@ -108,9 +118,10 @@ typedef struct {
     char line[320];
     int  len;
     int  found;                      // VC_* of the video stream, 0 until seen
+    int  refused;                    // 1 = h264_metadata could not write the changed parameter sets
 } CodecLogScan;
 
-static inline void codec_log_reset(CodecLogScan* s) { s->len = 0; s->found = 0; }
+static inline void codec_log_reset(CodecLogScan* s) { s->len = 0; s->found = 0; s->refused = 0; }
 
 static inline int codec_log_line(const char* line) {
     const char* st = strstr(line, "Stream #");
@@ -136,6 +147,7 @@ static inline int codec_log_feed(CodecLogScan* s, const char* data, int n) {
         char c = data[i];
         if (c == '\n' || c == '\r') {
             s->line[s->len] = 0;
+            if (strncmp(s->line, "[h264_metadata @", 16) == 0 && strstr(s->line, "Failed to write extradata")) s->refused = 1;
             if (!s->found && s->len > 0) {
                 int vc = codec_log_line(s->line);
                 if (vc) { s->found = vc; hit = vc; }
