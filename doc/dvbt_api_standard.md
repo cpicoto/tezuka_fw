@@ -126,6 +126,9 @@ receiver starts looking for the signal again. Both calls reply:
 Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8. Without `standard` the current
 one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and stays as it is in DVB-T2.
 
+The frequency, bandwidth, RF input and gain are kept over a restart of the board (`/boot/dvbt/rx_tune.json`, written
+about 3 s after the last change). Older firmware starts at 2400 MHz after every restart.
+
 ### `GET /api/status`
 
 - `standard`, and `bw_mhz`, the channel width. Use `bw_mhz`. Do not derive the width from `fs_hz`: at 1 to 2 MHz
@@ -153,6 +156,7 @@ one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and sta
 | 409 | `t2_unsupported` | all | the bitstream has no DVB-T2 |
 | 409 | `t2_bandwidth` | all | too wide for DVB-T2; `t2_bandwidths_mhz` lists what works |
 | 409 | `on_air` | `/api/tx/standard` | on the air, or about to be: stop transmitting first |
+| 409 | `inhibited` | `/api/tx/start` | TX INHIBIT is on: nothing was started. An admin must clear it first (older firmware answers 200 with `"ok":true` here, so also check `inhibit` in the reply) |
 | 409 | `tx_active` | receiver | the transmitter is on the air and this bandwidth needs another sample clock |
 | 500 | `radio` | receiver | the radio did not take the sample rate |
 

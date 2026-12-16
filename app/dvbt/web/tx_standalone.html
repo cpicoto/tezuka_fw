@@ -1220,15 +1220,32 @@ document.getElementById('btn-wk-dismiss')?.addEventListener('click', () => {
   if (mask) mask.style.display = 'none';
 });
 
+// The transmitter mutes itself when no heartbeat comes for a while (deadman). Browsers slow the timers of a
+// hidden tab down to one run a minute, but not those of a worker, so a worker gives the beat. The page sends
+// it: a page that is closed or hangs stops sending, and the transmitter goes off the air.
+function txHeartbeatTimer(beat) {
+  try {
+    const url = URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 3000);'], { type: 'application/javascript' }));
+    const wk = new Worker(url);
+    URL.revokeObjectURL(url);
+    let fb = null;
+    wk.onmessage = beat;
+    wk.onerror = () => { if (!fb) fb = setInterval(beat, 3000); };
+    return wk;
+  } catch (e) {
+    return setInterval(beat, 3000);
+  }
+}
 // Control-link deadman heartbeat every 3 s while TX is active/armed
-setInterval(() => {
+const txHeartbeat = txHeartbeatTimer(() => {
+  if (document.hidden) poll();   // the status timers of a hidden tab run once a minute
   if (!txRunningNow) return;
   fetch(TX_BASE + '/api/tx/heartbeat', {
     method: 'POST', credentials: 'same-origin',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: '{}'
   }).catch(() => {});
-}, 3000);
+});
 
 poll();
 setInterval(poll, 600);

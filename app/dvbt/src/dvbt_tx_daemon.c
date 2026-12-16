@@ -6836,7 +6836,8 @@ int main(int argc, char** argv) {
                         } else {
                         pthread_mutex_lock(&g_tx.lock);
                         int bad_freq = 0;
-                        if (!g_tx.inhibit) {
+                        const int inhibited = g_tx.inhibit;
+                        if (!inhibited) {
                             double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.iq_gain_db, gi_d = (double)g_tx.gi_sel;
                             int vox = 0;
                             char src[128] = "", fec_s[16] = "", gi_s[16] = "", cs[32] = "";
@@ -6970,7 +6971,10 @@ int main(int argc, char** argv) {
                             snprintf(g_tx.status_msg, sizeof(g_tx.status_msg), "TX INHIBITED — click Clear INHIBIT first");
                         }
                         pthread_mutex_unlock(&g_tx.lock);
-                        if (bad_freq) {
+                        if (inhibited) {   // nothing was started: say so, and no TX_START in the access log
+                            send_json_ex(cfd, 409, "Conflict", NULL,
+                                         "{\"ok\":false,\"code\":\"inhibited\",\"inhibit\":true,\"error\":\"TX INHIBIT is on: the transmitter was not started. An admin must clear TX INHIBIT first.\"}");
+                        } else if (bad_freq) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"Enter a valid TX frequency (70–6000 MHz) first.\"}");
                         } else {

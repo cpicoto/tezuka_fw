@@ -833,6 +833,89 @@ static void rx_std_save(int t2, double bw) {
     fclose(f);
 }
 
+// The receiver's channel is kept over a restart: frequency, bandwidth, RF input and gain of the last
+// successful POST /api/config, with or without a signal, in RX_TUNE_FILE (DVBT_RX_TUNE_FILE in the
+// environment names another file). Without it a board came up on the radio's default of 2400 MHz and a
+// repeater stayed deaf until somebody tuned it again. The housekeeping thread writes the file
+// RX_TUNE_SETTLE_S after the last change, so stepping through channels costs one write.
+#define RX_TUNE_FILE     "/boot/dvbt/rx_tune.json"
+#define RX_TUNE_SETTLE_S 3.0
+typedef struct {
+    long long freq_hz;   // 0 = none
+    double    bw_mhz;
+    int       port;      // 1 or 2
+    int       manual;    // gain mode: 0 = slow_attack, 1 = manual, 2 = fast_attack
+    int       gain_db;
+} RxTune;
+static RxTune          g_rx_tune, g_rx_tune_saved;
+static double          g_rx_tune_t = 0.0;   // time of the last change that is not in the file yet, 0 = none
+static pthread_mutex_t g_rx_tune_mtx = PTHREAD_MUTEX_INITIALIZER;
+static const char* const g_rx_tune_gm[] = { "slow_attack", "manual", "fast_attack" };
+
+static const char* rx_tune_path(void) {
+    const char* e = getenv("DVBT_RX_TUNE_FILE");
+    return (e && *e) ? e : RX_TUNE_FILE;
+}
+static int rx_tune_same(const RxTune* a, const RxTune* b) {
+    return a->freq_hz == b->freq_hz && fabs(a->bw_mhz - b->bw_mhz) < 0.05 && a->port == b->port &&
+           a->manual == b->manual && a->gain_db == b->gain_db;
+}
+static void rx_tune_note(long long freq_hz, double bw_mhz, int port, const char* gain_mode, int gain_db) {
+    if (freq_hz < 70000000LL || freq_hz > 6000000000LL) return;
+    RxTune t = {freq_hz, rx_bw_nearest(bw_mhz), port == 2 ? 2 : 1, 0, 0};
+    for (int i = 1; i < 3; ++i)
+        if (gain_mode && strcmp(gain_mode, g_rx_tune_gm[i]) == 0) t.manual = i;
+    if (t.manual == 1) t.gain_db = gain_db;   // otherwise the AGC sets it
+    pthread_mutex_lock(&g_rx_tune_mtx);
+    g_rx_tune = t;
+    g_rx_tune_t = rx_tune_same(&t, &g_rx_tune_saved) ? 0.0 : now_sec();
+    pthread_mutex_unlock(&g_rx_tune_mtx);
+}
+// Write a change that has settled; force: write it now (the daemon stops)
+static void rx_tune_flush(int force) {
+    pthread_mutex_lock(&g_rx_tune_mtx);
+    if (g_rx_tune_t > 0.0 && (force || now_sec() - g_rx_tune_t >= RX_TUNE_SETTLE_S)) {
+        const RxTune t = g_rx_tune;
+        char buf[160];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"freq_hz\":%lld,\"bw_mhz\":%.2g,\"rf_port\":%d,\"gain_mode\":\"%s\",\"gain_db\":%d}\n",
+                         t.freq_hz, t.bw_mhz, t.port, g_rx_tune_gm[t.manual], t.gain_db);
+        g_rx_tune_t = 0.0;   // a card that cannot be written is not tried again until the next change
+        if (dvbt_atomic_write_file(rx_tune_path(), 0644, buf, (size_t)n) == 0) g_rx_tune_saved = t;
+        else fprintf(stderr, "[tune] cannot save the channel to %s\n", rx_tune_path());
+    }
+    pthread_mutex_unlock(&g_rx_tune_mtx);
+}
+// The saved channel (1), else the channel of the last good lock (a board updated from firmware without
+// RX_TUNE_FILE), else 0
+static int rx_tune_load(RxTune* out) {
+    char buf[256] = "";
+    FILE* f = fopen(rx_tune_path(), "r");
+    if (f) {
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        long long fq = 0, port = 1, gain = 0;
+        const char* bp = strstr(buf, "\"bw_mhz\":");
+        double bw = bp ? strtod(bp + 9, NULL) : 0.0;
+        (void)rx_last_num(buf, "rf_port", &port);
+        (void)rx_last_num(buf, "gain_db", &gain);
+        if (rx_last_num(buf, "freq_hz", &fq) == 0 && fq >= 70000000LL && fq <= 6000000000LL && bw >= 0.95 && bw <= 8.05) {
+            RxTune t = {fq, rx_bw_nearest(bw), port == 2 ? 2 : 1, 0, 0};
+            if (strstr(buf, "\"gain_mode\":\"manual\"") && gain >= -10 && gain <= 90) { t.manual = 1; t.gain_db = (int)gain; }
+            else if (strstr(buf, "\"gain_mode\":\"fast_attack\"")) t.manual = 2;
+            g_rx_tune = g_rx_tune_saved = *out = t;
+            return 1;
+        }
+        fprintf(stderr, "[tune] %s is not valid: ignored\n", rx_tune_path());
+    }
+    pthread_mutex_lock(&g_rx_last_mtx);
+    int ok = g_rx_last.valid;
+    if (ok) *out = (RxTune){g_rx_last.freq_hz, g_rx_last.bw_mhz, 1, 0, 0};
+    pthread_mutex_unlock(&g_rx_last_mtx);
+    return ok;
+}
+
 // Record a good lock; writes the file only when something changed
 static void rx_last_record(long long freq_hz, double bw_mhz, int gi, int code, int constel) {
     RxLastLock nl = {1, freq_hz, bw_mhz, gi & 3, code, (constel >= 0 && constel <= 2) ? constel : 0};
@@ -2294,6 +2377,7 @@ static void* http_worker_fn(void* arg) {
                         g_pv_gen++;
                         pthread_mutex_unlock(&g_pv_mtx);
                         g_cfg_seq++;
+                        if (rc == 0) rx_tune_note(g_cached_freq_hz, bw_i, g_rf_port, gmode, (int)gain_d);
                         {
                             char dt[96];
                             snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.2g MHz, FEC %s)", freq_mhz, bw_i, fec_rate_text());
@@ -2350,6 +2434,7 @@ static void* http_worker_fn(void* arg) {
                     if (rc == 0 && (want != g_rx_standard || reclock)) {
                         if (want != g_rx_standard || want == 1) rx_std_save(want, bw);
                         g_rx_standard = want;
+                        rx_tune_note(g_cached_freq_hz, bw, g_rf_port, g_cached_gmode, (int)g_cached_gain_db);
                         char dt[48];
                         snprintf(dt, sizeof(dt), "%s, %.2g MHz", want ? "DVB-T2" : "DVB-T", bw);
                         dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD", dt);
@@ -3879,6 +3964,7 @@ static void* rx_housekeeping_fn(void* arg) {
             }
         }
         double now = now_sec();
+        rx_tune_flush(0);
         int idle = (now - g_rx_last_stats) > 1.5;
         uint64_t okp = 0, badp = 0, rsf = 0;
         pthread_mutex_lock(&g_web.stats_lock);
@@ -3900,6 +3986,7 @@ static void* rx_housekeeping_fn(void* arg) {
             rx_write_perf_file(0, okp, badp, rsf, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, cpu, ru.ru_maxrss);
     }
     if (adc) munmap((void*)adc, 0x1000);
+    rx_tune_flush(1);
     return NULL;
 }
 
@@ -4610,6 +4697,7 @@ int main(int argc, char** argv) {
     int ts_relay_mode    = 0;
     int direct_dma       = 0;
     int force_sw_fec     = 0;
+    int tune_arg         = 0;   // -F: the command line names the channel
 
     int opt;
     while ((opt = getopt(argc, argv, "i:o:u:w:W:f:g:r:c:P:A:V:S:F:B:b:E:TDN2Hh")) != -1) {
@@ -4637,7 +4725,7 @@ int main(int argc, char** argv) {
                 strncpy(g_remote_sdr, optarg, sizeof(g_remote_sdr) - 1);
                 g_remote_sdr[sizeof(g_remote_sdr) - 1] = '\0';
                 break;
-            case 'F': g_cached_freq_hz = (long long)(strtod(optarg, NULL) * 1e6 + 0.5); break;
+            case 'F': g_cached_freq_hz = (long long)(strtod(optarg, NULL) * 1e6 + 0.5); tune_arg = 1; break;
             case 'B': {
                 double bm = rx_bw_nearest(atof(optarg));
                 g_cached_fs_hz = rx_bw_clock_hz(bm, 0);
@@ -4755,6 +4843,19 @@ int main(int argc, char** argv) {
             dvbt_clock_rx_set(fs);
         }
         dvbt_clock_unlock(lk);
+    }
+    RxTune tune;
+    if (fpga_base != 0 && !tune_arg && rx_tune_load(&tune)) {
+        if (tune.port == 2 && fpga.chan_sel_ok) { g_rf_port = 2; fpga.chan2 = 1; }
+        int rc = ad9361_configure((double)tune.freq_hz / 1e6, tune.bw_mhz, 0, g_rx_tune_gm[tune.manual], tune.gain_db);
+        // -2: only the receiver was restarted, and the transmitter is on the air at another sample clock
+        if (rc >= -1) {
+            fpga.decim3 = rx_bw_decim3(tune.bw_mhz);
+            fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
+            rx_last_hint_current(&fpga);
+        }
+        fprintf(stderr, "[tune] saved channel: %.3f MHz, %.2g MHz, RX%d%s\n", (double)tune.freq_hz / 1e6, tune.bw_mhz,
+                g_rf_port, rc == 0 ? "" : rc == -2 ? ": not set, the transmitter is on the air" : ": the radio did not take it");
     }
     double std_bw = 2.0;
     if (g_rx_standard == 0 && fpga_base != 0 && fpga.t2_ok && rx_std_load(&std_bw)) {
