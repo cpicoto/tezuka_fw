@@ -1406,6 +1406,8 @@ CYCLE=0
   while true; do
     /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
       | while read -r incoming_topic incoming_payload; do
+          # mosquitto_sub -v prints an empty payload as (null); for the operator fields it means: clear
+          case "$incoming_topic" in cmd/operator/*) [ "$incoming_payload" = "(null)" ] && incoming_payload="" ;; esac
           parse_cmd "$incoming_topic" "$incoming_payload"
           echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
         done
