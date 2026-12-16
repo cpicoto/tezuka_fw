@@ -974,7 +974,7 @@ static void rx_last_hint_current(FpgaCtrl* f) {
     long long cf;
     double cbw;
     rx_cur_tuning(&cf, &cbw);
-    RxLastLock last;
+    RxLastLock last = {0};
     if (!rx_last_for(cf, cbw, &last)) return;
     int code_now = (g_fec_code_tps >= 2) ? g_fec_code_tps : g_fec_rate_23;
     if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0)) return;
@@ -2353,7 +2353,7 @@ static void* http_worker_fn(void* arg) {
                         int gi_sel = (gi_d < 0.0) ? (w->gi_sel & 3) : (((int)gi_d) & 3);
                         int decim3 = rx_bw_decim3(bw_i);
                         // Same channel as the last good lock: start from its GI and code rate
-                        RxLastLock last;
+                        RxLastLock last = {0};
                         long long tune_hz = has_freq ? llround(freq_mhz * 1e6) : g_cached_freq_hz;
                         int use_last = rx_last_for(tune_hz, bw_i, &last);
                         if (use_last) gi_sel = last.gi;
@@ -5161,7 +5161,7 @@ int main(int argc, char** argv) {
                             long long cf;
                             double cbw;
                             rx_cur_tuning(&cf, &cbw);
-                            RxLastLock last;
+                            RxLastLock last = {0};
                             if (rx_last_for(cf, cbw, &last)) {
                                 fprintf(stderr, "[gi] signal at t=%.3f (gain %.0f -> %.0f dB): %s GI %s (last good)\n",
                                         now, gain_ref, g, (fpga.gi_sel == last.gi) ? "staying on" : "switching to",
@@ -5237,7 +5237,7 @@ int main(int argc, char** argv) {
                         long long cf;
                         double cbw;
                         rx_cur_tuning(&cf, &cbw);
-                        RxLastLock last;
+                        RxLastLock last = {0};
                         int have = rx_last_for(cf, cbw, &last);
                         int ng = (fpga.gi_sel + 1) & 3;
                         if (have && (now - t_unlock_start) < RX_LAST_HOLD_S) {

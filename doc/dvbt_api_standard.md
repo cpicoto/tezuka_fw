@@ -17,16 +17,16 @@ DVB-T2 needs an FPGA bitstream that has it. Ask `t2_supported`; do not go by a f
 
 ## Limits
 
-DVB-T2 is encoded and decoded by the board's processor, so the channel width is limited to
-**1, 1.7 and 2 MHz** (`t2_bandwidths_mhz`). Wider channels are refused.
+DVB-T2 is encoded and decoded by the board's processor. `t2_bandwidths_mhz` lists the channel widths that work, per
+daemon, because receiving takes much more processor time than transmitting. Wider channels are refused.
+
+- **Transmit: 1, 1.7 and 2 to 8 MHz.** Measured on both Zynq-7020 boards, share of one core: 16-QAM 2/3 takes
+  21 to 25 % at 6 MHz, and the fastest mode, 256-QAM 5/6, 39 % at 6 MHz and 47 % at 8 MHz.
+- **Receive: 1, 1.7 and 2 MHz**, up to 16-QAM 2/3 at 2 MHz.
+
+Firmware up to v0.3.24-dvbt.10 transmits at 1, 1.7 and 2 MHz only. Go by the list.
 
 After a restart a DVB-T transmitter is at 2 MHz and a DVB-T receiver at 6 MHz.
-
-Within those, measured on both Zynq-7020 boards without video running:
-
-- Transmit, both cores encoding: QPSK and 16-QAM take up to 78 % of the time there is, 64-QAM up to 85 %. 256-QAM
-  at 2 MHz takes up to 99 % and will not hold.
-- Receive on a board: use QPSK. 2 MHz is marginal.
 
 When the processor does not keep up, the board mutes itself (see "Why the transmitter stopped").
 
@@ -42,7 +42,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 
 ```json
 {"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
- "t2_bandwidths_mhz":[1,1.7,2],
+ "t2_bandwidths_mhz":[1,1.7,2,3,4,5,6,7,8],
  "t2_modulation":"QPSK","t2_rate":"2/3","t2_pp":0,"t2_frame_ms":64,
  "modulation":"QPSK","fec_rate":"2/3","bw_mhz":2,"gi_str":"1/32",
  "muxrate_bps":1986945,"on_air":false}
@@ -82,7 +82,7 @@ Parameters that are left out take the current settings.
 
 ```json
 {"ok":true,"standard":"dvbt2","bw_mhz":2,"gi_sel":0,"gi_str":"1/32","supported":true,
- "pp_setting":0,"frame_ms":64,"bandwidths_mhz":[1,1.7,2],"live":true,
+ "pp_setting":0,"frame_ms":64,"bandwidths_mhz":[1,1.7,2,3,4,5,6,7,8],"live":true,
  "modes":[
   {"modulation":"QPSK","rate":"2/3","muxrate_bps":1986945,"pp":4,"data_symbols":60,"fec_blocks":12},
   {"modulation":"16QAM","rate":"2/3","muxrate_bps":4139468,"pp":4,"data_symbols":60,"fec_blocks":25}

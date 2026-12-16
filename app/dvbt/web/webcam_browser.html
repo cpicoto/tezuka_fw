@@ -721,16 +721,6 @@ function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
 // Transmission standard. In DVB-T2 the constellation and the LDPC code rate replace Modulation and FEC; bandwidth
 // and guard interval are shared. The rate of a T2 mode depends on its frame layout, which the daemon
 // works out (GET /api/tx/modes).
-// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
-// (the daemons refuse them, t2_bandwidths_mhz in their replies).
-function limitBwForT2(sel, t2) {
-  [...sel.options].forEach((o) => {
-    const no = t2 && Number(o.value) > 2.1;
-    o.disabled = no;
-    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
-  });
-  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
-}
 let t2Supported = false, stdInit = false;
 let t2Modes = { key: '', list: [], pending: '' };
 let vbRestore = 0;   // saved video bitrate, until the rate of the saved T2 mode is known (the limits before that are lower)
@@ -741,7 +731,6 @@ function syncStd() {
   $('f-t2-mod').style.display = $('f-t2-rate').style.display = t2 ? '' : 'none';
   $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
   $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'Inner FEC';
-  limitBwForT2($('f-bw'), t2);
 }
 function noteSdrStandard(t) {
   if (!t || !t.standard) return;
@@ -847,7 +836,7 @@ function updateBitrateBounds(autoRecommend = false) {
   const hint = $('lbl-mod-hint');
   if (hint) {
     if (t2) {
-      hint.textContent = 'DVB-T2: 1, 1.7 and 2 MHz on this board. With another board as the receiver use QPSK.';
+      hint.textContent = 'DVB-T2: another board receives it up to 2 MHz, TV receivers at 1.7 and 5 to 8 MHz.';
       hint.style.color = 'var(--muted)';
     } else if (mod === '16QAM') {
       hint.textContent = '16-QAM: 2× bitrate · needs ~15–18 dB MER & linear PA (watch clip_count / IQ gain)';

@@ -50,8 +50,9 @@ t "tx: no standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/standar
 t "tx: bad rate refused" 400 "j['code']=='bad_mode'" $TXP /api/tx/standard '{"standard":"dvbt","t2_modulation":"64QAM","t2_rate":"7/8"}'
 t "tx: a refused request changed nothing" 200 "j['standard']=='dvbt2' and j['t2_modulation']=='QPSK' and j['t2_rate']=='3/5'" $TXP /api/tx/standard
 t "tx: start with an unknown standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/start '{"freq_mhz":1265,"standard":"x"}'
-t "tx: DVB-T2 at 6 MHz refused" 409 "j['code']=='t2_bandwidth' and j['t2_bandwidths_mhz']==[1,1.7,2]" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":6}'
-t "tx: start in DVB-T2 at 3 MHz refused" 409 "j['code']=='t2_bandwidth'" $TXP /api/tx/start '{"freq_mhz":1265,"bw_mhz":3}'
+t "tx: DVB-T2 at 6 MHz" 200 "j['bw_mhz']==6 and 6 in j['t2_bandwidths_mhz'] and 5e6<j['muxrate_bps']<27e6" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":6}'
+t "tx: DVB-T2 at 8 MHz" 200 "j['bw_mhz']==8" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":8}'
+t "tx: and back to 2 MHz" 200 "j['bw_mhz']==2" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":2}'
 for b in 1 1.7 2; do t "tx: DVB-T2 at $b MHz" 200 "j['bw_mhz']==$b and j['standard']=='dvbt2'" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"bw_mhz\":$b}"; done
 t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==24" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
 curl -s localhost:$RXP/api/status > "$T/before"

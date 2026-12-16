@@ -568,19 +568,8 @@ function t2FormKey() {
   return [document.getElementById('f-bw').value, document.getElementById('f-gi').value,
           document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value].join('|');
 }
-// DVB-T2 runs in software: the board keeps up with 1, 1.7 and 2 MHz, wider channels are DVB-T only
-// (the daemons refuse them, t2_bandwidths_mhz in their replies).
-function limitBwForT2(sel, t2) {
-  [...sel.options].forEach((o) => {
-    const no = t2 && Number(o.value) > 2.1;
-    o.disabled = no;
-    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
-  });
-  if (t2 && Number(sel.value) > 2.1) sel.value = '2';
-}
 function syncStd() {
   const t2 = isT2();
-  limitBwForT2(document.getElementById('f-bw'), t2);
   document.getElementById('f-t2-mod').style.display = t2 ? '' : 'none';
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
   document.getElementById('f-mod').disabled = t2;
@@ -652,7 +641,7 @@ function updateMuxLabel() {
   if (hint) {
     const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
     const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
-    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() ? ' · DVB-T2: 1, 1.7 and 2 MHz on this board' : '');
+    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() && Number(document.getElementById('f-bw').value) > 2.1 ? ' · our boards receive DVB-T2 up to 2 MHz, TV receivers 1.7 and 5 to 8 MHz' : '');
     hint.style.color = 'var(--muted)';
   }
 }
