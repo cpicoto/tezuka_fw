@@ -68,7 +68,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 |---|---|---|
 | `standard` | `dvbt`, `dvbt2` | required |
 | `t2_modulation` | `QPSK`, `16QAM`, `64QAM`, `256QAM` | optional |
-| `t2_rate` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5`, `5/6` | optional |
+| `t2_rate` | `1/2`, `3/5`, `2/3`, `3/4`, `4/5`, `5/6`; `1/3` and `2/5` send a T2-Lite signal | optional |
 | `t2_pp` | 0 (automatic), 1 to 5, 7 | optional |
 | `t2_frame_ms` | 10 to 250 | optional |
 | `t2_ti` | 0 (off), 1 (on) | optional |

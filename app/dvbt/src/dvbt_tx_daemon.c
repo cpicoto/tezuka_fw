@@ -182,14 +182,14 @@ static int tx_fpga_has_t2(const TxFpga* f) { return (f && f->regs && (f->cap_ver
 // rate have their own, since the sets differ. One PLP, 2K, 16200-bit FEC frames (dvbt2_mod.h).
 static volatile int g_tx_standard = 0;    // 0 = DVB-T, 1 = DVB-T2
 static volatile int g_t2_mod = 1;         // 0 QPSK, 1 16-QAM, 2 64-QAM, 3 256-QAM
-static volatile int g_t2_cod = 2;         // 0..5 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6
+static volatile int g_t2_cod = 2;         // 0..7 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 1/3, 2/5; the last two make it a T2-Lite signal
 static volatile int g_t2_ti = 0;          // 1 = time interleaving over the T2 frame
 static volatile int g_t2_pp = 0;          // pilot pattern 1..7, 0 = by guard interval
 static volatile int g_t2_frame_ms = 64;   // T2 frame duration aimed at
 static int g_tx_t2_live = 0;              // latched at key-up, as g_tx_port_live
 
 static const char* t2_mod_str(int m) { static const char* n[4] = {"QPSK", "16QAM", "64QAM", "256QAM"}; return n[m & 3]; }
-static const char* t2_cod_str(int c) { static const char* n[6] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6"}; return n[(c >= 0 && c <= 5) ? c : 0]; }
+static const char* t2_cod_str(int c) { static const char* n[8] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6", "1/3", "2/5"}; return n[c & 7]; }
 static int t2_parse_mod(const char* s) {
     if (!strcasecmp(s, "QPSK")) return 0;
     if (!strcasecmp(s, "16QAM") || !strcasecmp(s, "16-QAM")) return 1;
@@ -198,7 +198,7 @@ static int t2_parse_mod(const char* s) {
     return -1;
 }
 static int t2_parse_cod(const char* s) {
-    for (int c = 0; c < 6; ++c) if (!strcmp(s, t2_cod_str(c))) return c;
+    for (int c = 0; c < 8; ++c) if (!strcmp(s, t2_cod_str(c))) return c;
     return -1;
 }
 
@@ -2555,7 +2555,7 @@ static void tx_rf_prefs_load(TxDaemon* d) {
         // DVB-T starts at 2 MHz, as it always has
         if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && v >= 0.95 && t2_bw_live(v)) d->bw_mhz = normalize_bw_mhz(v);
         if (json_get_double(buf, "t2_mod", &v) == 0 && v >= 0.0 && v <= 3.0) g_t2_mod = (int)v;
-        if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 5.0) g_t2_cod = (int)v;
+        if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 7.0) g_t2_cod = (int)v;
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
         if (json_get_double(buf, "t2_frame_ms", &v) == 0 && v >= 10.0 && v <= 250.0) g_t2_frame_ms = (int)v;
         if (json_get_double(buf, "t2_ti", &v) == 0) g_t2_ti = v == 1.0;
@@ -3690,7 +3690,8 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     n += snprintf(out + n, sz - (size_t)n, "\"modes\":[");
     int cnt = 0;
     if (t2) {
-        for (int m = 0; m < 4; ++m) for (int c = 0; c < 6 && (size_t)n + 160 < sz; ++c) {
+        for (int m = 0; m < 4; ++m) for (int i = 0; i < 8 && (size_t)n + 160 < sz; ++i) {
+            const int c = (i + 6) & 7;   // slowest first: 1/3 and 2/5 come after 5/6 in the numbering
             dvbt2_cfg_t tc;
             if (dvbt2_mod_default_cfg(&tc, m, c, gi, g_t2_pp, bw, (double)g_t2_frame_ms) != 0) continue;
             dvbt2_mod_set_ti(&tc, g_t2_ti);
@@ -6816,7 +6817,7 @@ int main(int argc, char** argv) {
                 build_tx_status_json_ex(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
-                char j[4096];
+                char j[6144];
                 tx_modes_json(&g_tx, raw_path, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/cards") == 0) {

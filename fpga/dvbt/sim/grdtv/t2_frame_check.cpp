@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
         else if (a == "--rot") c.plp_rotation = 1;
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
+    if (c.plp_cod > 5) { c.lite = 1; c.t2_version = 2; } // 1/3 and 2/5: T2-Lite
     static dvbt2_frame_t f;
     int rc = dvbt2_frame_init(&f, &c);
     if (rc) { printf("FAIL  dvbt2_frame_init returned %d\n", rc); return 1; }

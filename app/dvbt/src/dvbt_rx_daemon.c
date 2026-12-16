@@ -1374,7 +1374,7 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
 // The end of /api/status: ,"standard":..,"t2":{..}} written over the closing brace
 static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
     static const char* mods[4] = {"QPSK", "16QAM", "64QAM", "256QAM"};
-    static const char* rates[6] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6"};
+    static const char* rates[8] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6", "1/3", "2/5"};
     RxT2Snap s;
     pthread_mutex_lock(&g_t2_mtx);
     s = g_t2_snap;
@@ -1383,7 +1383,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
     int lk = s.active && d->locked;
     snprintf(out, sz,
              ",\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"active\":%s,\"locked\":%s,"
-             "\"modulation\":\"%s\",\"rate\":\"%s\",\"gi\":\"1/%d\",\"pp\":%d,\"rotated\":%s,"
+             "\"modulation\":\"%s\",\"rate\":\"%s\",\"lite\":%s,\"gi\":\"1/%d\",\"pp\":%d,\"rotated\":%s,"
              "\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
              "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
              "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
@@ -1394,7 +1394,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              "\"overrun_blocks\":%llu,\"seq_errors\":%llu,\"blocks_dropped\":%llu,\"configurations\":%u,"
              "\"hw_frames_broken\":%u,\"hw_p2_dropped\":%u,\"hw_map_overflow\":%s,\"hw_overrun\":%s}}}",
              g_rx_standard == 1 ? "dvbt2" : "dvbt", (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
-             lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[(unsigned)d->cfg.plp_cod % 6] : "",
+             lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[d->cfg.plp_cod & 7] : "", (lk && d->cfg.lite) ? "true" : "false",
              lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
              lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->cfg.ti_blocks : 0, lk ? d->l1.frame_idx : 0,
              lk ? d->cfg.cell_id : 0, lk ? d->cfg.network_id : 0, lk ? d->cfg.t2_system_id : 0,

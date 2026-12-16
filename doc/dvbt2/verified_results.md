@@ -9,13 +9,13 @@ when a PlutoSky R2 makes it live, and shows its picture. Our own boards receive 
 The boards transmit DVB-T2 in channels of 1 to 8 MHz, every constellation, and receive it up to 6 MHz: 16-QAM up to
 4 MHz, QPSK at 5 and 6 MHz with a few frames lost. A repeater works with DVB-T2 on either side.
 
-All of it is 2K, SISO, one PLP, 16200-bit frames.
+All of it is 2K, SISO, one PLP, 16200-bit frames; T2-Base but for the part on T2-Lite in section 6.
 
 ## 1. Transmit
 
 | What | How | Result |
 |---|---|---|
-| Coding, interleavers, mapper, framing, L1, pilots, P1 | PC, against GNU Radio (gr-dtv), 57 cases: all constellations and code rates, rotation, time interleaver, 2K guard intervals | equal up to arithmetic rounding |
+| Coding, interleavers, mapper, framing, L1, pilots, P1 | PC, against GNU Radio (gr-dtv), 51 cases: all constellations and code rates, T2-Lite, rotation, time interleaver, 2K guard intervals | equal up to arithmetic rounding |
 | Complete signal, same input, 6 and 1.7 MHz | PC, against GNU Radio | difference -138 dB |
 | FPGA transmit core (symbol mode, P1) | simulation | decoded stream equal to the input |
 | 2 MHz QPSK 2/3 from a PlutoSky R2 | air, recorded by a USRP B210, decoded on the PC with the decoder of this repository | 125 frames in a row, 0 of 1500 blocks bad, 23 dB |
@@ -234,7 +234,7 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 | Test | Result |
 |---|---|
 | `make test` in `app/dvbt` | 13 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (45), test card player and stop detection |
-| `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 82 checks pass |
+| `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all checks pass |
 | `fpga/dvbt/sim/run_checks.sh` | 217 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
 
@@ -291,6 +291,20 @@ stand for 1 and 1.5 times on a board:
 - Interleaved frames at first took longer to build than they last at 6 MHz 64-QAM: the board muted itself after 15
   underruns, as it should. They now take 43 % of the time of a frame instead of 102 %.
 - No test of what it gains against interference.
+
+### T2-Lite (issue 54)
+
+The code rates 1/3 and 2/5 exist only in the T2-Lite profile, so choosing one of them sends a T2-Lite signal (version
+1.3.1). On paper they need 1 to 3 dB less signal than 1/2. The receiver finds the profile by itself (`t2.lite` of its status).
+
+- Against GNU Radio: both rates in all four constellations, and one case with time interleaving: every stage and the
+  signal are equal; our decoder returns the stream from GNU Radio's signal, also with noise (QPSK 1/3 at 2.5 dB SNR).
+- LibreSDR to PlutoSky R2, 2 MHz, 435.25 MHz, H.265, 25 s each, MER 24 dB: QPSK, 16-QAM and 64-QAM at 1/3 and 2/5 and
+  256-QAM 1/3: 0 bad blocks. 13 frames were skipped with 256-QAM, and 2 broke at the start of 64-QAM 1/3.
+- LibreSDR to the TBS 5530: 6 MHz QPSK 1/3 and 16-QAM 2/5 with time interleaving, 1.7 MHz 16-QAM 1/3 and QPSK 2/5
+  without: 0 continuity errors after the lock, H.265 found. The tuner was set to plain DVB-T2.
+- QPSK 1/3 carries 0.97 Mbit/s at 2 MHz. The smaller H.265 test program for it had 0.5 Mbit/s.
+- Not measured: how much weaker a signal may be in practice.
 
 ## 7. Not verified
 

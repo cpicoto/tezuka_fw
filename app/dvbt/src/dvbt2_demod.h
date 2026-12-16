@@ -384,7 +384,7 @@ static inline int dvbt2_demod_same_mode(const dvbt2_cfg_t* a, const dvbt2_cfg_t*
            a->fec_blocks == b->fec_blocks && a->ti_blocks == b->ti_blocks && a->gi == b->gi && a->pp == b->pp &&
            a->l1_mod == b->l1_mod && a->data_symbols == b->data_symbols && a->num_t2_frames == b->num_t2_frames &&
            a->t2_version == b->t2_version && a->l1_scrambled == b->l1_scrambled && a->hem == b->hem &&
-           a->plp_id == b->plp_id;
+           a->plp_id == b->plp_id && a->lite == b->lite;
 }
 
 // How alike two sets of cells are: 1 = the same, around 0 = unrelated; noise lowers it to S / (S + N)

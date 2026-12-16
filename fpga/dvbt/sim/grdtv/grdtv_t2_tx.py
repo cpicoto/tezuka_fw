@@ -53,12 +53,14 @@ P1_LEN = 2048
 N_P2 = 8            # P2 symbols of a 2K frame
 C_P2 = 1118         # data cells of one 2K P2 symbol, SISO
 L1PRE_CELLS = 1840
-KBCH = {"1/2": 7032, "3/5": 9552, "2/3": 10632, "3/4": 11712, "4/5": 12432, "5/6": 13152}
+KBCH = {"1/2": 7032, "3/5": 9552, "2/3": 10632, "3/4": 11712, "4/5": 12432, "5/6": 13152,
+        "1/3": 5232, "2/5": 6312}
 NBCH_PARITY = 168
 MODS = {"qpsk": (dtv.MOD_QPSK, 2), "16qam": (dtv.MOD_16QAM, 4),
         "64qam": (dtv.MOD_64QAM, 6), "256qam": (dtv.MOD_256QAM, 8)}
 RATES = {"1/2": dtv.C1_2, "3/5": dtv.C3_5, "2/3": dtv.C2_3, "3/4": dtv.C3_4,
-         "4/5": dtv.C4_5, "5/6": dtv.C5_6}
+         "4/5": dtv.C4_5, "5/6": dtv.C5_6, "1/3": dtv.C1_3, "2/5": dtv.C2_5}
+LITE_RATES = ("1/3", "2/5")   # these exist in the T2-Lite profile only (version 1.3.1): they select it
 GIS = {"1/32": (dtv.GI_1_32, 32), "1/16": (dtv.GI_1_16, 16), "1/8": (dtv.GI_1_8, 8),
        "1/4": (dtv.GI_1_4, 4)}
 L1MODS = {"bpsk": (dtv.L1_MOD_BPSK, 1), "qpsk": (dtv.L1_MOD_QPSK, 2),
@@ -121,6 +123,8 @@ def run_tx(ts_path, out_cf32, d, tiblocks, rotation, dump=None):
     rot = dtv.ROTATION_ON if rotation else dtv.ROTATION_OFF
     fs_, fb, ns = dtv.FECFRAME_SHORT, d["fecblocks"], d["symbols"]
     car, fft, pre, ver = dtv.CARRIERS_NORMAL, dtv.FFTSIZE_2K, dtv.PREAMBLE_T2_SISO, dtv.VERSION_111
+    if d["rate"] in LITE_RATES:
+        pre, ver = dtv.PREAMBLE_T2_LITE_SISO, dtv.VERSION_131
 
     src = blocks.file_source(gr.sizeof_char, ts_path, False)
     bbh = dtv.dvb_bbheader_bb(dtv.STANDARD_DVBT2, fs_, r, dtv.RO_0_35, dtv.INPUTMODE_NORMAL,

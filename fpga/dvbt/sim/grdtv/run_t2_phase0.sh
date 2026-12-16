@@ -79,6 +79,8 @@ snr() {
     qpsk-1/2) echo 3.0;;   qpsk-3/5) echo 4.5;;   qpsk-2/3) echo 5.5;;   qpsk-3/4) echo 6.5;;   qpsk-4/5) echo 7.0;;   qpsk-5/6) echo 7.5;;
     16qam-1/2) echo 8.5;;  16qam-3/5) echo 10.0;; 16qam-2/3) echo 11.5;; 16qam-3/4) echo 12.5;; 16qam-4/5) echo 13.5;; 16qam-5/6) echo 14.0;;
     64qam-1/2) echo 12.5;; 64qam-3/5) echo 14.5;; 64qam-2/3) echo 16.0;; 64qam-3/4) echo 17.5;; 64qam-4/5) echo 18.5;; 64qam-5/6) echo 19.5;;
+    qpsk-1/3) echo 0.5;; qpsk-2/5) echo 1.5;; 16qam-1/3) echo 5.5;; 16qam-2/5) echo 6.5;;
+    64qam-1/3) echo 9.0;; 64qam-2/5) echo 10.5;; 256qam-1/3) echo 12.5;; 256qam-2/5) echo 14.0;;
     256qam-1/2) echo 16.0;; 256qam-3/5) echo 19.0;; 256qam-2/3) echo 20.5;; 256qam-3/4) echo 22.5;; 256qam-4/5) echo 24.0;; 256qam-5/6) echo 25.0;;
   esac
 }
@@ -95,7 +97,7 @@ one() {
   fi
   local blocks; blocks=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['fecblocks'])" "$d/t2_dims.json")
   local cflag=(); [ "$rot" = 1 ] && cflag=(--rot)
-  local m r ok=1; m=$(idx "$mod" "${MODS[@]}"); r=$(idx "$rate" 1/2 3/5 2/3 3/4 4/5 5/6)
+  local m r ok=1; m=$(idx "$mod" "${MODS[@]}"); r=$(idx "$rate" 1/2 3/5 2/3 3/4 4/5 5/6 1/3 2/5)
   "$T/t2_fec_check" "$d" --mod "$m" --rate "$r" --blocks "$blocks" --frames 2 --ti "$ti" \
       --snr "$(snr "$mod" "$rate")" "${cflag[@]}" >>"$log" 2>&1 || ok=0
   "$T/t2_frame_check" "$d" --mod "$m" --rate "$r" --blocks "$blocks" --frames 2 --ti "$ti" \
@@ -124,6 +126,9 @@ cases=()
 for m in "${MODS[@]}"; do for r in "${RATES[@]}"; do
   cases+=("base_${m}_${r/\//} $m $r 1/32 4 60 0 0")
 done; done
+# T2-Lite: its own two code rates, the signalling with them
+for m in "${MODS[@]}"; do for r in 1/3 2/5; do cases+=("lite_${m}_${r/\//} $m $r 1/32 4 60 0 0"); done; done
+cases+=("liteti_qpsk_13 qpsk 1/3 1/8 2 60 1 0")
 for m in "${MODS[@]}"; do cases+=("rot_${m}_23 $m 2/3 1/32 4 60 0 1"); done
 cases+=("ti1_16qam_23 16qam 2/3 1/32 4 60 1 0" "ti3_16qam_23 16qam 2/3 1/32 4 60 3 0" "ti3rot_64qam_23 64qam 2/3 1/32 4 60 3 1")
 cases+=("plan_qpsk_12 qpsk 1/2 1/32 4 200 0 0" "plan_16qam_23 16qam 2/3 1/32 4 200 0 0")
@@ -183,6 +188,8 @@ trk track_256qam35_gi4 "--mod 3 --rate 1 --gi 3 --pp 1 --symbols 60" 0.49 5 1 28
 trk track_256qam56_gi16 "--mod 3 --rate 5 --gi 1 --symbols 150" -2.2 -10 1 30 100000 cf32
 trk track_qpsk12_pp7 "--mod 0 --rate 0 --pp 7 --symbols 198" -11.5 30 0.3 6 5000 cf32
 trk track_qpsk12_4db "--mod 0 --rate 0 --symbols 198" 11.9 -30 2 4 5000 cf32
+modc mod_lite_qpsk13_2mhz --mod 0 --rate 6 --gi 0 --bw 2
+modc mod_lite_16qam25_1p7mhz --mod 1 --rate 7 --gi 2 --bw 1.7
 modc mod_qpsk12_6mhz --mod 0 --rate 0 --gi 0 --bw 6
 modc mod_16qam23_2mhz --mod 1 --rate 2 --gi 1 --bw 2
 modc mod_64qam34_6mhz_30ms --mod 2 --rate 3 --gi 2 --bw 6 --frame-ms 30

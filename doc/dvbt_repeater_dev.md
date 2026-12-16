@@ -44,7 +44,7 @@ Transmitter page does. The DVB-T2 fields of that request:
 |---|---|---|
 | `standard` | `"dvbt"`, `"dvbt2"` | transmission standard. Absent: unchanged (the camera page never sends it) |
 | `t2_modulation` | `"QPSK"`, `"16QAM"`, `"64QAM"`, `"256QAM"` | PLP constellation |
-| `t2_rate` | `"1/2"`, `"3/5"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"` | LDPC code rate |
+| `t2_rate` | `"1/2"`, `"3/5"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"`, and `"1/3"`, `"2/5"` | LDPC code rate; the last two send a T2-Lite signal |
 | `t2_pp` | 0..5, 7 | pilot pattern; 0 = by guard interval (PP4, PP4, PP2, PP1) |
 | `t2_frame_ms` | 10..250 | T2 frame duration aimed at (default 64) |
 | `t2_ti` | 0, 1 | time interleaving over the T2 frame (default 0) |

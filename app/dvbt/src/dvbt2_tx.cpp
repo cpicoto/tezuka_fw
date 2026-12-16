@@ -46,6 +46,7 @@ struct dvbt2_tx {
     bool fast = false;                 // `code` agrees with the library
     // ---- dvbt2_tx_frame_words ----
     t2fast::ColumnMap columns;
+    bool by_layers = false;             // QPSK: the parity bits go out in the order of the layers (1/3, 2/5)
     t2fast::Places places;             // PLP cell -> 1 + its word in the frame
     std::vector<uint32_t> point;       // the word of each constellation point
     // with time interleaving (places.wide), see symbolWords():
@@ -283,7 +284,11 @@ extern "C" int dvbt2_tx_words_open(dvbt2_tx_t* tx, uint32_t* words) {
         if (!tx->columns.ok) return 0;
     } else {
         const std::vector<int>& map = bitInterleaverMap(tx->fec);
-        for (size_t i = 0; i < map.size(); i++) if (map[i] != (int)i) return 0;
+        // 1/3 and 2/5 send the parity in the order of the layers, the other rates as it is
+        const int kl = tx->dims.kLdpc, q = tx->dims.q;
+        tx->by_layers = tx->fec.rate > 5;
+        for (int i = 0; i < (int)map.size(); i++)
+            if (map[(size_t)i] != (tx->by_layers && i >= kl ? kl + q * ((i - kl) % 360) + (i - kl) / 360 : i)) return 0;
     }
     // where the PLP cells go: each carries its own number, from 16 up, which no other cell of a frame comes near
     std::vector<int32_t> place(plp, -1);
@@ -373,7 +378,13 @@ static void putBlock(const dvbt2_tx* tx, dvbt2_tx::Scratch& s, const W* point, c
             words[at[2]] = point[(b >> 2) & 3];
             words[at[3]] = point[b & 3];
         }
-        codeBits(tx, s, v);
+        if (tx->by_layers)
+            for (int r = 0; r < q; r++) {
+                uint8_t row[48];
+                memcpy(row, s.enc.par[(size_t)r].w, 48);
+                for (int i = 0; i < 45; i++) memcpy(v + kl + 360 * r + 8 * i, &tx->code.spreadL[row[i]], 8);
+            }
+        else codeBits(tx, s, v);
         for (int i = 0, n = 180 * q; i < n; i++) words[at[i]] = point[v[kl + 2 * i] << 1 | v[kl + 2 * i + 1]];
         return;
     }

@@ -45,6 +45,8 @@ extern "C" {
 // The IFFT output of gr-dtv is scaled by 5 / sqrt(27 * K_total): unit mean power with the pilots
 #define DVBT2_IFFT_SCALE     (5.0 / sqrt(27.0 * DVBT2_K_TOTAL))
 
+#define DVBT2_S1_LITE        3      // S1 of a T2-Lite SISO signal (T2-Base SISO is 0)
+
 // Carrier types of dvbt2_frame_t.map_*
 #define DVBT2_CAR_DATA       0
 #define DVBT2_CAR_P2         1
@@ -56,7 +58,7 @@ typedef struct { float re, im; } dvbt2_cf;
 
 typedef struct {
     int plp_mod;        // PLP_MOD: 0 QPSK, 1 16-QAM, 2 64-QAM, 3 256-QAM
-    int plp_cod;        // PLP_COD: 0 1/2, 1 3/5, 2 2/3, 3 3/4, 4 4/5, 5 5/6
+    int plp_cod;        // PLP_COD: 0 1/2, 1 3/5, 2 2/3, 3 3/4, 4 4/5, 5 5/6; T2-Lite only: 6 1/3, 7 2/5
     int plp_rotation;   // 1 = rotated constellation
     int fec_blocks;     // 16200-bit FEC blocks per T2 frame
     int ti_blocks;      // TIME_IL_LENGTH: time interleaver blocks per frame, 0 = off
@@ -71,6 +73,7 @@ typedef struct {
     int cell_id, network_id, t2_system_id;
     uint32_t frequency; // centre frequency in Hz (L1-post FREQUENCY)
     int plp_id, plp_group_id;
+    int lite;           // 1 = T2-Lite profile (P1 and L1-pre say so; version 1.3.1, rates 1/3 to 3/4)
 } dvbt2_cfg_t;
 
 typedef struct {
@@ -416,7 +419,7 @@ static inline void dvbt2_l1pre_encode(dvbt2_frame_t* f) {
     memset(cw, 0, 3072);
     n = dvbt2_put(cw, n, 0, 8);                         // TYPE: transport stream
     n = dvbt2_put(cw, n, 0, 1);                         // BWT_EXT
-    n = dvbt2_put(cw, n, 0, 3);                         // S1: T2-Base SISO
+    n = dvbt2_put(cw, n, c->lite ? DVBT2_S1_LITE : 0u, 3); // S1: T2-Base SISO or T2-Lite SISO
     n = dvbt2_put(cw, n, 0, 4);                         // S2: 2K, not mixed
     n = dvbt2_put(cw, n, 0, 1);                         // L1_REPETITION_FLAG
     n = dvbt2_put(cw, n, (uint32_t)c->gi, 3);           // GUARD_INTERVAL
@@ -608,7 +611,9 @@ static inline int dvbt2_frame_init(dvbt2_frame_t* f, const dvbt2_cfg_t* cfg) {
     memset(f, 0, sizeof *f);
     f->cfg = *cfg;
     if (cfg->pp < 1 || cfg->pp > 7 || cfg->pp == 6 || cfg->gi < 0 || cfg->gi > 3) return -1;
-    if (cfg->plp_mod < 0 || cfg->plp_mod > 3 || cfg->plp_cod < 0 || cfg->plp_cod > 5) return -1;
+    if (cfg->plp_mod < 0 || cfg->plp_mod > 3 || cfg->plp_cod < 0 || cfg->plp_cod > 7) return -1;
+    // EN 302 755 annex I: 1/3 and 2/5 exist in T2-Lite only, 4/5 and 5/6 not in T2-Lite, which came with version 1.3.1
+    if (cfg->lite ? (cfg->plp_cod == 4 || cfg->plp_cod == 5 || cfg->t2_version < 2) : cfg->plp_cod > 5) return -1;
     if (cfg->l1_mod < 0 || cfg->l1_mod > 3 || cfg->t2_version < 0 || cfg->t2_version > 2) return -1;
     if (cfg->num_t2_frames < 2 || cfg->num_t2_frames > 255) return -1;
     if (cfg->data_symbols < 1 || DVBT2_N_P2 + cfg->data_symbols > DVBT2_PN_CHIPS) return -1;
@@ -704,7 +709,7 @@ static inline int dvbt2_frame_init(dvbt2_frame_t* f, const dvbt2_cfg_t* cfg) {
 
     dvbt2_bch_init(f);
     dvbt2_l1pre_encode(f);
-    dvbt2_p1_build(f, 0, 0); // S1 = T2-Base SISO, S2 = 2K, not mixed
+    dvbt2_p1_build(f, cfg->lite ? DVBT2_S1_LITE : 0, 0); // S2 = 2K, not mixed
     return 0;
 }
 

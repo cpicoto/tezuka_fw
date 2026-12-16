@@ -160,9 +160,11 @@ extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2
     cfg->l1_scrambled = cfg->t2_version >= 2 && postScr;
     (void)txid; (void)regen; (void)lite;
 
-    // what this back end handles: 2K SISO T2-Base, one RF, L1-post of one PLP with the 16k rate 1/2 code
+    cfg->lite = info->s1 == DVBT2_S1_LITE;
+
+    // what this back end handles: 2K SISO, T2-Base or T2-Lite, one RF, L1-post of one PLP with the 16k rate 1/2 code
     int eta = cfg->l1_mod == 0 ? 1 : 2 * cfg->l1_mod;
-    bool known = type == 0 && bwt == 0 && info->s1 == 0 && (info->s2 >> 1) == 0 && rep == 0 && cfg->gi <= 3 && papr == 0 &&
+    bool known = type == 0 && bwt == 0 && (info->s1 == 0 || info->s1 == DVBT2_S1_LITE) && (info->s2 >> 1) == 0 && rep == 0 && cfg->gi <= 3 && papr == 0 &&
                  cfg->l1_mod <= 3 && l1cod == 0 && l1fec == 0 && postExt == 0 && numRf == 1 && postInfo == DVBT2_L1POST_INFO &&
                  cfg->t2_version <= 2;
     int nPuncTemp = (6 * (7032 - 350)) / 5, nPostTemp = 350 + 168 + 9000 - nPuncTemp;
@@ -252,7 +254,7 @@ extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2
     cfg->fec_blocks = info->plp_num_blocks;
     cfg->hem = info->plp_mode == 2;
     (void)subSlices;
-    if (info->num_plp != 1 || numAux != 0 || plpType != 1 || payload != 3 || info->plp_fec_type != 0 || cfg->plp_cod > 5 ||
+    if (info->num_plp != 1 || numAux != 0 || plpType != 1 || payload != 3 || info->plp_fec_type != 0 || (cfg->plp_cod > 5 && !cfg->lite) ||
         cfg->plp_mod > 3 || frameInterval != 1 || tiType != 0 || plpStart != 0 || cfg->hem || cfg->fec_blocks < 1)
         return 3;
     return 0;
@@ -286,6 +288,7 @@ struct dvbt2_rx {
     uint8_t crc = 0;
     uint8_t crc_tab[256];
     t2fast::CodeBytes code;
+    bool by_layers = false;             // the parity bits arrive in the order of the LDPC layers
     bool fast = false;                  // the integer demapper handles this constellation
     t2fast::ColumnMap columns;
     AxisBit axis[8];                    // by label bit
@@ -369,9 +372,14 @@ static dvbt2_rx* dvbt2_rx_new(const dvbt2_cfg_t* cfg, int* err, bool blocks_only
     rx->fast = !rx->fec.rotation && axisBits(rx->fec, rx->axis);
     if (mod == 0) { // one bit an axis: the soft bit is the coordinate
         const std::vector<int>& map = bitInterleaverMap(rx->fec);
-        for (size_t i = 0; i < map.size(); i++) if (map[i] != (int)i) rx->fast = false;
+        // 1/3 and 2/5 send the parity in the order of the layers, the other rates as it is
+        const int kl = rx->dims.kLdpc, q = rx->dims.q;
+        rx->by_layers = rx->fec.rate > 5;
+        for (int i = 0; i < (int)map.size(); i++)
+            if (map[(size_t)i] != (rx->by_layers && i >= kl ? kl + q * ((i - kl) % 360) + (i - kl) / 360 : i)) rx->fast = false;
         rx->llr_scale = 2.0f * std::sqrt(2.0f) / (2.0f * DVBT2_RX_ONE);
     } else {
+        rx->by_layers = true;
         rx->columns.init(rx->fec, rx->dims);
         rx->fast = rx->fast && rx->columns.ok;
         rx->unit = unit[mod];
@@ -644,7 +652,7 @@ static void decodeBlock(void* ctx, int b, int t) {
         const float mean = (float)sum / (float)n;
         if (mean >= 32.0f) {
             const int mul = (int)(16.0f * 32768.0f / mean + 0.5f);
-            if (rx->fec.mod == 0) {
+            if (!rx->by_layers) {
                 quant8(soft, inf, n, mul);
                 for (int r = 0; r < q; r++) {
                     int8_t* p = par + r * LdpcCode::kQ8Row + 1;
@@ -667,7 +675,7 @@ static void decodeBlock(void* ctx, int b, int t) {
                 const float g = rx->llr_scale / rx->in_n0;
                 s.llr.resize((size_t)n);
                 for (int i = 0; i < n; i++) s.llr[(size_t)i] = g * (float)soft[i];
-                if (rx->fec.mod != 0)
+                if (rx->by_layers)
                     for (int r = 0; r < q; r++) for (int m = 0; m < 360; m++) s.llr[(size_t)(kl + r + q * m)] = g * (float)soft[kl + 360 * r + m];
                 ldpc.decodeFast(s.llr, 30, s.hard, &it);
             }

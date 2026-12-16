@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
     static const char* mods[4] = {"QPSK", "16-QAM", "64-QAM", "256-QAM"};
     int configs = 0, good = 0;
     for (int mod = 0; mod < 4; mod++)
-        for (int cod = 0; cod < 6; cod++)
+        for (int cod = 0; cod < 8; cod++)
             for (int gi = 0; gi < (quick ? 1 : 4); gi++)
                 for (int ti = 0; ti < (quick ? 1 : 3); ti++) {
                     dvbt2_cfg_t c;
@@ -160,15 +160,15 @@ int main(int argc, char** argv) {
         if (bad) g_fail = 1;
     }
 
-    // thresholds in dB (EN 302 755, 16200-bit frames, flat channel)
-    static const double thr[4][6] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3},
-                                     {9.9, 12.0, 13.5, 15.1, 16.1, 16.7}, {13.2, 16.1, 17.8, 20.0, 21.3, 22.0}};
+    // thresholds in dB (EN 302 755, 16200-bit frames, flat channel; 1/3 and 2/5, T2-Lite: approximate)
+    static const double thr[4][8] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2, -1.0, 0.1}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3, 3.6, 4.8},
+                                     {9.9, 12.0, 13.5, 15.1, 16.1, 16.7, 7.0, 8.4}, {13.2, 16.1, 17.8, 20.0, 21.3, 22.0, 10.0, 11.7}};
     static const double off[5] = {-1.0, -0.5, 0.0, 2.0, 12.0};
     printf("receive, against the library     %26s | iterations per block\n", "bad blocks");
     for (int mod = 0; mod < 4; mod++)
         for (int o = 0; o < 5; o++) {
             Tally t;
-            for (int cod = 0; cod < 6; cod += quick ? 2 : 1) {
+            for (int cod = 0; cod < 8; cod += quick ? 2 : 1) {
                 dvbt2_cfg_t c;
                 if (dvbt2_mod_default_cfg(&c, mod, cod, 2, 0, 1.7, 0)) continue;
                 c.ti_blocks = cod == 1 ? 1 : 0;

@@ -63,7 +63,7 @@ static inline double dvbt2_mod_fs_hz(double bw_mhz) {
 }
 
 // A configuration for one PLP that fills the frame. `mod` 0..3 = QPSK, 16-QAM, 64-QAM, 256-QAM;
-// `cod` 0..5 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6; `gi` 0..3 = 1/32, 1/16, 1/8, 1/4. `pp` 0 picks the
+// `cod` 0..7 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 1/3, 2/5 (the last two make it a T2-Lite signal); `gi` 0..3 = 1/32, 1/16, 1/8, 1/4. `pp` 0 picks the
 // pilot pattern for the guard interval (PP4, PP4, PP2, PP1), else 1..7. `frame_ms` is the frame
 // duration aimed at for bandwidth `bw_mhz` (0 = 64 ms); the number of data symbols is rounded to
 // an even number and kept within 16..1000 and the 250 ms the standard allows.
@@ -71,9 +71,11 @@ static inline double dvbt2_mod_fs_hz(double bw_mhz) {
 static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi, int pp, double bw_mhz, double frame_ms) {
     static const int def_pp[4] = {4, 4, 2, 1};
     memset(c, 0, sizeof *c);
-    if (mod < 0 || mod > 3 || cod < 0 || cod > 5 || gi < 0 || gi > 3 || bw_mhz <= 0.0) return -1;
+    if (mod < 0 || mod > 3 || cod < 0 || cod > 7 || gi < 0 || gi > 3 || bw_mhz <= 0.0) return -1;
     c->plp_mod = mod;
     c->plp_cod = cod;
+    c->lite = cod > 5;
+    if (c->lite) c->t2_version = 2;
     c->gi = gi;
     c->pp = pp ? pp : def_pp[gi];
     c->num_t2_frames = 2;
@@ -98,10 +100,10 @@ static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi
 // Time interleaving over the whole T2 frame, or off. It spreads a short burst of interference over all
 // FEC blocks of the frame and does not change the delay, since a frame is built in one go anyway.
 // The frame is made short enough for one interleaver block of 2^19 cells: EN 302 755 allows several
-// blocks in a longer frame, but a TBS 5530 decodes nothing then (16 Dec 2026).
+// blocks in a longer frame, but a TBS 5530 decodes nothing then (16 Dec 2026). T2-Lite has half of that.
 static inline void dvbt2_mod_set_ti(dvbt2_cfg_t* c, int on) {
     static const int bits[4] = {2, 4, 6, 8};
-    const int most = (1 << 19) / (16200 / bits[c->plp_mod & 3]);
+    const int most = (1 << (c->lite ? 18 : 19)) / (16200 / bits[c->plp_mod & 3]);
     c->ti_blocks = on ? 1 : 0;
     if (!on) return;
     while (c->fec_blocks > most && c->data_symbols > 16) {
@@ -119,8 +121,8 @@ static inline long dvbt2_mod_cfg_frame_samples(const dvbt2_cfg_t* c) {
 
 // Transport stream bytes one T2 frame carries: fec_blocks x (K_bch - 80) / 8
 static inline int dvbt2_mod_cfg_frame_bytes(const dvbt2_cfg_t* c) {
-    static const int kbch[6] = {7032, 9552, 10632, 11712, 12432, 13152};
-    if (c->plp_cod < 0 || c->plp_cod > 5) return 0;
+    static const int kbch[8] = {7032, 9552, 10632, 11712, 12432, 13152, 5232, 6312};
+    if (c->plp_cod < 0 || c->plp_cod > 7) return 0;
     return c->fec_blocks * (kbch[c->plp_cod] - 80) / 8;
 }
 

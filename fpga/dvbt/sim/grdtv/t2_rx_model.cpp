@@ -312,7 +312,7 @@ int main(int argc, char** argv) {
             f = dvbt2_rx_layout(rx);
             cells.resize((size_t)f->frame_cells);
             static const char* mods[4] = {"QPSK", "16-QAM", "64-QAM", "256-QAM"};
-            static const char* rates[6] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6"};
+            static const char* rates[8] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6", "1/3", "2/5"};
             static const char* l1m[4] = {"BPSK", "QPSK", "16-QAM", "64-QAM"};
             if (!quiet)
                 printf("L1: version %d, guard 1/%d, PP%d, %d data symbols, %d frames per superframe, L1-post %s; PLP %d: %s %s%s, "

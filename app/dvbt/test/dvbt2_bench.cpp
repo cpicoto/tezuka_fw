@@ -41,18 +41,18 @@ int main(int argc, char** argv) {
         else if (a == "--mode") { one_mod = (int)val(); one_cod = (int)val(); }
         else { fprintf(stderr, "usage: dvbt2_bench [--bw MHz] [--gi 0..3] [--frame-ms N] [--frames N] [--margin dB] [--mode M R] [--threads N] [--ti 0|1]\n"); return 2; }
     }
-    // SNR in dB at which each mode decodes on a flat channel (EN 302 755 table, 16200-bit frames, rounded up)
-    static const double thr[4][6] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3},
-                                     {9.9, 12.0, 13.5, 15.1, 16.1, 16.7}, {13.2, 16.1, 17.8, 20.0, 21.3, 22.0}};
+    // SNR in dB at which each mode decodes on a flat channel (EN 302 755 table, 16200-bit frames, rounded up; 1/3 and 2/5, T2-Lite: approximate)
+    static const double thr[4][8] = {{1.0, 2.2, 3.1, 4.1, 4.7, 5.2, -1.0, 0.1}, {6.0, 7.6, 8.9, 10.0, 10.8, 11.3, 3.6, 4.8},
+                                     {9.9, 12.0, 13.5, 15.1, 16.1, 16.7, 7.0, 8.4}, {13.2, 16.1, 17.8, 20.0, 21.3, 22.0, 10.0, 11.7}};
     static const char* mods[4] = {"QPSK", "16-QAM", "64-QAM", "256-QAM"};
-    static const char* rates[6] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6"};
+    static const char* rates[8] = {"1/2", "3/5", "2/3", "3/4", "4/5", "5/6", "1/3", "2/5"};
     printf("dvbt2_bench: %.3g MHz, guard 1/%d, %d frames per mode, noise %.1f dB above threshold\n", bw, 32 >> gi, frames, margin);
     printf("%-12s %6s %7s %9s | %8s %7s | %8s %7s %6s %5s\n", "mode", "blocks", "frame", "TS", "tx", "tx", "rx", "rx", "LDPC", "bad");
     printf("%-12s %6s %7s %9s | %8s %7s | %8s %7s %6s %5s\n", "", "", "ms", "kbit/s", "ms", "share", "ms", "share", "iter", "");
     std::mt19937 rng(99);
     int worst_tx = 0, worst_rx = 0;
     for (int mod = 0; mod < 4; mod++)
-        for (int cod = 0; cod < 6; cod++) {
+        for (int cod = 0; cod < 8; cod++) {
             if (one_mod >= 0 && (mod != one_mod || cod != one_cod)) continue;
             dvbt2_cfg_t c;
             if (dvbt2_mod_default_cfg(&c, mod, cod, gi, 0, bw, frame_ms)) { printf("%s %s: no valid frame\n", mods[mod], rates[cod]); continue; }

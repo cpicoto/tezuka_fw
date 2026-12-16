@@ -49,6 +49,9 @@ t "tx: unknown standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/st
 t "tx: no standard refused" 400 "j['code']=='bad_standard'" $TXP /api/tx/standard '{"t2_rate":"1/2"}'
 t "tx: time interleaving on" 200 "j['t2_ti']==1" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":1}'
 t "tx: time interleaving off" 200 "j['t2_ti']==0" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":0}'
+t "tx: T2-Lite rate taken" 200 "j['t2_rate']=='1/3' and j['muxrate_bps']>0" $TXP /api/tx/standard '{"standard":"dvbt2","t2_rate":"1/3"}'
+t "tx: T2-Lite in the list of modes" 200 "len(j['modes'])==32 and j['modes'][0]['rate']=='1/3'" $TXP '/api/tx/modes?standard=dvbt2&bw_mhz=2'
+t "tx: back to 3/5" 200 "j['t2_rate']=='3/5'" $TXP /api/tx/standard '{"standard":"dvbt2","t2_rate":"3/5"}'
 t "tx: bad time interleaving refused" 400 "j['code']=='bad_mode'" $TXP /api/tx/standard '{"standard":"dvbt2","t2_ti":2}'
 t "tx: bad rate refused" 400 "j['code']=='bad_mode'" $TXP /api/tx/standard '{"standard":"dvbt","t2_modulation":"64QAM","t2_rate":"7/8"}'
 t "tx: a refused request changed nothing" 200 "j['standard']=='dvbt2' and j['t2_modulation']=='QPSK' and j['t2_rate']=='3/5'" $TXP /api/tx/standard
@@ -57,7 +60,7 @@ t "tx: DVB-T2 at 6 MHz" 200 "j['bw_mhz']==6 and 6 in j['t2_bandwidths_mhz'] and 
 t "tx: DVB-T2 at 8 MHz" 200 "j['bw_mhz']==8" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":8}'
 t "tx: and back to 2 MHz" 200 "j['bw_mhz']==2" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":2}'
 for b in 1 1.7 2; do t "tx: DVB-T2 at $b MHz" 200 "j['bw_mhz']==$b and j['standard']=='dvbt2'" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"bw_mhz\":$b}"; done
-t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==24" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
+t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==32" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
 curl -s localhost:$RXP/api/status > "$T/before"
 t "rx: starts in DVB-T, DVB-T2 offered" 200 "j['standard']=='dvbt' and j['t2_supported'] and j['standards']==['dvbt','dvbt2']" $RXP /api/standard
 t "rx: to DVB-T2" 200 "j['standard']=='dvbt2'" $RXP /api/standard '{"standard":"dvbt2"}'
