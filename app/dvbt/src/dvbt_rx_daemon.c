@@ -1781,6 +1781,13 @@ static int tx_lo_is_active(void) {
     }
     return 0;
 }
+// For the re-lock watchdogs. While the board transmits the receive LO stays where it is: each jump of it
+// costs the transmitted signal a moment, measured as one or two lost blocks of a DVB-T2 signal per jump,
+// every 4.2 s for as long as the receiver hears something it cannot decode. The core restart
+// (fpga_restart_core) that follows is enough to start over.
+static void rx_wd_park(FpgaCtrl* fpga) {
+    if (!tx_lo_is_active()) rx_park_for_reacquire(fpga, 1);
+}
 // The transmitter is on the air and a receive bandwidth would need another sample clock (they share it)
 static int rx_clock_blocked(long want_fs) {
     char b[64];
@@ -4161,7 +4168,7 @@ static void* stage2_thread_fn(void* arg) {
                         if (t_gi_stall_start == 0.0) t_gi_stall_start = t1;
                         if ((t1 - t_gi_stall_start) >= 3.0 && (t1 - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 TS pkts — forcing clean FPGA re-acquisition\n");
-                            rx_park_for_reacquire(fp, 1);
+                            rx_wd_park(fp);
                             fpga_restart_core(fp);
                             t_last_reacq = t1;
                             t_gi_stall_start = 0.0;
@@ -5353,7 +5360,7 @@ int main(int argc, char** argv) {
                         if (t_gi_stall == 0.0) t_gi_stall = now;
                         if ((now - t_gi_stall) >= 3.0 && (now - t_last_reacq) >= 4.0) {
                             fprintf(stderr, "[rx_wd] GI locked 3s with 0 HW-FEC TS pkts — forcing clean FPGA re-acquisition\n");
-                            rx_park_for_reacquire(&fpga, 1);
+                            rx_wd_park(&fpga);
                             fpga_restart_core(&fpga);
                             t_last_reacq = now;
                             t_gi_stall = 0.0;
