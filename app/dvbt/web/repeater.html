@@ -416,6 +416,103 @@
 
 <script src="./mpegts.js"></script>
 <script>
+// ---- Change notice (issue 16) ---------------------------------------------------------------------
+// Several controllers share a board and only poll it. The daemons report who last changed their
+// configuration ("last_change" in the status JSON); when that moves and this page did not just send
+// a request itself, say who changed what.
+// Control claim: a request refused with 423 "control_claimed" means another controller holds the board
+// (an explicit claim, or it is transmitting). Ask the user; only on a yes take the claim over and send
+// the request again. A bar shows who holds the board, with a button to claim or release it.
+const chgNotice = (() => {
+  let own = 0, el = null, timer = 0;
+  const seen = {};
+  const f0 = window.fetch.bind(window);
+  let asking = null, bar = null, ctlBase = null, ctlHdr = null;
+  const ctlPost = (base, leaf, body, hdr) => f0(base + '/api/control/' + leaf, { method: 'POST', cache: 'no-store',
+    headers: Object.assign({}, hdr || {}, { 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+  window.fetch = async (u, o) => {
+    const post = o && String(o.method || '').toUpperCase() === 'POST';
+    if (post) own = Date.now();
+    const i = String(u).indexOf('/api/');
+    if (i >= 0 && o && o.headers) { ctlBase = String(u).slice(0, i); ctlHdr = o.headers; }
+    const r = await f0(u, o);
+    if (!post || r.status !== 423 || String(u).includes('/api/control/')) return r;
+    let j = null;
+    try { j = await r.clone().json(); } catch (e) {}
+    if (!j || j.error !== 'control_claimed') return r;
+    const c = j.control || {};
+    // one question at a time: a page that sends several requests asks once
+    if (!asking) asking = Promise.resolve(window.confirm(
+      `This board is in use by ${c.owner || c.owner_ip || 'another controller'}` + (c.purpose ? ` (${c.purpose})` : '') +
+      '.\n\nTake over control? Their session is told, and your change is then applied.')).finally(() => setTimeout(() => { asking = null; }, 1500));
+    if (!(await asking)) return r;
+    const t = await ctlPost(String(u).slice(0, i), 'claim', { override: true, purpose: 'web page' }, o.headers);
+    if (!t.ok) return r;
+    own = Date.now();
+    return f0(u, o);
+  };
+  function ctlBar(c) {
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:9998;max-width:92vw;padding:6px 10px;border-radius:8px;' +
+        'background:#1d2733;color:#dfe7ef;font:12px system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.4);display:flex;gap:8px;align-items:center';
+      const t = document.createElement('span'), b = document.createElement('button');
+      b.style.cssText = 'font:12px system-ui,sans-serif;padding:2px 8px;cursor:pointer';
+      b.addEventListener('click', async () => {
+        if (ctlBase === null) return;
+        const st = bar._c || {};
+        try {
+          if (st.claimed && st.mine) await ctlPost(ctlBase, 'release', {}, ctlHdr);
+          else if (!st.claimed) await ctlPost(ctlBase, 'claim', { purpose: 'web page', ttl_s: 600 }, ctlHdr);
+          else if (window.confirm(`Take over control from ${st.owner || st.owner_ip}?`))
+            await ctlPost(ctlBase, 'claim', { override: true, purpose: 'web page', ttl_s: 600 }, ctlHdr);
+        } catch (e) {}
+      });
+      bar.append(t, b);
+      document.body.appendChild(bar);
+    }
+    bar._c = c;
+    const who = c.owner || c.owner_ip || 'another controller';
+    bar.firstChild.textContent = !c.claimed ? 'Control: free'
+      : `Control: ${c.mine ? 'you' : who}` + (c.purpose ? ` (${c.purpose})` : '') + (c.auto ? '' : `, ${Math.ceil(c.expires_s / 60)} min left`);
+    bar.lastChild.textContent = !c.claimed ? 'Claim' : c.mine ? 'Release' : 'Take over';
+    bar.lastChild.style.display = (c.claimed && c.mine && c.auto) ? 'none' : '';
+    bar.style.background = (c.claimed && !c.mine) ? '#7a4a00' : '#1d2733';
+  }
+  // "mine" needs the requester, so ask the claim endpoint itself (every 5 s, once a base URL is known)
+  setInterval(async () => {
+    if (ctlBase === null || document.hidden || window.self !== window.top) return;   // an embedded page leaves the bar to its host
+    try {
+      const r = await f0(ctlBase + '/api/control/status', { cache: 'no-store', headers: ctlHdr || {} });
+      const j = await r.json();
+      if (j && j.control) ctlBar(j.control);
+    } catch (e) {}
+  }, 5000);
+  function show(text) {
+    if (!el) {
+      el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:9999;max-width:92vw;' +
+        'padding:10px 16px;border-radius:8px;background:#7a4a00;color:#fff;font:14px system-ui,sans-serif;' +
+        'box-shadow:0 4px 18px rgba(0,0,0,.45);cursor:pointer';
+      el.title = 'Click to dismiss';
+      el.addEventListener('click', () => { el.style.display = 'none'; });
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.style.display = '';
+    clearTimeout(timer);
+    timer = setTimeout(() => { el.style.display = 'none'; }, 20000);
+  }
+  return (what, s) => {
+    const c = s && s.last_change;
+    if (!c || typeof c.seq !== 'number') return;      // firmware without the notice
+    const prev = seen[what];
+    seen[what] = c.seq;
+    if (prev === undefined || prev === c.seq || c.seq === 0) return;
+    if (Date.now() - own < 3000) return;               // this page's own request
+    show(`${what} changed by ${c.by || c.ip || 'another controller'}: ${c.detail || c.event || ''}`);
+  };
+})();
 'use strict';
 const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
 if (IS_EMBED) document.body.classList.add('embedded');
@@ -901,6 +998,7 @@ async function pollRx() {
     if (r.status === 401) { showAuthGate(true); return; }
     showAuthGate(false);
     rxS = await r.json();
+    chgNotice('Receiver', rxS);
   } catch (e) { rxS = null; }
 }
 async function pollTx() {
@@ -908,6 +1006,7 @@ async function pollTx() {
     const r = await fetch(TX_BASE + '/api/tx/status', { cache: 'no-store', headers: authHeaders() });
     if (r.status === 401) { showAuthGate(true); return; }
     txS = await r.json();
+    chgNotice('Transmitter', txS);
   } catch (e) { txS = null; }
 }
 async function pollMux() {

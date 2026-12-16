@@ -3994,6 +3994,9 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     double mux_ovl_s = 0.0;
     uint64_t mux_ovf = 0;
     int mux_ovl = mux_overload_get(&g_mux, 0, &mux_ovl_s, &mux_ovf);
+    char chg_json[400], ctl_json[400];
+    dvbt_control_change_json(chg_json, sizeof(chg_json));   // who last changed the transmitter (issue 16)
+    dvbt_claim_status_json(ctl_json, sizeof(ctl_json));     // who holds the control claim, if anyone
 
     pthread_mutex_lock(&d->lock);
     char sessj[768];
@@ -4054,7 +4057,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
              "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
-             "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\"}",
+             "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\",\"last_change\":%s,\"control\":%s}",
              dev_name,
              d->want_run ? "true" : "false",
              d->on_air ? "true" : "false",
@@ -4097,7 +4100,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              sym_cnt, und_cnt, d->tx_stalls, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
              (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf,
              codec_name(vid_codec), vid_st, vid_pid, (d->on_air && codec_sniff_any_hevc(&g_tx_codec)) ? "true" : "false",
-             codec_name(__atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED)));
+             codec_name(__atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED)), chg_json, ctl_json);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -4756,6 +4759,35 @@ static void send_json_ex(int fd, int code, const char* status, const char* extra
 
 static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
+}
+
+// The automatic control claim of whoever started the transmitter lives as long as the transmission.
+// Armed in standby (waiting for a stream, the resting state of a station) is not a transmission:
+// the claim is not renewed there and runs out by itself, so nobody holds an idle board.
+static void* claim_auto_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        sleep(2);
+        pthread_mutex_lock(&g_tx.lock);
+        int want = g_tx.want_run, on = g_tx.on_air;
+        pthread_mutex_unlock(&g_tx.lock);
+        if (!want) dvbt_claim_auto_tick(0);
+        else if (on) dvbt_claim_auto_tick(1);
+    }
+    return NULL;
+}
+
+// Requests that change the transmitter's live configuration or key it: refused while another controller
+// holds the control claim (dvbt_auth.h). Not /api/tx/stop and /api/tx/inhibit: taking the station off
+// the air is never refused. Not the heartbeat, presets, pairing or admin endpoints.
+static int tx_path_needs_control(const char* path) {
+    static const char* const k[] = {
+        "/api/tx/start", "/api/tx/standard", "/api/tx/iq_gain", "/api/tx/atten", "/api/mux/config",
+        "/api/repeater/config", "/api/repeater/default_audio", "/api/repeater/mode",
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i)
+        if (strcmp(path, k[i]) == 0) return 1;
+    return 0;
 }
 
 // ============================================================================
@@ -5817,6 +5849,8 @@ int main(int argc, char** argv) {
     pthread_create(&mod_tid, NULL, tx_mod_thread, &g_tx);
     pthread_create(&rtmp_tid, NULL, rtmp_remux_thread, &g_tx);
     pthread_create(&ntp_tid, NULL, ntp_sync_thread, &g_tx);
+    pthread_t claim_tid;
+    if (pthread_create(&claim_tid, NULL, claim_auto_thread, NULL) == 0) pthread_detach(claim_tid);
     perf_start(perf_tx_status_cb, &g_stop);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -6091,8 +6125,19 @@ int main(int argc, char** argv) {
             // All remaining endpoints are for paired devices only
             int req_role = DVBT_ROLE_NONE;
             char req_user[32] = {0};
+            char req_key[64], ctl_j[960], ctl_what[64];
+            int ctl_code = 0;
+            dvbt_claim_request_key(req, raw_path, client_ip, req_key, sizeof(req_key));
+            snprintf(ctl_what, sizeof(ctl_what), "%.8s %.50s", method, path);
             if (!dvbt_auth_check_request_role(req, raw_path, req_user, sizeof(req_user), &req_role)) {
                 send_json_ex(cfd, 401, "Unauthorized", NULL, "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}");
+            } else if ((ctl_code = dvbt_claim_http(method, path, body, req_key, req_user, client_ip,
+                                                   dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
+                // control claim: /api/control/status, /claim, /release (dvbt_auth.h)
+                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error", NULL, ctl_j);
+            } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
+                       dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
+                send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/devices") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
@@ -6682,7 +6727,7 @@ int main(int argc, char** argv) {
                                  nm, g_mux.aux.enabled ? "on" : "off", g_mux.aux.port, g_mux.aux.testcard ? "on" : "off",
                                  g_mux.default_audio_pid);
                         pthread_mutex_unlock(&g_mux.lock);
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), is_da ? "REPEATER_AUDIO" : "REPEATER_CONFIG", dt);
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), is_da ? "REPEATER_AUDIO" : "REPEATER_CONFIG", dt);
                         char rj[2048];
                         repeater_config_json(&g_mux, rj, sizeof(rj));
                         send_json(cfd, rj);
@@ -6737,7 +6782,7 @@ int main(int argc, char** argv) {
                         send_json_ex(cfd, code, code == 400 ? "Bad Request" : "Conflict", NULL, ej);
                     } else {
                         if (ev[0]) {
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), ev, dt);
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), ev, dt);
                             fprintf(stderr, "[tx] %s\n", dt);
                         }
                         char rj[3072];
@@ -6750,7 +6795,7 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf/stream") == 0) {
                 if (perf_handle_stream(cfd, raw_path)) continue;  // cfd now owned by the perf stream thread
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/status") == 0) {
-                char j[4096];
+                char j[6144];
                 build_tx_status_json_ex(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
@@ -6776,7 +6821,7 @@ int main(int argc, char** argv) {
                         char dt[64];
                         snprintf(dt, sizeof(dt), "%s (T2 mode %s %s)", g_tx_standard == 1 ? "DVB-T2" : "DVB-T",
                                  t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod));
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STANDARD", dt);
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STANDARD", dt);
                     }
                     send_json_ex(cfd, rc, rc == 200 ? "OK" : rc == 400 ? "Bad Request" : "Conflict", NULL, j);
                 }
@@ -6996,8 +7041,9 @@ int main(int argc, char** argv) {
                                      lt2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
                                      tx_rf_port_active(g_tx.fpga),
                                      g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
-                            char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
+                            dvbt_claim_auto_take(req_key, req_user, client_ip);   // holds the board while on the air
+                            char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                         }
                     }
@@ -7030,9 +7076,10 @@ int main(int argc, char** argv) {
                     pthread_mutex_unlock(&g_tx.lock);
                     if (!was_disarmed) {
                         rf_tx_mute();
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
+                        dvbt_claim_auto_tick(0);                                  // off the air: the automatic claim ends
                     }
-                    char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/iq_gain") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
@@ -7050,7 +7097,7 @@ int main(int argc, char** argv) {
                         tx_rf_prefs_save(&g_tx);
                         pthread_mutex_unlock(&g_tx.lock);
                     }
-                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[6144]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/atten") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
@@ -7067,7 +7114,7 @@ int main(int argc, char** argv) {
                         pthread_mutex_unlock(&g_tx.lock);
                         if (live) rf_tx_set_atten(att);
                     }
-                    char j[4096]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[6144]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/operator") == 0) {
                 char j[512];
@@ -7119,7 +7166,7 @@ int main(int argc, char** argv) {
                         pthread_mutex_unlock(&g_tx.lock);
                         save_callsign(clean_cs);
                     }
-                    char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/inhibit") == 0) {
                 int inh = 1;
@@ -7157,9 +7204,9 @@ int main(int argc, char** argv) {
                     int do_mute = (inh && !g_tx.sdr_disarmed) ? 1 : 0;
                     pthread_mutex_unlock(&g_tx.lock);
                     if (do_mute) rf_tx_mute();
-                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "TX_INHIBIT",
+                    dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_INHIBIT",
                                     inh ? "TX INHIBIT enabled" : "TX INHIBIT cleared");
-                    char j[4096]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else {
                 const char* r = "HTTP/1.1 404 Not Found\r\n" DVBT_SEC_HDRS "Content-Length: 9\r\nConnection: close\r\n\r\nNot Found";

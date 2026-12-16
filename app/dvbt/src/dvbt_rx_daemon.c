@@ -1501,6 +1501,9 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
         snprintf(input_note, sizeof(input_note), "Input very strong (AGC gain %.0f dB): the front end may be overloaded, "
                  "reduce the level into the receiver", gain_db);
     snprintf(rx_note, sizeof(rx_note), "%s%s%s", tps_note, (tps_note[0] && input_note[0]) ? ". " : "", input_note);
+    char chg_json[400], ctl_json[400];
+    dvbt_control_change_json(chg_json, sizeof(chg_json));   // who last retuned this receiver (issue 16)
+    dvbt_claim_status_json(ctl_json, sizeof(ctl_json));     // who holds the control claim, if anyone
     double fcfo = 0.0, mer_db = -1.0, carrier_hz = 0.0;
     uint32_t dma_w = 0;
     if (w->fpga && w->fpga->regs) {
@@ -1637,6 +1640,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
              "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,\"tps\":%s,\"rx_note\":\"%s\","
              "\"input_strong\":%s,\"input_note\":\"%s\",\"input_strong_gain_db\":%.0f,"
+             "\"last_change\":%s,\"control\":%s,"
              "\"decoder\":%s,\"capabilities\":%s,\"locks\":%s,\"cfo_hz\":%.1f,\"ts_bitrate_bps\":%lld,"
              "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,\"stage2_pct\":%.0f,\"ber_every\":%d},"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,"
@@ -1656,7 +1660,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              smooth_taps, smooth_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
              ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db, tps_json, rx_note,
-             input_strong ? "true" : "false", input_note, rx_strong_gain_db(freq_hz),
+             input_strong ? "true" : "false", input_note, rx_strong_gain_db(freq_hz), chg_json, ctl_json,
              decoder_json, caps_json, locks_json, cfo_hz, ts_bps,
              cpu_tot, cpu_main, cpu_acs, cpu_ber, cpu_st2, g_pv_every,
              codec_name(vid_codec), vid_st, vid_pid,
@@ -2232,11 +2236,24 @@ static void* http_worker_fn(void* arg) {
             char req_user[32] = {0};
             char client_ip[48] = "local";
             dvbt_auth_client_ip(req, peer_ip, client_ip);
+            char req_key[64], ctl_j[960], ctl_what[64];
+            int ctl_code = 0;
+            dvbt_claim_request_key(req, raw_path, client_ip, req_key, sizeof(req_key));
+            snprintf(ctl_what, sizeof(ctl_what), "%.8s %.50s", method, path);
 
             if (!dvbt_auth_check_request_role(req, raw_path, req_user, sizeof(req_user), &req_role)) {
                 send_rc = send_json_resp(cfd, 401, "Unauthorized",
                                          "{\"ok\":false,\"auth_required\":true,\"error\":\"Authentication required\"}",
                                          keep_alive, 1);
+            } else if ((ctl_code = dvbt_claim_http(method, path, hdr_end ? hdr_end + 4 : "", req_key, req_user, client_ip,
+                                                   dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
+                // control claim: /api/control/status, /claim, /release (dvbt_auth.h; shared with the TX daemon)
+                send_rc = send_json_resp(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error",
+                                         ctl_j, keep_alive, 1);
+            } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/config") == 0 || strcmp(path, "/api/standard") == 0 || strcmp(path, "/api/repeat") == 0) &&
+                       dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
+                // another controller holds the board: no retune, no repeater feed change
+                send_rc = send_json_resp(cfd, 423, "Locked", ctl_j, keep_alive, 1);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
                 char jbuf[8192];
                 build_status_json(w, jbuf, sizeof(jbuf), 1, "");
@@ -2365,7 +2382,7 @@ static void* http_worker_fn(void* arg) {
                         if (want != g_rx_standard || (want == 1 && fabs(bw_i - was_bw) > 0.05)) rx_std_save(want, bw_i);
                         if (want != g_rx_standard) {
                             g_rx_standard = want;
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD",
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD",
                                             want ? "DVB-T2" : "DVB-T");
                         }
                         tps_reset();
@@ -2388,7 +2405,7 @@ static void* http_worker_fn(void* arg) {
                         {
                             char dt[96];
                             snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.2g MHz, FEC %s)", freq_mhz, bw_i, fec_rate_text());
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_TUNE", dt);
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_TUNE", dt);
                         }
                         char jbuf[8192];
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
@@ -2444,7 +2461,7 @@ static void* http_worker_fn(void* arg) {
                         rx_tune_note(g_cached_freq_hz, bw, g_rf_port, g_cached_gmode, (int)g_cached_gain_db);
                         char dt[48];
                         snprintf(dt, sizeof(dt), "%s, %.2g MHz", want ? "DVB-T2" : "DVB-T", bw);
-                        dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD", dt);
+                        dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD", dt);
                         tps_reset();
                         if (w->fpga && w->fpga->regs) {
                             w->fpga->fec_auto = w->fpga->fec_auto_default;
@@ -2515,7 +2532,7 @@ static void* http_worker_fn(void* arg) {
                     } else {
                         if (want != g_repeat_out) {
                             g_repeat_out = want;
-                            dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), want ? "RX_REPEAT_ON" : "RX_REPEAT_OFF",
+                            dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), want ? "RX_REPEAT_ON" : "RX_REPEAT_OFF",
                                             want ? "Repeater feed to TX udp :5000 on" : "Repeater feed off");
                             fprintf(stderr, "[repeat] feed to 127.0.0.1:%d %s\n", REPEAT_UDP_PORT, want ? "on" : "off");
                         }

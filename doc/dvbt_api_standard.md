@@ -153,6 +153,7 @@ about 3 s after the last change). Older firmware starts at 2400 MHz after every 
 | 400 | `bad_bandwidth` | `/api/standard` | `bw_mhz` is not 1 to 8 |
 | 401 | | all | not paired (`auth_required`) |
 | 403 | | all | the role is too low; on the receiver also `"net_lock":true`: only admins may change it during a net |
+| 423 | `control_claimed` | all that change something | another controller holds the board and the board enforces it (`doc/dvbt_repeater_dev.md`, "Control claim"); not the default |
 | 409 | `t2_unsupported` | all | the bitstream has no DVB-T2 |
 | 409 | `t2_bandwidth` | all | too wide for DVB-T2; `t2_bandwidths_mhz` lists what works |
 | 409 | `on_air` | `/api/tx/standard` | on the air, or about to be: stop transmitting first |

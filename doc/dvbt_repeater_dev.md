@@ -562,3 +562,51 @@ For the aux input change (no hardware):
   the same before and after mapping (450..500 ms for this card), across loops.
   With a card that has audio and `default_audio_pid = 0x645`, the PMT lists
   0x645 before 0x642.
+
+## Control claim (several controllers on one board)
+
+Every paired device is an admin and clients only poll, so two controllers can change one board
+without knowing about each other. The control claim is a soft lock shared by both daemons
+(`/tmp/dvbt_control_claim.json`, gone at reboot). The endpoints exist on both ports.
+
+| Request | Body | Result |
+|---|---|---|
+| `GET /api/control/status` | | `{"ok":true,"control":{"claimed":true,"owner":"Bench PC","owner_ip":"..","purpose":"bench matrix","auto":false,"since_s":40,"expires_s":560,"mine":true}}` |
+| `POST /api/control/claim` | `{"purpose":"bench matrix","ttl_s":600,"override":false}` (all optional; `ttl_s` 10 to 43200, default 120) | claims or renews; 423 when another controller holds it and `override` is not true |
+| `POST /api/control/release` | `{"override":false}` | releases; 423 for another controller's claim without `override` |
+
+The owner is the paired device (its id), or the client address when pairing is off. The status JSON of
+both daemons carries the same object as `control`, without `mine`.
+
+While a claim is held and the board is in enforcing mode (see below), these requests from any other controller are refused with
+`423 {"ok":false,"code":"control_claimed","error":"control_claimed","message":"In use by ...","control":{...}}` and logged as
+`CONTROL_BLOCKED`:
+
+- receiver: `POST /api/config`, `/api/standard`, `/api/repeat`
+- transmitter: `POST /api/tx/start`, `/api/tx/standard`, `/api/tx/iq_gain`, `/api/tx/atten`, `/api/mux/config`,
+  `/api/repeater/config`, `/api/repeater/default_audio`, `/api/repeater/mode`
+
+`POST /api/tx/stop` and `/api/tx/inhibit` are never refused: anybody may take the station off the air.
+
+Taking over is a separate, deliberate step: `POST /api/control/claim` with `"override":true`, then
+the request again. The take-over is logged as `CONTROL_OVERRIDE` and shows up as `last_change`, so the
+previous owner's page says who took the board. The web pages ask the user before doing this.
+
+Automatic claim: the controller that starts the transmitter holds the board while it is on the air
+(`"auto":true`, purpose `transmitting`), unless it already holds an explicit claim. It ends at TX stop
+or inhibit, 30 s after the transmitter falls back to standby (armed, waiting for a stream), and 30 s
+after the TX daemon dies.
+
+Two modes. Warn-only is the default: claims are kept and shown (`"enforced":false`), another
+controller's request goes through and is logged as `CONTROL_WARN`, and the owner learns of it through
+`last_change`. Clients without a take-over dialog (the phone and Windows apps) keep working.
+Enforcing: with the word `enforce` in `/boot/dvbt/control_claim_mode`, the refusals described above
+apply (`"enforced":true`). Claiming a board that another controller holds needs `override` in both modes.
+
+A script that needs the board for a long run claims it first and renews before `ttl_s` runs out:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -d '{"purpose":"bench matrix","ttl_s":900}' http://$BOARD:8089/api/control/claim
+```
+
+If the renewal answers 423, somebody took the board over: stop and report instead of carrying on.

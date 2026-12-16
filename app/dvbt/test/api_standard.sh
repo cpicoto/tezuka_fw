@@ -10,7 +10,7 @@ trap 'kill $TX $RX 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
 mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt || exit 1
 echo '{"pairing":false}' > /boot/dvbt/auth.json
 ${CC:-gcc} -shared -fPIC -O1 -o "$T/shim.so" test/devmem_shim.c -ldl || exit 1
-export DEVMEM_FILE="$T/mem" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard
+export DEVMEM_FILE="$T/mem" DVBT_CLAIM_FILE="$T/claim.json" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard
 
 poke() { python3 - "$T/mem" "$@" <<'P'
 import struct, sys
@@ -33,7 +33,7 @@ stop() { kill $TX $RX; wait $TX $RX 2>/dev/null; }
 t() {
     local c; if [ -n "$6" ]; then c=$(curl -s -m 5 -o "$T/o" -w '%{http_code}' -d "$6" "localhost:$4$5"); else c=$(curl -s -m 5 -o "$T/o" -w '%{http_code}' "localhost:$4$5"); fi
     if [ "$c" = "$2" ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$T/o" "$3"
-    then echo "PASS $1"; else echo "FAIL $1 (HTTP $c): $(head -c 300 "$T/o")"; fail=1; fi
+    then echo "PASS $1"; else echo "FAIL $1 (HTTP $c): $(head -c 300 "$T/o") ... $(tail -c 200 "$T/o")"; fail=1; fi
 }
 ctrl() { python3 -c 'import struct,sys; f=open(sys.argv[1],"rb"); f.seek(int(sys.argv[2],16)); print("%08X" % struct.unpack("<I",f.read(4)))' "$T/mem" $1; }
 
@@ -109,6 +109,30 @@ t "repeater: unknown codec ignored" 200 "j['ok']" $TXP /api/repeater/config '{"a
 stop; start 000700FF 0006007F
 t "repeater: the choice is kept over a restart" 200 "j['aux_testcard'] and j['aux_testcard_codec']=='hevc'" $TXP /api/repeater/config
 stop; rm -f /boot/dvbt/test_one*
+
+echo "== who changed the board, and the control claim (issue 16)"
+rm -f "$DVBT_CLAIM_FILE"
+start 000700FF 0006007F
+t "no change yet" 200 "j['last_change']=={'seq':0} and j['control']=={'claimed':False}" $TXP /api/tx/status
+t "tx: switch" 200 "j['ok']" $TXP /api/tx/standard '{"standard":"dvbt2"}'
+t "tx: the status says who switched" 200 "j['last_change']['seq']==1 and j['last_change']['event']=='TX_STANDARD'" $TXP /api/tx/status
+t "rx: switch" 200 "j['standard']=='dvbt2'" $RXP /api/standard '{"standard":"dvbt2"}'
+t "rx: the status says who switched" 200 "j['last_change']['seq']==1 and j['last_change']['event']=='RX_STANDARD'" $RXP /api/status
+t "claim" 200 "j['control']['mine'] and j['control']['purpose']=='test'" $TXP /api/control/claim '{"purpose":"test","ttl_s":60}'
+t "both daemons show it" 200 "j['control']['claimed'] and not j['control']['enforced']" $RXP /api/status
+# another controller: the same file with another owner
+sed -i 's/"key":"[^"]*"/"key":"ip:192.0.2.1"/; s/"name":"[^"]*"/"name":"Other"/' "$DVBT_CLAIM_FILE"
+t "warn only: goes through" 200 "j['ok']" $RXP /api/standard '{"standard":"dvbt"}'
+grep -q CONTROL_WARN /boot/dvbt/access.log && echo "PASS and is logged" || { echo "FAIL no CONTROL_WARN in the access log"; fail=1; }
+echo enforce > /boot/dvbt/control_claim_mode
+t "enforced: receiver refused" 423 "j['code']=='control_claimed'" $RXP /api/standard '{"standard":"dvbt2"}'
+t "enforced: transmitter refused" 423 "j['code']=='control_claimed' and 'Other' in j['message']" $TXP /api/tx/standard '{"standard":"dvbt"}'
+t "enforced: stop never refused" 200 "True" $TXP /api/tx/stop '{}'
+t "claim needs override" 423 "not j['ok']" $TXP /api/control/claim '{}'
+t "take over" 200 "j['control']['mine']" $TXP /api/control/claim '{"override":true}'
+t "then it goes through" 200 "j['ok']" $TXP /api/tx/standard '{"standard":"dvbt"}'
+t "release" 200 "not j['control']['claimed']" $TXP /api/control/release '{}'
+stop; rm -f /boot/dvbt/control_claim_mode
 
 echo "== constellation from TPS (issue 19): a 64-QAM 1/2 signal also decodes as 16-QAM 3/4"
 tps() {   # STATUS constellation rate: three TPS frames, GI 1/32
