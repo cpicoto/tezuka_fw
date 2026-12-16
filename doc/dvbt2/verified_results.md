@@ -276,6 +276,10 @@ stand for 1 and 1.5 times on a board:
   7 s instead of 18 to lock 8 kHz off, 20 to 23 s instead of 38 and more at 20 kHz (search range 40), and no frame is lost
   after the lock. Locked over the air from -30 to +40 kHz; within 1 to 3 s for offsets of 2 kHz and less.
 - **A cleared device name became `(null)` (issue 3): fixed.**
+- **A width chosen before any frequency was lost; a receiver restarted in DVB-T2 at 1.7 MHz while the board transmits did
+  not tune: both fixed** (56d3472), checked on boards. PlutoSky R2 without saved settings: 3 MHz chosen, still 3 MHz after
+  a restart of the board. LibreSDR on the air in 1.7 MHz DVB-T2: its receive daemon restarted, came back on 435.25 MHz with
+  the sample rate of 5535211, and the transmission went on with 0 underruns.
 
 ### Time interleaving (issue 65)
 
@@ -342,7 +346,27 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
 | 2 MHz 64-QAM 5/6; 256-QAM 2/3 | 18012; 17248 | 0 |
 
 - The bad blocks came in bursts of 11 to 27 together with a dip of the MER to 15 to 17 dB. The same dip shows in DVB-T, so
-  it is short interference at this receiver and not the decoder.
+  it is not the decoder alone.
+- Longer runs in the same direction (image of 56d3472, H.265 720p at 3.2 Mbit/s and null packets, 272 to 274 s each, from
+  the lock to the end), MER about 23 dB. No broken or skipped frame within a run, no underrun at the transmitter:
+
+  | Mode | Blocks | Bad blocks | Packets not delivered |
+  |---|---|---|---|
+  | 6 MHz 16-QAM 2/3, two runs | 337125; 337376 | 1; 3 | 1; 10 |
+  | 6 MHz 64-QAM 2/3 | 505755 | 93 | 630 |
+  | 6 MHz 256-QAM 2/3 | 656155 | 1784 | 12175 |
+
+- So the PlutoSky R2 at this bench is good for 16-QAM; at 64-QAM and 256-QAM the picture is disturbed now and then. The
+  bursts come about every 31 s with 64-QAM 2/3 and every 20 s with 256-QAM 2/3, for a fraction of a second, with a dip of
+  the MER. They are plain LDPC failures: no overrun and no lost record in the FPGA.
+- The transmitter is not the cause: the TBS 5530 recorded 150 s of the same 256-QAM transmission, while the PlutoSky R2
+  had its bursts, with 4 continuity errors, all in the first 0.2 % of the recording.
+- Tried on the PlutoSky R2 with 256-QAM 2/3, and the bursts stayed: a fixed receive gain of 40 dB, the DC offset and
+  quadrature tracking of the AD9363 off one by one and together, a frequency offset of 408 Hz, 1227 Hz and about 0 (by way
+  of `xo_correction`), and, with 64-QAM, the Dashboard closed. **The cause is not known.** That the interval changes with
+  the mode speaks against interference from outside alone.
+- The Dashboard card for the choice of the FPGA file, on the PlutoSky R2 itself (port 8089): it shows the decoder in use,
+  both buttons change the choice, and it asks for the restart.
 - The installed image, started normally with the decoder chosen (`dvbt_t2fpga on`): PlutoSky R2 to LibreSDR, 6 MHz
   256-QAM 2/3, H.265 720p, 258 s: 4048 frames, 643548 blocks, 4515105 packets, 0 bad.
 - A damaged decoder file: the board restarted by itself, came up with the normal FPGA file and reported `failed`.
@@ -354,6 +378,7 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
 - 10-minute runs with a weak signal.
 - H.265 from OBS.
 - The hardware decoder with weak signals.
+- Why the PlutoSky R2 loses a few blocks every 20 to 30 s at 64-QAM and 256-QAM (section 6, hardware decoder).
 - Set-top boxes and any commercial receiver other than the TBS 5530.
 
 ## 8. Projects this builds on
