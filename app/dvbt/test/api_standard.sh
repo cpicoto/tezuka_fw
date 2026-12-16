@@ -10,7 +10,7 @@ trap 'kill $TX $RX 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
 mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt || exit 1
 echo '{"pairing":false}' > /boot/dvbt/auth.json
 ${CC:-gcc} -shared -fPIC -O1 -o "$T/shim.so" test/devmem_shim.c -ldl || exit 1
-export DEVMEM_FILE="$T/mem" DVBT_CLAIM_FILE="$T/claim.json" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard
+export DEVMEM_FILE="$T/mem" DVBT_CLAIM_FILE="$T/claim.json" DVBT_DEVNAME_OWN_FILE="$T/devname" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard
 
 poke() { python3 - "$T/mem" "$@" <<'P'
 import struct, sys
@@ -109,6 +109,15 @@ t "repeater: unknown codec ignored" 200 "j['ok']" $TXP /api/repeater/config '{"a
 stop; start 000700FF 0006007F
 t "repeater: the choice is kept over a restart" 200 "j['aux_testcard'] and j['aux_testcard_codec']=='hevc'" $TXP /api/repeater/config
 stop; rm -f /boot/dvbt/test_one*
+
+echo "== device name in the service name (issue 3)"
+start 000700FF 0006007F
+t "service name is the call sign" 200 "j['service_name']=='' and ' ' not in j['service_name_on_air']" $TXP /api/repeater/config
+echo 'Site A (hill) "x' > "$T/devname"; sleep 2.5
+t "with the device name after it, quotes left out" 200 "j['service_name']=='' and j['service_name_on_air'].endswith(' Site A (hill) x')" $TXP /api/repeater/config
+echo 'A name of thirty-two characters.' > "$T/devname"; sleep 2.5
+t "too long together: the call sign alone" 200 "' ' not in j['service_name_on_air']" $TXP /api/repeater/config
+rm "$T/devname"; stop
 
 echo "== who changed the board, and the control claim (issue 16)"
 rm -f "$DVBT_CLAIM_FILE"

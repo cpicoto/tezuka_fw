@@ -199,6 +199,7 @@ typedef struct {
     // output stats
     uint64_t   out_pkts, null_pkts, si_pkts, data_pkts;
     char       callsign[32];
+    char       device[33];                    // the device name the owner has set ("" = none): for the default names below
     int        map_gen_sent[MUX_MAX_SRC];   // ES map generation last signalled in a PMT
     int        pend_remap;                  // the pending SI holds a changed PMT: media waits behind it
     // WW7T directory: built on its timer, sent only at a section boundary of PID 0x643
@@ -679,9 +680,14 @@ static inline size_t mux_rebuild(uint8_t* sec, size_t len, uint8_t ver) {
     return len;
 }
 
+// Without a configured name, service 1 is called "CALL device name" (the call sign alone when that is over 32 characters)
 static inline void mux_service_name(const Mux* m, const MuxSource* s, int i, char* out, size_t n) {
+    const char* call = m->callsign[0] ? m->callsign : "TEZUKA";
     if (s->name[0]) snprintf(out, n, "%s", s->name);
-    else if (i == 0) snprintf(out, n, "%s", m->callsign[0] ? m->callsign : "TEZUKA");
+    else if (i == 0) {
+        int l = m->device[0] ? snprintf(out, n, "%s %s", call, m->device) : 99;
+        if (l > 32 || (size_t)l >= n) snprintf(out, n, "%s", call);
+    }
     else snprintf(out, n, "%.20s Spectrum", m->callsign[0] ? m->callsign : "TEZUKA");
 }
 
@@ -835,7 +841,9 @@ static inline void mux_services(Mux* m, SiService* sv, int* n, int64_t now_ns, i
         o->running = (uint8_t)mux_src_running_lk(s, now_ns);
         if (i == 0 && m->lay_aux) o->running = 1;      // the aux input (or test card) is on air in service 1
         o->eit_pf = (uint8_t)eit_ok;
-        snprintf(o->provider, sizeof(o->provider), "%s", s->provider[0] ? s->provider : "TEZUKA");
+        // "TEZUKA" is the default that configuration files from before the device name hold
+        int own = s->provider[0] && strcmp(s->provider, "TEZUKA") != 0;
+        snprintf(o->provider, sizeof(o->provider), "%s", own ? s->provider : m->device[0] ? m->device : "TEZUKA");
         mux_service_name(m, s, i, o->name, sizeof(o->name));
     }
 }

@@ -32,7 +32,8 @@ STATIC_FPGA=$(grep '^fpga '       /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 # Device name: a friendly name for this board (u-boot env device_name, set from the
 # Dashboard's Operator page). Default: the board model's first word and the last 4 hex
 # digits of the Ethernet MAC, e.g. LibreSDR-3A7F. The name in use is mirrored to
-# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd).
+# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd), and to
+# DEVICE_NAME_FILE.own only while it is one the owner has set (it goes into the DVB service name).
 DEVICE_NAME_FILE=/tmp/device_name
 _dn_mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
 _dn_mac=${_dn_mac//:/}
@@ -47,6 +48,8 @@ device_name_v () {
   REPLY=${FWENV[device_name]:-$STATIC_DEVICE_NAME_DEFAULT}
   if [ "$REPLY" != "$DEVICE_NAME_LAST" ]; then
     printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.tmp" && mv -f "$DEVICE_NAME_FILE.tmp" "$DEVICE_NAME_FILE"
+    if [ -n "${FWENV[device_name]}" ]; then printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.own"
+    else rm -f "$DEVICE_NAME_FILE.own"; fi
     DEVICE_NAME_LAST=$REPLY
   fi
 }

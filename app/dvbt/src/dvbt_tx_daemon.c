@@ -4767,6 +4767,11 @@ static void send_json(int fd, const char* j) {
 static void* claim_auto_thread(void* arg) {
     (void)arg;
     for (;;) {
+        char own[DVBT_DEVNAME_MAX + 1] = "";            // the Dashboard may change it at any time
+        (void)dvbt_device_name_own(own, sizeof(own));
+        pthread_mutex_lock(&g_mux.lock);
+        snprintf(g_mux.device, sizeof(g_mux.device), "%s", own);
+        pthread_mutex_unlock(&g_mux.lock);
         sleep(2);
         pthread_mutex_lock(&g_tx.lock);
         int want = g_tx.want_run, on = g_tx.on_air;

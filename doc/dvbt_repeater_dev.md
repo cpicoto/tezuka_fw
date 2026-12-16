@@ -299,8 +299,8 @@ Access log `REPEATER_CONFIG`.
 
 | Key | Type | Rule |
 |---|---|---|
-| `service_name` | string | service 1 name in the SDT / directory; up to 32 chars; "" = callsign |
-| `provider_name` | string | up to 32 chars; "" = "TEZUKA" |
+| `service_name` | string | service 1 name in the SDT / directory; up to 32 chars; "" = callsign, followed by the device name when the owner has set one on the Dashboard |
+| `provider_name` | string | up to 32 chars; "" (or the old default "TEZUKA") = the device name the owner has set, else "TEZUKA" |
 | `aux_enabled` | bool | aux input on / off |
 | `aux_port` | int | 0 (no endpoint) or 1024..65535, not 5000 |
 | `aux_group` | string | "" or an IPv4 multicast address |
