@@ -346,7 +346,7 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
 | 2 MHz 64-QAM 5/6; 256-QAM 2/3 | 18012; 17248 | 0 |
 
 - The bad blocks came in bursts of 11 to 27 together with a dip of the MER to 15 to 17 dB. The same dip shows in DVB-T, so
-  it is not the decoder alone.
+  it is not the decoder: see the next points.
 - Longer runs in the same direction (image of 56d3472, H.265 720p at 3.2 Mbit/s and null packets, 272 to 274 s each, from
   the lock to the end), MER about 23 dB. No broken or skipped frame within a run, no underrun at the transmitter:
 
@@ -356,15 +356,25 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
   | 6 MHz 64-QAM 2/3 | 505755 | 93 | 630 |
   | 6 MHz 256-QAM 2/3 | 656155 | 1784 | 12175 |
 
-- So the PlutoSky R2 at this bench is good for 16-QAM; at 64-QAM and 256-QAM the picture is disturbed now and then. The
-  bursts come about every 31 s with 64-QAM 2/3 and every 20 s with 256-QAM 2/3, for a fraction of a second, with a dip of
+- At 64-QAM and 256-QAM the picture is disturbed now and then at this bench. The bursts come about every 31 s with 64-QAM 2/3 and every 20 s with 256-QAM 2/3, for a fraction of a second, with a dip of
   the MER. They are plain LDPC failures: no overrun and no lost record in the FPGA.
 - The transmitter is not the cause: the TBS 5530 recorded 150 s of the same 256-QAM transmission, while the PlutoSky R2
   had its bursts, with 4 continuity errors, all in the first 0.2 % of the recording.
 - Tried on the PlutoSky R2 with 256-QAM 2/3, and the bursts stayed: a fixed receive gain of 40 dB, the DC offset and
   quadrature tracking of the AD9363 off one by one and together, a frequency offset of 408 Hz, 1227 Hz and about 0 (by way
-  of `xo_correction`), and, with 64-QAM, the Dashboard closed. **The cause is not known.** That the interval changes with
-  the mode speaks against interference from outside alone.
+  of `xo_correction`), and, with 64-QAM, the Dashboard closed.
+- **The cause is other transmitters near 433 MHz**, found with DVB-T 6 MHz 64-QAM 2/3 and the normal FPGA file, where the
+  same bursts show as jumps of the Reed-Solomon corrections:
+  - With nothing of ours on the air both boards hear a short two-tone signal on 432.94 and 433.05 MHz, often 30.7 s
+    apart, as a wireless sensor sends. It is inside a 6 MHz channel on 435.25 MHz and outside a 2 MHz one.
+  - Both also hear a carrier of 0.1 to 0.2 s every 17 to 24 s. Its place in the spectrum depends on the board and on the
+    tuning, so it is probably far from the channel and folded in by the receiver. Its real frequency is not known.
+  - Reception and spectrum logged together for 180 s on the PlutoSky R2: each of the 6 two-tone signals and 9 carriers
+    falls together with a jump of the corrections or with damaged packets (20 of 2223041 in all).
+  - The LibreSDR receiving its own transmission meanwhile: 2518495 packets, 0 corrections, so what it sends is clean.
+  - The DVB-T2 runs were not logged with the spectrum; that their bursts have the same cause follows from the intervals.
+  - A remedy is a channel without such signals, a filter or a better antenna position, or a stronger signal. DVB-T2 time
+    interleaving may help, but the hardware decoder does not do it. None of this was tried.
 - The Dashboard card for the choice of the FPGA file, on the PlutoSky R2 itself (port 8089): it shows the decoder in use,
   both buttons change the choice, and it asks for the restart.
 - The installed image, started normally with the decoder chosen (`dvbt_t2fpga on`): PlutoSky R2 to LibreSDR, 6 MHz
@@ -378,7 +388,7 @@ The PlutoSky R2 with its own decoder file, receiving on RX2 from the LibreSDR TX
 - 10-minute runs with a weak signal.
 - H.265 from OBS.
 - The hardware decoder with weak signals.
-- Why the PlutoSky R2 loses a few blocks every 20 to 30 s at 64-QAM and 256-QAM (section 6, hardware decoder).
+- A remedy for the short interference near 433 MHz in a 6 MHz channel on 435.25 MHz (section 6, hardware decoder).
 - Set-top boxes and any commercial receiver other than the TBS 5530.
 
 ## 8. Projects this builds on
