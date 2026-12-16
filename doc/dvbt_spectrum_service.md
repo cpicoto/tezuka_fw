@@ -98,6 +98,8 @@ PlutoSky R2 as the receiver, LibreSDR as the repeater, 435.25 MHz, -10 dB.
 - Stream from the board to a PC, 35 s: no continuity errors, PCR at most 49 ms
   apart, PAT at most 250 ms apart, every picture decodes. Program and encoder
   together use about 12 % of one processor (without sweep).
+- The same for 12 minutes with the installed image: 17973 pictures, no continuity errors,
+  PCR at most 48 ms apart, memory use unchanged, 11.5 % of one processor.
 - Band 432 to 442 MHz with seven markers and the sweep: the whole plot filled,
   the receiver back on its frequency and filter after each look.
 - A marker moved while the stream ran: new place in the picture, no error in the
