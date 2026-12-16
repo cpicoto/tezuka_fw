@@ -22,8 +22,8 @@ daemon, because receiving takes much more processor time than transmitting. Wide
 
 - **Transmit: 1, 1.7 and 2 to 8 MHz.** Measured on both Zynq-7020 boards, share of one core: 16-QAM 2/3 takes
   21 to 25 % at 6 MHz, and the fastest mode, 256-QAM 5/6, 39 % at 6 MHz and 47 % at 8 MHz.
-- **Receive: 1, 1.7 and 2 to 6 MHz**, with a limit on the mode. Every mode at 1 to 2 MHz, up to 16-QAM at 3 MHz, QPSK
-  at 4 to 6 MHz. A faster mode than that is received with gaps: whole frames are left out, counted in
+- **Receive: 1, 1.7 and 2 to 6 MHz**, with a limit on the mode. Every mode at 1 to 2 MHz, up to 16-QAM at 3 and 4 MHz,
+  QPSK at 5 and 6 MHz. A faster mode than that is received with gaps: whole frames are left out, counted in
   `t2.frames_skipped` of the receiver's status.
 
 Firmware up to v0.3.24-dvbt.10 does 1, 1.7 and 2 MHz only, in both directions. Go by the list.

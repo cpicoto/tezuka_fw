@@ -1,12 +1,13 @@
 # DVB-T2: what has been verified
 
-State of 15 Dec 2026, branch `feat/plutoskyr2-dvbt`. Each line says how it was checked: on the PC, in simulation, or over
+State of 16 Dec 2026, branch `feat/plutoskyr2-dvbt`. Each line says how it was checked: on the PC, in simulation, or over
 the air. Procedures: [bench_regression.md](bench_regression.md) and [validation_plan.md](validation_plan.md).
 
 **In short:** the DVB-T2 signal is correct: it equals GNU Radio's, and a commercial DVB-T2 tuner locks to it, also
 when a PlutoSky R2 makes it live, and shows its picture. Our own boards receive it without losing a frame in runs of
-10 minutes, up to 16-QAM 2/3 at 2 MHz with a signal of about 25 dB MER. 64-QAM was too fast for them when last tried.
-DVB-T2 on the boards is limited to 1, 1.7 and 2 MHz wide channels.
+10 minutes, up to 16-QAM 2/3 at 2 MHz with a signal of about 25 dB MER, and 64-QAM 5/6 at 1.7 MHz for half a minute.
+The boards transmit DVB-T2 in channels of 1 to 8 MHz, every constellation, and receive it up to 6 MHz: 16-QAM up to
+4 MHz, QPSK at 5 and 6 MHz with a few frames lost. A repeater works with DVB-T2 on either side.
 
 All of it is 2K, SISO, one PLP, 16200-bit frames.
 
@@ -24,7 +25,8 @@ All of it is 2K, SISO, one PLP, 16200-bit frames.
 
 Encoding load, share of real time on both cores at 2 MHz (LibreSDR / PlutoSky R2, not on the air):
 QPSK 52 / 72 %, 16-QAM 61 / 78 %, 64-QAM 85 / 79 %, 256-QAM 75 / 99 %. At 3 MHz it is 85 to 133 %, so wider channels
-are refused.
+were refused. With the faster encoder (section 3, "Less processor time") the daemon uses 20 to 40 % of the LibreSDR's two
+processors at 6 MHz and 54 % at 8 MHz 256-QAM, so since 16 Dec 2026 it accepts every width up to 8 MHz.
 
 ## 2. Commercial receiver (TBS 5530, Sony CXD2878)
 
@@ -35,6 +37,26 @@ are refused.
 | Our encoder on the PC, sent by a B210, 6 MHz QPSK 2/3 | demodulator and stream in 0.4 s | picture and sound recorded |
 | Same, 1.7 MHz | 0.35 s | picture and sound recorded |
 | **PlutoSky R2 live, 1.7 MHz QPSK 2/3** | every tune in three runs, 0.32 to 0.38 s | **picture and sound**: 225 s recorded without a break, 134550 packets, no continuity or packet error |
+
+**LibreSDR live, all widths** (16 Dec 2026, TX1 at -10 dB, H.265 video at the network input, 20 to 60 s per row recorded
+with VLC as a raw stream; packets counted after the first fifth of each recording, in which the tuner locks):
+
+| Width | Modes | Continuity errors |
+|---|---|---|
+| 6 MHz | QPSK 1/2, 3/5, 2/3, 3/4, 4/5, 5/6; 16-QAM 1/2, 2/3, 3/4, 5/6; 64-QAM 1/2, 2/3, 3/4, 5/6; 256-QAM 1/2, 3/5, 3/4 | **0** in each |
+| 6 MHz | guard interval and pilots 1/32 PP7, 1/16 PP4 and PP5, 1/8 PP2 and PP3, 1/4 PP1; frames of 20 and 240 ms | **0** in each |
+| 1.7 MHz | the same 19 modes | **0** in each |
+| 5, 7 and 8 MHz | 16-QAM 2/3 | **0** |
+| 8 MHz | 256-QAM 5/6 (35 Mbit/s) | 5 % of the packets damaged: the signal has too little margin for this mode |
+
+The transmitter had 0 underruns and 0 stalls in all of them. At 5 MHz one earlier try received nothing; two later ones did.
+
+**PlutoSky R2 live, 1.7 MHz 16-QAM 2/3, H.265 and AAC:** two recordings of 278 s, 489010 and 488173 packets, no
+continuity error, picture and sound; the LibreSDR received the same signal, and 295 s before it, with 1 bad block and no
+frame skipped in 14324 frames (25 broke when the transmitter was started again). 0 underruns.
+
+**DVB-T with H.265** (stream type 0x24), 6 MHz, LibreSDR: QPSK 2/3, 16-QAM 2/3 and 64-QAM 3/4 play in VLC with the
+TBS 5530; 0, 0 and 1 continuity errors.
 
 ## 3. Receive on our boards
 
@@ -160,6 +182,36 @@ have none, and the same path had none in 905 and 2978 frames earlier that day, w
 known: interference in short bursts would fit, a fault in the new software is not ruled out. The transmitter had 0
 underruns.
 
+**Wider channels and more modes** (16 Dec 2026, LibreSDR TX1 at -10 dB to PlutoSky R2 RX2, 435.25 MHz, live H.265):
+
+| Mode | Frames | Skipped | Bad blocks |
+|---|---|---|---|
+| 1.7 MHz, each mode from QPSK 1/2 to 64-QAM 5/6 | about 550 each | 0 | 0 |
+| 1.7 MHz 256-QAM 1/2; 3/4 | about 550 each | 5; 4 | 1; 0 |
+| 3 MHz 16-QAM 2/3 | 1155 | 1 | 0 |
+| 3 MHz 64-QAM 2/3 | 190 | 2 | 1 |
+| 4 MHz QPSK 2/3; 16-QAM 2/3 | 891; 890 | 5; 1 | 0; 0 |
+| 5 MHz QPSK 5/6 | 1130 | 13 | 5 |
+| 6 MHz QPSK 2/3 | 2925 | 40 (1.4 %) | 2 |
+
+At 6 MHz the thread that takes the symbols in needs 90 % of a processor; 16-QAM there lost 13 % of the frames before the
+last change and is not recommended. `dvbt2_rx_load --hit` shows what a burst of interference does: blocks that are only
+noise used to hold up the good ones behind them. Of 160 frames with 40 such hits 65 were decoded before, all 160 now
+(2 MHz 16-QAM); 6 MHz QPSK 81 before, 155 now.
+
+**Repeater with DVB-T2** (16 Dec 2026). PlutoSky R2 on 1265 MHz, 2 MHz 16-QAM 2/3, to the LibreSDR, which repeats on
+435.25 MHz in 6 MHz to the TBS 5530, live H.265:
+
+| In | Out | Received by the repeater | TBS 5530 |
+|---|---|---|---|
+| DVB-T | DVB-T2 16-QAM 2/3 | 200444 packets, 0 bad | 488173 packets, 0 continuity errors |
+| DVB-T2 | DVB-T 16-QAM 3/4 | 343605 packets, 0 bad | 682760, 0 |
+| DVB-T2 | DVB-T2 16-QAM 2/3 | 246084 packets, 0 bad | 488592, 0 |
+| DVB-T2 | DVB-T 16-QAM 3/4, guard interval 1/4, with the H.265 test card as a second service | 262744 packets, 0 bad | 326007, 0 |
+
+The transmitter keys up 0.14 to 0.24 s after the first packet. Receiver and transmitter together take 64 % of one
+processor (of 200 %).
+
 **MER, receiver against offline** (issue 62). The same samples through the simulated FPGA front end with the receive
 software of the daemon, and through `t2_rx_model`:
 
@@ -181,9 +233,9 @@ next to DVB-T. They are the files the boards ran in sections 1 to 3. Both meet t
 
 | Test | Result |
 |---|---|
-| `make test` in `app/dvbt` | 9 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (41), test card player and stop detection |
-| `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 35 checks pass |
-| `fpga/dvbt/sim/run_checks.sh` | 211 lines pass; DVB-T lines unchanged |
+| `make test` in `app/dvbt` | 12 programs pass, among them H.265 in the multiplexer (257 checks), service tables for DVB-T2 (1555), codec detection (45), test card player and stop detection |
+| `test/api_standard.sh`: switch DVB-T / DVB-T2 on both daemons | all 82 checks pass |
+| `fpga/dvbt/sim/run_checks.sh` | 217 lines pass; DVB-T lines unchanged |
 | ARM build of both daemons | builds |
 
 The software receiver through a model of the DMA (`test/dvbt2_rx_load.cpp`, part of `make test`; two processors, no AVX2,
@@ -211,14 +263,21 @@ stand for 1 and 1.5 times on a board:
   it stays off (`unkey_reason` `stall`, counter `fpga.stalls`). Tested as a separate function with made-up counter values
   only.
 
+- **Two damaged blocks every 4.2 s on the air (issue 65): fixed.** The watchdog of a receiver without a signal moved the
+  receive oscillator by 15 MHz and back, and that disturbs the transmitter of the same board. It no longer does so while
+  the board transmits. 1.7 MHz 64-QAM 2/3 into the TBS 5530: 186 damaged packets of 193993 before, 0 of 195039 after.
+- **Minutes of bad blocks at 1265 MHz (issue 50): fixed.** When the frequency is off by a carrier or more, the search could
+  settle one step beside the right offset and then miss again and again. 3 of 3 starts before, with 250 to 570 bad blocks in 11 s;
+  14 of 14 good starts after, no bad block.
+- **H.264 from NVENC was refused by RTMP (issue 33): fixed,** verified on the air.
+
 ## 7. Not verified
 
-- Receiving DVB-T2 on a board that transmits: it locks to its own signal (11 of 11718 blocks bad), but about two thirds of
-  the frames are lost (issue 60, measured before the change; not repeated).
-- Repeater operation with DVB-T2 on either side, over the air.
-- 10-minute runs with a weak signal, and 64-QAM with the faster programs.
-- 256-QAM, other code rates and guard intervals, and time interleaving, over the air.
-- H.265 over the air to a commercial receiver, and from OBS.
+- A board that receives on 1265 MHz while it transmits on 435.25 MHz on the neighbouring connector: MER 6 dB instead
+  of 26 on the PlutoSky R2, in DVB-T as well (issue 18). The LibreSDR repeater above is not affected.
+- 10-minute runs with a weak signal.
+- Time interleaving over the air: the encoder has it and equals GNU Radio's, the daemon has no setting for it.
+- H.265 from OBS.
 - The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
 - Set-top boxes and any commercial receiver other than the TBS 5530.
 

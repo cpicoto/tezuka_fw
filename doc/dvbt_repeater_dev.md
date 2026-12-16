@@ -30,11 +30,12 @@ off.
 
 ## Output standard: DVB-T or DVB-T2
 
-The receive side is DVB-T only (there is no DVB-T2 receiver). The transmit
+The receive side takes DVB-T or DVB-T2 (`standard` of the receiver's
+`POST /api/config`, DVB-T2 up to 6 MHz wide, decoded in software). The transmit
 side sends DVB-T or, on an FPGA image whose TX core has the symbol mode
 (`CAP_VER` bit 6, `fpga/dvbt/docs/t2_symbol_mode.md`), DVB-T2: one PLP, 2K,
-16200-bit FEC frames. Status: the DVB-T2 path has run on a PC without an FPGA
-and in simulation only, not on a board.
+16200-bit FEC frames. All four combinations of input and output have run over the
+air ([results](dvbt2/verified_results.md)).
 
 The repeater page keys the transmitter with `POST /api/tx/start`, as the
 Transmitter page does. The DVB-T2 fields of that request:

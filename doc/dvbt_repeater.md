@@ -15,8 +15,9 @@ Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
    frequency, bandwidth, modulation, FEC and guard interval (Transmit card).
    The output standard is DVB-T, or DVB-T2 when the FPGA image has it (the
    choice is greyed out otherwise); in DVB-T2 the constellation and the LDPC
-   code rate take the place of modulation and FEC. The received signal is
-   always DVB-T: there is no DVB-T2 receiver.
+   code rate take the place of modulation and FEC. The received signal can be
+   DVB-T or DVB-T2 as well, chosen in the Receive card; DVB-T2 up to 6 MHz wide
+   (16-QAM up to 4 MHz, QPSK at 5 and 6 MHz).
    The two channels must not overlap. The RF ports default to RX1 and TX1;
    a port you change is remembered in that browser.
 2. Press **Start Repeater**. The page turns the multiplexer on, arms the
@@ -24,6 +25,22 @@ Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
    feed it the received stream.
 3. **Stop Repeater** stops the feed, mutes the transmitter (back to armed
    standby) and ends netmode.
+
+### H.265 (HEVC) and the viewers' receivers
+
+The repeater passes the video on as it comes, H.264 or H.265. Whether an H.265
+picture appears depends on the viewer's receiver:
+
+| Receiver | H.265 |
+|---|---|
+| TBS 5530 tuner with VLC on Windows | plays, over DVB-T and DVB-T2 (tested 16 Dec 2026) |
+| Receiver page of the boards | plays where the browser decodes H.265; the page shows the codec and says so when the browser cannot (tested) |
+| HiDes HV-120 | its documentation lists MPEG-2 and H.264 only: expect sound without a picture (not tested) |
+| Older set-top boxes and TV sets | most DVB-T-only models have no H.265 decoder; DVB-T2 models from countries that broadcast in H.265 do (not tested) |
+
+Use H.264 when you do not know what the viewers have. The second service of the
+repeater (test card) can be set to H.265, so viewers can try their receiver while
+the main program stays H.264.
 
 ### Deadman and the received signal
 
