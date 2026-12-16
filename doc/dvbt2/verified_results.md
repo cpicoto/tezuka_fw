@@ -124,8 +124,26 @@ side, so that the search had up to 5 carriers to find.
 | 2 MHz 16-QAM 2/3 | 4 | 4 | 1.3 to 3.1 s | 26 to 27 dB | 6, all locked | 1.9 to 4.0 s | 28 to 29 dB |
 | 2 MHz 64-QAM 2/3 | 4 | 4 | 1.3 to 3.3 s | 27 to 28 dB | 6, all locked | 2.3 to 4.0 s | 28 to 29 dB |
 
-None of the 50 starts gave the 15 to 16 dB of issue 62, and no FEC block was bad. The B210 as the source was not tried
-with this software. 64-QAM remains too fast for the board to decode every frame.
+None of the 50 starts gave the 15 to 16 dB of issue 62, and no FEC block was bad. 64-QAM remains too fast for the board
+to decode every frame.
+
+**With the B210 as the source it does not lock** (same software, 1.7 MHz QPSK 2/3, gain 72, 180 s on the air, 0 underruns
+reported): 0 of 8 starts, and no lock in 25 s before them. L1 decoded once, at -2 carriers, and no frame after it. The
+level was good and steady (RSSI 42 to 44, 84 without a signal), but the core found about three times as many P1 symbols
+as there are frames, the fraction of the frequency offset moved by several hundredths of a carrier, and later the guard
+interval lock was not found either. The same file decodes in the simulated receiver at 26 dB SNR, also at -2.42 carriers.
+Cause unknown (issue 61).
+
+**MER, receiver against offline** (issue 62). The same samples through the simulated FPGA front end with the receive
+software of the daemon, and through `t2_rx_model`:
+
+| Samples | Receiver | `t2_rx_model` |
+|---|---|---|
+| 1.7 MHz QPSK 2/3, PlutoSky R2 recorded off the air by the B210 | 26.3 dB | 25.6 dB |
+| 2 MHz QPSK 2/3, same | 24.4 dB | 24.9 dB |
+| 2 MHz 16-QAM 2/3, same | 26.0 dB | 26.4 dB |
+| 2 MHz 64-QAM 2/3, made signal with noise, 26 dB SNR | 25.5 dB | 25.5 dB |
+| the same, 20 dB SNR | 19.5 dB | 19.5 dB |
 
 ## 4. Bitstreams
 
