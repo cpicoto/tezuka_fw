@@ -127,7 +127,7 @@ side, so that the search had up to 5 carriers to find.
 None of the 50 starts gave the 15 to 16 dB of issue 62, and no FEC block was bad. 64-QAM remains too fast for the board
 to decode every frame.
 
-**With the B210 as the source it does not lock** (same software, 1.7 MHz QPSK 2/3, gain 72, 180 s on the air, 0 underruns
+**With the B210 as the source it did not lock at first** (same software, 1.7 MHz QPSK 2/3, gain 72, 180 s on the air, 0 underruns
 reported): 0 of 8 starts, and no lock in 25 s before them. L1 decoded once, at -2 carriers, and no frame after it. The
 level was good and steady (RSSI 42 to 44, 84 without a signal), but the core found about three times as many P1 symbols
 as there are frames, the fraction of the frequency offset moved by several hundredths of a carrier, and later the guard
@@ -142,7 +142,9 @@ on the LibreSDR (three runs of 20 s), put through the simulated receiver as they
 | gain 50 | -1.0 dB | no lock | locks in 0.5 s, MER 19.4 dB |
 | gain 72, its receiver running (its output drops by 33 dB) | -26.3 dB | locks in 0.55 s, MER 5.9 dB | the same, 6.3 dB |
 
-`b210_play.py --lo-offset` puts that carrier beside the channel. Not yet tried on the air.
+`b210_play.py --lo-offset -1.5` puts that carrier beside the channel, at 433.75 MHz. With it, otherwise as before, **20 of
+20 starts locked**, after 0.5 to 1.6 s, MER 35 to 36 dB, no FEC block bad. The B210 reported 4 underruns in the 180 s, and 4
+of the starts had one broken frame.
 
 **MER, receiver against offline** (issue 62). The same samples through the simulated FPGA front end with the receive
 software of the daemon, and through `t2_rx_model`:
