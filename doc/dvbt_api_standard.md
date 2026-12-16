@@ -181,6 +181,10 @@ The built-in test card and `file:/boot/dvbt/test_*.ts` are played at the speed t
 fit the mode, the board takes the largest `<name>_<kbit/s>k.ts` next to it that fits. If there is none, it does not
 transmit and the status message says what is needed (with the multiplexer on, the card is left out instead).
 
+`GET /api/tx/cards` lists the `test_*.ts` files on the SD card: `cards[]` with `name`, `source` (for `/api/tx/start`) and
+`codec` (`h264`, `hevc`, ...). `tools/make_testcards.py` makes them, with `--codec hevc` as H.265. Receivers without an
+H.265 decoder, such as the HiDes HV-120, show no picture for an `hevc` card.
+
 An encoder that sends more than `muxrate_bps` does not stop the transmitter, but packets are dropped and the
 picture breaks up.
 

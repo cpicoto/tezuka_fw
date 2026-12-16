@@ -51,8 +51,9 @@ define DVBT_INSTALL_TARGET_CMDS
 	ln -sf tx_standalone.html $(TARGET_DIR)/root/dvbt-web/tx.html
 	ln -sf webcam_browser.html $(TARGET_DIR)/root/dvbt-web/webcam.html
 	ln -sfn dvbt-web $(TARGET_DIR)/root/DVB-T
-	# Repeater test card (colour bars, looped as the aux stream; doc/dvbt_repeater_dev.md)
+	# Repeater test card (colour bars, looped as the aux stream; doc/dvbt_repeater_dev.md), H.264 and H.265
 	$(INSTALL) -D -m 0644 $(@D)/assets/aux_testcard.ts $(TARGET_DIR)/usr/share/dvbt/aux_testcard.ts
+	$(INSTALL) -D -m 0644 $(@D)/assets/aux_testcard_hevc.ts $(TARGET_DIR)/usr/share/dvbt/aux_testcard_hevc.ts
 	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S99dvbt $(TARGET_DIR)/etc/init.d/S99dvbt
 	$(DVBT_INSTALL_FWUPDATE)
 endef

@@ -342,7 +342,8 @@
         <div>
           <label><span>Test card when no aux stream</span></label>
           <select id="f-aux-card">
-            <option value="1">Colour bars</option>
+            <option value="1">Colour bars (H.264)</option>
+            <option value="hevc">Colour bars (H.265)</option>
             <option value="0">Off</option>
           </select>
         </div>
@@ -966,7 +967,7 @@ async function loadRepCfg() {
     $('f-svc-name').placeholder = c.service_name_on_air || 'callsign';
     $('f-svc-prov').value = c.provider_name || '';
     $('f-aux-en').value = c.aux_enabled ? '1' : '0';
-    $('f-aux-card').value = c.aux_testcard ? '1' : '0';
+    $('f-aux-card').value = !c.aux_testcard ? '0' : c.aux_testcard_codec === 'hevc' ? 'hevc' : '1';
     $('f-aux-port').value = String(c.aux_port || 0);
     $('f-aux-group').value = c.aux_group || '';
     $('f-aux-label').value = c.aux_label || '';
@@ -991,7 +992,8 @@ $('btn-svc-save').addEventListener('click', async () => {
     service_name: $('f-svc-name').value.trim(),
     provider_name: $('f-svc-prov').value.trim(),
     aux_enabled: $('f-aux-en').value === '1',
-    aux_testcard: $('f-aux-card').value === '1',
+    aux_testcard: $('f-aux-card').value !== '0',
+    ...($('f-aux-card').value === '0' ? {} : { aux_testcard_codec: $('f-aux-card').value === 'hevc' ? 'hevc' : 'h264' }),
     aux_port: isFinite(port) ? port : 0,
     aux_group: $('f-aux-group').value.trim(),
     aux_label: $('f-aux-label').value.trim(),

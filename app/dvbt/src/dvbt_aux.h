@@ -17,11 +17,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "dvbt_codec.h"
 #include "dvbt_mux.h"
 
 #define AUX_CARD_MAX_BYTES (16 * 1024 * 1024)
 #define AUX_CARD_USER   "/boot/dvbt/aux_testcard.ts"       // an operator's own card, if present
 #define AUX_CARD_SYSTEM "/usr/share/dvbt/aux_testcard.ts"  // installed by package/dvbt
+#define AUX_CARD_USER_HEVC   "/boot/dvbt/aux_testcard_hevc.ts"      // the same two as H.265
+#define AUX_CARD_SYSTEM_HEVC "/usr/share/dvbt/aux_testcard_hevc.ts"
 #define AUX_EP_IDLE_NS  1000000000LL                       // endpoint silent this long: test card
 
 typedef struct {
@@ -220,6 +223,71 @@ static inline int aux_card_load_fit(AuxCard* c, const char* path, int bps, char*
         below = best;
     }
     return aux_card_load(c, path) == 0 ? 1 : -1;
+}
+
+// The aux card of a codec: the operator's own if there is one, else the installed one
+static inline const char* aux_card_path(int hevc) {
+    const char* user = hevc ? AUX_CARD_USER_HEVC : AUX_CARD_USER;
+    FILE* f = fopen(user, "rb");
+    if (!f) return hevc ? AUX_CARD_SYSTEM_HEVC : AUX_CARD_SYSTEM;
+    fclose(f);
+    return user;
+}
+
+// Video codec of a card, from the PAT and PMT in its first 128 KB (VC_UNKNOWN when there are none)
+static inline int aux_card_codec(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return VC_UNKNOWN;
+    CodecSniff cs;
+    memset(&cs, 0, sizeof(cs));
+    uint8_t p[188];
+    int vc = VC_UNKNOWN;
+    for (int i = 0; i < 700 && vc == VC_UNKNOWN && fread(p, 1, 188, f) == 188; ++i) {
+        codec_sniff_pkt(&cs, p);
+        vc = codec_sniff_primary(&cs, NULL, NULL);
+    }
+    fclose(f);
+    return vc;
+}
+
+// NAME_<rate>k.ts is a smaller or larger version of NAME.ts (aux_card_load_fit() picks it): its rate, else 0
+static inline long aux_card_version(const char* name) {
+    const char* u = strrchr(name, '_');
+    char* end = NULL;
+    long k = u && u[1] >= '0' && u[1] <= '9' ? strtol(u + 1, &end, 10) : 0;
+    return k > 0 && strcmp(end, "k.ts") == 0 ? k : 0;
+}
+
+static inline int aux_name_cmp(const void* a, const void* b) { return strcmp((const char*)a, (const char*)b); }
+
+// The transmit cards in dir (test_*.ts, without their other versions) as a JSON array, sorted by name
+static inline int aux_cards_json(const char* dir, char* out, size_t sz) {
+    enum { MAXC = 32, NAMEL = 64 };
+    char names[MAXC][NAMEL];
+    int n = 0;
+    DIR* dh = opendir(dir);
+    for (struct dirent* e; dh && n < MAXC && (e = readdir(dh));) {
+        size_t l = strlen(e->d_name);
+        if (l < 9 || l >= NAMEL || strncmp(e->d_name, "test_", 5) != 0 || strcmp(e->d_name + l - 3, ".ts") != 0) continue;
+        // the characters that POST /api/tx/start accepts in a file name
+        if (strspn(e->d_name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") != l || strstr(e->d_name, "..")) continue;
+        if (aux_card_version(e->d_name)) continue;
+        memcpy(names[n++], e->d_name, l + 1);
+    }
+    if (dh) closedir(dh);
+    qsort(names, (size_t)n, NAMEL, aux_name_cmp);
+    size_t pos = 0;
+    if (sz) out[0] = '\0';
+    for (int i = 0; i < n; ++i) {
+        char full[512];
+        snprintf(full, sizeof(full), "%.400s/%.63s", dir, names[i]);
+        int k = snprintf(out + pos, sz - pos, "%s{\"name\":\"%.*s\",\"source\":\"file:%s\",\"codec\":\"%s\"}", i ? "," : "[",
+                         (int)strlen(names[i]) - 3, names[i], full, codec_name(aux_card_codec(full)));
+        if (k < 0 || pos + (size_t)k + 2 > sz) { out[pos] = '\0'; break; }      // full: leave the rest out
+        pos += (size_t)k;
+    }
+    pos += (size_t)snprintf(out + pos, sz - pos, "%s", pos ? "]" : "[]");
+    return (int)pos;
 }
 
 // Push every packet that is due at now_ns into the aux input (si < 0) or mux source si; returns the number pushed

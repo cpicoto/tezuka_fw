@@ -131,8 +131,33 @@ int main(int argc, char** argv) {
     play(&c, 622058, 35.0, NULL);
     CHECK(aux_card_load_fit(&c, a, 300000, used, sizeof(used)) == 1, "300 kbit/s: nothing fits");
     CHECK(aux_card_load_fit(&c, "/nonexistent/x.ts", 2000000, used, sizeof(used)) < 0, "no such file");
+    // the list for the pages: one entry per card, not its other versions; the codec comes from the PMT
+    char js[1024], want[1024], e[64], txt[64];
+    snprintf(e, sizeof(e), "%s/test_a_hevc.ts", dir);
+    snprintf(txt, sizeof(txt), "%s/test_b.txt", dir);
+    FILE *fi = fopen("assets/aux_testcard_hevc.ts", "rb"), *fo = fopen(e, "wb");
+    if (fi && fo) for (int ch; (ch = fgetc(fi)) != EOF;) fputc(ch, fo);
+    if (fi) fclose(fi);
+    if (fo) fclose(fo);
+    if ((fo = fopen(txt, "wb"))) fclose(fo);
+    snprintf(want, sizeof(want), "[{\"name\":\"test_a_hevc\",\"source\":\"file:%s\",\"codec\":\"hevc\"},"
+             "{\"name\":\"test_x\",\"source\":\"file:%s\",\"codec\":\"unknown\"}]", e, a);
+    aux_cards_json(dir, js, sizeof(js));
+    CHECK(strcmp(js, want) == 0, "card list %s", js);
+    aux_cards_json(dir, js, 120);
+    CHECK(js[0] == '[' && js[strlen(js) - 1] == ']' && !strstr(js, "test_x"), "card list in a short buffer: %s", js);
+    aux_cards_json("/nonexistent", js, sizeof(js));
+    CHECK(strcmp(js, "[]") == 0, "no directory: %s", js);
+    CHECK(aux_card_version("test_x_1000k.ts") == 1000 && aux_card_version("test_2.ts") == 0 && aux_card_version("test_a_hevc.ts") == 0, "versions");
+    const struct { const char* f; int vc; } as[] = {{"assets/aux_testcard.ts", VC_H264}, {"assets/aux_testcard_hevc.ts", VC_HEVC}};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(aux_card_codec(as[i].f) == as[i].vc, "%s: codec %d", as[i].f, aux_card_codec(as[i].f));
+        CHECK(aux_card_load(&c, as[i].f) == 0 && c.kbps < 200.0 && c.period27 == 120LL * 1001 * 900, "%s: %.0f kbit/s, loop %lld", as[i].f,
+              c.kbps, (long long)c.period27);
+        play(&c, 1990588, 20.0, NULL);
+    }
     aux_card_free(&c);
-    unlink(a); unlink(b); unlink(d); rmdir(dir);
+    unlink(a); unlink(b); unlink(d); unlink(e); unlink(txt); rmdir(dir);
 
     // watchdog: counting, stopped, never started, counter back at 0 after a reset
     TxStallWd w = {0, 0.0, 0};

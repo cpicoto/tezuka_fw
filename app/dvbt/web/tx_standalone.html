@@ -340,6 +340,7 @@ const iqgLbl = document.getElementById('lbl-iqg');
 let iqgTimer = null;
 const autoKeyEl = document.getElementById('f-autokey');
 const srcEl = document.getElementById('f-src');
+let pendingCard = '';              // the saved source is a card that only loadCards() can list
 const callEl = document.getElementById('f-call');
 const startBtn = document.getElementById('btn-start');
 let attTimer = null, inhibitNow = false, callSynced = false;
@@ -589,6 +590,7 @@ if (savedTxPrefs) {
     document.getElementById('f-gi').value = String(savedTxPrefs.gi_sel);
   }
   if (savedTxPrefs.source && [...srcEl.options].some(o => o.value === savedTxPrefs.source)) srcEl.value = savedTxPrefs.source;
+  else if (/^file:\/boot\/dvbt\/test_/.test(savedTxPrefs.source || '')) pendingCard = savedTxPrefs.source;
   if (isFinite(savedTxPrefs.atten_db)) {
     attEl.value = String(savedTxPrefs.atten_db);
     attLbl.textContent = Number(savedTxPrefs.atten_db).toFixed(1) + ' dB';
@@ -646,7 +648,30 @@ function syncStartLabel(autoCheckOnNet = false) {
   else if (autoCheckOnNet) autoKeyEl.checked = true;
   startBtn.textContent = (isNet && autoKeyEl.checked) ? 'Arm Stream Auto-Key' : 'Key TX';
 }
-srcEl.addEventListener('change', () => { syncStartLabel(true); saveTxPrefs(); });
+srcEl.addEventListener('change', () => { pendingCard = ''; syncStartLabel(true); saveTxPrefs(); });
+
+// Offer the test cards that are on the board, H.265 ones marked. An older daemon has no list: the three names stay.
+async function loadCards() {
+  try {
+    const r = await fetch(TX_BASE + '/api/tx/cards', { credentials: 'same-origin' });
+    const j = r.ok ? await r.json() : null;
+    if (!j || !Array.isArray(j.cards) || !j.cards.length) return;
+    const names = { test_pattern: 'Moving Color Bars', test_smpte: 'SMPTE HD Bars', test_motion: 'High-Motion Test Pattern' };
+    const cur = pendingCard || srcEl.value;
+    [...srcEl.options].forEach(o => { if (o.value.startsWith('file:')) o.remove(); });
+    for (const c of j.cards) {
+      const base = c.name.replace(/_hevc$/, '');
+      const o = document.createElement('option');
+      o.value = c.source;
+      o.textContent = 'Test Card: ' + (names[base] || base.replace(/^test_/, '').replace(/_/g, ' ')) + (c.codec === 'hevc' ? ' (H.265)' : '');
+      srcEl.appendChild(o);
+    }
+    srcEl.value = [...srcEl.options].some(o => o.value === cur) ? cur : 'udp';
+    pendingCard = '';
+    syncStartLabel(true);
+  } catch (e) { /* the three names stay */ }
+}
+loadCards();
 autoKeyEl.addEventListener('change', () => { syncStartLabel(false); saveTxPrefs(); });
 syncStartLabel(!savedTxPrefs);
 

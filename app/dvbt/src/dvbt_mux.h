@@ -159,6 +159,7 @@ typedef struct {
     int       port;                           // UDP listen port of the endpoint (0 = no endpoint)
     char      group[16];                      // optional IPv4 multicast group to join ("" = unicast)
     int       testcard;                       // play the test card while the endpoint sends nothing
+    int       card_hevc;                      // the test card as H.265 (aux_testcard_hevc.ts), else H.264
     char      origin[12];                     // "endpoint", "testcard" or "" (ingest thread, under s.lock)
     MuxSource s;                              // queue, PSI parser and clock recovery of the aux TS
     uint64_t  pts_mapped, unmapped_drops, pcr_stripped;

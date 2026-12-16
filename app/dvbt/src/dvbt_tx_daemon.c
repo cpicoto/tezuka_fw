@@ -3359,7 +3359,7 @@ static int json_get_str_dec(const char* b, const char* k, char* out, size_t len)
 //   enabled, default_service (0..3), default_audio, network_name,
 //   s<i>_enabled, s<i>_port (UDP, sources 1..3), s<i>_name, s<i>_provider, s<i>_lcn, s<i>_cap_kbps,
 //   s<i>_lang, s<i>_label (first audio), s<i>_event, s<i>_event_text,
-//   aux_enabled, aux_port, aux_group, aux_testcard, aux_lang, aux_label, aux_cap_kbps, default_audio_pid
+//   aux_enabled, aux_port, aux_group, aux_testcard, aux_testcard_codec (h264 | hevc), aux_lang, aux_label, aux_cap_kbps, default_audio_pid
 //   (repeater aux input and default audio; also set by POST /api/repeater/config, see doc/dvbt_repeater_dev.md)
 static void mux_defaults(Mux* m) {
     m->n_src = MUX_MAX_SRC;
@@ -3391,7 +3391,7 @@ static int json_get_pid(const char* b, const char* key) {
     return (pid == 0 || (pid >= 0x20 && pid < 0x1FFF)) ? (int)pid : -1;
 }
 
-// Repeater keys (also accepted by POST /api/mux/config): aux_enabled, aux_port, aux_group, aux_testcard,
+// Repeater keys (also accepted by POST /api/mux/config): aux_enabled, aux_port, aux_group, aux_testcard, aux_testcard_codec,
 // aux_lang, aux_label, aux_cap_kbps, default_audio_pid. Caller holds m->lock.
 static void mux_aux_config_apply_locked(Mux* m, const char* b) {
     int iv;
@@ -3406,6 +3406,8 @@ static void mux_aux_config_apply_locked(Mux* m, const char* b) {
             snprintf(m->aux.group, sizeof(m->aux.group), "%.15s", sv);
     }
     if (json_get_bool(b, "aux_testcard", &iv) == 0) m->aux.testcard = iv;
+    if (json_get_str_dec(b, "aux_testcard_codec", sv, sizeof(sv)) == 0 && (!strcmp(sv, "h264") || !strcmp(sv, "hevc")))
+        m->aux.card_hevc = sv[0] == 'h' && sv[1] == 'e';
     if (json_get_str_dec(b, "aux_lang", sv, sizeof(sv)) == 0) snprintf(m->aux.lang, sizeof(m->aux.lang), "%.3s", sv);
     if (json_get_str_dec(b, "aux_label", sv, sizeof(sv)) == 0) snprintf(m->aux.label, sizeof(m->aux.label), "%.12s", sv);
     if (json_get_double(b, "aux_cap_kbps", &dv) == 0 && dv >= 0 && dv <= 20000) m->aux.cap_kbps = (int)dv;
@@ -3484,10 +3486,10 @@ static int mux_config_json(Mux* m, char* out, size_t sz) {
            i, s->sid, i, s->pid_base);
         pthread_mutex_unlock(&s->lock);
     }
-    MJ(",\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
+    MJ(",\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_testcard_codec\":\"%s\",\"aux_lang\":\"%s\","
        "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u",
        m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e1, sizeof(e1)),
-       m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e3, sizeof(e3)),
+       m->aux.testcard ? "true" : "false", m->aux.card_hevc ? "hevc" : "h264", mux_json_esc(m->aux.lang, e3, sizeof(e3)),
        mux_json_esc(m->aux.label, e4, sizeof(e4)), m->aux.cap_kbps, m->default_audio_pid);
     MJ("}");
     pthread_mutex_unlock(&m->lock);
@@ -3554,12 +3556,12 @@ static int repeater_config_json(Mux* m, char* out, size_t sz) {
     mux_service_name(m, s0, 0, nm, sizeof(nm));
     int n = snprintf(out, sz,
         "{\"ok\":true,\"service_name\":\"%s\",\"provider_name\":\"%s\",\"service_name_on_air\":\"%s\","
-        "\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_lang\":\"%s\","
+        "\"aux_enabled\":%s,\"aux_port\":%d,\"aux_group\":\"%s\",\"aux_testcard\":%s,\"aux_testcard_codec\":\"%s\",\"aux_lang\":\"%s\","
         "\"aux_label\":\"%s\",\"aux_cap_kbps\":%d,\"default_audio_pid\":%u,\"mux_enabled\":%s}",
         mux_json_esc(s0->name, e1, sizeof(e1)), mux_json_esc(s0->provider, e2, sizeof(e2)),
         mux_json_esc(nm, e6, sizeof(e6)),
         m->aux.enabled ? "true" : "false", m->aux.port, mux_json_esc(m->aux.group, e3, sizeof(e3)),
-        m->aux.testcard ? "true" : "false", mux_json_esc(m->aux.lang, e4, sizeof(e4)),
+        m->aux.testcard ? "true" : "false", m->aux.card_hevc ? "hevc" : "h264", mux_json_esc(m->aux.lang, e4, sizeof(e4)),
         mux_json_esc(m->aux.label, e5, sizeof(e5)), m->aux.cap_kbps, m->default_audio_pid,
         m->enabled ? "true" : "false");
     pthread_mutex_unlock(&s0->lock);
@@ -3834,6 +3836,7 @@ static void* mux_aux_ingest_thread(void* arg) {
     static uint8_t buf[65536];
     static AuxCard card;
     char card_path[64] = "";
+    int card_now_hevc = 0;
     int64_t last_ep_ns = 0;
     char origin[12] = "";
     while (!g_stop) {
@@ -3841,6 +3844,7 @@ static void* mux_aux_ingest_thread(void* arg) {
         int on = g_mux.enabled && g_mux.aux.enabled;
         int port = on ? g_mux.aux.port : 0;
         int use_card = on && g_mux.aux.testcard;
+        int card_hevc = g_mux.aux.card_hevc;
         char group[16];
         snprintf(group, sizeof(group), "%s", g_mux.aux.group);
         pthread_mutex_unlock(&g_mux.lock);
@@ -3909,8 +3913,9 @@ static void* mux_aux_ingest_thread(void* arg) {
         int ep_live = strcmp(origin, "endpoint") == 0 && now - last_ep_ns < AUX_EP_IDLE_NS;
         if (ep_live) continue;
         if (use_card) {
-            if (strcmp(origin, "testcard") != 0) {
-                const char* want = access(AUX_CARD_USER, R_OK) == 0 ? AUX_CARD_USER : AUX_CARD_SYSTEM;
+            if (strcmp(origin, "testcard") != 0 || card_hevc != card_now_hevc) {
+                const char* want = aux_card_path(card_hevc);
+                card_now_hevc = card_hevc;
                 int ok = card.n > 0 && strcmp(card_path, want) == 0;
                 if (!ok) {
                     int rc = aux_card_load(&card, want);
@@ -6751,6 +6756,11 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
                 char j[4096];
                 tx_modes_json(&g_tx, raw_path, j, sizeof(j));
+                send_json(cfd, j);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/cards") == 0) {
+                char a[4096], j[4200];                      // the test cards on the SD card, with their codec
+                aux_cards_json("/boot/dvbt", a, sizeof(a));
+                snprintf(j, sizeof(j), "{\"ok\":true,\"cards\":%s}", a);
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/standard") == 0) {
                 char j[768];

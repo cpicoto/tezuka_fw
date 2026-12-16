@@ -99,6 +99,17 @@ t "tx: start accepted again" 200 "j['ok'] and j['armed'] and j['freq_mhz']==1266
 grep -q TX_START /boot/dvbt/access.log && echo "PASS tx: TX_START logged" || { echo "FAIL tx: no TX_START in the access log"; fail=1; }
 stop
 
+echo "== test cards (issue 34)"
+cp assets/aux_testcard.ts /boot/dvbt/test_one.ts; cp assets/aux_testcard_hevc.ts /boot/dvbt/test_one_hevc.ts; cp assets/aux_testcard.ts /boot/dvbt/test_one_500k.ts
+start 000700FF 0006007F
+t "tx: cards listed with their codec" 200 "[(c['source'],c['codec']) for c in j['cards']]==[('file:/boot/dvbt/test_one.ts','h264'),('file:/boot/dvbt/test_one_hevc.ts','hevc')]" $TXP /api/tx/cards
+t "repeater: aux card is H.264" 200 "j['aux_testcard'] and j['aux_testcard_codec']=='h264'" $TXP /api/repeater/config
+t "repeater: aux card as H.265" 200 "j['ok']" $TXP /api/repeater/config '{"aux_testcard_codec":"hevc"}'
+t "repeater: unknown codec ignored" 200 "j['ok']" $TXP /api/repeater/config '{"aux_testcard_codec":"vp9"}'
+stop; start 000700FF 0006007F
+t "repeater: the choice is kept over a restart" 200 "j['aux_testcard'] and j['aux_testcard_codec']=='hevc'" $TXP /api/repeater/config
+stop; rm -f /boot/dvbt/test_one*
+
 echo "== constellation from TPS (issue 19): a 64-QAM 1/2 signal also decodes as 16-QAM 3/4"
 tps() {   # STATUS constellation rate: three TPS frames, GI 1/32
     for n in 1 2 3; do

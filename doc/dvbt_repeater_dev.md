@@ -22,6 +22,7 @@ User guide: [dvbt_repeater.md](dvbt_repeater.md).
 | `app/dvbt/src/dvbt_tx_daemon.c` | `mux_aux_ingest_thread`, config keys and persistence, netmode, `/api/repeater/*`. |
 | `app/dvbt/web/repeater.html` | Repeater page (Operating Mode and Service & Auxiliary Stream cards). Embedded by `Dashboard/dvbt.jsx` (DvbtRepeaterPage). |
 | `app/dvbt/assets/aux_testcard.ts` | Test card asset, installed by `package/dvbt/dvbt.mk` as `/usr/share/dvbt/aux_testcard.ts`. |
+| `app/dvbt/assets/aux_testcard_hevc.ts` | The same card as H.265, installed as `/usr/share/dvbt/aux_testcard_hevc.ts`. |
 
 Everything here needs mux mode (`/api/mux/config` `enabled`), which the
 repeater page turns on at Start. The aux input is ignored while mux mode is
@@ -176,7 +177,12 @@ ffmpeg -f lavfi -i "smptebars=size=720x480:rate=30000/1001" -frames:v 120 -an \
   -metadata service_name="AUX TEST" -metadata service_provider=TEZUKA aux_testcard.ts
 ```
 
-An operator can drop another card at `/boot/dvbt/aux_testcard.ts` (SD card);
+`aux_testcard_hevc.ts` (99 452 bytes) is the same picture as H.265 Main, made by
+`tools/make_testcards.py --codec hevc --aux`. `aux_testcard_codec` picks the one
+that is played.
+
+An operator can drop another card at `/boot/dvbt/aux_testcard.ts` (SD card), or
+`aux_testcard_hevc.ts` for H.265;
 it is used instead of the installed one (max 4 MB, needs PCRs; looping is
 seamless when its video PTS span plus one frame equals its length).
 
@@ -281,7 +287,7 @@ Any paired device.
 
 ```json
 {"ok":true,"service_name":"WW7ATS RPT","provider_name":"WWATS","service_name_on_air":"WW7ATS RPT",
- "aux_enabled":true,"aux_port":5010,"aux_group":"","aux_testcard":true,"aux_lang":"eng",
+ "aux_enabled":true,"aux_port":5010,"aux_group":"","aux_testcard":true,"aux_testcard_codec":"h264","aux_lang":"eng",
  "aux_label":"AllStar","aux_cap_kbps":0,"default_audio_pid":0,"mux_enabled":true}
 ```
 
@@ -299,6 +305,7 @@ Access log `REPEATER_CONFIG`.
 | `aux_port` | int | 0 (no endpoint) or 1024..65535, not 5000 |
 | `aux_group` | string | "" or an IPv4 multicast address |
 | `aux_testcard` | bool | test card while the endpoint is silent |
+| `aux_testcard_codec` | string | `h264` (default) or `hevc`; receivers without an H.265 decoder show no picture for `hevc` |
 | `aux_lang` | string | ISO 639 code of the aux audio (3 letters; "" = keep the stream's) |
 | `aux_label` | string | directory label of the aux audio, up to 12 chars |
 | `aux_cap_kbps` | int | 0 (no cap) .. 20000 |
