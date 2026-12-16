@@ -211,5 +211,21 @@ echo '{"freq_hz":1265000000,"bw_mhz":6,"gi":0,"code":1,"constellation":0,"modula
 start 000700FF 0006007F; sleep 1.5
 tuned "rx: a damaged file is ignored, the last good lock is used" "1265000000,6,'dvbt'"
 stop
+
+# The choice of the FPGA file (doc/dvbt2/hardware_decoder.md), without loading one
+export DVBT_T2FPGA_BIN="$T/t2fpga" DVBT_T2FPGA_BIT="$T/be.bin.xz" DVBT_T2FPGA_ACTIVE="$T/t2fpga_active"
+install -m 755 "$(dirname "$0")/../t2fpga/dvbt_t2fpga" "$DVBT_T2FPGA_BIN"
+radio_boot; start 000700FF 0006007F; sleep 1.5
+t "fpga: no file with the decoder in the image" 200 "not j['available'] and not j['enabled']" $TXP /api/admin/t2_decoder
+t "fpga: refused without the file" 409 "not j['ok']" $TXP /api/admin/t2_decoder '{"enabled":true}'
+echo x > "$DVBT_T2FPGA_BIT"
+t "fpga: a missing value is refused" 400 "not j['ok']" $TXP /api/admin/t2_decoder '{"on":1}'
+t "fpga: decoder chosen, restart needed" 200 "j['available'] and j['enabled'] and not j['active'] and j['restart_needed']" $TXP /api/admin/t2_decoder '{"enabled":true}'
+[ -e /boot/dvbt/t2_decoder ] && echo "PASS fpga: switch file written" || { echo "FAIL fpga: no switch file"; fail=1; }
+: > "$DVBT_T2FPGA_ACTIVE"
+t "fpga: decoder loaded" 200 "j['active'] and not j['restart_needed']" $TXP /api/admin/t2_decoder
+t "fpga: back to Maia" 200 "not j['enabled'] and j['restart_needed']" $TXP /api/admin/t2_decoder '{"enabled":false}'
+[ ! -e /boot/dvbt/t2_decoder ] && echo "PASS fpga: switch file removed" || { echo "FAIL fpga: switch file left"; fail=1; }
+stop
 [ $fail = 0 ] && echo "ALL PASS" || echo "FAILED"
 exit $fail

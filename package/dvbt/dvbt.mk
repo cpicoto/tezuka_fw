@@ -56,6 +56,7 @@ define DVBT_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0644 $(@D)/assets/aux_testcard_hevc.ts $(TARGET_DIR)/usr/share/dvbt/aux_testcard_hevc.ts
 	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S99dvbt $(TARGET_DIR)/etc/init.d/S99dvbt
 	$(DVBT_INSTALL_FWUPDATE)
+	$(DVBT_INSTALL_T2FPGA)
 endef
 
 # Automatic firmware updates (doc/dvbt_fwupdate.md). The board id is the
@@ -63,6 +64,19 @@ endef
 # entry in the signed manifest. Without both public keys (ed25519 and
 # ML-DSA-87) the updater stays idle.
 DVBT_BOARD_ID = $(patsubst %_defconfig,%,$(notdir $(call qstrip,$(BR2_DEFCONFIG))))
+
+# The FPGA file with the DVB-T2 hardware decoder, for the boards that have one
+# (doc/dvbt2/hardware_decoder.md). It is part of the root file system, so it
+# always matches the daemons, and the updater has no extra file to handle.
+DVBT_T2FPGA_BIT = $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/$(patsubst %_dvbt,%,$(DVBT_BOARD_ID))/dvbt2/dvbt2_rx_top.bin.xz
+define DVBT_INSTALL_T2FPGA
+	$(INSTALL) -D -m 0755 $(@D)/t2fpga/dvbt_t2fpga $(TARGET_DIR)/usr/sbin/dvbt_t2fpga
+	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S49dvbt_t2fpga $(TARGET_DIR)/etc/init.d/S49dvbt_t2fpga
+	rm -f $(TARGET_DIR)/usr/share/dvbt/dvbt2_rx_top.bin.xz
+	if [ -f $(DVBT_T2FPGA_BIT) ]; then \
+		$(INSTALL) -D -m 0644 $(DVBT_T2FPGA_BIT) $(TARGET_DIR)/usr/share/dvbt/dvbt2_rx_top.bin.xz; \
+	fi
+endef
 define DVBT_INSTALL_FWUPDATE
 	$(INSTALL) -D -m 0755 $(@D)/fwupdate/dvbt_fwupdate $(TARGET_DIR)/usr/sbin/dvbt_fwupdate
 	$(INSTALL) -D -m 0755 $(@D)/rootpw/dvbt_rootpw $(TARGET_DIR)/usr/sbin/dvbt_rootpw

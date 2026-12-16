@@ -20,6 +20,9 @@
 #    activate a venv first; maia-hdl generates its IP cores with Amaranth)
 #   BOARD         libre (default; DVB-T RX + TX), plutoskyr2 (PlutoSky R2,
 #                 xc7z020; DVB-T RX + TX) or plutoplus (xc7z010; TX only)
+#   DVBT_RX_ENABLE_T2_BE  1: DVB-T2 hardware back end in the receiver (default 0)
+#   DVBT_NO_MAIA  1: leave out maia_sdr (spectrum, recorder), the fastlock sweeper and
+#                 the DDS to make room for it (vivado/no_maia.tcl). Default 0
 #   OUT_DIR       where system_top.bin is written (default: build/bitstream,
 #                 build/bitstream-<BOARD> for the other boards)
 set -euo pipefail
@@ -134,6 +137,19 @@ txt = re.sub(
     r"\n?# ---- [A-Za-z0-9_-]+ DVB-T RX/TX hooks \(added by [^\n]*\)\n(?:source [^\n]*\n)*if \{\$project_name eq \"libre\"\} \{.*?\n\}[ \t]*(?:\n|$)",
     "\n", txt, flags=re.S,
 )
+# DVBT_NO_MAIA=1 takes vivado/no_maia.tcl instead of maia, its FIR mux and the sweeper.
+# The choice is made when Vivado runs, so the patch is the same for every build.
+if "DVBT_NO_MAIA" not in txt:
+    txt, n = re.subn(
+        r"(source \$::tezuka_hdl_dir/common/maia\.tcl\n.*?source \$::tezuka_hdl_dir/common/maiafirtoiq\.tcl\n\}\n)",
+        lambda m: 'set dvbt_no_maia [expr {[info exists ::env(DVBT_NO_MAIA)] && $::env(DVBT_NO_MAIA) eq "1"}]\n'
+                  'if {$dvbt_no_maia} {\n  source "$::env(LIBRESDR_DVBT_REPO)/vivado/no_maia.tcl"\n} else {\n'
+                  + m.group(1) + "}\n",
+        txt, flags=re.S)
+    txt, k = re.subn(r"(?m)^source \$::tezuka_hdl_dir/common/sweeper\.tcl[ \t]*$",
+                     "if {!$dvbt_no_maia} { source $::tezuka_hdl_dir/common/sweeper.tcl }", txt)
+    if n != 1 or k != 1:
+        sys.exit("ERROR: maia / sweeper lines not found in system_bd.tcl")
 hook = """
 # ---- TEZUKA DVB-T RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
 if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {

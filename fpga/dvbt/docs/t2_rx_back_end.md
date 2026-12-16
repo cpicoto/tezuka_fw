@@ -5,10 +5,11 @@ Back end B of `doc/dvbt2/dvbt2_port_plan.md` (section 5, blocks 9 and 11 to 18),
 the hardware LDPC decoder (`rtl/dvbt2_ldpc_dec.v`, `docs/t2_ldpc_decoder.md`), and the records
 that carry the decoded FEC blocks to software.
 
-Status: simulation and one out-of-context Vivado run. Wired into `dvbt_rx_core.v` /
+Status: built for both Zynq-7020 boards (15 Dec 2026) and run on the LibreSDR (16 Dec 2026):
+6 MHz DVB-T2 from QPSK to 256-QAM 2/3 without a bad block (`doc/dvbt2/verified_results.md`).
+It is an optional FPGA file, without the Maia core: `doc/dvbt2/hardware_decoder.md`. Wired into `dvbt_rx_core.v` /
 `dvbt_rx_axi.v` behind the parameter `ENABLE_T2_BE` (default 0), with registers and the DMA
-stream, in simulation only (section 8). No bitstream, never on a board; the block design script
-and the constraints for it are written and untested. Section 7 says what was checked and how;
+stream (section 8). Section 7 says what was checked and how;
 figures marked [est] are estimates, everything else was measured in simulation or by Vivado.
 
 ## 1. Scope

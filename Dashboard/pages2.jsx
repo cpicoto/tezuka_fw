@@ -111,6 +111,65 @@ function RootPwBanner() {
   );
 }
 
+// DVB-T images: what the FPGA holds next to the transmitter and the DVB-T receiver, the Maia SDR core or
+// the hardware decoder of DVB-T2 (doc/dvbt2/hardware_decoder.md). Takes effect when the board starts.
+const t2fpgaApi = async (body) => {
+  const r = await fetch(fwTxBase() + '/api/admin/t2_decoder', body
+    ? { method: 'POST', cache: 'no-store', headers: fwAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) }
+    : { cache: 'no-store', headers: fwAuthHeaders() });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  return j;
+};
+
+function T2DecoderCard() {
+  const [st, setSt] = useS2(null);
+  const [busy, setBusy] = useS2(false);
+  const [err, setErr] = useS2('');
+  useE2(() => {
+    if (!FW_HAS_UPDATER) return undefined;
+    let stop = false;
+    const refresh = async () => {
+      try { const j = await t2fpgaApi(); if (!stop) setSt(j); } catch (e) { /* not paired, or an older daemon */ }
+    };
+    refresh();
+    const t = setInterval(refresh, 30000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
+  if (!st || !st.available) return null;
+  const choose = async (enabled) => {
+    setErr('');
+    setBusy(true);
+    try { setSt(await t2fpgaApi({ enabled })); } catch (e) { setErr(e.message || 'Request failed'); }
+    setBusy(false);
+  };
+  return (
+    <Card title="DVB-T2 reception" sub="The FPGA has room for the Maia SDR spectrum or for the DVB-T2 hardware decoder, not for both" className="span-12">
+      <div className="update-row">
+        <div className="up-status">
+          <Pill tone={st.failed ? 'warn' : st.active ? 'ok' : 'neutral'} dot>
+            {st.failed ? 'Hardware decoder did not start' : st.active ? 'Hardware decoder in use' : 'Maia SDR spectrum in use'}
+          </Pill>
+          <span className="dim">
+            {err || (st.failed
+              ? 'The board went back to the Maia SDR spectrum. Choose the hardware decoder again to retry.'
+              : st.restart_needed
+                ? `Restart the board to change to ${st.enabled ? 'the hardware decoder' : 'the Maia SDR spectrum'} (Reboot page).`
+                : st.active
+                  ? 'DVB-T2 up to 256-QAM in 6 MHz. The Maia SDR, spectrum and classifier pages have no signal.'
+                  : 'The processor decodes DVB-T2: good up to about 2 MHz, or 6 MHz with QPSK. The hardware decoder takes 6 MHz up to 256-QAM.')}
+          </span>
+        </div>
+        <div className="ab-btns">
+          <button className="btn ghost" onClick={() => choose(false)} disabled={busy || !st.enabled}>Maia SDR spectrum</button>
+          <button className="btn primary" onClick={() => choose(true)} disabled={busy || (st.enabled && !st.failed)}>Hardware decoder</button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 // useState backed by localStorage: initial value comes from the last saved
 // browser value (falling back to `initial` if never saved), and every
 // subsequent change is persisted automatically — so re-opening the DATV
@@ -851,6 +910,7 @@ function Versions({ ver }) {
             </div>
           )}
         </Card>
+        <T2DecoderCard />
       </div>
     </div>
   );

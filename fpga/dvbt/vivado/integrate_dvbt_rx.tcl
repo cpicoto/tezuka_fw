@@ -18,8 +18,8 @@
 #      (ENABLE_T2_BE = 1, CAP_VER bit 8, registers 0x60..0x78; docs/t2_rx_back_end.md
 #      section 8): rtl/{dvbt2_rx_be.v, dvbt2_be_*.v, dvbt2_ldpc_*.v} with their .vh and
 #      .mem files, and its decoder clock dclk on the 100 MHz sys_cpu_clk.
-#      UNTESTED: that part of this script has never been run by Vivado, and no
-#      bitstream has been built with the back end.
+#      Built with Vivado 2023.2 for both 7020 boards (15 Dec 2026), without the
+#      Maia core (DVBT_NO_MAIA=1), and run on the LibreSDR (16 Dec 2026).
 #   2. Instantiates Xilinx free xfft:9.1 (2K Pipelined Streaming I/O,
 #      Bit-Reversed Order, Scaled fixed-point 16-bit).
 #   3. Instantiates dvbt_rx_axi inline on RX Channel 0 between
@@ -62,7 +62,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" "${dvbt_rtl_dir}/dvbt2_recip_init.vh" "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
 
-    # DVB-T2 hardware back end (DVBT_RX_ENABLE_T2_BE=1; needs the T2 front end). UNTESTED in Vivado.
+    # DVB-T2 hardware back end (DVBT_RX_ENABLE_T2_BE=1; needs the T2 front end).
     # The .mem files are read with $readmemb / $readmemh by name: they must be sources of the
     # project (Vivado then finds them whatever its working directory is).
     set dvbt_rx_t2_be [expr {[info exists ::env(DVBT_RX_ENABLE_T2_BE)] && $::env(DVBT_RX_ENABLE_T2_BE) eq "1"}]
@@ -120,7 +120,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     }
     # DVB-T2 hardware back end (ENABLE_T2_BE, default 0: CAP_VER bit 8, registers 0x60..0x78). It adds
     # about 13.5 block RAM tiles, 20 DSP48 and 3500 LUT, and the LDPC decoder 27.5 tiles more
-    # (docs/t2_rx_back_end.md section 5, docs/t2_ldpc_decoder.md). UNTESTED in Vivado.
+    # (docs/t2_rx_back_end.md section 5, docs/t2_ldpc_decoder.md).
     if {$dvbt_rx_t2_be} {
         set_property CONFIG.ENABLE_T2_BE {1} $dvbt_rx
     }
@@ -132,7 +132,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
     # Decoder clock of the DVB-T2 back end: the same 100 MHz net (the core treats dclk as
     # asynchronous to iq_clk; it needs 88 MHz or more for 256-QAM in 6 MHz). Without the back
     # end the pin is not used inside the core; it is connected all the same so that it is not
-    # left open. UNTESTED in Vivado.
+    # left open.
     ad_connect sys_cpu_clk dvbt_rx_0/dclk
 
     ad_connect util_ad9361_divclk/clk_out dvbt_rx_0/iq_clk

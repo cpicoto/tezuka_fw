@@ -40,8 +40,7 @@ set_max_delay -datapath_only -quiet -from [get_cells -hier -filter {NAME =~ *dvb
 
 # 5. RX DVB-T2 hardware back end (dvbt_rx_axi built with ENABLE_T2_BE = 1, docs/t2_rx_back_end.md
 #    section 8): iq_clk <-> dclk (the decoder clock, 100 MHz; the net of s_axi_aclk in the block
-#    design). UNTESTED: written from the RTL names, never read by Vivado; no bitstream has been built
-#    with the back end. Check with report_exceptions and report_cdc that every rule finds its cells
+#    design). Used in the bitstreams of 15 Dec 2026. After a change of the RTL names, check with report_exceptions and report_cdc that every rule finds its cells
 #    (-quiet hides a rule that finds none) before trusting a build.
 #    The registers of the back end in the wrapper (cdc_be_shadow -> iq_be_cfg, cdc_snap_be_*_iq ->
 #    axi_be_*_snap) are covered by rules 2 and 3 above.

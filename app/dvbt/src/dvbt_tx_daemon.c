@@ -5369,6 +5369,61 @@ static int rootpw_run(const char* mode, const char* input, char* msg, size_t msg
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+// FPGA choice (/api/admin/t2_decoder): Maia SDR core or the hardware decoder of DVB-T2, from the next
+// start of the board on. /usr/sbin/dvbt_t2fpga does the work (doc/dvbt2/hardware_decoder.md). arg is
+// "status", "on" or "off". Returns its exit code, -1 when it could not be run; out gets its first line.
+#define T2FPGA_BIN_DEFAULT "/usr/sbin/dvbt_t2fpga"
+
+static const char* t2fpga_bin(void) {
+    const char* e = getenv("DVBT_T2FPGA_BIN");   // the API tests run without a board
+    return (e && e[0]) ? e : T2FPGA_BIN_DEFAULT;
+}
+
+static int t2fpga_run(const char* arg, char* out, size_t out_sz) {
+    int p[2];
+    if (out_sz) out[0] = '\0';
+    if (pipe(p) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return -1; }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); dup2(dn, STDERR_FILENO); }
+        dup2(p[1], STDOUT_FILENO);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execl(t2fpga_bin(), "dvbt_t2fpga", arg, (char*)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    size_t got = 0;
+    for (;;) {
+        char tmp[128];
+        ssize_t r = read(p[0], tmp, sizeof(tmp));
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        for (ssize_t i = 0; i < r; i++) if (got + 1 < out_sz) out[got++] = tmp[i];
+    }
+    if (out_sz) out[got] = '\0';
+    close(p[0]);
+    out[strcspn(out, "\r\n")] = '\0';
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// {"ok":true,"available":bool,"enabled":bool,"active":bool,"failed":bool,"restart_needed":bool}; -1 = error
+static int build_t2fpga_json(char* out, size_t out_sz) {
+    char st[256];
+    int enabled = 0, active = 0;
+    size_t n;
+    if (t2fpga_run("status", st, sizeof(st)) != 0) return -1;
+    n = strlen(st);
+    if (n < 3 || st[0] != '{' || st[n - 1] != '}') return -1;
+    if (json_get_bool(st, "enabled", &enabled) != 0 || json_get_bool(st, "active", &active) != 0) return -1;
+    st[n - 1] = '\0';
+    snprintf(out, out_sz, "{\"ok\":true,%s,\"restart_needed\":%s}", st + 1, enabled != active ? "true" : "false");
+    return 0;
+}
+
 // {"ok":true,"installed":bool,"on_air":bool,"status":{...the updater's status file...}}
 static void build_fwupdate_json(int on_air, char* out, size_t out_sz) {
     char st[1536] = "";
@@ -6396,6 +6451,29 @@ int main(int argc, char** argv) {
                         } else {
                             send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not change the password\"}");
                         }
+                    }
+                }
+            } else if (strcmp(path, "/api/admin/t2_decoder") == 0 && (strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0)) {
+                int is_post = (strcmp(method, "POST") == 0), want = -1;
+                if (!dvbt_role_is_admin(req_role)) {
+                    dvbt_access_log(client_ip, req_user, dvbt_role_to_str(req_role), "FORBIDDEN", "Unauthorized /api/admin/t2_decoder");
+                    send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+                } else if (access(t2fpga_bin(), X_OK) != 0) {
+                    send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no dvbt_t2fpga\"}");
+                } else if (is_post && json_get_bool(body, "enabled", &want) != 0) {
+                    send_json_ex(cfd, 400, "Bad Request", NULL, "{\"ok\":false,\"error\":\"Specify enabled: true|false\"}");
+                } else {
+                    char m[256], j[512];
+                    int rc = is_post ? t2fpga_run(want ? "on" : "off", m, sizeof(m)) : 0;
+                    if (rc == 2) {
+                        send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"This image has no FPGA file with the DVB-T2 decoder for this board\"}");
+                    } else if (rc != 0 || build_t2fpga_json(j, sizeof(j)) != 0) {
+                        send_json_ex(cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"Could not read or save the setting\"}");
+                    } else {
+                        if (is_post)
+                            dvbt_access_log(client_ip, req_user, "admin", "T2_DECODER",
+                                            want ? "DVB-T2 decoder in the FPGA from the next start" : "Maia SDR in the FPGA from the next start");
+                        send_json(cfd, j);
                     }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/sdr_mode") == 0) {

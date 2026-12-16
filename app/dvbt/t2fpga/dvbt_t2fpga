@@ -1,0 +1,109 @@
+#!/bin/sh
+# dvbt_t2fpga status    one line of JSON: can this image do it, is it chosen, is it loaded
+# dvbt_t2fpga on|off    choose the FPGA file for the next start of the board
+# dvbt_t2fpga start     called at boot (S49dvbt_t2fpga): load the chosen file
+#
+# The FPGA of these boards has room for the Maia SDR core (spectrum, recorder)
+# or for the hardware decoder of DVB-T2 (deinterleaver, demapper, LDPC), not
+# for both. U-Boot always loads the normal file, with Maia. When the switch
+# file exists, this script then loads the other one in the running system,
+# before anything uses the FPGA. A board can therefore not be locked out by
+# it: a load that does not finish ends in a watchdog reset, and the next start
+# sees the "trying" file and stays with the normal FPGA file.
+# Description: doc/dvbt2/hardware_decoder.md
+
+CONF=${DVBT_T2FPGA_CONF:-/boot/dvbt}
+BIT=${DVBT_T2FPGA_BIT:-/usr/share/dvbt/dvbt2_rx_top.bin.xz}
+ACTIVE=${DVBT_T2FPGA_ACTIVE:-/tmp/dvbt_t2fpga}
+SWITCH=$CONF/t2_decoder
+TRYING=$CONF/t2_decoder.trying
+FW=/lib/firmware/dvbt2_rx_top.bin
+MGR=/sys/class/fpga_manager/fpga0
+DRV=/sys/bus/platform/drivers
+PHY=/sys/bus/iio/devices/iio:device0
+RX_CAP=0x43C30020
+
+# the SD card only where sync can do that (busybox writes everything)
+flush() { sync -f "$CONF" 2> /dev/null; }
+
+yn() { if [ -e "$1" ]; then echo true; else echo false; fi; }
+
+status() {
+	printf '{"available":%s,"enabled":%s,"active":%s,"failed":%s}\n' \
+		"$(yn "$BIT")" "$(yn "$SWITCH")" "$(yn "$ACTIVE")" "$(yn "$TRYING")"
+}
+
+bind_drv() { # driver device bind|unbind
+	[ -d "$DRV/$1" ] || return 1
+	if [ "$3" = unbind ] && [ ! -e "$DRV/$1/$2" ]; then return 0; fi
+	echo "$2" > "$DRV/$1/$3"
+}
+
+start() {
+	[ -e "$SWITCH" ] || exit 0
+	printf "Loading the FPGA file with the DVB-T2 decoder: "
+	[ -e "$ACTIVE" ] && { echo "already loaded"; exit 0; }
+	[ -f "$BIT" ] || { echo "not in this image"; exit 0; }
+	if [ -e "$TRYING" ]; then
+		echo "skipped, the last attempt did not finish ($TRYING)"
+		exit 1
+	fi
+	mkdir -p "${FW%/*}"
+	if ! xz -dc "$BIT" > "$FW"; then
+		rm -f "$FW"
+		echo "FAIL (unpacking)"
+		exit 1
+	fi
+	: > "$TRYING"
+	flush
+	# the transmitter stays silent during the change
+	echo 1 > "$PHY/out_altvoltage1_TX_LO_powerdown" 2> /dev/null
+	echo -89 > "$PHY/out_voltage0_hardwaregain" 2> /dev/null
+	echo -89 > "$PHY/out_voltage1_hardwaregain" 2> /dev/null
+	# nothing may touch the FPGA while it is being written
+	ok=1
+	bind_drv cf_axi_adc 79020000.cf-ad9361-lpc unbind || ok=0
+	bind_drv cf_axi_dds 79024000.cf-ad9361-dds-core-lpc unbind || ok=0
+	bind_drv dma-axi-dmac 7c400000.dma unbind || ok=0
+	bind_drv dma-axi-dmac 7c420000.dma unbind || ok=0
+	if [ "$ok" = 1 ]; then
+		echo 0 > "$MGR/flags"
+		echo "${FW##*/}" > "$MGR/firmware" || ok=0
+		[ "$(cat "$MGR/state")" = operating ] || ok=0
+	fi
+	rm -f "$FW"
+	bind_drv dma-axi-dmac 7c400000.dma bind
+	bind_drv dma-axi-dmac 7c420000.dma bind
+	bind_drv cf_axi_dds 79024000.cf-ad9361-dds-core-lpc bind
+	bind_drv cf_axi_adc 79020000.cf-ad9361-lpc bind
+	# bit 8 of the receiver's capability register: the hardware decoder is there
+	cap=$(devmem "$RX_CAP" 2> /dev/null)
+	[ "$ok" = 1 ] && [ $((cap & 0x100)) -ne 0 ] || ok=0
+	if [ "$ok" != 1 ]; then
+		# The trying file stays: the next start uses the normal FPGA file.
+		echo "FAIL (restarting with the normal file)"
+		flush
+		reboot
+		exit 1
+	fi
+	: > "$ACTIVE"
+	rm -f "$TRYING"
+	flush
+	echo "OK"
+}
+
+case "$1" in
+	status) status ;;
+	on)
+		[ -f "$BIT" ] || { echo "this image has no FPGA file with the DVB-T2 decoder"; exit 2; }
+		[ -d "$CONF" ] || { echo "$CONF is missing"; exit 3; }
+		rm -f "$TRYING"
+		: > "$SWITCH" || exit 3
+		flush ;;
+	off)
+		rm -f "$SWITCH" "$TRYING" || exit 3
+		flush ;;
+	start) start ;;
+	stop) ;;
+	*) echo "Usage: $0 {status|on|off|start}"; exit 1 ;;
+esac

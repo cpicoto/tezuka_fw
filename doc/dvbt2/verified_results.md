@@ -7,7 +7,8 @@ the air. Procedures: [bench_regression.md](bench_regression.md) and [validation_
 when a PlutoSky R2 makes it live, and shows its picture. Our own boards receive it without losing a frame in runs of
 10 minutes, up to 16-QAM 2/3 at 2 MHz with a signal of about 25 dB MER, and 64-QAM 5/6 at 1.7 MHz for half a minute.
 The boards transmit DVB-T2 in channels of 1 to 8 MHz, every constellation, and receive it up to 6 MHz: 16-QAM up to
-4 MHz, QPSK at 5 and 6 MHz with a few frames lost. A repeater works with DVB-T2 on either side.
+4 MHz, QPSK at 5 and 6 MHz with a few frames lost. With the optional hardware decoder the LibreSDR receives 6 MHz up to
+256-QAM 2/3 without loss. A repeater works with DVB-T2 on either side.
 
 All of it is 2K, SISO, one PLP, 16200-bit frames; T2-Base but for the part on T2-Lite in section 6.
 
@@ -306,13 +307,38 @@ The code rates 1/3 and 2/5 exist only in the T2-Lite profile, so choosing one of
 - QPSK 1/3 carries 0.97 Mbit/s at 2 MHz. The smaller H.265 test program for it had 0.5 Mbit/s.
 - Not measured: how much weaker a signal may be in practice.
 
+**Hardware decoder** (16 Dec 2026, issue 52, [hardware_decoder.md](hardware_decoder.md)). The first run on a board of the
+FPGA file with the DVB-T2 decoder: LibreSDR RX1, signal from the PlutoSky R2 TX2 at -10 dB, 435.25 MHz, H.265 at
+0.5 Mbit/s and null packets, MER 21 to 22.5 dB. The counts run from the lock to a moment before the carrier goes off.
+
+| Mode | Frames | Blocks | Bad blocks, broken or skipped frames |
+|---|---|---|---|
+| 2 MHz 16-QAM 2/3 | 264 | 6619 | 0 |
+| 6 MHz QPSK 1/2; 2/3 | 489; 284 | 19048; 11083 | 0 |
+| 6 MHz 16-QAM 3/5; 2/3; 3/4; 5/6 | 480; 361; 336; 344 | 37951; 28512; 26527; 27164 | 0 |
+| 6 MHz 64-QAM 2/3; 3/4; 5/6 | 280; 440; 448 | 33355; 52326; 53286 | 0 |
+| 6 MHz 256-QAM 1/2; 3/5; 2/3 | 480; 480; 472 | 76351; 76308; 75059 | 0 |
+| 6 MHz 64-QAM 2/3, guard 1/16 PP5; 1/8 PP3; 1/4 PP1 | 488; 472; 488 | 57076; 51497; 45396 | 0 |
+| 6 MHz 256-QAM 2/3, 100 s of a longer run | 2128 | 338372 (2374004 packets) | 0 |
+
+- The receive daemon needs 27 to 36 % of one processor at 6 MHz. In software one thread alone needed 90 % with QPSK, and
+  16-QAM lost 13 % of the frames.
+- The longer run was left on until its 285 s were over. After the carrier went off the counters showed 8 broken frames and
+  5 bad blocks; they were not watched at that moment, so when these came is not known.
+- A mode the decoder cannot do goes to the software: 6 MHz 16-QAM with time interleaving, where the software was too slow
+  (147 of 284 frames broken).
+- With the same FPGA file: DVB-T reception at 6 MHz 16-QAM 2/3, 213649 packets, 0 bad. Transmitting to the PlutoSky R2:
+  2 MHz DVB-T2 16-QAM 2/3, 220 frames, 0 bad blocks; 6 MHz DVB-T 16-QAM 2/3, 80640 packets, 0 bad; no underruns, also
+  in 6 MHz DVB-T2 64-QAM 2/3.
+- This file has no Maia SDR core.
+
 ## 7. Not verified
 
 - A board that receives on 1265 MHz while it transmits on 435.25 MHz on the neighbouring connector: MER 6 dB instead
   of 26 on the PlutoSky R2, in DVB-T as well (issue 18). The LibreSDR repeater above is not affected.
 - 10-minute runs with a weak signal.
 - H.265 from OBS.
-- The hardware decoder for wide-channel reception: simulation and trial place-and-route only.
+- The hardware decoder with weak signals.
 - Set-top boxes and any commercial receiver other than the TBS 5530.
 
 ## 8. Projects this builds on

@@ -25,7 +25,9 @@ case "$1" in
             exit 1
         fi
         cd /root || exit
-        if /usr/sbin/net_sdr_enabled; then
+        # With the DVB-T2 decoder in the FPGA there is no Maia core for maia-httpd
+        # (S49dvbt_t2fpga); the Dashboard is then served as static files.
+        if /usr/sbin/net_sdr_enabled && [ ! -e /tmp/dvbt_t2fpga ]; then
             start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
         else
             # Network SDR access is off (DVB-T images, /usr/sbin/net_sdr_enabled):
@@ -34,7 +36,7 @@ case "$1" in
             # the Maia pages to it for paired users with the right role (-M 8000
             # in S99dvbt). The Dashboard itself is static files: busybox httpd
             # serves /root on port 80, socat adds TLS on 443.
-            start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 127.0.0.1:8000
+            [ -e /tmp/dvbt_t2fpga ] || start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 127.0.0.1:8000
             [ -f /mnt/jffs2/maia-sdr-ca.crt ] && ln -sf /mnt/jffs2/maia-sdr-ca.crt /root/ca.crt
             httpd -p 80 -h /root -c /etc/dash-httpd.conf
             if [ -f /mnt/jffs2/maia-httpd.crt ] && [ -f /mnt/jffs2/maia-httpd.key ]; then
