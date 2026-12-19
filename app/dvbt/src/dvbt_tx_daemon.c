@@ -57,6 +57,7 @@
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
 #include "dvbt_codec.h"
+#include "dvbt_rtmp_front.h"
 #include "dvbt2_mod.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
@@ -900,6 +901,7 @@ typedef struct {
     // Live state
     int      want_run;     // 1 = active (either transmitting or armed)
     int      restart_req;  // 1 = tear down and re-key with new bw/fec/source
+    double   stop_hold_t;  // now_sec() of a stop: the input that was running then does not key (0 = no hold)
     int      retune_req;   // 1 = seamless live TX LO frequency hop (no FPGA/DMA teardown!)
     int      auto_key;     // 1 = Auto-Key on incoming UDP/TCP stream
     int      on_air;       // 1 = RF physically keyed
@@ -1557,6 +1559,32 @@ static int tx_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDae
     return -1;
 }
 
+#define TX_HOLD_MSG "Stopped: the running input is ignored until it ends or pauses; press Start to transmit"
+
+// End of a transmission, the same for every way off the air: mute, keep the reason, one line in the log for the unkey
+// and one for the session. last_rx: time of the last input packet, 0 = not known or cleared by a stop.
+static void tx_off_air(TxDaemon* d, const char* why, double last_rx) {
+    rf_tx_mute();
+    double ms = last_rx > 0.0 ? (now_sec() - last_rx) * 1000.0 : -1.0;
+    pthread_mutex_lock(&d->lock);
+    snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s", why);
+    d->last_unkey_ms = ms;
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_lock(&d->ring.mtx);
+    d->ring.awaiting_first = 1;   // next input starts the key-up timer
+    pthread_mutex_unlock(&d->ring.mtx);
+    sess_end(d);
+    pthread_mutex_lock(&d->lock);
+    fprintf(stderr, "[tx] unkey (%s) %.0f ms after last input\n", why, ms);
+    fprintf(stderr, "[tx] session: %.1f s, input %llu pkts, nulls added %llu, ring drops %llu, "
+            "max TX queue %.0f ms, payload %.0f %%\n",
+            d->sess.t1 - d->sess.t0, (unsigned long long)d->sess.in, (unsigned long long)d->sess.nulls,
+            (unsigned long long)d->sess.drops, d->sess.backlog_max_ms,
+            d->sess.pl_n ? d->sess.pl_sum / d->sess.pl_n : -1.0);
+    pthread_mutex_unlock(&d->lock);
+    tx_fpga_disable(d->fpga);
+}
+
 static void stop_tx_output(int* use_direct_dma, IioDma* dma, int* wfd, pid_t* wpid) {
     if (*use_direct_dma) {
         iio_dma_close(dma);
@@ -1669,6 +1697,7 @@ static void* tx_mod_thread(void* arg) {
         if (restart) d->restart_req = 0;
         int do_retune = d->retune_req;
         if (do_retune) d->retune_req = 0;
+        double hold_t = d->stop_hold_t;
         int vox  = d->auto_key;
         int is_file = (strcmp(d->source, "file") == 0);
         double freq = d->freq_mhz;
@@ -1745,6 +1774,21 @@ static void* tx_mod_thread(void* arg) {
             // input / test card, and the input whenever it is there)
             should_key = 1;
             eof_drain_batches = 0;
+        } else if (hold_t > 0.0) {
+            // Stopped by the operator: stay off the air while the input that was running goes on. Once it has ended
+            // or paused the board is armed as before, and the next input keys it. /api/tx/start and netmode end the hold.
+            double idle_s = (d->unkey_idle_ms > 0 ? d->unkey_idle_ms : 2000) / 1000.0;
+            pthread_mutex_lock(&d->ring.mtx);
+            double quiet_t = d->ring.last_rx_time > hold_t ? d->ring.last_rx_time : hold_t;
+            int ended = d->ring.src_eof || now_sec() - quiet_t >= idle_s;
+            d->ring.rd = d->ring.wr = d->ring.count = 0;
+            pthread_mutex_unlock(&d->ring.mtx);
+            if (ended && !feed_key_recent(idle_s)) {
+                pthread_mutex_lock(&d->lock);
+                if (d->stop_hold_t == hold_t) { d->stop_hold_t = 0.0; ts_ring_reset_vox(&d->ring); }
+                pthread_mutex_unlock(&d->lock);
+            }
+            eof_drain_batches = 0;
         } else {
             // in mux mode the ring is moved into the main source's mux queue every batch: the source is
             // drained only when that queue is empty too (read before the ring lock: no nested locking)
@@ -1811,26 +1855,7 @@ static void* tx_mod_thread(void* arg) {
 
         if (!should_key || (restart && out_open)) {
             if (out_open || d->on_air) {
-                rf_tx_mute();
-                double t_mute = now_sec();
-                pthread_mutex_lock(&d->lock);
-                snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s", unkey_why);
-                d->last_unkey_ms = (last_rx > 0.0) ? (t_mute - last_rx) * 1000.0 : -1.0;
-                pthread_mutex_unlock(&d->lock);
-                fprintf(stderr, "[tx] unkey (%s) %.0f ms after last input\n", unkey_why,
-                        last_rx > 0.0 ? (t_mute - last_rx) * 1000.0 : -1.0);
-                pthread_mutex_lock(&d->ring.mtx);
-                d->ring.awaiting_first = 1;   // next input starts the key-up timer
-                pthread_mutex_unlock(&d->ring.mtx);
-                sess_end(d);
-                pthread_mutex_lock(&d->lock);
-                fprintf(stderr, "[tx] session: %.1f s, input %llu pkts, nulls added %llu, ring drops %llu, "
-                        "max TX queue %.0f ms, payload %.0f %%\n",
-                        d->sess.t1 - d->sess.t0, (unsigned long long)d->sess.in, (unsigned long long)d->sess.nulls,
-                        (unsigned long long)d->sess.drops, d->sess.backlog_max_ms,
-                        d->sess.pl_n ? d->sess.pl_sum / d->sess.pl_n : -1.0);
-                pthread_mutex_unlock(&d->lock);
-                tx_fpga_disable(d->fpga);
+                tx_off_air(d, unkey_why, last_rx);
                 stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                 out_open = 0;
                 if (f_ts) { fclose(f_ts); f_ts = NULL; }
@@ -1845,6 +1870,7 @@ static void* tx_mod_thread(void* arg) {
                          (d->safety_tripped == 1) ? "Auto-muted: browser/control session lost (deadman timeout)" :
                          (d->safety_tripped == 2) ? "Auto-muted: max TX time-out timer reached" :
                          (freq < 70.0 || freq > 6000.0) ? "Standby — set TX frequency (70–6000 MHz) to transmit" :
+                         (want && vox && hold_t > 0.0) ? TX_HOLD_MSG :
                          (want && vox ? "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000..." : "Idle (TX muted)"));
                 pthread_mutex_unlock(&d->lock);
             } else if (safety_trip != 0) {
@@ -1862,7 +1888,7 @@ static void* tx_mod_thread(void* arg) {
                 pthread_mutex_unlock(&d->lock);
             } else if (!should_key && want && vox) {
                 pthread_mutex_lock(&d->lock);
-                snprintf(d->status_msg, sizeof(d->status_msg),
+                snprintf(d->status_msg, sizeof(d->status_msg), "%s", hold_t > 0.0 ? TX_HOLD_MSG :
                          "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
                 pthread_mutex_unlock(&d->lock);
             }
@@ -2273,11 +2299,11 @@ static void* tx_mod_thread(void* arg) {
                         }
                         if (is_stall) d->tx_stalls++;
                         if (stall_quit) d->want_run = 0;
-                        snprintf(d->unkey_reason, sizeof(d->unkey_reason), "%s",
-                                 is_dm ? "deadman" : is_tot ? "tot" : is_stall ? "stall" :
-                                 wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
-                                 d->inhibit ? "inhibit" : d->restart_req ? "restart" : "stop");
-                        d->last_unkey_ms = -1.0;
+                        // a stop sets restart_req as well (to get here at once): only without one is it a restart
+                        const char* why = is_dm ? "deadman" : is_tot ? "tot" : is_stall ? "stall" :
+                                          wrc != -2 ? "dma_error" : d->sdr_disarmed ? "disarm" :
+                                          d->inhibit ? "inhibit" : d->stop_hold_t > 0.0 ? "stop" :
+                                          d->restart_req ? "restart" : "stop";
                         pthread_mutex_unlock(&d->lock);
                         if (is_dm || is_tot) {
                             ts_ring_reset_vox(&d->ring);
@@ -2291,11 +2317,10 @@ static void* tx_mod_thread(void* arg) {
                             }
                         }
                         pthread_mutex_lock(&d->ring.mtx);
-                        d->ring.awaiting_first = 1;
+                        double lr = d->ring.last_rx_time;
                         pthread_mutex_unlock(&d->ring.mtx);
                         double hold_t0 = d->tot_hold_t0 > 0.0 ? d->tot_hold_t0 : d->sess.t0;
-                        sess_end(d);
-                        tx_fpga_disable(d->fpga);
+                        tx_off_air(d, why, is_file ? 0.0 : lr);
                         stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                         out_open = 0;
                         if (f_ts) { fclose(f_ts); f_ts = NULL; }
@@ -2356,17 +2381,10 @@ static void* tx_mod_thread(void* arg) {
                             und_win_t0 = t_now;
                         } else if ((uint32_t)(u_now - und_win_base) >= 15U) {
                             rf_tx_mute();
-                            double t_mute = now_sec();
                             pthread_mutex_lock(&d->ring.mtx);
                             double lr = d->ring.last_rx_time;
-                            d->ring.awaiting_first = 1;
                             pthread_mutex_unlock(&d->ring.mtx);
-                            pthread_mutex_lock(&d->lock);
-                            snprintf(d->unkey_reason, sizeof(d->unkey_reason), "underrun");
-                            d->last_unkey_ms = (lr > 0.0) ? (t_mute - lr) * 1000.0 : -1.0;
-                            pthread_mutex_unlock(&d->lock);
-                            sess_end(d);
-                            tx_fpga_disable(d->fpga);
+                            tx_off_air(d, "underrun", lr);
                             stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
                             out_open = 0;
                             if (f_ts) { fclose(f_ts); f_ts = NULL; }
@@ -3138,6 +3156,16 @@ static void build_ntp_json(TxDaemon* d, char* out, size_t sz) {
              dns_s, has_gw ? "true" : "false", gw_s);
 }
 
+// The RTMP port is served by dvbt_rtmp_front.h; ffmpeg listens behind it, on this machine only
+static RtmpFront g_rtmp_front;
+static int rtmp_front_enabled(void* arg) {
+    TxDaemon* d = (TxDaemon*)arg;
+    pthread_mutex_lock(&d->lock);
+    int en = !d->sdr_disarmed;
+    pthread_mutex_unlock(&d->lock);
+    return en;
+}
+
 // Lightweight zero-transcode CBR RTMP (:1935) -> local TCP (:5000) MPEG-TS remux supervisor
 static void* rtmp_remux_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
@@ -3165,6 +3193,17 @@ static void* rtmp_remux_thread(void* arg) {
     fprintf(stderr, "[rtmp] Onboard zero-transcode CBR RTMP remuxer listening on rtmp://0.0.0.0:%d/live/<key> -> %s\n",
             d->rtmp_port, tcp_url);
 
+    g_rtmp_front.port = d->rtmp_port;
+    g_rtmp_front.up_port = d->rtmp_port + 10000;
+    g_rtmp_front.enabled = rtmp_front_enabled;
+    g_rtmp_front.arg = d;
+    g_rtmp_front.stop = &g_stop;
+    pthread_t front_tid;
+    if (pthread_create(&front_tid, NULL, rtmp_front_thread, &g_rtmp_front) != 0) {
+        fprintf(stderr, "[rtmp] cannot start the RTMP input\n");
+        return NULL;
+    }
+
     int bsf_level = 0;   // how much of the H.264 timing ffmpeg is asked to change, see codec_rtmp_bsf_level()
     while (!g_stop) {
         pthread_mutex_lock(&d->lock);
@@ -3178,13 +3217,14 @@ static void* rtmp_remux_thread(void* arg) {
             nanosleep(&slp, NULL);
             continue;
         }
-        snprintf(rtmp_url, sizeof(rtmp_url), "rtmp://0.0.0.0:%d/live/%s", d->rtmp_port, cur_key);
+        snprintf(rtmp_url, sizeof(rtmp_url), "rtmp://127.0.0.1:%d/live/%s", g_rtmp_front.up_port, cur_key);
         int cur_mux_mode = g_mux.enabled;
         char mux_str[32];
         snprintf(mux_str, sizeof(mux_str), "%d", cur_mux);
         // Bitstream filters are per codec and ffmpeg wants them before it has seen the publisher: start
         // with the codec of the last publisher (H.264 at boot), read ffmpeg's log through a pipe, and when
-        // it names another codec start again with that codec's filters (the publisher reconnects once).
+        // it names another codec start again with that codec's filters. The publisher does not notice: the
+        // front end keeps its connection and sends the new ffmpeg the stream from its start.
         int cur_codec = __atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED);
         const char* bsf_v = codec_rtmp_bsf_level(cur_codec, bsf_level);
         CodecLogScan log_scan;
@@ -3193,6 +3233,7 @@ static void* rtmp_remux_thread(void* arg) {
         if (pipe2(log_fd, O_CLOEXEC) != 0) { log_fd[0] = log_fd[1] = -1; }
         else (void)fcntl(log_fd[0], F_SETFL, fcntl(log_fd[0], F_GETFL) | O_NONBLOCK);
 
+        __atomic_store_n(&g_rtmp_front.output_open, 0, __ATOMIC_RELEASE);
         pid_t pid = fork();
         if (pid == 0) {
             int dn = open("/dev/null", O_RDONLY);
@@ -3229,6 +3270,7 @@ static void* rtmp_remux_thread(void* arg) {
             int st = 0;
             while (!g_stop) {
                 int seen = codec_log_pump(log_fd[0], &log_scan);
+                if (log_scan.output) __atomic_store_n(&g_rtmp_front.output_open, 1, __ATOMIC_RELEASE);
                 if (codec_rtmp_supported(seen) && seen != cur_codec) {
                     fprintf(stderr, "[rtmp] publisher sends %s, remuxer was started for %s: restarting with %s filters\n",
                             codec_name(seen), codec_name(cur_codec), codec_name(seen));
@@ -4053,7 +4095,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     int vid_codec = d->on_air ? codec_sniff_primary(&g_tx_codec, &vid_pid, &vid_st) : VC_UNKNOWN;
     snprintf(out, sz,
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
-             "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,"
+             "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,\"stop_hold\":%s,"
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
@@ -4078,6 +4120,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->auto_key ? "true" : "false",
              d->inhibit ? "true" : "false",
              d->sdr_disarmed ? "true" : "false",
+             (d->stop_hold_t > 0.0 && d->want_run && !d->inhibit) ? "true" : "false",
              d->freq_mhz, d->bw_mhz, fec_code_to_str(d->fec_code), d->gi_sel, gi_sel_to_str(d->gi_sel),
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
@@ -4142,6 +4185,7 @@ static void sdr_disarm_for_external(TxDaemon* d) {
     d->want_run = 0;
     d->auto_key = 0;
     d->restart_req = 0;
+    d->stop_hold_t = 0.0;
     d->retune_req = 0;
     d->active_tx_callsign[0] = '\0';
     snprintf(d->status_msg, sizeof(d->status_msg), "SDR Disarmed — External SDR / Raw IQ Bypass");
@@ -6854,6 +6898,7 @@ int main(int argc, char** argv) {
                             int renew = g_tx.netmode;
                             if (!renew) {
                                 g_tx.netmode = 1;
+                                g_tx.stop_hold_t = 0.0;
                                 g_tx.netmode_t0 = now;
                             }
                             g_tx.tot_ref_t = now;                  // the TOT counts from the last netmode call
@@ -7084,6 +7129,7 @@ int main(int argc, char** argv) {
                                             !(g_tx_standard == 1 && fabs(g_tx.freq_mhz - prev_f) > 0.0005) &&
                                             (tx_rf_port_active(g_tx.fpga) == g_tx_port_live);
                             g_tx.want_run = 1;
+                            g_tx.stop_hold_t = 0.0;
                             g_tx.safety_tripped = 0;
                             if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                             g_tx.last_ctrl_hb_ts = now_sec();
@@ -7159,6 +7205,12 @@ int main(int argc, char** argv) {
                         if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                         g_tx.ctrl_hb_required = 0;
                         netmode_leave_locked(&g_tx, "stop");       // a stop also ends netmode
+                        double idle_s = (g_tx.unkey_idle_ms > 0 ? g_tx.unkey_idle_ms : 2000) / 1000.0;
+                        pthread_mutex_lock(&g_tx.ring.mtx);
+                        int running = now_sec() - g_tx.ring.last_rx_time < idle_s;
+                        pthread_mutex_unlock(&g_tx.ring.mtx);
+                        // a second stop keeps the hold of the first; with nothing running there is nothing to hold
+                        running = running || g_tx.on_air || g_tx.keying || g_tx.stop_hold_t > 0.0 || feed_key_recent(idle_s);
                         ts_ring_reset_vox(&g_tx.ring);
                         if (g_tx.inhibit) {
                             g_tx.want_run = 0;
@@ -7168,6 +7220,7 @@ int main(int argc, char** argv) {
                             g_tx.want_run = 1;
                             g_tx.auto_key = 1;
                             g_tx.restart_req = 1;
+                            g_tx.stop_hold_t = running ? now_sec() : 0.0;   // not again for the input that is running
                         }
                     }
                     pthread_mutex_unlock(&g_tx.lock);
@@ -7280,6 +7333,7 @@ int main(int argc, char** argv) {
                 } else {
                     pthread_mutex_lock(&g_tx.lock);
                     g_tx.inhibit = inh ? 1 : 0;
+                    g_tx.stop_hold_t = 0.0;
                     if (g_tx.inhibit) {
                         g_tx.want_run = 0;
                         g_tx.auto_key = 0;

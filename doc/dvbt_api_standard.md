@@ -183,7 +183,13 @@ about 3 s after the last change). Older firmware starts at 2400 MHz after every 
 | `deadman` | the controlling program was not heard for `safety.deadman_sec` |
 | `tot` | the time limit `safety.max_tx_sec` was reached |
 | `eof`, `idle` | the video stream ended or paused |
-| `stop`, `inhibit`, `disarm`, `restart`, `dma_error` | as named |
+| `stop`, `inhibit`, `disarm`, `dma_error` | as named |
+| `restart` | keyed again at once with other settings: a new mode, or the multiplexer switched on or off. The board itself did not restart |
+
+`POST /api/tx/stop` takes the transmitter off the air and leaves the board armed, but not for the input that is running:
+`stop_hold` is `true` in `/api/tx/status` until that input has ended or paused for `latency.unkey_idle_ms` (2 s). The next
+input then keys the transmitter again. `POST /api/tx/start` and netmode end the hold at once. Clearing TX INHIBIT has no
+hold: a running input keys the transmitter right away.
 
 The built-in test card and `file:/boot/dvbt/test_*.ts` are played at the speed they were made for. If the card does not
 fit the mode, the board takes the largest `<name>_<kbit/s>k.ts` next to it that fits. If there is none, it does not
@@ -197,5 +203,8 @@ An encoder that sends more than `muxrate_bps` does not stop the transmitter, but
 picture breaks up.
 
 ## Test
+
+`app/dvbt/test/tx_keying.sh` runs the transmit daemon on a PC, with a pipe in place of the radio: a stop while the input
+goes on, and RTMP publishers that change between H.264 and H.265.
 
 `app/dvbt/test/api_standard.sh` runs both daemons on a PC with a file in place of the FPGA registers.

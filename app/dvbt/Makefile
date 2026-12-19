@@ -65,7 +65,7 @@ dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dm
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 
@@ -73,12 +73,15 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+tb_rtmp_front: test/tb_rtmp_front.c src/dvbt_rtmp_front.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_control_claim: test/tb_control_claim.c src/dvbt_auth.h
@@ -115,6 +118,7 @@ test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
 	./tb_control_claim
+	./tb_rtmp_front
 	./tb_t2_search
 	./tb_t2_l1
 	./tb_mux_feeds

@@ -119,9 +119,10 @@ typedef struct {
     int  len;
     int  found;                      // VC_* of the video stream, 0 until seen
     int  refused;                    // 1 = h264_metadata could not write the changed parameter sets
+    int  output;                     // 1 = the output is open: codec and filters are right
 } CodecLogScan;
 
-static inline void codec_log_reset(CodecLogScan* s) { s->len = 0; s->found = 0; s->refused = 0; }
+static inline void codec_log_reset(CodecLogScan* s) { s->len = 0; s->found = 0; s->refused = 0; s->output = 0; }
 
 static inline int codec_log_line(const char* line) {
     const char* st = strstr(line, "Stream #");
@@ -148,6 +149,7 @@ static inline int codec_log_feed(CodecLogScan* s, const char* data, int n) {
         if (c == '\n' || c == '\r') {
             s->line[s->len] = 0;
             if (strncmp(s->line, "[h264_metadata @", 16) == 0 && strstr(s->line, "Failed to write extradata")) s->refused = 1;
+            if (strncmp(s->line, "Output #0", 9) == 0) s->output = 1;
             if (!s->found && s->len > 0) {
                 int vc = codec_log_line(s->line);
                 if (vc) { s->found = vc; hit = vc; }
