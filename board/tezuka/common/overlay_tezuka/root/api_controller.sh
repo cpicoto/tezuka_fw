@@ -28,6 +28,31 @@ STATIC_LINUX=$(uname -r)
 STATIC_UBOOT=$(grep '^uboot '     /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 STATIC_BR=$(grep '^buildroot '    /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 STATIC_FPGA=$(grep '^fpga '       /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
+
+# Device name: a friendly name for this board (u-boot env device_name, set from the
+# Dashboard's Operator page). Default: the board model's first word and the last 4 hex
+# digits of the Ethernet MAC, e.g. LibreSDR-3A7F. The name in use is mirrored to
+# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd), and to
+# DEVICE_NAME_FILE.own only while it is one the owner has set (it goes into the DVB service name).
+DEVICE_NAME_FILE=/tmp/device_name
+_dn_mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
+_dn_mac=${_dn_mac//:/}
+[ -n "$_dn_mac" ] || _dn_mac=$(cat /etc/serial 2>/dev/null)
+_dn_model=${STATIC_HW_MODEL%% *}
+STATIC_DEVICE_NAME_DEFAULT="${_dn_model:-Tezuka}-$(printf '%s' "${_dn_mac: -4}" | tr 'a-f' 'A-F')"
+STATIC_DEVICE_NAME_DEFAULT=${STATIC_DEVICE_NAME_DEFAULT%-}
+unset _dn_mac _dn_model
+
+# Name in use (env value or the default) into REPLY, and into DEVICE_NAME_FILE when it changed
+device_name_v () {
+  REPLY=${FWENV[device_name]:-$STATIC_DEVICE_NAME_DEFAULT}
+  if [ "$REPLY" != "$DEVICE_NAME_LAST" ]; then
+    printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.tmp" && mv -f "$DEVICE_NAME_FILE.tmp" "$DEVICE_NAME_FILE"
+    if [ "$REPLY" != "$STATIC_DEVICE_NAME_DEFAULT" ]; then printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.own"
+    else rm -f "$DEVICE_NAME_FILE.own"; fi
+    DEVICE_NAME_LAST=$REPLY
+  fi
+}
 HAVE_GPSPIPE=0; command -v gpspipe >/dev/null 2>&1 && HAVE_GPSPIPE=1
 
 # debugfs folders of the ADC and DDS cores (their direct_reg_access holds the
@@ -100,14 +125,14 @@ refclk_read () {
   return 0
 }
 
-# auto | external | internal, from the u-boot environment (see S22refclk)
-refclk_mode () {
-  local a s
-  a=$(fw_printenv -n refclk_auto 2>/dev/null | tr -cd '[a-zA-Z0-9]')
-  s=$(fw_printenv -n refclk_source 2>/dev/null | tr -cd '[a-zA-Z0-9]')
+# auto | external | internal, from the u-boot environment (see S22refclk),
+# into REPLY. Uses the FWENV copy loaded by load_fwenv, so no process starts.
+refclk_mode_v () {
+  local a=${FWENV[refclk_auto]} s=${FWENV[refclk_source]}
+  a=${a//[^a-zA-Z0-9]/}; s=${s//[^a-zA-Z0-9]/}
   case "$a" in
-    off|no|0) if [ "$s" = external ]; then echo external; else echo internal; fi ;;
-    *) echo auto ;;
+    off|no|0) if [ "$s" = external ]; then REPLY=external; else REPLY=internal; fi ;;
+    *) REPLY=auto ;;
   esac
 }
 
@@ -236,9 +261,24 @@ serial_publish () {
   [ -n "$SERIAL_FD" ] && echo "${1} ${2}" >&5
 }
 
+# MQTT state is retained, so the 2 s loop only needs to send a value when it
+# changes. PUB_ALL=1 sends everything anyway: the command handler runs with it
+# (its echoes always go out), and the main loop sets it for a full refresh
+# every 30 s and after each command (see the main loop). Topics the Dashboard
+# plots as a time series get a point per message, so they go out every cycle.
+declare -A MCACHE
+declare -A PUB_EVERY=(
+  [main/cpu]=1 [main/mem]=1 [main/temp]=1 [main/fpga_temp]=1 [main/uptime]=1
+  [rx/rate]=1 [tx/rate]=1 [system/clkref/correction]=1
+)
+PUB_ALL=1
+
 publish () {
   local key="$1" val="$2"
-  mqtt_publish "$key" "$val"
+  if [ "$PUB_ALL" = 1 ] || [ -n "${PUB_EVERY[$key]}" ] || [ "${MCACHE[$key]+set}" != set ] || [ "${MCACHE[$key]}" != "$val" ]; then
+    MCACHE[$key]="$val"
+    mqtt_publish "$key" "$val"
+  fi
   if [ "${CACHE[$key]}" != "$val" ]; then
     CACHE[$key]="$val"
     serial_publish "$key" "$val"
@@ -247,6 +287,7 @@ publish () {
 
 publish_force () {
   mqtt_publish "$1" "$2"
+  MCACHE[$1]="$2"
   CACHE[$1]="$2"
   serial_publish "$1" "$2"
 }
@@ -368,7 +409,9 @@ dump_data () {
 
   rd "${folder}xo_correction"; publish "system/xo_correction" "$REPLY"
 
-  load_fwenv
+  # The slow sources (fw_printenv, ip, wg each start a process) are re-read
+  # only on a full refresh; in between, the last values are reused.
+  [ "$PUB_ALL" = 1 ] && load_fwenv
   [ -n "${FWENV[overclock_profile]}" ] && publish "system/overclock" "${FWENV[overclock_profile]}"
 
   rd /etc/serial; publish "main/serial" "$REPLY"
@@ -387,9 +430,12 @@ dump_data () {
   publish "operator/name"     "${FWENV[operator_name]}"
   publish "operator/callsign" "${FWENV[call]}"
   publish "operator/locator"  "${FWENV[locator]}"
+  device_name_v
+  publish "operator/device_name"         "$REPLY"
+  publish "operator/device_name_default" "$STATIC_DEVICE_NAME_DEFAULT"
 
   if [ "${FWENV[wireguard_enabled]}" = "1" ]; then publish "vpn/enabled" on; else publish "vpn/enabled" off; fi
-  publish_vpn_status
+  [ "$PUB_ALL" = 1 ] && publish_vpn_status
 
   if [ "${FWENV[classifier_enabled]}" = "1" ]; then publish "classifier/enabled" on; else publish "classifier/enabled" off; fi
 
@@ -435,7 +481,7 @@ dump_data () {
   elif [ "$REFCLK_HW" = adf4001 ] && refclk_read; then
     # ADF4001 boards: everything comes from the FPGA controller
     publish "system/clkref/hw"         "adf4001"
-    publish "system/clkref/mode"       "$(refclk_mode)"
+    refclk_mode_v; publish "system/clkref/mode" "$REPLY"
     publish "system/clkref/present"    "$REF_PRESENT"
     publish "system/clkref/lock"       "$REF_LOCK"
     publish "system/clkref/cp"         "$REF_CP"
@@ -481,14 +527,16 @@ dump_data () {
     done < /etc/resolv.conf
   fi
   publish "net/dns" "${_dns:-n/a}"
-  # one ip call for the IPv4 addresses of all interfaces
-  declare -A _addr4=()
-  while read -r _ _iface _f _cidr _; do
-    [ "$_f" = inet ] && [ -z "${_addr4[$_iface]}" ] && _addr4[$_iface]=$_cidr
-  done < <(ip -o -4 addr show 2>/dev/null)
+  # one ip call for the IPv4 addresses of all interfaces, on full refreshes
+  if [ "$PUB_ALL" = 1 ]; then
+    ADDR4=()
+    while read -r _ _iface _f _cidr _; do
+      [ "$_f" = inet ] && [ -z "${ADDR4[$_iface]}" ] && ADDR4[$_iface]=$_cidr
+    done < <(ip -o -4 addr show 2>/dev/null)
+  fi
   for _iface in usb0 eth0; do
     [ -d "/sys/class/net/$_iface" ] || continue
-    _cidr=${_addr4[$_iface]}
+    _cidr=${ADDR4[$_iface]}
     rd "/sys/class/net/$_iface/address"; _mac=$REPLY
     [ "$_mac" = "n/a" ] && _mac=""
     [ -n "$_cidr" ] && publish "net/$_iface/ip"   "${_cidr%%/*}"
@@ -1113,6 +1161,11 @@ parse_cmd () {
       # makes wg setconf's address parser choke on an empty token.
       sed -i -e $'s/\r$//' -e 's/[[:space:]]*,[[:space:]]*$//' "$tmp"
       grep -q '^\[Interface\]' "$tmp" || { rm -f "$tmp"; return; }
+      # wg-quick runs PreUp/PostUp/PreDown/PostDown lines as shell commands
+      # (root), and this broker takes commands from anybody on the network:
+      # drop them, and SaveConfig, which lets wg-quick rewrite the file.
+      grep -viE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' "$tmp" > "$tmp.f"
+      mv "$tmp.f" "$tmp"
       install -D -m 600 -o root -g root "$tmp" "$WG_CONF"
       rm -f "$tmp"
       if [ "$(fw_printenv -n wireguard_enabled 2>/dev/null)" = "1" ]; then
@@ -1181,6 +1234,22 @@ parse_cmd () {
       [[ "$val" =~ ^[a-zA-Z0-9]*$ ]] || return
       fw_setenv locator "$val" 2>/dev/null &
       publish_force "operator/locator" "$val"
+    ;;
+    operator/device_name)
+      # 1..32 characters: letters, digits, space and . _ - ( ) # +; empty = back to the
+      # default. Saved in the foreground so the next full refresh reads the new value.
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      [ ${#val} -le 32 ] || return
+      [[ "$val" =~ ^[a-zA-Z0-9\ ._()#+-]*$ ]] || return
+      if [ -z "$val" ]; then
+        fw_setenv device_name 2>/dev/null
+        unset 'FWENV[device_name]'
+      else
+        fw_setenv device_name "$val" 2>/dev/null
+        FWENV[device_name]=$val
+      fi
+      device_name_v
+      publish_force "operator/device_name" "$REPLY"
     ;;
     gpio/*)
       local led="${cmd#gpio/}"
@@ -1319,24 +1388,45 @@ USB_RX_PREV=0
 USB_TX_PREV=0
 USB_INIT=0
 GPS_TICK=0
+declare -A ADDR4=()
+CMD_SEQ_FILE=/tmp/api_cmd_seq
+CMD_SEQ_SEEN=""
+CYCLE=0
 
 # ============================================================
 #  MAIN LOOP
 # ============================================================
 
 # Subscribe to commands — reconnects automatically on broker disconnect
+# Command echoes always go out (PUB_ALL=1 in this subshell). After each
+# command a fresh timestamp goes into CMD_SEQ_FILE so the main loop does a
+# full refresh on its next cycle (the subshell cannot update its caches).
 (
+  PUB_ALL=1
   while true; do
     /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
       | while read -r incoming_topic incoming_payload; do
+          # mosquitto_sub -v prints an empty payload as (null); for the operator fields it means: clear
+          case "$incoming_topic" in cmd/operator/*) [ "$incoming_payload" = "(null)" ] && incoming_payload="" ;; esac
           parse_cmd "$incoming_topic" "$incoming_payload"
+          echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
         done
     sleep 2
   done
 ) &
 
-# Poll dynamic data every 2 seconds
+# Poll dynamic data every 2 seconds: changed values only, everything every
+# 15th cycle (30 s, which also restores retained state after a broker
+# restart) and on the cycle after a command.
 while true; do
+  rd_raw "$CMD_SEQ_FILE"
+  if [ $(( CYCLE % 15 )) -eq 0 ] || [ "$REPLY" != "$CMD_SEQ_SEEN" ]; then
+    PUB_ALL=1
+  else
+    PUB_ALL=0
+  fi
+  CMD_SEQ_SEEN=$REPLY
+  CYCLE=$(( CYCLE + 1 ))
   dump_data
   sleep 2
 done

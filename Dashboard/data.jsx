@@ -141,6 +141,8 @@ function applyMqtt(prev, path, raw) {
     case 'operator/name':               return { ...prev, opName: raw };
     case 'operator/callsign':           return { ...prev, opCallsign: raw };
     case 'operator/locator':            return { ...prev, opLocator: raw };
+    case 'operator/device_name':         return { ...prev, opDeviceName: raw };
+    case 'operator/device_name_default': return { ...prev, opDeviceNameDefault: raw };
     // ADF4001 boards (PlutoSky R2): the FPGA controller publishes the real
     // state; hw/mode/present/cp/state/count only exist there.
     case 'system/clkref/hw':             return { ...prev, clkrefHw: raw };

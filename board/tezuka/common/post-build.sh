@@ -84,7 +84,20 @@ ${INSTALL} -D -m 0644 "${BOARD_DIR}/msd/img/"* "${TARGET_DIR}/root/img/"
 ${INSTALL} -D -m 0644 "${BOARD_DIR}/msd/index.html" "${TARGET_DIR}/root/info.html"
 # Dashboard is now the served root page ("/"), replacing the old static
 # landing page that used to link out to it from dash/index.html.
-python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "${TARGET_DIR}/root/index.html"
+# Image-specific Dashboard pages: an image with the DVB-T daemons
+# (package/dvbt, the *_dvbt variants) shows the DVB-T pages instead of the
+# DVB-S2 DATV Controller.
+DASH_FEATURES=""
+[ -x "${TARGET_DIR}/usr/bin/dvbt_tx_daemon" ] && DASH_FEATURES="dvbt"
+TEZUKA_DASHBOARD_FEATURES="${DASH_FEATURES}" \
+	python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "${TARGET_DIR}/root/index.html"
+
+# The DVB-T images do not ship a package feed: the stock one is plain http
+# with unsigned packages (doc/security_audit_2026-12.md, C6). opkg itself
+# stays; a feed can be added by hand in /etc/opkg/opkg.conf.
+if [ -n "${DASH_FEATURES}" ] && [ -f "${TARGET_DIR}/etc/opkg/opkg.conf" ]; then
+	sed -i '/^src[[:space:]].*http:\/\//d' "${TARGET_DIR}/etc/opkg/opkg.conf"
+fi
 
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-up.d/wpasupplicant"
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-down.d/wpasupplicant"

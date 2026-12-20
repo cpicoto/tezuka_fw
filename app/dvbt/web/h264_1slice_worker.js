@@ -1,0 +1,126 @@
+// ============================================================================
+// LibreSDR Single-Slice H.264 WebAssembly Encoder Worker
+// ============================================================================
+// Encodes raw camera frames (I420 / NV12 / RGBA / BGRA) locally in the browser
+// to strict single-slice (slices=1) Annex-B H.264 before MPEG-TS muxing.
+// Eliminates Linux Chrome/Chromium OpenH264 multi-slice banding artifacts.
+// ============================================================================
+
+let mod = null;
+let modPromise = null;
+let cfg = null;
+let emaEncodeMs = 0;
+
+async function loadModule(jsUrl, wasmUrl) {
+  if (mod) return mod;
+  if (!modPromise) {
+    importScripts(jsUrl);
+    modPromise = H264_1Slice({
+      locateFile: (path) => (path.endsWith('.wasm') ? wasmUrl : path),
+    });
+  }
+  mod = await modPromise;
+  return mod;
+}
+
+self.onmessage = async (ev) => {
+  const msg = ev.data;
+  if (!msg || !msg.type) return;
+
+  if (msg.type === 'init') {
+    try {
+      const m = await loadModule(msg.jsUrl || 'h264_1slice.js', msg.wasmUrl || 'h264_1slice.wasm');
+      const w = msg.width & ~1;
+      const h = msg.height & ~1;
+      const fps = Math.max(1, Math.min(60, Math.round(msg.fps || 30)));
+      const bitrateBps = Math.max(150000, Math.round(msg.bitrateBps || 1000000));
+      const gop = Math.max(1, Math.round(msg.gop || fps));
+      const speed = (typeof msg.speed === 'number') ? msg.speed : 8;
+
+      const rc = m._enc_create(w, h, fps, bitrateBps, gop, speed);
+      if (rc !== 0) {
+        self.postMessage({ type: 'error', message: `WASM H.264 init failed (rc=${rc}) for ${w}x${h}` });
+        return;
+      }
+      cfg = {
+        w,
+        h,
+        fps,
+        bitrateBps,
+        desiredFrameBytes: Math.max(512, Math.round(bitrateBps / 8 / fps)),
+        speed,
+        budgetMs: 1000 / fps,
+      };
+      emaEncodeMs = 0;
+      self.postMessage({ type: 'ready', ok: true, width: w, height: h, speed });
+    } catch (e) {
+      self.postMessage({ type: 'error', message: 'WASM H.264 load error: ' + (e && e.message ? e.message : String(e)) });
+    }
+    return;
+  }
+
+  if (msg.type === 'setBitrate') {
+    if (mod && cfg) {
+      cfg.bitrateBps = Math.max(150000, Math.round(msg.bitrateBps || cfg.bitrateBps));
+      cfg.desiredFrameBytes = Math.max(512, Math.round(cfg.bitrateBps / 8 / cfg.fps));
+      mod._enc_set_vbv(cfg.bitrateBps);
+    }
+    return;
+  }
+
+  if (msg.type === 'encode') {
+    if (!mod || !cfg) {
+      self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0 });
+      return;
+    }
+    const t0 = performance.now();
+    try {
+      const src = new Uint8Array(msg.buffer);
+      const stPtr = mod._enc_get_staging_ptr();
+      mod.HEAPU8.set(src, stPtr);
+
+      if (msg.format === 'I420') {
+        const p = msg.planes;
+        mod._enc_copy_i420_from_staging(p[0].offset, p[0].stride, p[1].offset, p[1].stride, p[2].offset, p[2].stride);
+      } else if (msg.format === 'NV12') {
+        const p = msg.planes;
+        mod._enc_nv12_from_staging(p[0].offset, p[0].stride, p[1].offset, p[1].stride);
+      } else {
+        mod._enc_rgba_from_staging(msg.format === 'BGRA' ? 1 : 0);
+      }
+
+      const outLen = mod._enc_encode_frame(msg.forceKey ? 1 : 0, cfg.desiredFrameBytes, cfg.speed);
+      const dtMs = performance.now() - t0;
+      emaEncodeMs = emaEncodeMs ? (emaEncodeMs * 0.85 + dtMs * 0.15) : dtMs;
+
+      // Auto-step encode_speed upward if CPU approaches frame budget so we hold real-time FPS
+      if (emaEncodeMs > cfg.budgetMs * 0.82 && cfg.speed < 10) {
+        cfg.speed = Math.min(10, cfg.speed + 1);
+      }
+
+      if (outLen <= 0) {
+        self.postMessage({ type: 'drop', tsUs: msg.tsUs || 0, rc: outLen });
+        return;
+      }
+
+      const outPtr = mod._enc_get_out_ptr();
+      const isKey = mod._enc_get_is_key() !== 0;
+      const outCopy = new Uint8Array(outLen);
+      outCopy.set(mod.HEAPU8.subarray(outPtr, outPtr + outLen));
+      self.postMessage(
+        { type: 'chunk', data: outCopy, isKey, tsUs: msg.tsUs || 0, encodeMs: dtMs, speed: cfg.speed },
+        [outCopy.buffer]
+      );
+    } catch (e) {
+      self.postMessage({ type: 'error', message: 'WASM encode error: ' + (e && e.message ? e.message : String(e)) });
+    }
+    return;
+  }
+
+  if (msg.type === 'close') {
+    if (mod) {
+      try { mod._enc_destroy(); } catch (e) {}
+    }
+    cfg = null;
+  }
+};

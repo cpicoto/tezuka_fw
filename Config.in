@@ -1,5 +1,6 @@
 
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/DATV/Config.in"
+source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/dvbt/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/sdonly/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/maia-kmod/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/maia-httpd/Config.in"
@@ -32,3 +33,4 @@ source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/mqtt_pubd/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/sdroxide/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/longmynd/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/zynqrx/Config.in"
+source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/fmatv/Config.in"

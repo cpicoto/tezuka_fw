@@ -1,0 +1,1624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tezuka · DVB-T Receiver</title>
+<style>
+  :root {
+    --bg: oklch(0.165 0.004 80);
+    --bg-2: oklch(0.185 0.004 80);
+    --panel: oklch(0.205 0.005 80);
+    --panel-2: oklch(0.235 0.006 80);
+    --inset: oklch(0.155 0.004 80);
+    --border: oklch(0.30 0.006 80);
+    --border-soft: oklch(0.26 0.005 80);
+    --text: oklch(0.94 0.004 85);
+    --muted: oklch(0.66 0.006 85);
+    --accent: #F5B301;
+    --accent-2: #5BB1F5;
+    --green: oklch(0.78 0.15 155);
+    --yellow: #F5B301;
+    --red: oklch(0.66 0.19 25);
+    --r: 12px;
+    --r-sm: 8px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.02) inset, 0 2px 16px rgba(0,0,0,0.3);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.embedded { background: transparent; }
+  body.embedded header { background: transparent; border-bottom: none; padding: 0 0 12px 0; }
+  body.embedded header h1 { display: none; }
+  body.embedded .layout { padding: 0; max-width: none; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 20px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--border-soft);
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 1.08rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  header h1::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 10px color-mix(in oklab, var(--accent) 60%, transparent);
+  }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .badge {
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    color: var(--muted);
+  }
+  .badge.ok { background: color-mix(in oklab, var(--green) 16%, transparent); border-color: color-mix(in oklab, var(--green) 45%, transparent); color: var(--green); }
+  .badge.warn { background: color-mix(in oklab, var(--yellow) 16%, transparent); border-color: color-mix(in oklab, var(--yellow) 45%, transparent); color: var(--yellow); }
+  .badge.err { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 45%, transparent); color: var(--red); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr);
+    gap: 16px;
+    padding: 16px 20px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r);
+    padding: 16px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 {
+    margin: 0 0 12px 0;
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+  }
+  .video-wrap {
+    position: relative;
+    background: #000;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  .video-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+  }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 7px 14px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  button:hover { background: color-mix(in oklab, var(--panel-2) 80%, white 8%); border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1500; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: color-mix(in oklab, var(--red) 18%, transparent); border-color: color-mix(in oklab, var(--red) 50%, transparent); color: var(--red); }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .stat {
+    background: var(--inset);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--r-sm);
+    padding: 10px 12px;
+  }
+  /* Analog signal meter (panel-meter style) beside the stat tiles */
+  .telemetry { display: flex; gap: 10px; margin-top: 14px; align-items: stretch; }
+  .telemetry .stats-grid { flex: 1 1 0; min-width: 0; margin-top: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .meter {
+    flex: 0 0 clamp(190px, 32%, 260px);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+  }
+  .meter svg { display: block; width: 100%; height: auto; border-radius: 7px; transition: filter 0.6s; }
+  .meter.lit svg { filter: drop-shadow(0 0 9px rgba(245, 170, 60, 0.30)); }
+  .meter #m-dim { transition: opacity 0.6s; }
+  .meter.lit #m-dim { opacity: 0; }
+  .meter-read {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-feature-settings: "tnum";
+    font-size: 0.68rem;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.25;
+  }
+  .meter-read.over { color: var(--red); }
+  @media (max-width: 560px) {
+    /* Phone: the meter takes the place of two tiles' height; the tiles flow around it */
+    .telemetry { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+    .telemetry .stats-grid { display: contents; }
+    .meter { grid-row: span 2; }
+    .meter-read { font-size: 0.6rem; }
+  }
+  .more-stats { margin-top: 12px; }
+  .more-stats summary { cursor: pointer; font-size: 0.78rem; color: var(--muted); user-select: none; }
+  .more-stats summary:hover { color: var(--text); }
+  .more-stats .stats-grid { margin-top: 8px; }
+  .stat .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 1.02rem; font-weight: 600; font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-settings: "tnum"; margin-top: 2px; }
+
+  .form-row { margin-bottom: 12px; }
+  .form-row label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  input[type="number"], select {
+    width: 100%;
+    background: var(--inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 8px 10px;
+    font-size: 0.9rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .preset-chip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+  }
+  .preset-chip button {
+    border: 0;
+    border-radius: 0;
+    padding: 5px 9px;
+    font-size: 0.76rem;
+    background: transparent;
+  }
+  .preset-chip button:hover { background: color-mix(in oklab, var(--accent) 16%, transparent); color: var(--accent); }
+  .preset-chip .del-btn {
+    padding: 5px 6px;
+    color: var(--muted);
+    border-left: 1px solid var(--border);
+    font-weight: 700;
+  }
+  .preset-chip .del-btn:hover { background: color-mix(in oklab, var(--red) 20%, transparent); color: var(--red); }
+  .preset-add {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .preset-add input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    background: var(--inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 6px 9px;
+    font-size: 0.8rem;
+  }
+  .preset-add button { padding: 6px 10px; font-size: 0.78rem; white-space: nowrap; }
+  .msg {
+    margin-top: 10px;
+    font-size: 0.82rem;
+    min-height: 1.2em;
+    color: var(--muted);
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--muted); }
+  .auth-mask { position: fixed; inset: 0; background: rgba(10,11,13,0.92); display: none; flex-direction: column; gap: 12px; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+  .auth-box { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; box-shadow: var(--shadow); }
+  .auth-box h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--text); text-transform: none; letter-spacing: 0; }
+  .auth-box input[type="text"], .auth-box input[type="password"] { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 8px 10px; font-size: 0.9rem; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div id="auth-mask" class="auth-mask">
+  <form id="pair-form" class="auth-box">
+    <h2>Pair this browser</h2>
+    <div id="pair-hint" style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;"></div>
+    <input type="text" id="pair-name" placeholder="Name of this device" maxlength="39" required>
+    <input type="text" id="pair-code" placeholder="6-digit pairing code" inputmode="numeric" maxlength="6" autocomplete="off" style="display:none;">
+    <button type="submit" class="primary" style="width:100%;">Pair</button>
+    <div id="pair-err" style="color:var(--red);margin-top:8px;font-size:0.8rem;"></div>
+  </form>
+</div>
+
+<header>
+  <h1>Tezuka &middot; DVB-T Receiver</h1>
+  <div class="badges">
+    <span id="b-netlock" class="badge warn" style="display:none;">NET LOCK (ADMIN ONLY)</span>
+    <span id="b-gi" class="badge">GI SYNC: --</span>
+    <span id="b-eq" class="badge">EQ LOCK: --</span>
+    <span id="b-ts" class="badge">TS LOCK: --</span>
+    <span id="b-codec" class="badge" style="display:none;" title="Video codec of the received program, from its PMT"></span>
+    <span id="b-arch" class="badge">ARM-NEON</span>
+    <a id="lnk-tx" href="#" style="text-decoration:none;"><span class="badge" style="border-color:color-mix(in oklab, var(--accent) 55%, transparent);color:var(--accent);cursor:pointer;">TX Control &nearr;</span></a>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- Left Column: Live Video Monitor & Telemetry -->
+  <div class="card">
+    <h2>Live Monitor</h2>
+    <div class="video-wrap">
+      <video id="video" controls autoplay muted playsinline></video>
+      <div id="codec-note" style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;flex-direction:column;gap:8px;padding:16px;text-align:center;background:#000;color:#ddd;font-size:0.9rem;line-height:1.4;"></div>
+    </div>
+    <div class="video-bar">
+      <div class="btn-group">
+        <button id="btn-mute">Unmute</button>
+        <label title="Keep about 0.3 s of video buffered instead of up to 0.9 s. Lower delay, but more stutter on a weak signal." style="display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--muted);cursor:pointer;"><input type="checkbox" id="chk-lowlat"> Low latency</label>
+      </div>
+      <div class="mono" id="player-info">Player: idle</div>
+    </div>
+
+    <div class="telemetry">
+    <div class="meter" id="meter" title="Signal strength. With AGC it is read from the receiver gain (the gain falls as the signal rises); in manual gain it is read from the RSSI. The line below gives the gain and the RSSI in dB.">
+      <svg id="meter-svg" viewBox="0 0 300 160" role="img" aria-label="Signal meter">
+        <defs>
+          <radialGradient id="m-face" cx="50%" cy="46%" r="72%">
+            <stop offset="0" stop-color="#fff7d4"/>
+            <stop offset="0.45" stop-color="#ffe49c"/>
+            <stop offset="0.85" stop-color="#f2b24c"/>
+            <stop offset="1" stop-color="#d48a2c"/>
+          </radialGradient>
+          <linearGradient id="m-bezel" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#3a3a3c"/>
+            <stop offset="0.5" stop-color="#151516"/>
+            <stop offset="1" stop-color="#242426"/>
+          </linearGradient>
+          <linearGradient id="m-glass" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fff" stop-opacity="0.34"/>
+            <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+          <radialGradient id="m-vig" cx="50%" cy="50%" r="75%">
+            <stop offset="0.6" stop-color="#3a1c00" stop-opacity="0"/>
+            <stop offset="1" stop-color="#3a1c00" stop-opacity="0.38"/>
+          </radialGradient>
+          <clipPath id="m-clip"><rect x="10" y="9" width="280" height="141" rx="5"/></clipPath>
+        </defs>
+        <rect x="0" y="0" width="300" height="160" rx="9" fill="url(#m-bezel)"/>
+        <rect x="8" y="7" width="284" height="145" rx="6" fill="#0a0a0a"/>
+        <rect x="10" y="9" width="280" height="141" rx="5" fill="url(#m-face)"/>
+        <g id="m-scale" clip-path="url(#m-clip)" font-family="'Arial Narrow', 'Helvetica Neue', Arial, sans-serif" fill="#2b1a08" text-anchor="middle"></g>
+        <g clip-path="url(#m-clip)">
+          <line id="m-shadow" x1="153" y1="228" x2="153" y2="50" stroke="#3a1c00" stroke-opacity="0.22" stroke-width="2.2" stroke-linecap="round"/>
+          <line id="m-needle" x1="150" y1="225" x2="150" y2="48" stroke="#1c1108" stroke-width="1.5" stroke-linecap="round"/>
+          <ellipse cx="150" cy="152" rx="27" ry="11" fill="#17130f"/>
+          <rect x="10" y="9" width="280" height="141" fill="url(#m-vig)"/>
+          <rect id="m-dim" x="10" y="9" width="280" height="141" fill="#1a0f04" opacity="0.5"/>
+          <path d="M10 9 H290 V46 Q150 74 10 46 Z" fill="url(#m-glass)" opacity="0.5"/>
+        </g>
+      </svg>
+      <div class="meter-read" id="meter-read">--</div>
+    </div>
+    <div class="stats-grid">
+      <div class="stat"><div class="k">TS Bitrate</div><div class="v" id="s-tsrate">-- Mbps</div></div>
+      <div class="stat" title="Modulation error ratio: how clean the received constellation is. Higher is better."><div class="k">MER</div><div class="v" id="s-mer">--</div></div>
+      <div class="stat"><div class="k">Signal / Gain</div><div class="v" id="s-rf">--</div></div>
+      <div class="stat" title="Transport packets the decoder could not correct, as a share of all packets in the last few seconds"><div class="k">Packet errors</div><div class="v" id="s-errp">--</div></div>
+    </div>
+    </div>
+    <details class="more-stats">
+      <summary>Details</summary>
+      <div class="stats-grid">
+        <div class="stat"><div class="k">Total CFO</div><div class="v" id="s-cfo">-- Hz</div></div>
+        <div class="stat"><div class="k">FPGA AGC / Int</div><div class="v" id="s-fpga">--</div></div>
+        <div class="stat"><div class="k">HTTP Viewers</div><div class="v" id="s-clients">0</div></div>
+      </div>
+    </details>
+  </div>
+
+  <!-- Right Column: RF & DVB-T Parameters -->
+  <div class="card">
+    <h2>Receiver Configuration</h2>
+
+    <div class="form-row">
+      <label for="f-freq"><span>Center Frequency (MHz)</span><span id="lbl-cur-freq">--</span></label>
+      <input type="number" id="f-freq" step="0.001" min="70" max="6000" placeholder="MHz (70–6000)">
+      <div class="presets" id="preset-bar"></div>
+      <div class="preset-add">
+        <input type="text" id="f-preset-name" placeholder="Optional preset name (saves current freq/BW)">
+        <button type="button" id="btn-add-preset">+ Add Preset</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
+      <select id="f-bw">
+        <option value="1">1 MHz</option>
+        <option value="1.7">1.7 MHz</option>
+        <option value="2">2 MHz</option>
+        <option value="4">4 MHz</option>
+        <option value="6" selected>6 MHz</option>
+        <option value="7">7 MHz</option>
+        <option value="8">8 MHz</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label><span>Detected from the signal (TPS)</span><span id="tps-src">--</span></label>
+      <div class="stats-grid" style="grid-template-columns:repeat(2,1fr);">
+        <div class="stat"><div class="k">Modulation</div><div class="v" id="d-mod">--</div></div>
+        <div class="stat"><div class="k">Code rate</div><div class="v" id="d-rate">--</div></div>
+        <div class="stat"><div class="k">Guard interval</div><div class="v" id="d-gi">--</div></div>
+        <div class="stat"><div class="k">Mode / hierarchy</div><div class="v" id="d-mode">--</div></div>
+      </div>
+      <div class="mono" id="d-note" style="margin-top:6px;">Only the frequency and bandwidth are needed: the receiver finds the rest by itself.</div>
+    </div>
+
+    <div class="form-row">
+      <label for="f-std"><span>Standard</span></label>
+      <select id="f-std" title="DVB-T2 needs a bitstream with the DVB-T2 front end">
+        <option value="dvbt" selected>DVB-T</option>
+        <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-rx-port"><span>RX RF Port</span></label>
+      <select id="f-rx-port" title="AD9363 RX RF port (RX2 unlocks when FPGA supports port select)">
+        <option value="1" selected>RX1</option>
+        <option value="2" disabled>RX2 (FPGA)</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label for="f-gmode"><span>AD9363 RX Gain Mode</span></label>
+      <select id="f-gmode">
+        <option value="slow_attack" selected>Slow Attack AGC</option>
+        <option value="fast_attack">Fast Attack AGC</option>
+        <option value="manual">Manual Gain</option>
+      </select>
+    </div>
+
+    <div class="form-row" id="row-gain">
+      <label for="f-gain"><span>Manual RX Gain</span><span id="lbl-gain">50 dB</span></label>
+      <input type="range" id="f-gain" min="0" max="73" step="1" value="50">
+    </div>
+
+    <div class="btn-group" style="margin-top: 14px;">
+      <button class="primary" id="btn-apply" style="flex:1;">Apply RF &amp; FPGA Settings</button>
+    </div>
+    <div class="msg" id="cfg-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Forward to Repeater (another board)</h2>
+    <div class="mono" style="line-height:1.5;margin-bottom:8px;">
+      Sends the received transport stream to a repeater on another board, which carries it as one more
+      service. Make the feed key on that repeater's page (Remote Receivers) and enter it here.
+    </div>
+    <div class="form-row">
+      <label for="f-fwd-host"><span>Repeater address</span><span id="lbl-fwd-state">--</span></label>
+      <input type="text" id="f-fwd-host" maxlength="63" placeholder="IP address or host name of the repeater board" spellcheck="false">
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:1;">
+        <label for="f-fwd-port"><span>Port</span></label>
+        <input type="number" id="f-fwd-port" min="1" max="65535" step="1" placeholder="8089">
+      </div>
+      <div style="flex:1;">
+        <label for="f-fwd-slot"><span>Slot</span></label>
+        <select id="f-fwd-slot"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+      </div>
+    </div>
+    <div class="form-row">
+      <label for="f-fwd-key"><span>Feed key</span><span id="lbl-fwd-key">--</span></label>
+      <input type="password" id="f-fwd-key" maxlength="64" placeholder="leave empty to keep the stored key" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="btn-group" style="margin-top: 10px;">
+      <button class="primary" id="btn-fwd-on" type="button" style="flex:1;">Save &amp; Start Forwarding</button>
+      <button id="btn-fwd-off" type="button" style="flex:1;">Stop Forwarding</button>
+    </div>
+    <div class="msg" id="fwd-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Spectrum Service for the Repeater</h2>
+    <div class="mono" style="line-height:1.5;margin-bottom:8px;">
+      Sends a picture of the spectrum at antenna input 1 (RX1) as a video service (UDP transport stream). On the
+      repeater board, turn on the second service of the multiplexer: it listens on port 5002.
+    </div>
+    <div class="form-row">
+      <label for="f-sp-name"><span>Receiver name</span><span id="lbl-sp-state">--</span></label>
+      <input type="text" id="f-sp-name" maxlength="32" placeholder="Site A" spellcheck="false">
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:2;">
+        <label for="f-sp-host"><span>Repeater address</span></label>
+        <input type="text" id="f-sp-host" maxlength="63" placeholder="IP address or host name" spellcheck="false">
+      </div>
+      <div style="flex:1;">
+        <label for="f-sp-port"><span>UDP port</span></label>
+        <input type="number" id="f-sp-port" min="1" max="65535" step="1">
+      </div>
+    </div>
+    <div class="form-row" style="display:flex;gap:10px;">
+      <div style="flex:1;">
+        <label for="f-sp-low"><span>From (MHz)</span></label>
+        <input type="number" id="f-sp-low" min="0" max="6000" step="any" placeholder="received channel">
+      </div>
+      <div style="flex:1;">
+        <label for="f-sp-high"><span>To (MHz)</span></label>
+        <input type="number" id="f-sp-high" min="0" max="6000" step="any" placeholder="received channel">
+      </div>
+    </div>
+    <div class="form-row">
+      <label for="f-sp-sweep"><span><input type="checkbox" id="f-sp-sweep" style="width:auto;"> Retune to cover the whole band while no signal is received</span></label>
+    </div>
+    <div class="form-row">
+      <label for="f-sp-marks"><span>Markers, one per line: name, frequency in MHz, colour if wanted</span></label>
+      <textarea id="f-sp-marks" rows="4" style="width:100%;" placeholder="1L 434.25&#10;PSRG.dmr 440.8 #ff8800" spellcheck="false"></textarea>
+    </div>
+    <div class="btn-group" style="margin-top: 10px;">
+      <button class="primary" id="btn-sp-on" type="button" style="flex:1;">Save &amp; Start</button>
+      <button id="btn-sp-off" type="button" style="flex:1;">Stop</button>
+    </div>
+    <div class="msg" id="sp-msg"></div>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
+    <h2>Direct Stream URLs</h2>
+    <div class="mono" style="word-break:break-all;">
+      HTTP TS: <span id="url-http"></span><br>
+      (Playable in this browser, VLC, or ffplay)
+    </div>
+  </div>
+</div>
+
+<script src="./mpegts.js"></script>
+<script>
+// ---- Change notice (issue 16) ---------------------------------------------------------------------
+// Several controllers share a board and only poll it. The daemons report who last changed their
+// configuration ("last_change" in the status JSON); when that moves and this page did not just send
+// a request itself, say who changed what.
+// Control claim: a request refused with 423 "control_claimed" means another controller holds the board
+// (an explicit claim, or it is transmitting). Ask the user; only on a yes take the claim over and send
+// the request again. A bar shows who holds the board, with a button to claim or release it.
+const chgNotice = (() => {
+  let own = 0, el = null, timer = 0;
+  const seen = {};
+  const f0 = window.fetch.bind(window);
+  let asking = null, bar = null, ctlBase = null, ctlHdr = null;
+  const ctlPost = (base, leaf, body, hdr) => f0(base + '/api/control/' + leaf, { method: 'POST', cache: 'no-store',
+    headers: Object.assign({}, hdr || {}, { 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+  window.fetch = async (u, o) => {
+    const post = o && String(o.method || '').toUpperCase() === 'POST';
+    if (post) own = Date.now();
+    const i = String(u).indexOf('/api/');
+    if (i >= 0 && o && o.headers) { ctlBase = String(u).slice(0, i); ctlHdr = o.headers; }
+    const r = await f0(u, o);
+    if (!post || r.status !== 423 || String(u).includes('/api/control/')) return r;
+    let j = null;
+    try { j = await r.clone().json(); } catch (e) {}
+    if (!j || j.error !== 'control_claimed') return r;
+    const c = j.control || {};
+    // one question at a time: a page that sends several requests asks once
+    if (!asking) asking = Promise.resolve(window.confirm(
+      `This board is in use by ${c.owner || c.owner_ip || 'another controller'}` + (c.purpose ? ` (${c.purpose})` : '') +
+      '.\n\nTake over control? Their session is told, and your change is then applied.')).finally(() => setTimeout(() => { asking = null; }, 1500));
+    if (!(await asking)) return r;
+    const t = await ctlPost(String(u).slice(0, i), 'claim', { override: true, purpose: 'web page' }, o.headers);
+    if (!t.ok) return r;
+    own = Date.now();
+    return f0(u, o);
+  };
+  function ctlBar(c) {
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:9998;max-width:92vw;padding:6px 10px;border-radius:8px;' +
+        'background:#1d2733;color:#dfe7ef;font:12px system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.4);display:flex;gap:8px;align-items:center';
+      const t = document.createElement('span'), b = document.createElement('button');
+      b.style.cssText = 'font:12px system-ui,sans-serif;padding:2px 8px;cursor:pointer';
+      b.addEventListener('click', async () => {
+        if (ctlBase === null) return;
+        const st = bar._c || {};
+        try {
+          if (st.claimed && st.mine) await ctlPost(ctlBase, 'release', {}, ctlHdr);
+          else if (!st.claimed) await ctlPost(ctlBase, 'claim', { purpose: 'web page', ttl_s: 600 }, ctlHdr);
+          else if (window.confirm(`Take over control from ${st.owner || st.owner_ip}?`))
+            await ctlPost(ctlBase, 'claim', { override: true, purpose: 'web page', ttl_s: 600 }, ctlHdr);
+        } catch (e) {}
+      });
+      bar.append(t, b);
+      document.body.appendChild(bar);
+    }
+    bar._c = c;
+    const who = c.owner || c.owner_ip || 'another controller';
+    bar.firstChild.textContent = !c.claimed ? 'Control: free'
+      : `Control: ${c.mine ? 'you' : who}` + (c.purpose ? ` (${c.purpose})` : '') + (c.auto ? '' : `, ${Math.ceil(c.expires_s / 60)} min left`);
+    bar.lastChild.textContent = !c.claimed ? 'Claim' : c.mine ? 'Release' : 'Take over';
+    bar.lastChild.style.display = (c.claimed && c.mine && c.auto) ? 'none' : '';
+    bar.style.background = (c.claimed && !c.mine) ? '#7a4a00' : '#1d2733';
+  }
+  // "mine" needs the requester, so ask the claim endpoint itself (every 5 s, once a base URL is known)
+  setInterval(async () => {
+    if (ctlBase === null || document.hidden || window.self !== window.top) return;   // an embedded page leaves the bar to its host
+    try {
+      const r = await f0(ctlBase + '/api/control/status', { cache: 'no-store', headers: ctlHdr || {} });
+      const j = await r.json();
+      if (j && j.control) ctlBar(j.control);
+    } catch (e) {}
+  }, 5000);
+  function show(text) {
+    if (!el) {
+      el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:9999;max-width:92vw;' +
+        'padding:10px 16px;border-radius:8px;background:#7a4a00;color:#fff;font:14px system-ui,sans-serif;' +
+        'box-shadow:0 4px 18px rgba(0,0,0,.45);cursor:pointer';
+      el.title = 'Click to dismiss';
+      el.addEventListener('click', () => { el.style.display = 'none'; });
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.style.display = '';
+    clearTimeout(timer);
+    timer = setTimeout(() => { el.style.display = 'none'; }, 20000);
+  }
+  return (what, s) => {
+    const c = s && s.last_change;
+    if (!c || typeof c.seq !== 'number') return;      // firmware without the notice
+    const prev = seen[what];
+    seen[what] = c.seq;
+    if (prev === undefined || prev === c.seq || c.seq === 0) return;
+    if (Date.now() - own < 3000) return;               // this page's own request
+    show(`${what} changed by ${c.by || c.ip || 'another controller'}: ${c.detail || c.event || ''}`);
+  };
+})();
+const IS_EMBED = (window.self !== window.top) || window.location.search.includes('embed=1');
+if (IS_EMBED) {
+  document.body.classList.add('embedded');
+  const lnk = document.getElementById('lnk-tx');
+  if (lnk) lnk.style.display = 'none';
+}
+const IS_HTTPS = window.location.protocol === 'https:';
+const IS_PRIVATE_HOST = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(window.location.hostname);
+const SINGLE_PORT = !!window.__DVBT_SINGLE_PORT__ || window.location.port === '8089' || window.location.port === '8489' || !IS_PRIVATE_HOST;
+const WAN_HOST = !IS_PRIVATE_HOST;  // reached through a public hostname: buffer more
+const RX_BASE = SINGLE_PORT
+  ? (window.location.origin + '/rx')
+  : ((window.location.port === '8088' || window.location.port === '8488')
+      ? window.location.origin
+      : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8488 : 8088}`);
+const TX_AUTH_BASE = SINGLE_PORT
+  ? ''
+  : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}`;
+
+// The pairing token of this browser (localStorage + cookie fallback across pages on same host)
+function getAuthToken() {
+  try { const t = localStorage.getItem('dvbt_auth_token'); if (t) return t; } catch (e) {}
+  const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/);
+  return m ? m[1] : '';
+}
+function setAuthToken(tok, maxAgeSec = 604800) {
+  try {
+    if (tok) localStorage.setItem('dvbt_auth_token', tok);
+    else localStorage.removeItem('dvbt_auth_token');
+  } catch (e) {}
+  document.cookie = tok
+    ? `dvbt_auth=${tok}; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}`
+    : 'dvbt_auth=; Path=/; SameSite=Lax; Max-Age=0';
+}
+function authHeaders(extra = {}) {
+  const t = getAuthToken();
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+}
+// Pairing: the board gives this browser a permanent token, once (POST /api/pair).
+// The first browser or app pairs freely; later ones need the code from /pair.
+let pairGateShown = false;
+async function refreshPairGate() {
+  const pf = document.getElementById('pair-form');
+  pf.style.display = '';
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/pair/status', { cache: 'no-store', headers: authHeaders() });
+    const s = await r.json();
+    document.getElementById('pair-code').style.display = s.code_required ? '' : 'none';
+    document.getElementById('pair-hint').textContent = s.code_required
+      ? `Enter the 6-digit code shown at http://${location.hostname}:8089/pair`
+      : 'No device is paired yet: this one becomes the first, no code needed.';
+  } catch (e) {
+    document.getElementById('pair-hint').textContent = 'The board did not answer; try again in a moment.';
+  }
+  const nm = document.getElementById('pair-name');
+  if (!nm.value) {
+    const u = navigator.userAgent, has = (x) => u.indexOf(x) >= 0;
+    const os = has('Windows') ? 'Windows' : has('Android') ? 'Android' : (has('iPhone') || has('iPad')) ? 'iOS' : has('Mac') ? 'Mac' : has('Linux') ? 'Linux' : 'device';
+    const br = has('Edg/') ? 'Edge' : has('Chrome/') ? 'Chrome' : has('Firefox/') ? 'Firefox' : has('Safari/') ? 'Safari' : 'Browser';
+    nm.value = br + ' on ' + os;
+  }
+}
+function showAuthGate(show) {
+  const el = document.getElementById('auth-mask');
+  if (el) el.style.display = show ? 'flex' : 'none';
+  if (show && !pairGateShown) refreshPairGate();
+  pairGateShown = !!show;
+}
+document.getElementById('pair-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('pair-err');
+  errEl.textContent = 'Pairing...';
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: document.getElementById('pair-name').value.trim(),
+        code: document.getElementById('pair-code').value.trim()
+      })
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) {
+      errEl.textContent = j.error || 'Pairing failed';
+      if (j.code_required) document.getElementById('pair-code').style.display = '';
+      return;
+    }
+    setAuthToken(j.token, 315360000);   // kept for good: a paired browser stays paired
+    location.reload();
+  } catch (err) {
+    errEl.textContent = 'Pairing failed: ' + err.message;
+  }
+});
+
+// Remember RX form settings (localStorage + cookie mirror)
+const RX_PREFS_KEY = 'dvbt_rx_prefs_v1';
+function loadRxPrefs() {
+  try {
+    const raw = localStorage.getItem(RX_PREFS_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)dvbt_rx_prefs=([^;]+)/);
+    if (m) return JSON.parse(decodeURIComponent(m[1]));
+  } catch (e) {}
+  return null;
+}
+function saveRxPrefs() {
+  const p = {
+    freq_mhz: parseFloat(document.getElementById('f-freq').value),
+    bw_mhz: document.getElementById('f-bw').value,
+    gain_mode: document.getElementById('f-gmode').value,
+    gain_db: parseInt(document.getElementById('f-gain').value, 10)
+  };
+  try { localStorage.setItem(RX_PREFS_KEY, JSON.stringify(p)); } catch (e) {}
+  try { document.cookie = `dvbt_rx_prefs=${encodeURIComponent(JSON.stringify(p))}; Path=/; SameSite=Lax; Max-Age=31536000`; } catch (e) {}
+}
+const savedRxPrefs = loadRxPrefs();
+if (savedRxPrefs) {
+  if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
+  if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = String(savedRxPrefs.bw_mhz);
+  if (savedRxPrefs.gain_mode) document.getElementById('f-gmode').value = savedRxPrefs.gain_mode;
+  if (isFinite(savedRxPrefs.gain_db)) document.getElementById('f-gain').value = String(savedRxPrefs.gain_db);
+}
+['f-freq', 'f-bw', 'f-gmode', 'f-gain'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('change', saveRxPrefs);
+});
+const video = document.getElementById('video');
+const playerInfo = document.getElementById('player-info');
+let player = null;
+let wantPlay = false;
+let reconnectTimer = null;
+let initializedForm = false;
+let lastVideoTime = -1;
+let stallTicks = 0;
+let tsLockedNow = false;
+
+document.getElementById('url-http').textContent = RX_BASE + '/stream.ts';
+document.getElementById('lnk-tx').href = window.location.pathname.startsWith('/DVB-T')
+  ? '/DVB-T/tx.html'
+  : `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:${IS_HTTPS ? 8489 : 8089}/`;
+
+const PRESET_STORE_KEY = 'dvbt_rx_presets_v2';
+const LEGACY_PRESET_KEY = 'libresdr_dvbt_rx_presets_v1';
+
+function sanitizeRxPresets(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    if (!p || typeof p !== 'object') continue;
+    const freq = Number(p.freq_mhz);
+    if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
+    const bw = Number(p.bw_mhz) || 6;
+    const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
+    out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function loadCustomPresets() {
+  try {
+    let raw = localStorage.getItem(PRESET_STORE_KEY);
+    if (!raw) raw = localStorage.getItem(LEGACY_PRESET_KEY);
+    if (!raw) return [];
+    return sanitizeRxPresets(JSON.parse(raw));
+  } catch (e) { return []; }
+}
+
+function saveCustomPresets(arr) {
+  const clean = sanitizeRxPresets(arr);
+  try { localStorage.setItem(PRESET_STORE_KEY, JSON.stringify(clean)); } catch (e) {}
+  return clean;
+}
+
+async function pushRxPresetsToSdr(arr) {
+  const clean = saveCustomPresets(arr);
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/presets', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ rx: clean })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.ok && Array.isArray(j.rx)) {
+        saveCustomPresets(j.rx);
+        renderPresets();
+      }
+    }
+  } catch (e) {}
+}
+
+async function syncRxPresetsFromSdr() {
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/presets', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: authHeaders()
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.ok || !Array.isArray(j.rx)) return;
+    const sdr = sanitizeRxPresets(j.rx);
+    const local = loadCustomPresets();
+    if (sdr.length > 0) {
+      saveCustomPresets(sdr);
+      renderPresets();
+    } else if (local.length > 0) {
+      await pushRxPresetsToSdr(local);
+    }
+  } catch (e) {}
+}
+
+function applyPreset(p, autoApply) {
+  // presets have no standard: one wider than DVB-T2 can do here is a DVB-T channel
+  if (Number(p.bw_mhz) > 6.1 && document.getElementById('f-std').value === 'dvbt2') {
+    document.getElementById('f-std').value = 'dvbt';
+    syncStdForm();
+  }
+  document.getElementById('f-freq').value = Number(p.freq_mhz).toFixed(3);
+  document.getElementById('f-bw').value = String(p.bw_mhz);
+  if (autoApply) applyConfig();
+}
+
+function renderPresets() {
+  const bar = document.getElementById('preset-bar');
+  bar.innerHTML = '';
+  const presets = loadCustomPresets();
+  if (!presets.length) {
+    const hint = document.createElement('span');
+    hint.className = 'mono';
+    hint.style.cssText = 'font-size:0.75rem;color:var(--muted);';
+    hint.textContent = 'No saved presets yet — enter a frequency above and click + Add Preset.';
+    bar.appendChild(hint);
+    return;
+  }
+  presets.forEach((p, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'preset-chip';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz BW`;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => applyPreset(p, true));
+    chip.appendChild(btn);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.title = 'Delete preset';
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      const cur = loadCustomPresets();
+      cur.splice(idx, 1);
+      saveCustomPresets(cur);
+      renderPresets();
+      pushRxPresetsToSdr(cur);
+    });
+    chip.appendChild(del);
+    bar.appendChild(chip);
+  });
+}
+
+document.getElementById('btn-add-preset').addEventListener('click', () => {
+  const freq = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freq) || freq < 70 || freq > 6000) {
+    document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
+    return;
+  }
+  const bw = parseFloat(document.getElementById('f-bw').value);
+  const nameInput = document.getElementById('f-preset-name');
+  const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
+  const cur = loadCustomPresets();
+  cur.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw });
+  saveCustomPresets(cur);
+  nameInput.value = '';
+  renderPresets();
+  pushRxPresetsToSdr(cur);
+  document.getElementById('cfg-msg').textContent = `Saved preset "${label}" (${freq.toFixed(3)} MHz, ${bw} MHz)`;
+});
+
+document.getElementById('f-freq').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); applyConfig(); }
+});
+renderPresets();
+syncRxPresetsFromSdr();
+
+const gRange = document.getElementById('f-gain');
+const gLbl = document.getElementById('lbl-gain');
+const gMode = document.getElementById('f-gmode');
+function updateGainUI() {
+  gLbl.textContent = gRange.value + ' dB';
+  document.getElementById('row-gain').style.opacity = (gMode.value === 'manual') ? '1.0' : '0.45';
+  gRange.disabled = (gMode.value !== 'manual');
+}
+gRange.addEventListener('input', updateGainUI);
+gMode.addEventListener('change', updateGainUI);
+updateGainUI();
+
+// H.265 (HEVC) programs: the board only passes the stream on, the picture is decoded in this browser.
+// mpegts.js plays through Media Source Extensions, so that is what must know the codec.
+const HEVC_MSE_OK = (() => {
+  const types = ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+  try {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    if (MS && MS.isTypeSupported && types.some(t => MS.isTypeSupported(t))) return true;
+  } catch (e) {}
+  return false;
+})();
+const HEVC_FILE_OK = (() => {      // a decoder is there, but not for live streams
+  try { return !!document.createElement('video').canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'); } catch (e) { return false; }
+})();
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };
+let hevcBlocked = false;           // an HEVC program is being received and this browser cannot decode it
+
+function updateCodec(s) {
+  const codec = s.ts_locked ? (s.video_codec || 'unknown') : 'unknown';
+  const badge = document.getElementById('b-codec');
+  const note = document.getElementById('codec-note');
+  if (badge) {
+    badge.style.display = CODEC_LABEL[codec] ? 'inline-block' : 'none';
+    badge.textContent = CODEC_LABEL[codec] || '';
+    badge.className = 'badge' + ((codec === 'hevc' && !HEVC_MSE_OK) ? ' warn' : '');
+  }
+  const blocked = (codec === 'hevc' && !HEVC_MSE_OK);
+  if (blocked !== hevcBlocked) {
+    hevcBlocked = blocked;
+    if (blocked) {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      destroyPlayerOnly();
+    } else if (wantPlay) {
+      startPlayerInternal();
+    }
+  }
+  if (!note) return;
+  if (!blocked) { note.style.display = 'none'; return; }
+  // no picture here: say why, and show that the stream itself is arriving
+  const pid = s.video_pid ? ('0x' + Number(s.video_pid).toString(16)) : '--';
+  const line = (k, v) => `<div><span style="color:#888">${k}</span> ${v}</div>`;
+  note.style.display = 'flex';
+  note.innerHTML =
+    '<div style="font-weight:600;color:#fff">H.265 (HEVC) program</div>' +
+    '<div>This browser cannot decode H.265' + (HEVC_FILE_OK ? ' in a live stream' : '') +
+    ', so there is no picture here. The signal is received and can be watched in a player that has an H.265 decoder (the stream is at /stream.ts).</div>' +
+    '<div class="mono" style="font-size:0.8rem;color:#bbb">' +
+    line('video PID', pid) + line('TS rate', (s.ts_mbps || 0).toFixed(2) + ' Mbps') +
+    line('packets', (s.ok_pkts || 0) + ' ok / ' + (s.bad_pkts || 0) + ' bad') + '</div>';
+  playerInfo.textContent = 'H.265: no decoder in this browser (stream statistics only)';
+}
+
+function destroyPlayerOnly() {
+  if (player) {
+    try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
+    player = null;
+  }
+}
+
+function scheduleReconnect(reason) {
+  if (!wantPlay || reconnectTimer) return;
+  playerInfo.textContent = `${reason} — auto-reconnecting...`;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (wantPlay) startPlayerInternal();
+  }, 350);
+}
+
+function startPlayerInternal() {
+  destroyPlayerOnly();
+  if (hevcBlocked) return;         // updateCodec() starts the player again when the program changes
+  if (!window.mpegts || !window.mpegts.isSupported()) {
+    playerInfo.textContent = 'Error: mpegts.js / MSE not supported in this browser';
+    return;
+  }
+  const tok = getAuthToken();
+  const streamUrl = RX_BASE + '/stream.ts' + (tok ? ('?token=' + encodeURIComponent(tok)) : '');
+  // The pairing token is in the URL, so the request needs no cookies. With credentials on, a page
+  // on :443 fetching the stream from :8488 is refused: the daemon answers Access-Control-Allow-Origin: *,
+  // which a credentialed cross-origin request does not accept.
+  const p = window.mpegts.createPlayer(
+    { type: 'mpegts', isLive: true, url: streamUrl, hasAudio: true, hasVideo: true, withCredentials: false },
+    {
+      enableWorker: true,
+      enableStashBuffer: false,
+      stashInitialSize: (WAN_HOST ? 128 : 64) * 1024,
+      liveBufferLatencyChasing: true,
+      // Low latency: chase down to ~0.3 s of buffer (vs 0.9 s, 1.5 s over the internet); stutters more on a weak signal
+      liveBufferLatencyMaxLatency: lowLatency() ? 0.35 : (WAN_HOST ? 1.5 : 0.9),
+      liveBufferLatencyMinRemain: lowLatency() ? 0.1 : (WAN_HOST ? 0.35 : 0.25),
+      liveSync: true,
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 8,
+      autoCleanupMinBackwardDuration: 3
+    }
+  );
+  player = p;
+  p.attachMediaElement(video);
+  p.on(window.mpegts.Events.MEDIA_INFO, (info) => {
+    if (player !== p) return;
+    const res = info.width ? `${info.width}x${info.height}` : '';
+    const fps = info.fps ? `${info.fps.toFixed(2)}fps` : '';
+    playerInfo.textContent = `Locked: ${info.videoCodec || 'video'} ${res} ${fps}`;
+  });
+  p.on(window.mpegts.Events.STATISTICS_INFO, (info) => {
+    if (player !== p) return;
+    const kbps = info.speed ? (info.speed * 8).toFixed(0) : '--';
+    const res = (video.videoWidth && video.videoHeight) ? `${video.videoWidth}x${video.videoHeight}` : 'waiting keyframe...';
+    playerInfo.textContent = `Live: ${res} · ${kbps} kbps`;
+  });
+  p.on(window.mpegts.Events.ERROR, (t, d, info) => {
+    if (player !== p) return;
+    const extra = (info && info.msg) ? ` (${info.msg})` : '';
+    scheduleReconnect(`Stream reset (${t}/${d}${extra})`);
+  });
+  p.load();
+  lastVideoTime = -1;
+  stallTicks = 0;
+  const playRes = p.play();
+  if (playRes && playRes.catch) {
+    playRes.catch(() => { video.muted = true; p.play().catch(() => {}); });
+  }
+  playerInfo.textContent = 'Connecting to /stream.ts...';
+}
+
+function startPlayer() {
+  wantPlay = true;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  startPlayerInternal();
+}
+
+function stopPlayer() {
+  wantPlay = false;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  destroyPlayerOnly();
+  playerInfo.textContent = 'Player: stopped';
+}
+
+video.addEventListener('error', () => scheduleReconnect('Media reset'));
+video.addEventListener('ended', () => scheduleReconnect('Stream ended'));
+
+function lowLatency() {
+  const c = document.getElementById('chk-lowlat');
+  return !!(c && c.checked);
+}
+(function initLowLatency() {
+  const c = document.getElementById('chk-lowlat');
+  if (!c) return;
+  try { c.checked = localStorage.getItem('dvbt_low_latency') === '1'; } catch (e) {}
+  c.addEventListener('change', () => {
+    try { localStorage.setItem('dvbt_low_latency', c.checked ? '1' : '0'); } catch (e) {}
+    if (wantPlay) startPlayerInternal();   // re-open with the new buffer targets
+  });
+})();
+document.getElementById('btn-mute').addEventListener('click', () => {
+  video.muted = !video.muted;
+  document.getElementById('btn-mute').textContent = video.muted ? 'Unmute' : 'Mute';
+});
+
+async function applyConfig() {
+  const msg = document.getElementById('cfg-msg');
+  const freqVal = parseFloat(document.getElementById('f-freq').value);
+  if (!isFinite(freqVal) || freqVal < 70 || freqVal > 6000) {
+    msg.textContent = 'Enter a valid frequency (70–6000 MHz) first.';
+    return;
+  }
+  msg.textContent = 'Applying configuration...';
+  const payload = {
+    freq_mhz: freqVal,
+    bw_mhz: parseFloat(document.getElementById('f-bw').value),
+    rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
+    standard: document.getElementById('f-std').value,
+    gain_mode: document.getElementById('f-gmode').value,
+    gain_db: parseInt(document.getElementById('f-gain').value, 10)
+  };
+  saveRxPrefs();
+  try {
+    const r = await fetch(RX_BASE + '/api/config', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
+    const j = await r.json();
+    const d3 = (j.fpga && j.fpga.decim3) ? ' · 3× HW FIR' : '';
+    msg.textContent = j.ok ? `Applied (${(j.freq_hz/1e6).toFixed(3)} MHz, ${(j.fs_hz/1e6).toFixed(3)} MSPS${d3}; searching for the signal parameters)` :(`Error: ${j.error || 'failed'}`);
+  } catch (e) {
+    msg.textContent = 'Request failed: ' + e.message;
+  }
+}
+document.getElementById('btn-apply').addEventListener('click', applyConfig);
+
+// ---- Forward to a repeater on another board: GET / POST /api/forward --------------------------------
+let fwdFormInit = false;
+function renderFwd(j) {
+  const st = document.getElementById('lbl-fwd-state');
+  if (!fwdFormInit) {
+    document.getElementById('f-fwd-host').value = j.host || '';
+    document.getElementById('f-fwd-port').value = j.port || 8089;
+    document.getElementById('f-fwd-slot').value = String(j.slot || 1);
+    fwdFormInit = true;
+  }
+  document.getElementById('lbl-fwd-key').textContent = j.key_set ? 'a key is stored' : 'no key stored';
+  if (!j.enabled) { st.textContent = 'off'; st.style.color = ''; }
+  else if (j.connected) {
+    st.textContent = (j.ts_locked ? 'connected, sending' : 'connected, waiting for a signal') +
+      ` (${Number(j.sent_pkts).toLocaleString()} packets` + (j.drop_pkts > 0 ? `, ${Number(j.drop_pkts).toLocaleString()} dropped` : '') + ')';
+    st.style.color = 'var(--green, #5c5)';
+  } else { st.textContent = 'not connected' + (j.error ? ': ' + j.error : ''); st.style.color = 'var(--red, #e55)'; }
+}
+async function pollFwd() {
+  try {
+    const r = await fetch(RX_BASE + '/api/forward', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 404) { document.getElementById('lbl-fwd-state').textContent = 'not available on this firmware'; return; }
+    if (!r.ok) return;
+    renderFwd(await r.json());
+  } catch (e) {}
+}
+async function postFwd(body) {
+  const msg = document.getElementById('fwd-msg');
+  try {
+    const r = await fetch(RX_BASE + '/api/forward', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
+    const j = await r.json();
+    msg.textContent = j.ok ? (j.enabled ? 'Saved. Forwarding is on.' : 'Forwarding is off.') : `Error: ${j.error || 'failed'}`;
+    if (j.ok) { document.getElementById('f-fwd-key').value = ''; renderFwd(j); }
+  } catch (e) { msg.textContent = 'Request failed: ' + e.message; }
+}
+document.getElementById('btn-fwd-on').addEventListener('click', () => {
+  const body = {
+    enabled: true,
+    host: document.getElementById('f-fwd-host').value.trim(),
+    port: parseInt(document.getElementById('f-fwd-port').value, 10) || 8089,
+    slot: parseInt(document.getElementById('f-fwd-slot').value, 10) || 1
+  };
+  const k = document.getElementById('f-fwd-key').value.trim();
+  if (k) body.key = k;
+  postFwd(body);
+});
+document.getElementById('btn-fwd-off').addEventListener('click', () => postFwd({ enabled: false }));
+pollFwd();
+setInterval(pollFwd, 2000);
+
+// ---- Spectrum service: GET / POST /api/spectrum_service ----------------------------------------------
+let spFormInit = false;
+const spEl = (k) => document.getElementById('f-sp-' + k);
+function renderSp(j) {
+  if (!spFormInit) {
+    spEl('name').value = j.name;
+    spEl('host').value = j.host;
+    spEl('port').value = j.port;
+    spEl('low').value = j.low_mhz || '';
+    spEl('high').value = j.high_mhz || '';
+    spEl('sweep').checked = j.sweep;
+    spEl('marks').value = j.markers.map((m) => `${m.label} ${m.freq_mhz} ${m.color}`).join('\n');
+    spFormInit = true;
+  }
+  const st = document.getElementById('lbl-sp-state'), s = j.status || {};
+  const bad = s.error || (s.spectrum_age_s < 0 || s.spectrum_age_s > 5 ? 'no spectrum from Maia SDR' : '');
+  st.textContent = !j.enabled ? 'off' : !s.running ? 'starting' : bad ? bad : `sending, ${s.covered_pct} % of the band seen`;
+  st.style.color = !j.enabled || !s.running ? '' : bad ? 'var(--red, #e55)' : 'var(--green, #5c5)';
+}
+async function pollSp() {
+  try {
+    const r = await fetch(RX_BASE + '/api/spectrum_service', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 404) { document.getElementById('lbl-sp-state').textContent = 'not available on this firmware'; return; }
+    if (r.ok) renderSp(await r.json());
+  } catch (e) {}
+}
+async function postSp(body) {
+  const msg = document.getElementById('sp-msg');
+  try {
+    const r = await fetch(RX_BASE + '/api/spectrum_service', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body)
+    });
+    if (r.status === 401) { showAuthGate(true); msg.textContent = 'Pair this browser first.'; return; }
+    const j = await r.json();
+    msg.textContent = j.ok ? (j.enabled ? 'Saved. The spectrum service is on.' : 'The spectrum service is off.') : `Error: ${j.error || 'failed'}`;
+    if (j.ok) renderSp(j);
+  } catch (e) { msg.textContent = 'Request failed: ' + e.message; }
+}
+document.getElementById('btn-sp-on').addEventListener('click', () => {
+  const markers = [];
+  for (const line of spEl('marks').value.split('\n').map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(/^(.+?)\s+([0-9.]+)(?:\s+(#[0-9a-fA-F]{6}))?$/);
+    if (!m) { document.getElementById('sp-msg').textContent = `Marker not understood: ${line}`; return; }
+    markers.push(Object.assign({ label: m[1], freq_mhz: Number(m[2]) }, m[3] ? { color: m[3] } : {}));
+  }
+  postSp({
+    enabled: true, name: spEl('name').value.trim(), host: spEl('host').value.trim(), port: Number(spEl('port').value) || 5002,
+    low_mhz: Number(spEl('low').value) || 0, high_mhz: Number(spEl('high').value) || 0, sweep: spEl('sweep').checked, markers
+  });
+});
+document.getElementById('btn-sp-off').addEventListener('click', () => postSp({ enabled: false }));
+pollSp();
+setInterval(pollSp, 3000);
+
+// The receiver finds the modulation, code rate and guard interval itself (TPS + searches).
+// This only shows what it found; the page never sends them.
+// DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
+// (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
+function limitBwForT2(sel, t2) {
+  [...sel.options].forEach((o) => {
+    const no = t2 && Number(o.value) > 6.1;
+    o.disabled = no;
+    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+  });
+  if (t2 && Number(sel.value) > 6.1) sel.value = '6';
+}
+function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
+document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });
+let stdInit = false;
+function updateStandard(s) {
+  const sel = document.getElementById('f-std'), t2 = s.t2 || {};
+  const opt = sel.querySelector('option[value="dvbt2"]');
+  opt.disabled = !t2.supported;
+  opt.textContent = t2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+  // the daemon's standard once, then the form is the user's
+  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; syncStdForm(); }
+}
+
+function updateDetected(s) {
+  const t = s.tps || {}, d = s.decoder || {};
+  const set = (id, v) => { document.getElementById(id).textContent = v; };
+  const note = document.getElementById('d-note');
+  updateStandard(s);
+  if (s.standard === 'dvbt2') {
+    // DVB-T2: everything comes from the L1 signalling of the signal
+    const t2 = s.t2 || {};
+    if (t2.locked) {
+      set('d-mod', (t2.modulation || '--') + (t2.rotated ? ' rotated' : ''));
+      set('d-rate', t2.rate || '--');
+      set('d-gi', t2.gi || '--');
+      set('d-mode', `2K / PP${t2.pp}`);
+      set('tps-src', 'from L1');
+      const it = Number(t2.ldpc_iterations);
+      note.textContent = s.ts_locked
+        ? `DVB-T2 locked: ${t2.data_symbols} data symbols and ${t2.fec_blocks} FEC blocks per frame` +
+          (isFinite(it) ? `, ${it.toFixed(1)} LDPC iterations per block` : '') +
+          (t2.frames_skipped ? `, ${t2.frames_skipped} frames skipped: this mode is too fast for the processor` : '') +
+          (t2.frames_broken ? `, ${t2.frames_broken} frames with symbols missing` : '') + '.'
+        : 'DVB-T2: L1 read; the frames do not decode cleanly yet.';
+    } else {
+      set('d-mod', '--'); set('d-rate', '--'); set('d-mode', '2K');
+      set('d-gi', (d.guard_interval || '--') + ' (searching)');
+      set('tps-src', 'searching');
+      note.textContent = t2.frame_sync
+        ? `DVB-T2: frames found, reading L1 (trying a frequency offset of ${t2.icfo || 0} carriers).`
+        : 'DVB-T2: searching for a signal (guard interval, then frequency offset).';
+    }
+    return;
+  }
+  if (t.valid) {
+    set('d-mod', t.constellation || '--');
+    set('d-rate', t.code_rate || '--');
+    set('d-gi', t.guard_interval || '--');
+    set('d-mode', `${t.mode || '--'} / ${t.hierarchy_text || '--'}`);
+    set('tps-src', 'from TPS');
+    note.textContent = s.rx_note || (s.ts_locked ? 'Locked: the receiver is decoding what the transmitter announces.' : 'TPS read; waiting for the decoder to lock.');
+  } else {
+    // No TPS frame yet: show what the decoder is trying, marked as a guess
+    set('d-mod', d.modulation || '--');
+    set('d-rate', d.code_rate ? d.code_rate + (d.code_rate_search ? ' (searching)' : '') : '--');
+    set('d-gi', d.guard_interval ? d.guard_interval + (d.gi_search ? ' (searching)' : '') : '--');
+    set('d-mode', d.mode ? `${d.mode} / ${d.hierarchy || 'none'}` : '--');
+    set('tps-src', s.ts_locked ? 'locked, no TPS' : 'searching');
+    note.textContent = (t.available === false)
+      ? 'This bitstream does not decode TPS: the receiver searches the code rate and guard interval instead.'
+      : 'Searching: the receiver tries the code rates and guard intervals until it locks.';
+  }
+}
+
+// MER, and the share of bad packets over the last ~5 s. The packet counters themselves are not shown:
+// they only ever count up (and start from an arbitrary value), so only their change over a window means anything.
+const qualHist = [];
+function updateQuality(s) {
+  const mer = (s.standard === 'dvbt2' && s.t2) ? Number(s.t2.mer_db) : Number(s.mer_db), snr = Number(s.snr_est_db);
+  const merEl = document.getElementById('s-mer');
+  if (isFinite(mer) && mer > 0) merEl.textContent = `${mer.toFixed(1)} dB`;
+  else if (isFinite(snr) && snr > 0) merEl.textContent = `~${snr.toFixed(1)} dB`;
+  else merEl.textContent = '--';
+
+  const now = Date.now(), ok = Number(s.ok_pkts), bad = Number(s.bad_pkts);
+  const el = document.getElementById('s-errp');
+  if (!isFinite(ok) || !isFinite(bad)) { el.textContent = '--'; return; }
+  qualHist.push({ t: now, ok, bad });
+  while (qualHist.length > 2 && now - qualHist[0].t > 5000) qualHist.shift();
+  const a = qualHist[0], dt = (now - a.t) / 1000;
+  const dOk = ok - a.ok, dBad = bad - a.bad, tot = dOk + dBad;
+  // A 40 Mbit/s stream is about 27000 packets/s: anything outside that is a counter reset or a retune
+  if (dt < 1 || dOk < 0 || dBad < 0 || tot > 60000 * dt) { el.textContent = '--'; return; }
+  if (tot === 0) { el.textContent = s.ts_locked ? '0 %' : '--'; return; }
+  const pct = 100 * dBad / tot;
+  el.textContent = pct === 0 ? '0 %' : (pct < 0.01 ? '<0.01 %' : `${pct.toFixed(pct < 1 ? 2 : 1)} %`);
+}
+
+function setBadge(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = 'badge ' + cls;
+}
+
+// ---- Analog signal meter -------------------------------------------------------------------
+// In the AGC modes the AD9363 lowers its gain as the input rises, about 1 dB per dB, so the
+// signal strength is the inverse of gain_db. The three constants below are the calibration.
+// They were measured on a LibreSDR at 435 MHz in slow attack (gain 62 dB at the weakest signal
+// that still decodes, 8 dB at a very strong one). The gain range differs per band and per
+// board (gain table, LNA, filters): change them here if the needle sits wrong on yours.
+const METER_GAIN_WEAK = 62;   // gain_db at the left end of the scale (S1, weakest decodable)
+const METER_GAIN_S9   = 18;   // gain_db where the normal scale ends and the red section starts
+const METER_GAIN_FULL = 8;    // gain_db at the right end of the red section (front end near overload)
+// Manual gain: the gain no longer follows the signal, but the AD9363 RSSI does. rssi_db is a
+// positive figure that grows as the signal gets weaker, and in AGC it sat about this many dB
+// above gain_db over the whole measured range, so rssi_db minus this stands in for the gain.
+const METER_RSSI_MINUS_GAIN = 21.5;
+
+const meter = (() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const PX = 150, PY = 225;            // needle pivot, below the bottom edge of the face
+  const SWEEP = 42;                    // degrees either side of vertical for scale 0..1
+  const R_SIG = 165, R_MAR = 120;      // radii of the SIGNAL arc and the lower arc
+  const REST = -0.07, PEG = 1.05;      // mechanical stops, as a fraction of the scale
+  const SPAN = METER_GAIN_WEAK - METER_GAIN_FULL;
+  const X_S9 = (METER_GAIN_WEAK - METER_GAIN_S9) / SPAN;
+  const DB_PER_S = (METER_GAIN_WEAK - METER_GAIN_S9) / 8;   // S1..S9 spread over the normal scale
+  const RED = '#b3261e', INK = '#2b1a08';
+
+  const box = document.getElementById('meter');
+  const scale = document.getElementById('m-scale');
+  const needle = document.getElementById('m-needle');
+  const shadow = document.getElementById('m-shadow');
+  const read = document.getElementById('meter-read');
+  const svg = document.getElementById('meter-svg');
+
+  const ang = (x) => -SWEEP + x * 2 * SWEEP;
+  const pt = (r, x) => {
+    const a = ang(x) * Math.PI / 180;
+    return [PX + r * Math.sin(a), PY - r * Math.cos(a)];
+  };
+  const el = (name, attrs, text) => {
+    const e = document.createElementNS(NS, name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    scale.appendChild(e);
+    return e;
+  };
+  const arc = (r, x0, x1, attrs) => {
+    const [ax, ay] = pt(r, x0), [bx, by] = pt(r, x1);
+    el('path', Object.assign({ d: `M${ax.toFixed(2)} ${ay.toFixed(2)} A${r} ${r} 0 0 1 ${bx.toFixed(2)} ${by.toFixed(2)}`, fill: 'none' }, attrs));
+  };
+  const tick = (x, r0, r1, color, w) => {
+    const [ax, ay] = pt(r0, x), [bx, by] = pt(r1, x);
+    el('line', { x1: ax.toFixed(2), y1: ay.toFixed(2), x2: bx.toFixed(2), y2: by.toFixed(2), stroke: color, 'stroke-width': w });
+  };
+  const label = (x, r, txt, size, color) => {
+    const [lx, ly] = pt(r, x);
+    el('text', { x: lx.toFixed(2), y: (ly + size * 0.35).toFixed(2), 'font-size': size, 'font-weight': 700, fill: color || INK }, txt);
+  };
+
+  // Upper arc: S units, then a red section above S9
+  arc(R_SIG, 0, X_S9, { stroke: INK, 'stroke-width': 1.6 });
+  arc(R_SIG + 2.2, X_S9, 1, { stroke: RED, 'stroke-width': 6 });
+  for (let s = 1; s <= 9; s++) {
+    const x = (s - 1) * DB_PER_S / SPAN, major = (s % 2) === 1;
+    tick(x, R_SIG, R_SIG + (major ? 9 : 5), INK, major ? 1.6 : 1.1);
+    if (major) label(x, R_SIG + 17, String(s), 12);
+  }
+  const overDb = METER_GAIN_S9 - METER_GAIN_FULL;
+  for (let d = 5; d <= overDb; d += 5) {
+    const x = X_S9 + d / SPAN, major = (d % 10) === 0;
+    tick(x, R_SIG, R_SIG + (major ? 9 : 5), RED, major ? 1.6 : 1.1);
+    if (major) label(x, R_SIG + 17, '+' + d, 11, RED);
+  }
+  el('text', { x: 150, y: 29, 'font-size': 10.5, 'font-weight': 700, 'letter-spacing': 2.2 }, 'SIGNAL');
+
+  // Lower arc: the same needle read as dB above the weakest decodable signal
+  arc(R_MAR, 0, 1, { stroke: INK, 'stroke-width': 1.2 });
+  for (let d = 0; d <= SPAN; d += 5) {
+    const x = d / SPAN, major = (d % 10) === 0;
+    tick(x, R_MAR, R_MAR + (major ? 6 : 3.5), INK, major ? 1.3 : 0.9);
+    if (major) label(x, R_MAR + 12.5, String(d), 8.5);
+  }
+  el('text', { x: 150, y: 124, 'font-size': 8.5, 'font-weight': 700, 'letter-spacing': 1.6 }, 'MARGIN dB');
+
+  // Needle movement: a damped spring, stiffer on the way up than on the way down, so the
+  // needle rises fast with a little overshoot and falls back slowly, like a real movement.
+  let pos = REST, vel = 0, target = REST, raf = 0, last = 0;
+  const still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function draw() {
+    const a = ang(pos).toFixed(2);
+    needle.setAttribute('transform', `rotate(${a} ${PX} ${PY})`);
+    shadow.setAttribute('transform', `rotate(${a} ${PX} ${PY})`);
+  }
+  function step(t) {
+    let dt = Math.min(0.05, (t - last) / 1000);
+    last = t;
+    while (dt > 0) {                       // fixed small steps keep the spring stable
+      const h = Math.min(dt, 0.008);
+      const up = target > pos;
+      const w = up ? 13 : 5.5, z = up ? 0.5 : 0.85;
+      vel += (w * w * (target - pos) - 2 * z * w * vel) * h;
+      pos += vel * h;
+      if (pos < REST) { pos = REST; vel = -0.25 * vel; }    // bounce softly off the stops
+      if (pos > PEG) { pos = PEG; vel = -0.25 * vel; }
+      dt -= h;
+    }
+    draw();
+    if (Math.abs(target - pos) < 0.0004 && Math.abs(vel) < 0.002) { pos = target; draw(); raf = 0; return; }
+    raf = requestAnimationFrame(step);
+  }
+  function moveTo(x) {
+    target = Math.max(REST, Math.min(PEG, x));
+    if (still) { pos = target; vel = 0; draw(); return; }
+    if (!raf) { last = performance.now(); raf = requestAnimationFrame(step); }
+  }
+  draw();
+
+  function sText(g) {
+    const s = 1 + (METER_GAIN_WEAK - g) / DB_PER_S;
+    if (s < 1) return 'below S1';
+    if (s <= 9.05) return 'S' + Math.round(s);
+    return 'S9+' + Math.round(METER_GAIN_S9 - g);
+  }
+
+  // s: the /api/status object of the page's own poll, or null when the receiver did not answer
+  function update(s) {
+    const online = !!s && s.freq_hz > 0;
+    box.classList.toggle('lit', online);
+    if (!online) {
+      moveTo(REST);
+      read.textContent = s ? 'receiver offline' : 'no answer';
+      read.className = 'meter-read';
+      svg.setAttribute('aria-label', 'Signal meter: receiver offline');
+      return;
+    }
+    const gain = Number(s.gain_db), rssi = Number(s.rssi_db);
+    const manual = s.gain_mode === 'manual';
+    const haveRssi = isFinite(rssi) && rssi > 0;      // 0 means the daemon could not read it
+    // The gain the AGC would have settled at for this signal
+    let g = NaN;
+    if (!manual) { if (isFinite(gain)) g = gain; }
+    else if (haveRssi) g = rssi - METER_RSSI_MINUS_GAIN;
+    const nums = `${manual ? 'manual' : 'gain'} ${isFinite(gain) ? gain.toFixed(0) : '--'} \u00b7 rssi ${haveRssi ? rssi.toFixed(1) : '--'}`;
+    let head, over = false;
+    if (!s.ts_locked) { moveTo(REST); head = 'no lock'; }
+    else if (!isFinite(g)) { moveTo(REST); head = manual ? 'not live' : '--'; }
+    else {
+      moveTo((METER_GAIN_WEAK - g) / SPAN);
+      over = g < METER_GAIN_S9;
+      head = sText(g);
+    }
+    read.textContent = `${head} \u00b7 ${nums}`;
+    read.className = 'meter-read' + (over ? ' over' : '');
+    svg.setAttribute('aria-label', `Signal meter: ${head}`);
+  }
+  return { update };
+})();
+
+let rxUserRole = 'admin';
+let rxAuthEnabled = false;
+async function loadRxRole() {
+  try {
+    const r = await fetch(TX_AUTH_BASE + '/api/auth/status', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (!r.ok) return;
+    const a = await r.json();
+    if (a && a.ok) {
+      rxAuthEnabled = !!a.enabled;
+      rxUserRole = a.role || 'admin';
+      const canTx = !rxAuthEnabled || rxUserRole === 'admin' || rxUserRole === 'operator' || rxUserRole === 'operator_maia';
+      if (!canTx) {
+        const txLnk = document.getElementById('lnk-tx');
+        if (txLnk) txLnk.style.display = 'none';
+      }
+    }
+  } catch (e) {}
+}
+loadRxRole();
+
+async function pollStatus() {
+  try {
+    const r = await fetch(RX_BASE + '/api/status', { credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 401) { showAuthGate(true); return; }
+    showAuthGate(false);
+    const s = await r.json();
+    tsLockedNow = !!s.ts_locked;
+    const nlBadge = document.getElementById('b-netlock');
+    const nlLockedForUser = !!s.net_lock && rxAuthEnabled && rxUserRole !== 'admin';
+    if (nlBadge) nlBadge.style.display = s.net_lock ? 'inline-block' : 'none';
+    const applyBtn = document.getElementById('btn-apply');
+    if (applyBtn) {
+      applyBtn.disabled = nlLockedForUser;
+      applyBtn.title = nlLockedForUser ? 'RX frequency changes are restricted to admins during net times.' : '';
+    }
+    setBadge('b-ts', s.ts_locked ? 'TS LOCKED' : 'TS UNLOCKED', s.ts_locked ? 'ok' : 'err');
+    updateDetected(s);
+    updateCodec(s);
+    chgNotice('Receiver', s);
+    document.getElementById('b-arch').textContent = s.arch || 'FEC';
+
+    if (s.fpga && s.fpga.present) {
+      setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
+      setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
+      const effFs = s.fpga.decim3 ? (s.fs_hz / 3.0) : s.fs_hz;
+      const totalCfo = s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
+      document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
+      document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}`;
+    } else {
+      setBadge('b-gi', 'GI: OFFLINE/FILE', 'warn');
+      setBadge('b-eq', 'EQ: OFFLINE/FILE', 'warn');
+      document.getElementById('s-cfo').textContent = 'n/a';
+      document.getElementById('s-fpga').textContent = 'no /dev/mem';
+    }
+
+    document.getElementById('s-tsrate').textContent = `${s.ts_mbps.toFixed(2)} Mbps`;
+    updateQuality(s);
+    meter.update(s);
+    document.getElementById('s-clients').textContent = s.http_clients;
+
+    const rxPortSel = document.getElementById('f-rx-port');
+    if (rxPortSel) {
+      const opt2 = rxPortSel.querySelector('option[value="2"]');
+      const ok2 = !!s.rf_port_select;
+      if (opt2) { opt2.disabled = !ok2; opt2.textContent = ok2 ? 'RX2' : 'RX2 (FPGA)'; }
+      if (!ok2) rxPortSel.value = '1';
+      else if ((s.rf_port === 1 || s.rf_port === 2) && document.activeElement !== rxPortSel) {
+        rxPortSel.value = String(s.rf_port);
+      }
+    }
+
+    if (s.freq_hz > 0) {
+      document.getElementById('lbl-cur-freq').textContent = `${(s.freq_hz/1e6).toFixed(3)} MHz`;
+      const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
+      document.getElementById('lbl-cur-fs').textContent = `${(s.fs_hz/1e6).toFixed(3)} MSPS${d3Tag}`;
+      document.getElementById('s-rf').textContent = `${s.rssi_db.toFixed(1)} / ${s.gain_db.toFixed(0)} dB`;
+      // input_strong: the AGC is near the bottom of its range (firmware with the level warning)
+      document.getElementById('s-rf').style.color = s.input_strong ? 'var(--red)' : '';
+      document.getElementById('s-rf').title = s.input_strong ? (s.input_note || 'Input very strong') : '';
+      if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
+      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
+      const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
+      if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
+        document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
+        if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
+        const bwSel = document.getElementById('f-bw');
+        if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
+        else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
+        else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
+        else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
+        else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';
+        else document.getElementById('f-bw').value = '8';
+        if (!initializedForm) {
+          document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
+          document.getElementById('f-gain').value = Math.round(s.gain_db || 50);
+          updateGainUI();
+        }
+        initializedForm = true;
+      }
+      window.__lastHwKey = curHwKey;
+    } else {
+      document.getElementById('s-rf').textContent = 'offline';
+    }
+  } catch (e) {
+    meter.update(null);
+    if (IS_HTTPS) {
+      document.getElementById('cfg-msg').innerHTML =
+        `HTTPS API blocked by self-signed cert — <a href="${RX_BASE}/api/status" target="_blank" style="color:var(--accent);">click here to accept cert on :8488</a> (or install <a href="/ca.crt" style="color:var(--accent);">/ca.crt</a>), then reload.`;
+    }
+  }
+}
+
+pollStatus();
+setInterval(pollStatus, 500);
+window.addEventListener('beforeunload', stopPlayer);
+setTimeout(() => { if (!wantPlay) startPlayer(); }, 150);
+
+// Stall / PTS-wraparound watchdog: if TS is locked & playing but video.currentTime
+// stops advancing for 2.5 s (e.g. looped demo wraparound or RF fade), cleanly reconnect MSE.
+setInterval(() => {
+  if (!wantPlay || !player || reconnectTimer || video.paused || !tsLockedNow) {
+    stallTicks = 0;
+    return;
+  }
+  const ct = video.currentTime;
+  if (Math.abs(ct - lastVideoTime) < 0.01) {
+    const limit = (ct > 0) ? 5 : 12; // 2.5s mid-stream stall, or 6s stuck at start
+    if (++stallTicks >= limit) {
+      stallTicks = 0;
+      scheduleReconnect('Buffer stalled / PTS wrap');
+    }
+  } else {
+    lastVideoTime = ct;
+    stallTicks = 0;
+  }
+}, 500);
+</script>
+</body>
+</html>

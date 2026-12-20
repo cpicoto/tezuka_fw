@@ -47,9 +47,13 @@ def build_signals():
 npm_install()
 build_signals()
 
+# (file, url, sha256). These are inlined into the page every board serves, so a
+# download (or a cached copy) that does not match is refused.
 VENDOR = [
-    ('vendor/react.js',     'https://unpkg.com/react@18.3.1/umd/react.production.min.js'),
-    ('vendor/react-dom.js', 'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js'),
+    ('vendor/react.js',     'https://unpkg.com/react@18.3.1/umd/react.production.min.js',
+     'd949f1c3687aedadcedac85261865f29b17cd273997e7f6b2bfc53b2f9d4c4dd'),
+    ('vendor/react-dom.js', 'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js',
+     '35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d'),
 ]
 
 # Load order matters — same as the <script> tags in Tezuka Dashboard.html
@@ -74,10 +78,17 @@ SOURCES = [
     ('js',  'tsanalyzer-core.js'),
     ('jsx', 'tsanalyzer.jsx'),
     ('jsx', 'rftest.jsx'),
+    ('jsx', 'dvbt.jsx'),
     ('jsx', 'app.jsx'),
 ]
 
-def fetch_vendor(rel, url):
+# Image-specific dashboard features, read by app.jsx as window.TEZUKA_FEATURES.
+# post-build.sh sets TEZUKA_DASHBOARD_FEATURES (comma-separated) per image,
+# e.g. "dvbt" when the image carries the DVB-T daemons. Unset: stock pages.
+FEATURES = [f.strip() for f in os.environ.get('TEZUKA_DASHBOARD_FEATURES', '').split(',') if f.strip()]
+
+def fetch_vendor(rel, url, sha256):
+    import hashlib
     path = os.path.join(HERE, rel)
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -87,7 +98,12 @@ def fetch_vendor(rel, url):
         # -L follows redirects, -s silences progress bars (but keeps errors on failure)
         subprocess.run(['curl', '-L', '-s', '-f', '-o', path, url], check=True)
         
-    return open(path, encoding='utf-8').read()
+    data = open(path, 'rb').read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != sha256:
+        os.remove(path)
+        sys.exit(f'[bundle] {rel}: sha256 {got}, expected {sha256} ({url}); file removed')
+    return data.decode('utf-8')
 
 def read(rel):
     src = open(os.path.join(HERE, rel), encoding='utf-8').read()
@@ -113,12 +129,17 @@ out.append('''\
 out.append(read('styles.css'))
 out.append('</style>\n')
 
-for rel, url in VENDOR:
+for rel, url, sha256 in VENDOR:
     out.append('<script>\n')
-    out.append(fetch_vendor(rel, url))
+    out.append(fetch_vendor(rel, url, sha256))
     out.append('\n</script>\n')
 
 out.append('</head>\n<body>\n<div id="root"></div>\n')
+
+import json
+out.append(f'<script>window.TEZUKA_FEATURES = {json.dumps(FEATURES)};</script>\n')
+if FEATURES:
+    print(f'[bundle] features: {",".join(FEATURES)}', file=sys.stderr)
 
 for kind, fname in SOURCES:
     content = read(fname)

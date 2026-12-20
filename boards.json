@@ -1,9 +1,11 @@
 [
   {"board": "pluto",              "defconfig": "pluto_maiasdr_defconfig"},
   {"board": "plutoplus",          "defconfig": "plutoplus_maiasdr_defconfig"},
+  {"board": "plutoplus_dvbt",     "defconfig": "plutoplus_dvbt_defconfig"},
   {"board": "e200",               "defconfig": "e200_maiasdr_defconfig"},
   {"board": "e310",               "defconfig": "e310_maiasdr_defconfig"},
   {"board": "libre",              "defconfig": "libre_maiasdr_defconfig"},
+  {"board": "libre_dvbt",         "defconfig": "libre_dvbt_defconfig"},
   {"board": "fishball",           "defconfig": "fishball_maiasdr_defconfig"},
   {"board": "fishball7020",       "defconfig": "fishball_maiasdr_7020_defconfig"},
   {"board": "fishball_sync_7020",  "defconfig": "fishball_sync_7020_defconfig"},
@@ -11,6 +13,7 @@
   {"board": "fishball_mini_7020", "defconfig": "fishball_mini_7020_defconfig", "artifact": "fishball7020"},
   {"board": "nano",               "defconfig": "nano_defconfig"},
   {"board": "plutoskyr2",         "defconfig": "plutoskyr2_defconfig"},
+  {"board": "plutoskyr2_dvbt",    "defconfig": "plutoskyr2_dvbt_defconfig"},
   {"board": "signalsdrpro",       "defconfig": "signalsdrpro_defconfig"},
   {"board": "pciesdr7010",        "defconfig": "pciesdr7010_defconfig"},
   {"board": "opensdrlab7010mini", "defconfig": "opensdrlab7010mini_defconfig"}

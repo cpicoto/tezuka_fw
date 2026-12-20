@@ -1,0 +1,4 @@
+#!/bin/sh
+# Load the FPGA file with the DVB-T2 hardware decoder when it is chosen
+# (/boot/dvbt/t2_decoder). Runs before S50maia-kmod, S60maia-httpd and S99dvbt.
+exec /usr/sbin/dvbt_t2fpga "$1"

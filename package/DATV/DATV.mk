@@ -17,6 +17,7 @@ DATV_DEPENDENCIES = longmynd zynqrx
 # on the host at build time. Needs git, node, npm and network access, like the Dashboard build. If that
 # fails, the build goes on with the copy that is vendored in the overlay (root/vendor/mpegts/mpegts.js).
 # DATV_MPEGTS_BRANCH can be set to another branch or tag. The result is built again with DATV-rebuild.
+# package/dvbt installs that same vendored copy (DVBT_MPEGTS_JS in dvbt.mk): keep the two in step if it moves.
 DATV_MPEGTS_REPO = https://github.com/F5OEO/mpegts.js.git
 DATV_MPEGTS_BRANCH ?= master
 

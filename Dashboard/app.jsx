@@ -12,10 +12,21 @@ const VER = {
   iio: "0.25 (git tag v0.25)",
 };
 
+// Build-time features: bundle.py sets window.TEZUKA_FEATURES from the
+// TEZUKA_DASHBOARD_FEATURES environment variable (post-build.sh does that
+// per image). "dvbt": the FPGA runs DVB-T instead of DVB-S2, so the DVB-T
+// pages replace the DATV Controller and the DVB-S2 receiver (Webtioune).
+const FEATURES = window.TEZUKA_FEATURES || [];
+const HAS_DVBT = FEATURES.includes("dvbt");
+
+const DATV_ITEMS = HAS_DVBT
+  ? [["dvbt_tx", "DVB-T Transmitter", "datv"], ["dvbt_rx", "DVB-T Receiver", "play"], ["dvbt_repeater", "DVB-T Repeater", "repeat"], ["dvbt_webcam", "DVB-T Webcam", "webcam"]]
+  : [["datv", "DATV Controller", "datv", [["obs", "OBS Encoder", "monitor"]]], ["webtioune", "Webtioune", "play", [["analysis", "Analysis", "analysis"]]]];
+
 const NAV = [
   { group: null, items: [["dashboard", "Dashboard", "dashboard"]] },
   { group: "RF", items: [["spectrum", "Spectrum", "spectrum"], ["radioastro", "Radio Astronomy", "target"], ["classifier", "Signal Classifier", "search"], ["arch", "Architecture", "chip"], ["maiasdr", "Maia SDR", "wave"]] },
-  { group: "Application", items: [["datv", "DATV Controller", "datv", [["obs", "OBS Encoder", "monitor"]]], ["webtioune", "Webtioune", "play", [["analysis", "Analysis", "analysis"]]], ["transverter", "Transverter", "transverter"], ["iqtape", "IQ Tape", "tape"], ["siggen", "Signal generator", "wave"], ["rftest", "RF Test Frequencies", "rf"], ["radio", "Radio", "headphone"]] },
+  { group: "Application", items: [...DATV_ITEMS, ["transverter", "Transverter", "transverter"], ["iqtape", "IQ Tape", "tape"], ["siggen", "Signal generator", "wave"], ["rftest", "RF Test Frequencies", "rf"], ["radio", "Radio", "headphone"]] },
   { group: "System", items: [["versions", "Versions", "versions"], ["network", "Network", "network"], ["diagnostic", "Diagnostic", "pulse"], ["calibrate", "Calibrate", "target", [["kalibrate", "Kalibrate", "search"]]], ["performance", "Performance", "chip"], ["gpio", "GPIO", "circuit"], ["persistent", "Persistent", "save"], ["gps", "GPS", "mappin"], ["clkref", "Reference Clock", "clock"], ["midi", "MIDI controller", "sliders"], ["reboot", "Reboot", "power"]] },
   { group: "Documentation", items: [["docs", "Documentation", "book"]] },
 ];
@@ -83,14 +94,14 @@ function Sidebar({ route, setRoute, collapsed, labels, operator }) {
   );
 }
 
-const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", datv: "DATV Controller", obs: "OBS Encoder", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
+const TITLES = { dashboard: "Dashboard", spectrum: "Spectrum", radioastro: "Radio Astronomy", classifier: "Signal Classifier", datv: "DATV Controller", obs: "OBS Encoder", dvbt_tx: "DVB-T Transmitter", dvbt_rx: "DVB-T Receiver", dvbt_repeater: "DVB-T Repeater", dvbt_webcam: "DVB-T Webcam", webtioune: "Webtioune", rftest: "RF Test Frequencies", maiasdr: "Maia SDR", transverter: "Transverter", iqtape: "IQ Tape", siggen: "Signal generator", radio: "Radio", calibrate: "Calibrate", analysis: "Analysis", arch: "Architecture", versions: "Versions & system", network: "Network", diagnostic: "Diagnostic", kalibrate: "Kalibrate from RF", performance: "Performance", gpio: "GPIO", persistent: "Persistent storage", gps: "GPS", clkref: "Reference Clock", midi: "MIDI controller", reboot: "Reboot", operator: "Operator", docs: "Documentation" };
 
-function Topbar({ onMenu, route, mqtt, ver }) {
+function Topbar({ onMenu, route, mqtt, ver, deviceName }) {
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu}><Icon name="menu" size={20} /></button>
       <div className="crumb"><span className="dim">Tezuka</span><span className="sep">/</span><b>{TITLES[route]}</b></div>
-      <div className="topbar-title">Tezuka<span className="topbar-sub">{ver.model}</span></div>
+      <div className="topbar-title">Tezuka{deviceName && <span className="topbar-device">{deviceName}</span>}<span className="topbar-sub">{ver.model}</span></div>
       <div className="top-actions">
         <span className={`mqtt-chip ${mqtt ? "up" : ""}`}><i />MQTT</span>
         <button className="icon-btn"><Icon name="bell" size={18} /></button>
@@ -108,7 +119,10 @@ function App() {
   const d = useLiveData(true);
   // Station identity lives on the device (u-boot env), not in the browser —
   // the Operator page reflects state/operator/* instead of localStorage.
-  const op = { name: d.opName || "", callsign: d.opCallsign || "", locator: d.opLocator || "" };
+  const op = { name: d.opName || "", callsign: d.opCallsign || "", locator: d.opLocator || "",
+               deviceName: d.opDeviceName || "", deviceNameDefault: d.opDeviceNameDefault || "" };
+  // The device name in the browser tab, so several boards' tabs can be told apart
+  useAE(() => { document.title = op.deviceName ? `${op.deviceName} · Tezuka` : "Tezuka"; }, [op.deviceName]);
   const needsOperator = d.mqtt && !op.callsign;
   // MIDI handling is scoped per-page for now (starting with SpectrumPage),
   // not run globally — see midi.jsx. The MIDI status page calls the hook
@@ -143,6 +157,10 @@ function App() {
       case "radioastro": return <RadioAstronomyPage d={d} />;
       case "classifier": return <ClassifierPage d={d} />;
       case "datv": return <DATV d={d} callsign={op.callsign} />;
+      case "dvbt_tx": return <DvbtTxPage />;
+      case "dvbt_rx": return <DvbtRxPage />;
+      case "dvbt_repeater": return <DvbtRepeaterPage />;
+      case "dvbt_webcam": return <DvbtWebcamPage />;
       case "transverter": return <Transverter d={d} />;
       case "iqtape": return <IQTape d={d} />;
       case "siggen": return <SigGen d={d} callsign={op.callsign} />;
@@ -175,7 +193,8 @@ function App() {
     <div className="app" data-density={t.density}>
       <Sidebar route={route} setRoute={(r) => setRoute(r)} collapsed={collapsed} labels={t.labels} operator={op} />
       <div className="main">
-        <Topbar onMenu={() => setCollapsed((c) => !c)} route={route} mqtt={d.mqtt} ver={ver} />
+        <Topbar onMenu={() => setCollapsed((c) => !c)} route={route} mqtt={d.mqtt} ver={ver} deviceName={op.deviceName} />
+        <RootPwBanner />
         <div className="scroll" key={route}>{page()}</div>
       </div>
 
