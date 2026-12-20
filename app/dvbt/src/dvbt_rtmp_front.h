@@ -8,6 +8,7 @@
 // bytes from the start, and the part of its answers that the publisher already has is dropped (the same
 // input makes ffmpeg answer with the same messages). After "publish started" the publisher needs no more answers and
 // gets none: an ffmpeg that ends sends the start of one more message, and the publisher would wait for its rest.
+// Only the acknowledgements go on, written here: some publishers stop sending when they get none.
 //
 // One publisher at a time, as before: another connection is closed while one is served.
 #ifndef DVBT_RTMP_FRONT_H
@@ -29,6 +30,7 @@
 #define RTMP_FRONT_BUF      (4u << 20)   // more than 2 s at 12 Mbit/s; ffmpeg needs well under 1 s
 #define RTMP_FRONT_PENDING  65536u       // not yet taken by ffmpeg: above this the publisher has to wait
 #define RTMP_FRONT_REPLAYS  3            // the codec, and the two steps of codec_rtmp_bsf_level()
+#define RTMP_FRONT_ACK      (256u << 10) // acknowledge every so many bytes; publishers ask for 2.5 MB or so
 #define RTMP_FRONT_WAIT_S   10.0         // for the first byte of a publisher, and for ffmpeg to listen
 
 typedef struct {
@@ -122,6 +124,14 @@ static inline size_t rtmp_answer_scan(RtmpAnswerScan* s, const uint8_t* b, size_
     return n;
 }
 
+// An RTMP acknowledgement: a whole message on the control channel, with the number of bytes received so far
+static inline size_t rtmp_front_ack(uint8_t* o, uint64_t total) {
+    static const uint8_t hdr[12] = { 2, 0, 0, 0, 0, 0, 4, 3, 0, 0, 0, 0 };
+    memcpy(o, hdr, 12);
+    for (int i = 0; i < 4; ++i) o[12 + i] = (uint8_t)(total >> (24 - 8 * i));
+    return 16;
+}
+
 static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf) {
     size_t n = 0, pos = 0;                       // buf[0..n) from the publisher, buf[pos..n) not yet with ffmpeg
     int keep = 1;                                // buf still starts with the publisher's first byte
@@ -130,6 +140,7 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
     size_t an = 0, apos = 0;
     RtmpAnswerScan scan = { 0, 0 };
     int published = 0;                           // the publisher has all the answers it needs
+    uint64_t total = 0, acked = 0;               // bytes from the publisher, and how many of them it knows arrived
 
     struct pollfd first = {.fd = cfd, .events = POLLIN};
     double t0 = rtmp_front_now();
@@ -150,6 +161,11 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
             if (keep && __atomic_load_n(&f->output_open, __ATOMIC_ACQUIRE)) keep = 0;
             if (!keep && pos == n) pos = n = 0;
             if (t_eof > 0.0 && (pos == n || rtmp_front_now() - t_eof > 2.0)) { close(ufd); return; }
+            if (published && apos == an && !(t_eof > 0.0) && total - acked >= RTMP_FRONT_ACK) {
+                apos = 0;
+                an = rtmp_front_ack(ans, total);
+                acked = total;
+            }
             int room = !(t_eof > 0.0) && n - pos < RTMP_FRONT_PENDING && n < RTMP_FRONT_BUF;
             struct pollfd p[3] = {
                 {.fd = cfd, .events = (short)((room ? POLLIN : 0) | (apos < an ? POLLOUT : 0))},
@@ -164,6 +180,7 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
                 ssize_t r = recv(cfd, buf + n, want, 0);
                 if (r > 0) {
                     n += (size_t)r;
+                    total += (uint64_t)r;
                     if (n == RTMP_FRONT_BUF) keep = 0;             // too much to start over
                 } else if (r == 0 || (errno != EAGAIN && errno != EINTR)) {
                     t_eof = rtmp_front_now();

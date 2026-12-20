@@ -7208,10 +7208,17 @@ int main(int argc, char** argv) {
                         double idle_s = (g_tx.unkey_idle_ms > 0 ? g_tx.unkey_idle_ms : 2000) / 1000.0;
                         pthread_mutex_lock(&g_tx.ring.mtx);
                         int running = now_sec() - g_tx.ring.last_rx_time < idle_s;
+                        int ended = g_tx.ring.src_eof;             // the publisher has gone already: nothing to wait for
                         pthread_mutex_unlock(&g_tx.ring.mtx);
                         // a second stop keeps the hold of the first; with nothing running there is nothing to hold
                         running = running || g_tx.on_air || g_tx.keying || g_tx.stop_hold_t > 0.0 || feed_key_recent(idle_s);
                         ts_ring_reset_vox(&g_tx.ring);
+                        if (ended) {                               // kept, so that the hold ends at once
+                            pthread_mutex_lock(&g_tx.ring.mtx);
+                            g_tx.ring.src_eof = 1;
+                            pthread_mutex_unlock(&g_tx.ring.mtx);
+                        }
+                        g_tx.prekey_until = 0.0;                   // the pre-key of the last start must not key after the hold
                         if (g_tx.inhibit) {
                             g_tx.want_run = 0;
                             g_tx.auto_key = 0;

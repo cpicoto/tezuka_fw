@@ -36,12 +36,15 @@ while True:                                     # modulator active, and its symb
     k += 20; m[8:12] = struct.pack("<I", 1); m[12:16] = struct.pack("<I", k); time.sleep(0.02)
 P
 cat > "$T/feed.py" <<'P'
-import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); cc = 0; n = 0; t0 = time.monotonic()
-while True:
+import socket, sys, time
+tcp = len(sys.argv) > 1                         # feed.py SECONDS: over TCP, and then closed
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM); s.connect(("127.0.0.1", 5000)); cc = 0; n = 0; t0 = time.monotonic()
+while not tcp or time.monotonic() - t0 < float(sys.argv[1]):
     b = b""
     for _ in range(7): b += bytes([0x47, 1, 0, 0x10 | cc]) + bytes(184); cc = (cc + 1) & 15
-    s.sendto(b, ("127.0.0.1", 5000)); n += 1
+    try: s.send(b)
+    except ConnectionRefusedError: pass
+    n += 1
     d = t0 + n * 7 * 1504 / 1.2e6 - time.monotonic()
     if d > 0: time.sleep(d)
 P
@@ -86,7 +89,14 @@ for s in dvbt dvbt2; do
     n=$(logged '(restart)'); post /api/tx/start '{"freq_mhz":1265,"bw_mhz":2,"standard":"'$s'","gi":"1/8","modulation":"QPSK","fec":"1/2","t2_modulation":"QPSK","t2_rate":"1/2","source":"udp","auto_key":true,"require_heartbeat":false}'
     sleep 1.5; [ "$(logged '(restart)')" -gt "$n" ] && st 'j["on_air"]'; ok $? "$s: a new mode on the air is still a restart"
     nofeed; sleep 3; post /api/tx/stop '{}'; feed; until_st 'j["on_air"]' 2; ok $? "$s: a stop with nothing running holds nothing"
-    nofeed; kill $TX; wait $TX 2>/dev/null
+    nofeed; until_st 'not j["on_air"]' 5
+    post /api/tx/start '{"freq_mhz":1265,"bw_mhz":2,"standard":"'$s'","modulation":"QPSK","fec":"1/2","t2_modulation":"QPSK","t2_rate":"1/2","source":"udp","auto_key":true,"prekey_s":10,"require_heartbeat":false}'
+    until_st 'j["on_air"]' 3; ok $? "$s: pre-key: on the air before the input"
+    post /api/tx/stop '{}'; until_st 'not j["on_air"]' 1 && never_st 'j["on_air"]' 5; ok $? "$s: a stop ends the pre-key"
+    python3 "$T/feed.py" 3; post /api/tx/stop '{}'; sleep 0.3; python3 "$T/feed.py" 4 & FEED=$!
+    until_st 'j["on_air"]' 3; ok $? "$s: a stop just after a TCP source has closed does not hold the next one"
+    wait $FEED; until_st 'not j["on_air"]' 5
+    kill $TX; wait $TX 2>/dev/null
     [ "$(logged 'key-up at')" = "$(logged '^\[tx\] unkey')" ] || [ "$(logged 'key-up at')" = $(($(logged '^\[tx\] unkey') + 1)) ]; ok $? "$s: every transmission has its unkey line"
 done
 
