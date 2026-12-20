@@ -5134,6 +5134,7 @@ int main(int argc, char** argv) {
         double t_unlock_start = 0.0, t_ts_lock_start = 0.0;
         int gi_step = 0, last_recorded = 0, prev_eq_l = 0, prev_ts_l = 0, sig_edge_fired = 0;
         double t_last_acq = 0.0, gain_ref = -1000.0;
+        GiLog gi_log = {0, 0.0, 0.0};                    // what the slow GI search logs (dvbt_gi_search.h)
         GiFast gi_fast = {0, 0, 0.0};                    // fast GI round (dvbt_gi_search.h)
         double gain_now = -1000.0, gain_lock = -1000.0;  // AGC gain: this tick, and at the last equalizer lock
         uint64_t last_rx_pkts = 0;
@@ -5326,6 +5327,11 @@ int main(int argc, char** argv) {
                         t_gi_search = now;
                         g_gi_search_restart = 0;
                         gi_step = 0;
+                        double t_log0 = gi_log.t_start;
+                        unsigned n_steps = gi_log_end(&gi_log);
+                        if (n_steps)
+                            fprintf(stderr, "[gi] search ended at t=%.3f after %u steps in %.0f s (%s)\n", now, n_steps,
+                                    now - t_log0, hw_eq_l ? "locked" : "search restarted");
                     } else if ((fast_gi = gi_fast_step(&gi_fast, fpga.gi_sel, (int)(st & 1U), sig_present, now)) >= 0) {
                         fprintf(stderr, "[gi] signal present, GI sync not locked with GI %s: trying GI %s (fast)\n",
                                 dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(fast_gi));
@@ -5361,9 +5367,15 @@ int main(int argc, char** argv) {
                         if (ng == fpga.gi_sel) {
                             fpga_restart_core(&fpga);
                         } else {
-                            fprintf(stderr, "[gi] no lock for %.1f s with GI %s: trying GI %s%s\n",
-                                    now - t_gi_search, dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(ng),
-                                    (have && ng == last.gi) ? " (last good)" : "");
+                            int lg = gi_log_step(&gi_log, now);
+                            if (lg == GI_LOG_STEP)
+                                fprintf(stderr, "[gi] no lock for %.1f s with GI %s: trying GI %s%s%s\n",
+                                        now - t_gi_search, dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(ng),
+                                        (have && ng == last.gi) ? " (last good)" : "",
+                                        (gi_log.steps == GI_LOG_STEPS) ? "; the search goes on, further steps are not logged" : "");
+                            else if (lg == GI_LOG_NOTE)
+                                fprintf(stderr, "[gi] still no lock at t=%.3f: %u steps in %.0f s\n",
+                                        now, gi_log.steps, now - gi_log.t_start);
                             fpga_apply_gi(&fpga, ng);
                             pthread_mutex_lock(&g_web.stats_lock);
                             g_web.gi_sel = ng;

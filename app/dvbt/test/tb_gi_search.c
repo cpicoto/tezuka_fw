@@ -64,6 +64,27 @@ int main(void) {
         GiFast f = {0, 0, 0.0};
         for (double t = TICK; t < 5.0; t += TICK) CHECK(gi_fast_step(&f, 1, 0, 1, t) < 0, "idle round stepped");
     }
+    {   // the log: 24 h without a signal, one step every 1.5 s
+        GiLog l = {0, 0.0, 0.0};
+        int step = 0, note = 0;
+        double t_last = 0.0;
+        for (double t = 100.0; t < 100.0 + 86400.0; t += 1.5) {
+            int r = gi_log_step(&l, t);
+            if (r == GI_LOG_STEP) { step++; CHECK(note == 0, "single step logged after a note"); }
+            if (r == GI_LOG_NOTE) { note++; CHECK(t - t_last >= GI_LOG_NOTE_S, "notes %.0f s apart", t - t_last); }
+            if (r != GI_LOG_NONE) t_last = t;
+        }
+        CHECK(step == GI_LOG_STEPS, "%d single steps logged", step);
+        CHECK(note >= 140 && note <= 144, "%d notes in 24 h", note);
+        CHECK(l.steps == 57600 && l.t_start == 100.0, "counted %u steps from t=%.1f", l.steps, l.t_start);
+        CHECK(gi_log_end(&l) == 57600, "end of a long search not reported");
+        CHECK(gi_log_end(&l) == 0, "end reported twice");
+        // the next search is logged from its first step again; a short one has no end line
+        for (int i = 0; i < GI_LOG_STEPS; ++i)
+            CHECK(gi_log_step(&l, 90000.0 + i) == GI_LOG_STEP, "new search: step %d not logged", i);
+        CHECK(l.t_start == 90000.0, "new search: start time kept from the old one");
+        CHECK(gi_log_end(&l) == 0, "short search: end reported");
+    }
     printf("worst case from arming to GI sync lock: %.2f s (old slow search: 13.5 s to the first other GI at 2 MHz)\n", worst);
     printf(g_fail ? "tb_gi_search: %d FAILED\n" : "tb_gi_search: all checks passed\n", g_fail);
     return g_fail ? 1 : 0;

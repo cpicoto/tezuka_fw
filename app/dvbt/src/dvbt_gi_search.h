@@ -55,4 +55,34 @@ static inline int gi_fast_step(GiFast* f, int cur_gi, int gi_locked, int signal,
     return (cur_gi + 1) & 3;
 }
 
+// What the slow search writes to the log. Without a signal it steps every 1.5 s for as long as the receiver
+// runs: 99 % of a day's log, and the lines about real locks got lost in it. So the first steps of a search
+// are logged one by one, then only one line every GI_LOG_NOTE_S with the count so far.
+#define GI_LOG_STEPS   6       // steps logged one by one: one full round (three others, each after the last good GI)
+#define GI_LOG_NOTE_S  600.0   // then one line this often
+
+typedef struct {
+    unsigned steps;    // GI changes since the search began
+    double   t_start;  // time of the first one
+    double   t_note;   // time of the last line written
+} GiLog;
+
+enum { GI_LOG_NONE = 0, GI_LOG_STEP, GI_LOG_NOTE };
+
+// The slow search changes the GI now: returns what to log (GI_LOG_*).
+static inline int gi_log_step(GiLog* l, double now) {
+    if (l->steps++ == 0) l->t_start = now;
+    if (l->steps <= GI_LOG_STEPS) { l->t_note = now; return GI_LOG_STEP; }
+    if (now - l->t_note < GI_LOG_NOTE_S) return GI_LOG_NONE;
+    l->t_note = now;
+    return GI_LOG_NOTE;
+}
+
+// The search is over (lock, retune or receiver restart). Returns the number of steps if some were not logged, else 0.
+static inline unsigned gi_log_end(GiLog* l) {
+    unsigned n = (l->steps > GI_LOG_STEPS) ? l->steps : 0;
+    l->steps = 0;
+    return n;
+}
+
 #endif // DVBT_GI_SEARCH_H
