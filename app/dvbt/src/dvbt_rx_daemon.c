@@ -5150,6 +5150,11 @@ int main(int argc, char** argv) {
         while (!g_stop) {
             if (g_rx_standard == 1 && fpga.t2_ok) {
                 // DVB-T2: its own loop, until the standard is set back to DVB-T
+                double t_log0 = gi_log.t_start;
+                unsigned n_steps = gi_log_end(&gi_log);
+                if (n_steps)
+                    fprintf(stderr, "[gi] search ended at t=%.3f after %u steps in %.0f s (DVB-T2 selected)\n", now_sec(),
+                            n_steps, now_sec() - t_log0);
                 (void)rx_t2_run(&fpga, &rx_in, &ts, direct_dma ? 32U * 188U : 0U);
                 acc_len = 0;
                 t_gi_search = 0.0;
