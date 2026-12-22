@@ -208,3 +208,9 @@ picture breaks up.
 goes on, and RTMP publishers that change between H.264 and H.265.
 
 `app/dvbt/test/api_standard.sh` runs both daemons on a PC with a file in place of the FPGA registers.
+
+
+`app/dvbt/test/air_bench.py <board> --freq <MHz>` is the test on a real board, and it transmits: the board's transmitter
+into its own receiver at low level, 30 s each in DVB-T QPSK 2/3 and DVB-T2 QPSK 2/3, 16QAM 2/3 and 64QAM 3/5. A mode
+passes when the receiver stays locked with no lost packet and the board is back on its own settings, both standards
+included. `--capture` runs a recording with a second receiver while the board is on the air.
