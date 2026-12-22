@@ -1,0 +1,27 @@
+Subject: package/expat: security bump to 2.11.0
+
+Takes the fixes of 2.9.0 to 2.11.0.
+
+Local bump until the Buildroot release in use carries it.
+---
+diff -ruN a/package/expat/expat.hash b/package/expat/expat.hash
+--- a/package/expat/expat.hash	2026-08-23 13:59:48.000000000 -0700
++++ b/package/expat/expat.hash	2026-12-21 22:37:03.443211637 -0800
+@@ -1,4 +1,4 @@
+ # From https://github.com/libexpat/libexpat/releases/tag/R_2_8_3
+-sha256  f6256df90c906773d344da084402b7d3e4f22ed41b1a59c989098a83d3ea0c85  expat-2.8.3.tar.xz
++sha256  61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa  expat-2.11.0.tar.xz
+ # Locally calculated
+ sha256  31b15de82aa19a845156169a17a5488bf597e561b2c318d159ed583139b25e87  COPYING
+diff -ruN a/package/expat/expat.mk b/package/expat/expat.mk
+--- a/package/expat/expat.mk	2026-08-23 13:59:48.000000000 -0700
++++ b/package/expat/expat.mk	2026-12-21 22:37:03.443211637 -0800
+@@ -4,7 +4,7 @@
+ #
+ ################################################################################
+ 
+-EXPAT_VERSION = 2.8.3
++EXPAT_VERSION = 2.11.0
+ EXPAT_SITE = https://github.com/libexpat/libexpat/releases/download/R_$(subst .,_,$(EXPAT_VERSION))
+ EXPAT_SOURCE = expat-$(EXPAT_VERSION).tar.xz
+ EXPAT_INSTALL_STAGING = YES
