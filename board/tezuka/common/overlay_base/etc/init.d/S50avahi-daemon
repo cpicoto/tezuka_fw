@@ -20,6 +20,9 @@ case "$1" in
 	# references it (the analogous "-eth" alias was defined but never
 	# even written).
 	: > /etc/avahi/hosts
+	# No unicast (wide-area) DNS-SD lookups: nothing on the board uses them, and
+	# they are the path of a cache poisoning fault in Avahi 0.8 (issue 84).
+	sed -i 's/^#*enable-wide-area=.*/enable-wide-area=no/' /etc/avahi/avahi-daemon.conf
 	$DAEMON -c || $DAEMON -D
 	;;
     stop)
