@@ -114,15 +114,71 @@ static inline int codec_rtmp_supported(int vc) { return vc == VC_H264 || vc == V
 
 // ffmpeg log reader. Feed it the bytes of ffmpeg's stderr; it returns the codec named by the first
 // "Video: <name>" of a "Stream #" line (the input dump comes before any output is set up), once.
+#define CODEC_LOG_KEY_MAX 48
 typedef struct {
-    char line[320];
+    char line[1024];
     int  len;
+    int  cut;                        // 1 = the line did not fit, its end was dropped
+    int  echo;                       // 1 = write each complete line to stderr, without the stream keys
+    char key[CODEC_LOG_KEY_MAX];     // the stream key in use, never written
     int  found;                      // VC_* of the video stream, 0 until seen
     int  refused;                    // 1 = h264_metadata could not write the changed parameter sets
     int  output;                     // 1 = the output is open: codec and filters are right
 } CodecLogScan;
 
-static inline void codec_log_reset(CodecLogScan* s) { s->len = 0; s->found = 0; s->refused = 0; s->output = 0; }
+static inline void codec_log_reset(CodecLogScan* s) {
+    s->len = 0; s->cut = 0; s->echo = 0; s->key[0] = 0; s->found = 0; s->refused = 0;
+    s->output = 0;
+}
+static inline void codec_log_start(CodecLogScan* s, const char* key) {
+    codec_log_reset(s);
+    snprintf(s->key, sizeof(s->key), "%s", key ? key : "");
+}
+
+// Copy a line of ffmpeg's log without stream keys. ffmpeg prints them in the address it listens on
+// ("rtmp://0.0.0.0:1935/live/<key>") and when a publisher comes with another one ("Unexpected stream
+// <theirs>, expecting <ours>"). The publisher's is hidden too: it may be the key of another service.
+static inline void codec_log_redact(const char* in, const char* key, char* out, size_t cap) {
+    static const char unexp[] = "Unexpected stream ", app[] = "live/";
+    size_t kl = key ? strlen(key) : 0, o = 0;
+    if (!cap) return;
+    while (*in && o + 1 < cap) {
+        const char* put = NULL;
+        size_t skip = 0;
+        if (strncmp(in, unexp, sizeof(unexp) - 1) == 0) {
+            put = "Unexpected stream <other key>, expecting <key>";
+            skip = strlen(in);
+        } else if (strncmp(in, app, sizeof(app) - 1) == 0) {
+            put = "live/<key>";
+            skip = sizeof(app) - 1;
+            skip += strcspn(in + skip, " \t'\",");
+        } else if (kl >= 4 && strncmp(in, key, kl) == 0) {     // shorter ones would match ordinary words
+            put = "<key>";
+            skip = kl;
+        }
+        if (!put) { out[o++] = *in++; continue; }
+        while (*put && o + 1 < cap) out[o++] = *put++;
+        in += skip;
+    }
+    out[o] = 0;
+}
+
+static inline void codec_log_echo(CodecLogScan* s) {
+    char out[sizeof(s->line) + 256];
+    if (!s->echo || s->len == 0) return;
+    // a key at the cut would no longer be recognized: leave out as much as a key is long
+    if (s->cut) s->len -= CODEC_LOG_KEY_MAX;
+    s->line[s->len] = 0;
+    codec_log_redact(s->line, s->key, out, sizeof(out) - 1);
+    size_t n = strlen(out), off = 0;
+    out[n++] = '\n';
+    while (off < n) {
+        ssize_t w = write(STDERR_FILENO, out + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
 
 static inline int codec_log_line(const char* line) {
     const char* st = strstr(line, "Stream #");
@@ -154,30 +210,29 @@ static inline int codec_log_feed(CodecLogScan* s, const char* data, int n) {
                 int vc = codec_log_line(s->line);
                 if (vc) { s->found = vc; hit = vc; }
             }
+            codec_log_echo(s);
             s->len = 0;
+            s->cut = 0;
         } else if (s->len < (int)sizeof(s->line) - 1) {
             s->line[s->len++] = c;
+        } else {
+            s->cut = 1;
         }
     }
     return hit;
 }
 
-// Read what is waiting on fd (ffmpeg's stderr through a non-blocking pipe), copy it to this process's
-// stderr so the log stays what it was, and scan it. Returns like codec_log_feed().
+// Read what is waiting on fd (ffmpeg's stderr through a non-blocking pipe), scan it, and copy its
+// complete lines to this process's stderr without the stream keys. Returns like codec_log_feed().
 static inline int codec_log_pump(int fd, CodecLogScan* s) {
     int hit = 0;
     char buf[2048];
     if (fd < 0) return 0;
+    s->echo = 1;
     for (int rounds = 0; rounds < 32; ++rounds) {
         ssize_t r = read(fd, buf, sizeof(buf));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
-        ssize_t off = 0;
-        while (off < r) {
-            ssize_t w = write(STDERR_FILENO, buf + off, (size_t)(r - off));
-            if (w <= 0) break;
-            off += w;
-        }
         int vc = codec_log_feed(s, buf, (int)r);
         if (vc) hit = vc;
     }
