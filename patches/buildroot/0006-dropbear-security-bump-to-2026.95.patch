@@ -1,0 +1,72 @@
+Subject: package/dropbear: security bump to 2026.95
+
+Fixes CVE-2026-146431 (timing variation in ECDSA signing that can expose the private host key). The scp patch is dropped: its include now clashes with a function scp.c defines itself, and the file builds without it.
+
+Local bump until the Buildroot release in use carries it.
+---
+diff -ruN a/package/dropbear/0001-scp-fix-build-with-gcc-14.x.patch b/package/dropbear/0001-scp-fix-build-with-gcc-14.x.patch
+--- a/package/dropbear/0001-scp-fix-build-with-gcc-14.x.patch	2026-08-23 13:59:48.000000000 -0700
++++ b/package/dropbear/0001-scp-fix-build-with-gcc-14.x.patch	1969-12-31 16:00:00.000000000 -0800
+@@ -1,40 +0,0 @@
+-From 0c67372257575f6ec59364aba5ca579c126b7678 Mon Sep 17 00:00:00 2001
+-From: Voxel <voxel@andreev.msk.ru>
+-Date: Tue, 21 Jul 2026 19:28:00 +0200
+-Subject: [PATCH] scp: fix build with gcc >= 14.x
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-Fixes build errors seen with gcc 14.x:
+-
+-src/scp.c: In function ‘sink’:
+-src/scp.c:1214:32: error: implicit declaration of function ‘ascii_isdigit’
+- [-Wimplicit-function-declaration]
+-
+-src/scp.c: In function ‘okname’:
+-src/scp.c:1501:22: error: implicit declaration of function ‘ascii_isalpha’
+- [-Wimplicit-function-declaration]
+-
+-Upstream: https://github.com/mkj/dropbear/pull/474
+-
+-Signed-off-by: Bernd Kuhls <bernd@kuhls.net>
+----
+- src/scp.c | 1 +
+- 1 file changed, 1 insertion(+)
+-
+-diff --git a/src/scp.c b/src/scp.c
+-index d7266fdd..633b4dba 100644
+---- a/src/scp.c
+-+++ b/src/scp.c
+-@@ -81,6 +81,7 @@
+- #include "compat.h"
+- #include "scpmisc.h"
+- #include "progressmeter.h"
+-+#include "dbutil.h"
+- 
+- void bwlimit(int);
+- 
+--- 
+-2.47.3
+-
+diff -ruN a/package/dropbear/dropbear.hash b/package/dropbear/dropbear.hash
+--- a/package/dropbear/dropbear.hash	2026-08-23 13:59:48.000000000 -0700
++++ b/package/dropbear/dropbear.hash	2026-12-21 22:32:02.722981769 -0800
+@@ -1,5 +1,5 @@
+ # From https://matt.ucc.asn.au/dropbear/releases/SHA256SUM.asc
+-sha256  310a6087952897c182efbe16088fa0c4d07c467e850a22699472137278fabf09  dropbear-2026.93.tar.bz2
++sha256  931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36  dropbear-2026.95.tar.bz2
+ 
+ # License file, locally computed
+ sha256  a99ce657d790b761c132ee7e0de18edb437ae6361e536d991c6a12f36e770445  LICENSE
+diff -ruN a/package/dropbear/dropbear.mk b/package/dropbear/dropbear.mk
+--- a/package/dropbear/dropbear.mk	2026-08-23 13:59:48.000000000 -0700
++++ b/package/dropbear/dropbear.mk	2026-12-21 22:32:02.712981769 -0800
+@@ -4,7 +4,7 @@
+ #
+ ################################################################################
+ 
+-DROPBEAR_VERSION = 2026.93
++DROPBEAR_VERSION = 2026.95
+ DROPBEAR_SITE = https://matt.ucc.asn.au/dropbear/releases
+ DROPBEAR_SOURCE = dropbear-$(DROPBEAR_VERSION).tar.bz2
+ DROPBEAR_LICENSE = MIT, BSD-2-Clause, Public domain
