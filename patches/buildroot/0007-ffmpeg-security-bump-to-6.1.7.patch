@@ -1,0 +1,185 @@
+Subject: package/ffmpeg: security bump to 6.1.7
+
+Takes the 6.1.6 and 6.1.7 fixes in the RTMP, FLV and MPEG-TS code. Patches 0005, 0006 and 0007 are upstream; 0001 is refreshed.
+
+Local bump until the Buildroot release in use carries it.
+---
+diff -ruN a/package/ffmpeg/0001-swscale-x86-yuv2rgb-Fix-build-without-SSSE3.patch b/package/ffmpeg/0001-swscale-x86-yuv2rgb-Fix-build-without-SSSE3.patch
+--- a/package/ffmpeg/0001-swscale-x86-yuv2rgb-Fix-build-without-SSSE3.patch	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/0001-swscale-x86-yuv2rgb-Fix-build-without-SSSE3.patch	2026-12-21 22:32:03.532981781 -0800
+@@ -19,24 +19,23 @@
+  1 file changed, 2 insertions(+)
+ 
+ diff --git a/libswscale/x86/yuv2rgb.c b/libswscale/x86/yuv2rgb.c
+-index c12e88cbb5..4791e5b93a 100644
+ --- a/libswscale/x86/yuv2rgb.c
+ +++ b/libswscale/x86/yuv2rgb.c
+-@@ -70,6 +70,7 @@ av_cold SwsFunc ff_yuv2rgb_init_x86(SwsContext *c)
++@@ -70,6 +70,7 @@
+  #if HAVE_X86ASM
+      int cpu_flags = av_get_cpu_flags();
+  
+ +#if HAVE_SSSE3
+-     if (EXTERNAL_SSSE3(cpu_flags)) {
++     /* the converters need at least one block of 16 pixels */
++     if (EXTERNAL_SSSE3(cpu_flags) && c->dstW >= 16) {
+          switch (c->dstFormat) {
+-         case AV_PIX_FMT_RGB32:
+-@@ -98,6 +99,7 @@ av_cold SwsFunc ff_yuv2rgb_init_x86(SwsContext *c)
++@@ -99,6 +100,7 @@
+              return yuv420_rgb15_ssse3;
+          }
+      }
+ +#endif
+  
+-     if (EXTERNAL_MMXEXT(cpu_flags)) {
++     if (EXTERNAL_MMXEXT(cpu_flags) && c->dstW >= 16) {
+          switch (c->dstFormat) {
+ -- 
+ 2.26.2
+diff -ruN a/package/ffmpeg/0005-avcodec-mmaldec-Fix-build-error.patch b/package/ffmpeg/0005-avcodec-mmaldec-Fix-build-error.patch
+--- a/package/ffmpeg/0005-avcodec-mmaldec-Fix-build-error.patch	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/0005-avcodec-mmaldec-Fix-build-error.patch	1969-12-31 16:00:00.000000000 -0800
+@@ -1,32 +0,0 @@
+-From e8a49b1424d405441fb23c2850274a84e95bd892 Mon Sep 17 00:00:00 2001
+-From: Zhao Zhili <zhilizhao@tencent.com>
+-Date: Tue, 21 Nov 2023 04:05:08 +0800
+-Subject: [PATCH] avcodec/mmaldec: Fix build error
+-
+-Fix #10670.
+-
+-Signed-off-by: Zhao Zhili <zhilizhao@tencent.com>
+-
+-Upstream: http://git.videolan.org/?p=ffmpeg.git;a=commitdiff;h=e8a49b1424d405441fb23c2850274a84e95bd892
+-
+-Signed-off-by: Bernd Kuhls <bernd@kuhls.net>
+----
+- libavcodec/mmaldec.c | 2 +-
+- 1 file changed, 1 insertion(+), 1 deletion(-)
+-
+-diff --git a/libavcodec/mmaldec.c b/libavcodec/mmaldec.c
+-index 4bb3eb22ef..2dc7bbee04 100644
+---- a/libavcodec/mmaldec.c
+-+++ b/libavcodec/mmaldec.c
+-@@ -843,7 +843,7 @@ static const AVClass ffmmal_dec_class = {
+-         .flush          = ffmmal_flush, \
+-         .p.priv_class   = &ffmmal_dec_class, \
+-         .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE, \
+--        .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE \
+-+        .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE, \
+-         .p.pix_fmts     = (const enum AVPixelFormat[]) { AV_PIX_FMT_MMAL, \
+-                                                          AV_PIX_FMT_YUV420P, \
+-                                                          AV_PIX_FMT_NONE}, \
+--- 
+-2.30.2
+-
+diff -ruN a/package/ffmpeg/0006-avcodec-pcm-bluray-dvd-Use-correct-pointer-types-on-.patch b/package/ffmpeg/0006-avcodec-pcm-bluray-dvd-Use-correct-pointer-types-on-.patch
+--- a/package/ffmpeg/0006-avcodec-pcm-bluray-dvd-Use-correct-pointer-types-on-.patch	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/0006-avcodec-pcm-bluray-dvd-Use-correct-pointer-types-on-.patch	1969-12-31 16:00:00.000000000 -0800
+@@ -1,52 +0,0 @@
+-From 347a70f101be28f8d78e8fd62ffc3a78324f49e9 Mon Sep 17 00:00:00 2001
+-From: Andreas Rheinhardt <andreas.rheinhardt@outlook.com>
+-Date: Thu, 28 Mar 2024 05:35:36 +0100
+-Subject: [PATCH] avcodec/pcm-bluray/dvd: Use correct pointer types on BE
+-
+-Signed-off-by: Andreas Rheinhardt <andreas.rheinhardt@outlook.com>
+-Signed-off-by: Waldemar Brodkorb <wbx@openadk.org>
+-Upstream: https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/347a70f101be28f8d78e8fd62ffc3a78324f49e9
+----
+- libavcodec/pcm-bluray.c | 5 +++--
+- libavcodec/pcm-dvd.c    | 2 +-
+- 2 files changed, 4 insertions(+), 3 deletions(-)
+-
+-diff --git a/libavcodec/pcm-bluray.c b/libavcodec/pcm-bluray.c
+-index f65609514a..235020d78f 100644
+---- a/libavcodec/pcm-bluray.c
+-+++ b/libavcodec/pcm-bluray.c
+-@@ -167,7 +167,7 @@ static int pcm_bluray_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+-             samples *= num_source_channels;
+-             if (AV_SAMPLE_FMT_S16 == avctx->sample_fmt) {
+- #if HAVE_BIGENDIAN
+--                bytestream2_get_buffer(&gb, dst16, buf_size);
+-+                bytestream2_get_buffer(&gb, (uint8_t*)dst16, buf_size);
+- #else
+-                 do {
+-                     *dst16++ = bytestream2_get_be16u(&gb);
+-@@ -187,7 +187,8 @@ static int pcm_bluray_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+-             if (AV_SAMPLE_FMT_S16 == avctx->sample_fmt) {
+-                 do {
+- #if HAVE_BIGENDIAN
+--                    bytestream2_get_buffer(&gb, dst16, avctx->ch_layout.nb_channels * 2);
+-+                    bytestream2_get_buffer(&gb, (uint8_t*)dst16,
+-+                                           avctx->ch_layout.nb_channels * 2);
+-                     dst16 += avctx->ch_layout.nb_channels;
+- #else
+-                     channel = avctx->ch_layout.nb_channels;
+-diff --git a/libavcodec/pcm-dvd.c b/libavcodec/pcm-dvd.c
+-index 419b2a138f..319746c62e 100644
+---- a/libavcodec/pcm-dvd.c
+-+++ b/libavcodec/pcm-dvd.c
+-@@ -157,7 +157,7 @@ static void *pcm_dvd_decode_samples(AVCodecContext *avctx, const uint8_t *src,
+-     switch (avctx->bits_per_coded_sample) {
+-     case 16: {
+- #if HAVE_BIGENDIAN
+--        bytestream2_get_buffer(&gb, dst16, blocks * s->block_size);
+-+        bytestream2_get_buffer(&gb, (uint8_t*)dst16, blocks * s->block_size);
+-         dst16 += blocks * s->block_size / 2;
+- #else
+-         int samples = blocks * avctx->ch_layout.nb_channels;
+--- 
+-2.39.2
+-
+diff -ruN a/package/ffmpeg/0007-avutil-hwcontext-vaapi-use-the-correct-type.patch b/package/ffmpeg/0007-avutil-hwcontext-vaapi-use-the-correct-type.patch
+--- a/package/ffmpeg/0007-avutil-hwcontext-vaapi-use-the-correct-type.patch	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/0007-avutil-hwcontext-vaapi-use-the-correct-type.patch	1969-12-31 16:00:00.000000000 -0800
+@@ -1,28 +0,0 @@
+-From 6f8e365a2af2b6b21701d41eed3b2e3f8a436eeb Mon Sep 17 00:00:00 2001
+-From: James Almer <jamrial@gmail.com>
+-Date: Wed, 31 Jul 2024 10:00:54 -0300
+-Subject: [PATCH] avutil/hwcontext_vaapi: use the correct type for
+- VASurfaceAttribExternalBuffers.buffers
+-
+-Should fix ticket #11115.
+-
+-Signed-off-by: James Almer <jamrial@gmail.com>
+-Upstream: https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/6f8e365a2af2b6b21701d41eed3b2e3f8a436eeb
+-Signed-off-by: Thomas Perale <thomas.perale@mind.be>
+----
+- libavutil/hwcontext_vaapi.c | 2 +-
+- 1 file changed, 1 insertion(+), 1 deletion(-)
+-
+-diff --git a/libavutil/hwcontext_vaapi.c b/libavutil/hwcontext_vaapi.c
+-index 4cb25dd03212e..15fd84aa40679 100644
+---- a/libavutil/hwcontext_vaapi.c
+-+++ b/libavutil/hwcontext_vaapi.c
+-@@ -1225,7 +1225,7 @@ static int vaapi_map_from_drm(AVHWFramesContext *src_fc, AVFrame *dst,
+- 
+-     if (!use_prime2 || vas != VA_STATUS_SUCCESS) {
+-         int k;
+--        unsigned long buffer_handle;
+-+        uintptr_t buffer_handle;
+-         VASurfaceAttribExternalBuffers buffer_desc;
+-         VASurfaceAttrib buffer_attrs[2] = {
+-             {
+diff -ruN a/package/ffmpeg/ffmpeg.hash b/package/ffmpeg/ffmpeg.hash
+--- a/package/ffmpeg/ffmpeg.hash	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/ffmpeg.hash	2026-12-21 22:32:02.742981769 -0800
+@@ -1,5 +1,5 @@
+ # Locally calculated
+-sha256  05fbe9db1f5452a3605bb1d9bf91da9d4bb08162891692e4f172b58c49109412  ffmpeg-6.1.5.tar.xz
++sha256  bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08  ffmpeg-6.1.7.tar.xz
+ sha256  8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643  COPYING.GPLv2
+ sha256  246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30  COPYING.LGPLv2.1
+ sha256  cb48bf09a11f5fb576cddb0431c8f5ed0a60157a9ec942adffc13907cbe083f2  LICENSE.md
+diff -ruN a/package/ffmpeg/ffmpeg.mk b/package/ffmpeg/ffmpeg.mk
+--- a/package/ffmpeg/ffmpeg.mk	2026-08-23 13:59:48.000000000 -0700
++++ b/package/ffmpeg/ffmpeg.mk	2026-12-21 22:32:02.732981769 -0800
+@@ -4,7 +4,7 @@
+ #
+ ################################################################################
+ 
+-FFMPEG_VERSION = 6.1.5
++FFMPEG_VERSION = 6.1.7
+ FFMPEG_SOURCE = ffmpeg-$(FFMPEG_VERSION).tar.xz
+ FFMPEG_SITE = https://ffmpeg.org/releases
+ FFMPEG_INSTALL_STAGING = YES
