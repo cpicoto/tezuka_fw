@@ -2,7 +2,8 @@
 //
 //   1. names: PMT stream_type <-> codec name;
 //   2. the RTMP remuxer's bitstream filters per codec (the H.264 string must stay exactly what the daemon
-//      always passed to ffmpeg), and the reader of ffmpeg's log that finds the publisher's codec;
+//      always passed to ffmpeg), and the reader of ffmpeg's log that finds the publisher's codec and
+//      keeps the stream keys out of the daemon's log;
 //   3. CodecSniff on synthetic transport streams, one per ingest path of the transmit daemon: a
 //      single-program TS as ffmpeg's mpegts muxer writes it for RTMP and for a test card file (PMT 0x640,
 //      video 0x641), a foreign TS on port 5000 (other PIDs), a three-service multiplex as the repeater
@@ -10,6 +11,7 @@
 //      program without video, a damaged PMT.
 // Build and run: make -C app/dvbt test
 #include <fcntl.h>
+#include <stdlib.h>
 #include "../src/dvbt_si.h"
 #include "../src/dvbt_codec.h"
 
@@ -158,6 +160,52 @@ static void test_rtmp(void) {
     }
 }
 
+// the daemon's log must not show stream keys, however ffmpeg's output is cut into reads
+static void test_log_keys(void) {
+    static const char* key = "Abc123_fake-KEY_4567";
+    static char in[4096], out[8192];
+    int n = snprintf(in, sizeof(in),
+        "Input #0, flv, from 'rtmp://0.0.0.0:1935/live/%s':\n"
+        "  Stream #0:0: Video: h264 (High), yuv420p\r\n"
+        "[rtmp @ 0x463e30] Unexpected stream someone_elses, expecting %s\n"
+        "Error opening input file rtmp://0.0.0.0:1935/live/%s.\n"
+        "something new: %s!\n"
+        "long ", key, key, key, key);
+    while (n < 1024 * 2) {                        // the key lies across the end of the line buffer
+        n += snprintf(in + n, sizeof(in) - (size_t)n, "%s ", key);
+    }
+    n += snprintf(in + n, sizeof(in) - (size_t)n, "\nExiting normally, received signal 15.");
+    for (int step = 1; step <= 64; step = step < 8 ? step + 1 : step * 2) {
+        char name[] = "/tmp/tb_codec_XXXXXX";
+        int pfd[2], f = mkstemp(name), saved = dup(STDERR_FILENO), hit = 0;
+        if (f < 0 || pipe(pfd) != 0) { CHECK(0, "keys: no pipe or file"); return; }
+        unlink(name);
+        (void)fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+        CodecLogScan s;
+        codec_log_start(&s, key);
+        dup2(f, STDERR_FILENO);
+        for (int i = 0; i < n; i += step) {
+            (void)!write(pfd[1], in + i, (size_t)(n - i < step ? n - i : step));
+            int vc = codec_log_pump(pfd[0], &s);
+            if (vc) hit = vc;
+        }
+        codec_log_feed(&s, "\n", 1);
+        dup2(saved, STDERR_FILENO); close(saved);
+        ssize_t r = pread(f, out, sizeof(out) - 1, 0);
+        out[r > 0 ? r : 0] = 0;
+        close(f); close(pfd[0]); close(pfd[1]);
+        CHECK(hit == VC_H264, "keys, reads of %d: the codec is still found", step);
+        CHECK(!strstr(out, "Abc123") && !strstr(out, "someone_elses"), "keys, reads of %d: a key in the log", step);
+        CHECK(strstr(out, "from 'rtmp://0.0.0.0:1935/live/<key>':\n") && strstr(out, "Unexpected stream <other key>, expecting <key>\n") &&
+              strstr(out, "something new: <key>!\n") && strstr(out, "  Stream #0:0: Video: h264 (High), yuv420p\n") &&
+              strstr(out, "\nExiting normally, received signal 15.\n"), "keys, reads of %d: the rest of the log", step);
+    }
+    codec_log_redact("live stream lives", "live", out, sizeof(out));
+    CHECK(strcmp(out, "<key> stream <key>s") == 0, "keys: exact key, %s", out);
+    codec_log_redact("a b c", "a", out, sizeof(out));
+    CHECK(strcmp(out, "a b c") == 0, "keys: a very short key is not searched for");
+}
+
 static void test_sniff(void) {
     static CodecSniff c;
     static TsOut o;
@@ -261,6 +309,7 @@ static void test_sniff(void) {
 int main(void) {
     test_names();
     test_rtmp();
+    test_log_keys();
     test_sniff();
     if (g_fail) printf("tb_codec: %d of %d checks FAILED\n", g_fail, g_checks);
     else printf("tb_codec: all checks passed (%d checks)\n", g_checks);

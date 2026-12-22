@@ -3228,7 +3228,7 @@ static void* rtmp_remux_thread(void* arg) {
         int cur_codec = __atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED);
         const char* bsf_v = codec_rtmp_bsf_level(cur_codec, bsf_level);
         CodecLogScan log_scan;
-        codec_log_reset(&log_scan);
+        codec_log_start(&log_scan, cur_key);
         int log_fd[2] = {-1, -1};
         if (pipe2(log_fd, O_CLOEXEC) != 0) { log_fd[0] = log_fd[1] = -1; }
         else (void)fcntl(log_fd[0], F_SETFL, fcntl(log_fd[0], F_GETFL) | O_NONBLOCK);
@@ -3239,7 +3239,7 @@ static void* rtmp_remux_thread(void* arg) {
             int dn = open("/dev/null", O_RDONLY);
             if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
             int dnw = open("/dev/null", O_WRONLY);
-            if (dnw >= 0) { dup2(dnw, STDOUT_FILENO); close(dnw); }
+            if (dnw >= 0) { dup2(dnw, STDOUT_FILENO); dup2(dnw, STDERR_FILENO); close(dnw); }   // no log without the pipe: it has the key
             if (log_fd[1] >= 0) { dup2(log_fd[1], STDERR_FILENO); close(log_fd[1]); close(log_fd[0]); }
             execl(bin, "ffmpeg_remux",
                   "-hide_banner", "-nostats", "-loglevel", "info",
@@ -3303,6 +3303,8 @@ static void* rtmp_remux_thread(void* arg) {
             pthread_mutex_unlock(&d->lock);
             // what ffmpeg wrote before it exited (a wrong-codec start fails as soon as the output is set up)
             int seen = codec_log_pump(log_fd[0], &log_scan);
+            int tail = codec_log_feed(&log_scan, "\n", 1);   // a last line without its end
+            if (tail) seen = tail;
             if (codec_rtmp_supported(seen) && seen != cur_codec) {
                 fprintf(stderr, "[rtmp] publisher sent %s, remuxer was started for %s: next start uses %s filters\n",
                         codec_name(seen), codec_name(cur_codec), codec_name(seen));

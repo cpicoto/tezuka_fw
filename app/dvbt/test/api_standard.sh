@@ -109,6 +109,21 @@ t "tx: start accepted again" 200 "j['ok'] and j['armed'] and j['freq_mhz']==1266
 grep -q TX_START /boot/dvbt/access.log && echo "PASS tx: TX_START logged" || { echo "FAIL tx: no TX_START in the access log"; fail=1; }
 stop
 
+echo "== stream keys stay out of the log"
+if command -v ffmpeg > /dev/null && [ ! -x /usr/bin/ffmpeg_remux ]; then
+    ln -s "$(command -v ffmpeg)" /boot/dvbt/ffmpeg_remux
+    K=Abc123_fake-KEY_4567; echo "{\"rtmp_key\":\"$K\"}" > /boot/dvbt/tx_rf.json
+    start 000700FF 0006007F
+    publish() { timeout 20 ffmpeg -v error -f lavfi -i testsrc=s=320x180:r=30 -t 2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -f flv "rtmp://127.0.0.1:1935/live/$1" < /dev/null > /dev/null 2>&1; }
+    logged() { for _ in $(seq 50); do grep -q "$1" "$T/tx.log" && return 0; sleep 0.1; done; return 1; }
+    for _ in $(seq 50); do grep -q ':078F ' /proc/net/tcp && break; sleep 0.1; done
+    publish someone_elses; logged 'Unexpected stream' && echo "PASS a wrong key is reported" || { echo "FAIL no line about the wrong key"; fail=1; }
+    publish "$K"; logged 'Input #0, flv' && echo "PASS the right key is accepted" || { echo "FAIL the right key was not accepted"; fail=1; }
+    stop
+    grep -qE "$K|someone_elses" "$T/tx.log" && { echo "FAIL a stream key is in the log"; fail=1; } || echo "PASS no stream key in the log"
+    rm -f /boot/dvbt/ffmpeg_remux /boot/dvbt/tx_rf.json
+else echo "SKIP no ffmpeg"; fi
+
 echo "== test cards (issue 34)"
 cp assets/aux_testcard.ts /boot/dvbt/test_one.ts; cp assets/aux_testcard_hevc.ts /boot/dvbt/test_one_hevc.ts; cp assets/aux_testcard.ts /boot/dvbt/test_one_500k.ts
 start 000700FF 0006007F
