@@ -32,6 +32,7 @@
 
 #include "dvbt2_symword.h"
 #include "dvbt2_tx.h"
+#include "dvbt_narrow.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,14 +60,14 @@ typedef struct {
 // 1.7 MHz channel, whose elementary period is 71/131 us (EN 302 755 table 65), not 8/7 x 1.7
 static inline double dvbt2_mod_fs_hz(double bw_mhz) {
     if (bw_mhz > 1.65 && bw_mhz < 1.75) return 131.0e6 / 71.0;
-    return bw_mhz * (8.0e6 / 7.0);
+    return dvbt_bw_exact_mhz(bw_mhz) * (8.0e6 / 7.0);
 }
 
 // A configuration for one PLP that fills the frame. `mod` 0..3 = QPSK, 16-QAM, 64-QAM, 256-QAM;
 // `cod` 0..7 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 1/3, 2/5 (the last two make it a T2-Lite signal); `gi` 0..3 = 1/32, 1/16, 1/8, 1/4. `pp` 0 picks the
 // pilot pattern for the guard interval (PP4, PP4, PP2, PP1), else 1..7. `frame_ms` is the frame
 // duration aimed at for bandwidth `bw_mhz` (0 = 64 ms); the number of data symbols is rounded to
-// an even number and kept within 16..1000 and the 250 ms the standard allows.
+// an even number and kept within 16..1000 and the 250 ms the standard allows (narrow channels: dvbt_narrow_t2_limit_s).
 // Returns 0, or -1 when the mode is not supported, -2 when nothing fits.
 static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi, int pp, double bw_mhz, double frame_ms) {
     static const int def_pp[4] = {4, 4, 2, 1};
@@ -84,7 +85,8 @@ static inline int dvbt2_mod_default_cfg(dvbt2_cfg_t* c, int mod, int cod, int gi
     c->plp_group_id = 1;
     {
         double fs = dvbt2_mod_fs_hz(bw_mhz), sym_s = (double)(DVBT2_FFT + (DVBT2_FFT >> (5 - gi))) / fs;
-        double want = (frame_ms > 0.0 ? frame_ms : 64.0) * 1e-3, most = 0.250 - (double)DVBT2_P1_LEN / fs;
+        double want = (frame_ms > 0.0 ? frame_ms : 64.0) * 1e-3 * dvbt_narrow_t2_stretch(bw_mhz);
+        double most = dvbt_narrow_t2_limit_s(bw_mhz) - (double)DVBT2_P1_LEN / fs;
         int n = (int)((want - (double)DVBT2_P1_LEN / fs) / sym_s + 0.5) - DVBT2_N_P2;
         int cap = (int)(most / sym_s) - DVBT2_N_P2;
         if (n > cap) n = cap;

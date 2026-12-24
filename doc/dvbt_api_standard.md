@@ -72,7 +72,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 | `t2_pp` | 0 (automatic), 1 to 5, 7 | optional |
 | `t2_frame_ms` | 10 to 250 | optional |
 | `t2_ti` | 0 (off), 1 (on) | optional |
-| `bw_mhz` | 1, 1.7, 2, 3 to 8; in DVB-T also the [narrow channels](#narrow-channels) | optional |
+| `bw_mhz` | 1, 1.7, 2, 3 to 8, and the [narrow channels](#narrow-channels) | optional |
 
 A field that is left out stays as it is. The reply is the one of `GET`. The whole request is checked first:
 after an error nothing has changed.
@@ -114,9 +114,10 @@ interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 
 ## Narrow channels
 
-DVB-T in channels of 32 to 333 kHz, for amateur use. No television receiver takes these: both ends need this
+DVB-T and DVB-T2 in channels of 32 to 333 kHz, for amateur use. No television receiver takes these: both ends need this
 firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0.333 in
 `capabilities.bandwidths_mhz` in the receiver's `/api/status`. A board without them refuses these widths.
+`t2_bandwidths_mhz` has them when DVB-T2 can use them on this board (firmware up to v0.3.24-dvbt.12: DVB-T only).
 
 | `bw_mhz` | Channel | QPSK 1/2, guard interval 1/32 | 64-QAM 7/8, 1/32 | Sample clock |
 |---|---|---|---|---|
@@ -141,6 +142,22 @@ firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0
   `/api/status` has `cfo_hz` (the signal's offset from the tuned frequency) and `lo_offset_hz` (how much of it the
   receiver took up by tuning).
 
+In DVB-T2, with the frame the board makes by itself (`t2_frame_ms` 64) and guard interval 1/32:
+
+| `bw_mhz` | QPSK 1/2 | Frame | Data symbols |
+|---|---|---|---|
+| 0.032 | 18.3 kbit/s | 1.90 s | 24 |
+| 0.064 | 36.5 kbit/s | 0.95 s | 24 |
+| 0.128 | 73.0 kbit/s | 0.48 s | 24 |
+| 0.256 | 146 kbit/s | 0.24 s | 24 |
+| 0.333 | 179 kbit/s | 0.19 s | 26 |
+
+- `t2_frame_ms` counts for a 1 MHz channel: a frame is made longer by as much as the channel is narrower, up to
+  250 ms, and below 250 kHz up to 2 s at 32 kHz. EN 302 755 has no such channels and no such frames.
+- The packets of a frame are sent and received together, so the delay is at least two frames: 4 s at 32 kHz.
+- The receiver sees from the edge of the signal how far off the transmitter is, up to 900 carriers, and tunes to it.
+  It does not have to receive a wide channel first.
+
 ## Receiver
 
 ### `GET /api/standard` and `POST /api/standard`
@@ -154,12 +171,12 @@ receiver starts looking for the signal again. Both calls reply:
 
 ```json
 {"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
- "t2_bandwidths_mhz":[1,1.7,2,3,4,5,6],"bw_mhz":2}
+ "t2_bandwidths_mhz":[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6],"bw_mhz":2}
 ```
 
 ### `POST /api/config`
 
-Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8, in DVB-T also the
+Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8 (DVB-T2: up to 6), and the
 [narrow channels](#narrow-channels). Without `standard` the current
 one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and stays as it is in DVB-T2.
 

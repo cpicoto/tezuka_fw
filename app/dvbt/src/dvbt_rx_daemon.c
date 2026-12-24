@@ -72,6 +72,7 @@ static uint32_t rx_cic_bits_now(void);
 #include "dvbt2_demod.h"
 #include "dvbt2_demod_be.h"
 #include "dvbt2_search.h"
+#include "dvbt2_offset.h"
 #include <netdb.h>
 
 #ifdef __ARM_NEON
@@ -294,7 +295,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // DVB-T2: CTRL[16]; the DVB-T equalizer and FEC are not used, their bits stay 0
     if (g_rx_standard == 1 && f->t2_ok)
         ctrl = (1U << 16) | ((uint32_t)(f->chan2 && f->chan_sel_ok) << 5) |
-               ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U;
+               ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U | cic;
     // IMPORTANT: Never pulse soft_reset (bit 3) while running! Xilinx xfft_dvbt_2k
     // is wired to iq_rst_n (not soft_reset), so an async mid-symbol soft_reset would
     // truncate a 2048-sample FFT frame and permanently misalign xfft.
@@ -853,8 +854,9 @@ static uint32_t rx_cic_bits_now(void) {
 // DVB-T2 is decoded in software. Measured on a PlutoSky R2 (dvbt2_rx_load, both cores), speed over that of the
 // signal: 3 MHz 2.2 (QPSK), 1.9 (16-QAM), 1.1 (64-QAM); 4 MHz 1.7 and 1.5; 5 MHz 1.5 (QPSK); 6 MHz 1.3 (QPSK).
 // A mode that is too fast loses frames (frames_skipped) and the pages say so.
-#define T2_LIVE_BW_JSON "[1,1.7,2,3,4,5,6]"
-static int t2_bw_live(double bw) { return bw > 0.9 && bw < 6.1; }
+// The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
+static const char* t2_bw_json(void) { return g_rx_narrow ? "[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6]" : "[1,1.7,2,3,4,5,6]"; }
+static int t2_bw_live(double bw) { return rx_bw_narrow_ok(bw) || (bw > 0.9 && bw < 6.1); }
 
 static int rx_last_num(const char* s, const char* key, long long* out) {
     char pat[32];
@@ -907,7 +909,7 @@ static int rx_std_load(double* bw) {
     fclose(f);
     if (strncmp(buf, "dvbt2", 5) != 0) return 0;
     double v = strtod(buf + 5, NULL);
-    if (v >= 0.95 && t2_bw_live(v)) *bw = rx_bw_nearest(v);
+    if (t2_bw_live(v)) *bw = rx_bw_nearest(v);
     return 1;
 }
 static void rx_std_save(int t2, double bw) {
@@ -1519,8 +1521,8 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
 static void rx_standard_json(const WebServer* w, char* out, size_t sz) {
     int have = (w->fpga && w->fpga->t2_ok) ? 1 : 0;
     snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s],"
-             "\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"bw_mhz\":%.3g}",
-             g_rx_standard == 1 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "",
+             "\"t2_bandwidths_mhz\":%s,\"bw_mhz\":%.3g}",
+             g_rx_standard == 1 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "", t2_bw_json(),
              rx_bw_from_filter(g_cached_bw_hz));
 }
 
@@ -1532,7 +1534,10 @@ static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, -1 = n
 #define RX_ERR_BAD_STD "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}"
 #define RX_ERR_RADIO   "{\"ok\":false,\"code\":\"radio\",\"error\":\"The radio did not take the new sample rate.\"}"
 #define RX_ERR_NO_T2   "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 receive mode.\"}"
-#define RX_ERR_T2_BW   "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 is received at 1, 1.7 and 2 to 6 MHz on this board: wider channels are too fast for its processor.\"}"
+static const char* rx_err_t2_bw(char* b, size_t sz) {
+    snprintf(b, sz, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 is received up to 6 MHz on this board (wider channels are too fast for its processor), and in narrow channels when the bitstream has them.\"}", t2_bw_json());
+    return b;
+}
 #define RX_ERR_CLOCK   "{\"ok\":false,\"code\":\"tx_active\",\"error\":\"The transmitter is on the air and shares the sample clock: this receive bandwidth has to wait until it stops.\"}"
 
 static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_flag, const char* err_msg) {
@@ -2492,7 +2497,8 @@ static void* http_worker_fn(void* arg) {
                     } else if (want == 1 && !(w->fpga && w->fpga->t2_ok)) {
                         send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_T2, keep_alive, 1);
                     } else if (want == 1 && !t2_bw_live(bw_i)) {
-                        send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_T2_BW, keep_alive, 1);
+                        char ebw[384];
+                        send_rc = send_json_resp(cfd, 409, "Conflict", rx_err_t2_bw(ebw, sizeof(ebw)), keep_alive, 1);
                     } else if (rx_clock_blocked(rx_bw_clock_hz(bw_i, want))) {
                         send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_CLOCK,
                                                  keep_alive, 1);
@@ -2629,7 +2635,8 @@ static void* http_worker_fn(void* arg) {
                 } else if (want == 1 && !(w->fpga && w->fpga->t2_ok)) {
                     send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_T2, keep_alive, 1);
                 } else if (want == 1 && !t2_bw_live(bw)) {
-                    send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_T2_BW, keep_alive, 1);
+                    char ebw[384];
+                    send_rc = send_json_resp(cfd, 409, "Conflict", rx_err_t2_bw(ebw, sizeof(ebw)), keep_alive, 1);
                 } else if (reclock && rx_clock_blocked(rx_bw_clock_hz(bw, want))) {
                     send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_CLOCK, keep_alive, 1);
                 } else {
@@ -4562,6 +4569,7 @@ static size_t read_soft_pairs(RxInput* in, int8_t* dst_xy, size_t max_pairs, int
 #define T2_DMA_BLOCKS 8
 #define T2_DEC_QUEUE  4       // frames (about 64 ms each) that may wait for the decoder
 #define T2_DEC_NICE   5       // the decoder gives way to the thread that empties the DMA
+#define T2_NARROW_MAX 3       // whole carriers tried beside the offset found from the edge (dvbt2_offset.h)
 #define T2_LOSS_S     1.5     // no L1 this long while decoding: the signal is gone
 // With the hardware back end the stream is thinner (8 P2 records and the FEC blocks per frame, not
 // every symbol): smaller blocks, so that a block does not wait for several frames
@@ -4611,6 +4619,37 @@ static long long rx_freq_now(void) {
     if (g_cached_freq_hz > 0) return g_cached_freq_hz;
     return sysfs_read_str("out_altvoltage0_RX_LO_frequency", b, sizeof(b)) == 0 ? rx_lo_nominal(strtoll(b, NULL, 10)) : 0;
 }
+// Narrow channels (32 to 333 kHz): all in software, in small DMA blocks, and the LO moves to the signal
+// (g_rx_afc_hz, as in DVB-T) instead of T2_CFG alone
+static int t2_narrow_now(void) { return g_rx_narrow && dvbt_narrow_find(rx_bw_from_filter(g_cached_bw_hz)) != NULL; }
+
+// The DMA blocks for the channel that is tuned: 48 symbols would be 0.27 s at 333 kHz and 2.8 s at 32 kHz.
+// The records may be cut anywhere, so a block is about 15 ms of the stream, or 4096 bytes (35 ms at 32 kHz).
+static void t2_dma_size(int be_hw, uint32_t* blk, uint32_t* blocks) {
+    *blk = be_hw ? T2BE_DMA_BLK : T2_DMA_BLK;
+    *blocks = be_hw ? T2BE_DMA_BLOCKS : T2_DMA_BLOCKS;
+    if (!t2_narrow_now()) return;
+    const double fs = dvbt_bw_exact_mhz(rx_bw_from_filter(g_cached_bw_hz)) * (8e6 / 7.0);
+    const uint32_t pages = (uint32_t)ceil(fs / 2112.0 * (double)DVBT2_RXWORD_RECORD * 4.0 * 0.015 / 4096.0);
+    *blk = 4096U * (pages < 1U ? 1U : pages);
+    *blocks = 32U;
+}
+
+static void t2_offs_tap(void* user, const uint32_t* rec) { t2_offs_record((t2_offs_t*)user, rec); }
+
+// Narrow channels: keep more bits of a weak signal (dvbt_narrow_fine)
+static void rx_level_fine(FpgaCtrl* fpga, double gain_db) {
+    char rb[32], ra[48];
+    snprintf(ra, sizeof(ra), "in_voltage%d_rssi", (g_rf_port == 2) ? 1 : 0);
+    if (sysfs_read_str(ra, rb, sizeof(rb)) != 0) return;
+    const double level = gain_db - strtod(rb, NULL);
+    const int fine = dvbt_narrow_fine(g_rx_fine, level);
+    if (fine == g_rx_fine) return;
+    g_rx_fine = fine;
+    fprintf(stderr, "[lvl] input level %.0f dB: %s\n", level, fine ? "keeping more bits" : "near full scale, normal scaling");
+    fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
+}
+
 static int t2_offset_carriers(const FpgaCtrl* f, double ppm) {
     const double sp = rx_modem_hz(f) / 2048.0;
     if (sp <= 0.0) return 0;
@@ -4643,12 +4682,25 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     // Hardware back end: be_hw = the bitstream has it, be_file = the input file is a recording of
     // its stream; be_on = the stream is the back end's now. Without either, nothing here differs
     // from before.
-    int be_hw = (have_fpga && fpga->t2be_ok && in->use_dma) ? 1 : 0;
+    const int narrow = (have_fpga && t2_narrow_now()) ? 1 : 0;
+    int be_hw = (have_fpga && fpga->t2be_ok && in->use_dma && !narrow) ? 1 : 0;   // narrow: easy for the software
     int be_file = (!have_fpga && !in->use_dma && g_t2_be_file) ? 1 : 0;
     int be_on = 0;
     T2BeCtx be_ctx = {fpga, be_hw, 0};
     double t_be_on = 0.0;
-    uint32_t dma_blk = be_hw ? T2BE_DMA_BLK : T2_DMA_BLK, dma_blocks = be_hw ? T2BE_DMA_BLOCKS : T2_DMA_BLOCKS;
+    uint32_t dma_blk, dma_blocks;
+    t2_dma_size(be_hw, &dma_blk, &dma_blocks);
+    // narrow channels: the offset from the edge of the signal, and the places of the LO (dvbt2_offset.h)
+    static t2_offs_t offs;
+    int offs_n = 0, offs_gi = 0;
+    double offs_start = 0.0, t_fine = 0.0;
+    const double nb_limit = narrow ? dvbt_narrow_t2_limit_s(rx_bw_from_filter(g_cached_bw_hz)) : 0.0;
+    // the times of t2_align_t are for frames of 64 ms: in the narrowest channels one lasts up to 2 s
+    const double align_t = 2.7 * nb_limit > 1.0 ? 2.7 * nb_limit : 1.0;
+    // a whole frame of packets comes at once: the bit rate of a narrow channel is taken over three frames
+    double t_rate = now_sec(), ts_rate = 0.0;
+    t2_offs_reset(&offs);
+    if (narrow) dvbt2_demod_set_tap(d, t2_offs_tap, &offs);
     if (in->use_dma) {
         iio_dma_close(&in->dma);
         if (iio_dma_open(&in->dma, "cf-ad9361-lpc", 0, dma_blk, dma_blocks) != 0) {
@@ -4661,13 +4713,14 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         }
         g_rx_dma_ring_bytes = in->dma.num_blocks * in->dma.block_size;
     }
-    if (be_hw) t2be_disable(fpga);  // the front end's records until L1 is known
+    if (have_fpga && fpga->t2be_ok) t2be_disable(fpga);  // the front end's records until L1 is known
     if (be_file) {
         dvbt2_demod_be_enter(d, t2be_on_config, &be_ctx);
         be_on = 1;
     }
     if (have_fpga) {
-        srch.good = srch.icfo = t2_offset_carriers(fpga, g_rx_ppm);
+        srch.good = srch.icfo = narrow ? 0 : t2_offset_carriers(fpga, g_rx_ppm);   // narrow: the LO is there already
+        offs_start = (double)g_rx_afc_hz;
         fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
     }
@@ -4686,7 +4739,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0, t_afc = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
     t2_search_start(&srch, 0, now);
-    t2_align_restarted(&align, now);
+    t2_align_restarted(&align, now / align_t);
     uint64_t last_pkts = ts->ok_pkts;
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
@@ -4784,7 +4837,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     const double fs = rx_modem_hz(fpga);
                     t_afc = now;
                     if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart)
-                        rx_afc_note((double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs,
+                        rx_afc_note((narrow ? (double)g_rx_afc_hz : 0.0) + (double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs,
                                     rx_freq_now());
                 }
             }
@@ -4805,8 +4858,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         }
         was_locked = s->locked;
-        double slow = (have_fpga && fpga->decim3) ? 3.0 : 1.0;
-        if (s->locked && have_fpga && now - t_l1 >= T2_LOSS_S * slow) {
+        const double slow = narrow ? t2_offs_slow(dvbt_bw_exact_mhz(rx_bw_from_filter(g_cached_bw_hz)) * (8e6 / 7.0))
+                                   : (have_fpga && fpga->decim3) ? 3.0 : 1.0;
+        const double loss_s = narrow ? T2_LOSS_S + 3.0 * nb_limit : T2_LOSS_S * slow;     // narrow: three frames and more
+        if (s->locked && have_fpga && now - t_l1 >= loss_s) {
             fprintf(stderr, "[t2] no L1 for %.1f s: signal lost\n", now - t_l1);
             if (be_on) {    // the search runs on the front end's records
                 t2be_disable(fpga);
@@ -4822,6 +4877,39 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         if (have_fpga && now - t_acq >= 0.05) {
             t_acq = now;
             int gi_l = (int)(fpga->regs[REG_STATUS] & 1U);
+            uint32_t blk_now, blocks_now;
+            t2_dma_size(be_hw, &blk_now, &blocks_now);
+            if (narrow != t2_narrow_now() || (narrow && blk_now != dma_blk)) {   // retuned to a width with other DMA blocks: begin again
+                g_gi_search_restart = 0;
+                fprintf(stderr, "[t2] another channel width: reception starts again\n");
+                break;
+            }
+            if (narrow && now - t_fine >= 0.5) {
+                char ga[48], gb[32];
+                t_fine = now;
+                snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
+                if (sysfs_read_str(ga, gb, sizeof(gb)) == 0) rx_level_fine(fpga, strtod(gb, NULL));
+            }
+            double off_sure = 0.0;
+            const int off = (narrow && !s->locked && gi_l && !g_gi_search_restart && offs.n >= T2_OFFS_MIN_N) ? t2_offs_find(&offs, &off_sure) : 0;
+            if (off) {
+                // off frequency by so many carriers: go there, and look at L1 again
+                const double sp = rx_modem_hz(fpga) / 2048.0, to = (double)g_rx_afc_hz + (double)(srch.icfo + off) * sp;
+                if (fabs(to) <= 1.1e-6 * RX_AFC_PPM * (double)rx_freq_now()) {
+                    fprintf(stderr, "[t2] the signal is %+d carriers off (%.0f), LO to %+.0f Hz\n", srch.icfo + off, off_sure, to);
+                    srch.good = 0;
+                    srch.doubt = 0;
+                    t2_search_start(&srch, s->l1_fail, now);
+                    fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                    rx_afc_tune(fpga, llround(to));
+                    srch.old_blocks = srch.ring + 1;    // the LO moved, whatever became of icfo
+                    offs_gi = 0;
+                    dvbt2_demod_hold(d, 1);
+                    t2_align_restarted(&align, now / align_t);
+                }
+                t2_offs_reset(&offs);
+                continue;
+            }
             if (g_gi_search_restart) {      // retuned: start over on this guard interval
                 g_gi_search_restart = 0;
                 if (be_on) {
@@ -4835,30 +4923,47 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 t_l1 = now;
                 align.broken = 0;
                 align.gap = 0.0;
-                srch.good = t2_offset_carriers(fpga, g_rx_ppm);
+                srch.good = narrow ? 0 : t2_offset_carriers(fpga, g_rx_ppm);
+                offs_start = (double)g_rx_afc_hz;
+                offs_n = offs_gi = 0;
+                t2_offs_reset(&offs);
                 srch.doubt = 0;
                 t2_search_start(&srch, 0, now);
                 fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
                 t2_restart_core(fpga);      // what it had of the other channel must not stay in the FFT
-                t2_align_restarted(&align, now);
-            } else if (t2_align_poll(&align, gi_l, s->locked, s->frames_broken, s->mer_db, now)) {
+                t2_align_restarted(&align, now / align_t);
+            } else if (t2_align_poll(&align, gi_l, s->locked, s->frames_broken, s->mer_db, now / align_t)) {
                 if (s->locked) fprintf(stderr, "[t2] guard interval lock lost: receiver core restarted\n");
                 t2_restart_core(fpga);
-                t2_align_restarted(&align, now);
+                t2_align_restarted(&align, now / align_t);
                 t2_search_try(&srch, s->l1_fail, now);
             } else if (s->locked || be_on) {    // be_on: on its way to lock on the back end's stream, or back out of it above
                 t2_search_try(&srch, s->l1_fail, now);
             } else {
                 int todo = t2_search_poll(&srch, gi_l, s->l1_fail,
-                                          t2_search_max(&srch, g_t2_icfo_max, t2_offset_carriers(fpga, RX_AFC_PPM)), slow, now);
-                if (todo != T2_SEARCH_STAY) fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                                          narrow ? T2_NARROW_MAX : t2_search_max(&srch, g_t2_icfo_max, t2_offset_carriers(fpga, RX_AFC_PPM)),
+                                          slow, now);
+                if (todo != T2_SEARCH_STAY) {
+                    fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                    t2_offs_reset(&offs);
+                }
+                // no guard interval with a signal: the LO may be too far off to see one, in the narrowest channels
+                if (narrow && todo == T2_SEARCH_GI && ++offs_gi >= 4) {
+                    double to = (double)g_rx_afc_hz;
+                    offs_gi = 0;
+                    if (t2_offs_next(&offs_n, offs_start, T2_OFFS_STEP * rx_modem_hz(fpga) / 2048.0,
+                                     RX_AFC_PPM * 1e-6 * (double)rx_freq_now(), &to)) {
+                        rx_afc_tune(fpga, llround(to));
+                        srch.old_blocks = srch.ring + 1;
+                    }
+                }
                 if (todo == T2_SEARCH_AGAIN) {
                     t2_restart_core(fpga);
-                    t2_align_restarted(&align, now);
+                    t2_align_restarted(&align, now / align_t);
                 } else if (todo == T2_SEARCH_GI) {
                     int ng = (fpga->gi_sel + 1) & 3;
                     fpga_apply_gi(fpga, ng);    // restarts the core
-                    t2_align_restarted(&align, now);
+                    t2_align_restarted(&align, now / align_t);
                     pthread_mutex_lock(&g_web.stats_lock);
                     g_web.gi_sel = ng;
                     pthread_mutex_unlock(&g_web.stats_lock);
@@ -4868,10 +4973,13 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         if (now - t_stat >= 0.5 || eof) {
             double dt = now - t_stat;
             t_stat = now;
-            uint64_t pk = ts->ok_pkts - last_pkts;
-            last_pkts = ts->ok_pkts;
-            int eff_locked = s->locked && t_frame > 0.0 && (now - t_frame) <= T2_LOSS_S * slow;
-            double ts_mbps = (eff_locked && dt > 1e-6) ? (double)pk * 188.0 * 8.0 / dt / 1e6 : 0.0;
+            int eff_locked = s->locked && t_frame > 0.0 && (now - t_frame) <= loss_s;
+            if (now - t_rate >= 3.0 * nb_limit || eof) {
+                ts_rate = now - t_rate > 1e-6 ? (double)(ts->ok_pkts - last_pkts) * 188.0 * 8.0 / (now - t_rate) / 1e6 : 0.0;
+                last_pkts = ts->ok_pkts;
+                t_rate = now;
+            }
+            double ts_mbps = eff_locked ? ts_rate : 0.0;
             if (eff_locked) g_rx_last_stats = now;
             getrusage(RUSAGE_SELF, &ru);
             double ru_sec = (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec * 1e-6 + (double)ru.ru_stime.tv_sec +
@@ -5480,19 +5588,7 @@ int main(int argc, char** argv) {
                         (gain_now > -500.0 && gain_lock > -500.0 && gain_now <= gain_lock + GI_FAST_SIG_DB);
                     int fast_gi = -1;
                     double afc_to = 0.0;
-                    if (g_rx_stretch > 1.0 && gain_now > -500.0) {
-                        char rb[32], ra[48];
-                        snprintf(ra, sizeof(ra), "in_voltage%d_rssi", (g_rf_port == 2) ? 1 : 0);
-                        if (sysfs_read_str(ra, rb, sizeof(rb)) == 0) {
-                            const int fine = dvbt_narrow_fine(g_rx_fine, gain_now - strtod(rb, NULL));
-                            if (fine != g_rx_fine) {
-                                g_rx_fine = fine;
-                                fprintf(stderr, "[lvl] input level %.0f dB: %s\n", gain_now - strtod(rb, NULL),
-                                        fine ? "keeping more bits" : "near full scale, normal scaling");
-                                fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
-                            }
-                        }
-                    }
+                    if (g_rx_stretch > 1.0 && gain_now > -500.0) rx_level_fine(&fpga, gain_now);
                     // narrow channels: a lock beside the signal is none (dvbt_afc.h)
                     int eq_true = hw_eq_l;
                     if (g_rx_stretch > 1.0 && !afc_begin) {

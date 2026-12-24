@@ -534,17 +534,16 @@ function loadTxPrefs() {
   } catch (e) {}
   return null;
 }
-// Narrow channels (32 to 333 kHz) are DVB-T only and need a bitstream that has them.
+// Narrow channels (32 to 333 kHz) need a bitstream that has them.
 function isNarrowBw(v) { return Number(v) > 0 && Number(v) < 0.95; }
 function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1000)} kHz` : `${v} MHz`; }
 function bwHz(v) { return Math.abs(Number(v) - 0.333) < 0.0045 ? 1e6 / 3 : Number(v) * 1e6; }
-// ok: the board has them; t2: DVB-T2 is chosen. A choice that is not possible goes to 2 MHz.
-function limitNarrow(sel, ok, t2) {
+// ok: the board has them
+function limitNarrow(sel, ok) {
   [...sel.options].filter((o) => isNarrowBw(o.value)).forEach((o) => {
-    o.disabled = !ok || t2;
-    o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : t2 ? ' (DVB-T only)' : '');
+    o.disabled = !ok;
+    o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : '');
   });
-  if (isNarrowBw(sel.value) && t2) sel.value = '2';
 }
 function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
@@ -554,7 +553,7 @@ function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[fec] || 2/3) * (188 / 204));
 }
 let narrowOk = false;   // the bitstream has the narrow channels
-limitNarrow(document.getElementById('f-bw'), false, false);   // until the board says that it has them
+limitNarrow(document.getElementById('f-bw'), false);   // until the board says that it has them
 let fpgaHasV5 = false, savedModApplied = false;
 function syncFpgaModSupport(hasV5) {
   fpgaHasV5 = !!hasV5;
@@ -595,7 +594,7 @@ function syncStd() {
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
   document.getElementById('f-mod').disabled = t2;
   document.getElementById('f-fec').disabled = t2;
-  limitNarrow(document.getElementById('f-bw'), narrowOk, t2);
+  limitNarrow(document.getElementById('f-bw'), narrowOk);
 }
 function syncT2Status(s) {
   const sup = !!(s.t2 && s.t2.supported);
