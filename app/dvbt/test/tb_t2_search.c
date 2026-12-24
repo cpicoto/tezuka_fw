@@ -124,8 +124,24 @@ int main(void) {
     t2_search_start(&s, 0, 0.0);
     CHECK(t2_search_poll(&s, 0, 0, 8, 1.0, 0.1) == T2_SEARCH_STAY && t2_search_poll(&s, 0, 0, 8, 1.0, 0.25) == T2_SEARCH_GI,
           "no guard interval lock: next guard interval after %.1f s", T2_GI_TRY_S);
-    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 1.5) == T2_SEARCH_ICFO && s.icfo == 1,
-          "locked without any L1: next offset after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 2.1) == T2_SEARCH_STAY &&
+          t2_search_poll(&s, 1, 0, 8, 1.0, 2.25) == T2_SEARCH_AGAIN && s.icfo == 0, "locked without any L1: a restart after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 3.4) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 3.5) == T2_SEARCH_ICFO && s.icfo == 1,
+          "still without any L1: next offset after %.1f s more", T2_L1_TRY_S);
+
+    // failed L1 of frames found in the noise before the signal, some of them still in the ring at the lock
+    for (int ring = 0; ring <= 8; ring += 8) {
+        uint32_t fail = 0;
+        memset(&s, 0, sizeof(s));
+        s.good = -5;
+        s.ring = ring;
+        t2_search_start(&s, 0, 0.0);
+        for (t = 0.05; t < 3.0; t += 0.05) { ++fail; t2_search_block(&s, 1); (void)t2_search_poll(&s, 0, fail, 8, 1.0, t); }
+        n = t2_search_poll(&s, 1, fail, 8, 1.0, t);
+        n += t2_search_poll(&s, 1, fail + (ring ? 5 : 2), 8, 1.0, t + 0.05);
+        CHECK(n == 0 && s.icfo == -5, "failures on noise do not use up the first try (ring of %d)", ring);
+    }
+    n = 0;
 
     t2_align_t a;
     memset(&a, 0, sizeof(a));

@@ -402,7 +402,7 @@ if [ $t2rx_ready = 1 ]; then
     t2lock() {   # <signal> <expected: PASS or FAIL> <what> <bench options...>
       local n=$1 want=$2 what=$3; shift 3
       local l="$T/t2lock_$(echo "$what" | tr -c 'a-z0-9\n' _).log"
-      "$T/t2lock/tb" "$T/t2lock_$n.cf32" "$@" --max-lock 5 --min-mer 23 >"$l" 2>&1
+      "$T/t2lock/tb" "$T/t2lock_$n.cf32" "$@" --max-lock 5.5 --min-mer 23 >"$l" 2>&1
       if grep -q "VERDICT: $want" "$l"; then
         ok "T2 lock, $what: $(grep -o 'after [0-9.-]* s' "$l" | tr '\n' ' ')/ MER $(grep -o 'end [0-9.-]* dB' "$l" | sed 's/end //' | tr '\n' ' ')"
       else bad "T2 lock, $what ($l)"; cat "$l"; fi

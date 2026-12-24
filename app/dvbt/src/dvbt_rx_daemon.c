@@ -4852,7 +4852,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 int todo = t2_search_poll(&srch, gi_l, s->l1_fail,
                                           t2_search_max(&srch, g_t2_icfo_max, t2_offset_carriers(fpga, RX_AFC_PPM)), slow, now);
                 if (todo != T2_SEARCH_STAY) fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
-                if (todo == T2_SEARCH_GI) {
+                if (todo == T2_SEARCH_AGAIN) {
+                    t2_restart_core(fpga);
+                    t2_align_restarted(&align, now);
+                } else if (todo == T2_SEARCH_GI) {
                     int ng = (fpga->gi_sel + 1) & 3;
                     fpga_apply_gi(fpga, ng);    // restarts the core
                     t2_align_restarted(&align, now);
