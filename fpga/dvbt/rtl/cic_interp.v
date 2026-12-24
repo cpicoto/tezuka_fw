@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// CIC interpolator by an integer ratio R = 1..64, for the narrow channels
+// CIC interpolator by an integer ratio R = 1..32, for the narrow channels
 // ============================================================================
 // Sits between interp3_fir and the DAC path. The AD9361 cannot run below about
 // 2.08 MSPS with its FIR off, so a channel of 32 to 333 kHz (modem rate
@@ -14,8 +14,12 @@
 // No multipliers.
 //
 // Gain R^(N-1); `shift` takes it out (3 * log2 R for a power of two, else the
-// next whole number, and the output is a little lower). The registers are
-// 16 + N * 6 = 40 bits, enough for R = 64, and wrap as a CIC may.
+// next whole number, and the output is a little lower). To stay small on the
+// boards that are nearly full:
+//   - R is 1..32, and each integrator has the width its own gain needs
+//     (8, 4 R, 2 R^2, R^3: 20, 24, 28 and 32 bits);
+//   - `shift` is one of 6, 8, 9, 12, 15 (R = 4, 6, 8, 16, 32); any other value
+//     is taken as 15.
 //
 // ratio_m1 = 0: not there (combinational bypass, as interp3_en = 0).
 // One sample is pulled from upstream every R requests and goes into the
@@ -43,7 +47,6 @@ module cic_interp (
     output wire               out_clip
 );
 
-    localparam W = 40;
 
     wire on = (ratio_m1 != 6'd0);
 
@@ -71,17 +74,28 @@ module cic_interp (
     reg signed [19:0] pend_i, pend_q;
 
     // Integrators, at the high rate
-    reg signed [W-1:0] ii1, ii2, ii3, ii4;
-    reg signed [W-1:0] iq1, iq2, iq3, iq4;
-    wire signed [W-1:0] inj_i = (slot && pend) ? {{(W-20){pend_i[19]}}, pend_i} : {W{1'b0}};
-    wire signed [W-1:0] inj_q = (slot && pend) ? {{(W-20){pend_q[19]}}, pend_q} : {W{1'b0}};
-
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire signed [W-1:0] sh_i = ii4 >>> shift;
-    wire signed [W-1:0] sh_q = iq4 >>> shift;
+    reg signed [19:0] ii1, iq1;
+    reg signed [23:0] ii2, iq2;
+    reg signed [27:0] ii3, iq3;
+    /* verilator lint_off UNUSEDSIGNAL */   // no shift takes the lowest bits
+    reg signed [31:0] ii4, iq4;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire clip_i = (sh_i > 40'sd32767) || (sh_i < -40'sd32768);
-    wire clip_q = (sh_q > 40'sd32767) || (sh_q < -40'sd32768);
+    wire signed [19:0] inj_i = (slot && pend) ? pend_i : 20'sd0;
+    wire signed [19:0] inj_q = (slot && pend) ? pend_q : 20'sd0;
+
+    // 16 bits and 2 more for the clip test
+    reg signed [17:0] sh_i, sh_q;
+    always @(*) begin
+        case (shift)
+            5'd6:    begin sh_i = ii4[ 6 +: 18]; sh_q = iq4[ 6 +: 18]; end
+            5'd8:    begin sh_i = ii4[ 8 +: 18]; sh_q = iq4[ 8 +: 18]; end
+            5'd9:    begin sh_i = ii4[ 9 +: 18]; sh_q = iq4[ 9 +: 18]; end
+            5'd12:   begin sh_i = ii4[12 +: 18]; sh_q = iq4[12 +: 18]; end
+            default: begin sh_i = {ii4[31], ii4[31:15]}; sh_q = {iq4[31], iq4[31:15]}; end
+        endcase
+    end
+    wire clip_i = (sh_i[17:15] != {3{sh_i[15]}});
+    wire clip_q = (sh_q[17:15] != {3{sh_q[15]}});
 
     reg               o_valid;
     reg               o_clip;
@@ -95,8 +109,8 @@ module cic_interp (
             pend_i <= 20'sd0; pend_q <= 20'sd0;
             di1 <= 16'sd0; dq1 <= 16'sd0; di2 <= 17'sd0; dq2 <= 17'sd0;
             di3 <= 18'sd0; dq3 <= 18'sd0; di4 <= 19'sd0; dq4 <= 19'sd0;
-            ii1 <= {W{1'b0}}; ii2 <= {W{1'b0}}; ii3 <= {W{1'b0}}; ii4 <= {W{1'b0}};
-            iq1 <= {W{1'b0}}; iq2 <= {W{1'b0}}; iq3 <= {W{1'b0}}; iq4 <= {W{1'b0}};
+            ii1 <= 20'sd0; ii2 <= 24'sd0; ii3 <= 28'sd0; ii4 <= 32'sd0;
+            iq1 <= 20'sd0; iq2 <= 24'sd0; iq3 <= 28'sd0; iq4 <= 32'sd0;
             o_valid <= 1'b0; o_clip <= 1'b0;
             o_i <= 16'sd0; o_q <= 16'sd0;
         end else begin
@@ -116,11 +130,11 @@ module cic_interp (
             o_valid <= out_req;
             if (out_req) begin
                 ii1 <= ii1 + inj_i;  iq1 <= iq1 + inj_q;
-                ii2 <= ii2 + ii1;    iq2 <= iq2 + iq1;
-                ii3 <= ii3 + ii2;    iq3 <= iq3 + iq2;
-                ii4 <= ii4 + ii3;    iq4 <= iq4 + iq3;
-                o_i <= clip_i ? (sh_i[W-1] ? -16'sd32768 : 16'sd32767) : sh_i[15:0];
-                o_q <= clip_q ? (sh_q[W-1] ? -16'sd32768 : 16'sd32767) : sh_q[15:0];
+                ii2 <= ii2 + {{4{ii1[19]}}, ii1};  iq2 <= iq2 + {{4{iq1[19]}}, iq1};
+                ii3 <= ii3 + {{4{ii2[23]}}, ii2};  iq3 <= iq3 + {{4{iq2[23]}}, iq2};
+                ii4 <= ii4 + {{4{ii3[27]}}, ii3};  iq4 <= iq4 + {{4{iq3[27]}}, iq3};
+                o_i <= clip_i ? (sh_i[17] ? -16'sd32768 : 16'sd32767) : sh_i[15:0];
+                o_q <= clip_q ? (sh_q[17] ? -16'sd32768 : 16'sd32767) : sh_q[15:0];
                 o_clip <= clip_i || clip_q;
             end
         end
