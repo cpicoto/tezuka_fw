@@ -12,7 +12,9 @@
 // (about 64 ms). Three such frames end a try: the one in the DMA ring and the
 // one the change fell into say nothing about the new value. Time alone only
 // decides when no frame comes at all. The search starts from the last offset
-// that gave good frames.
+// that gave good frames, or from the one the daemon knows of this transmitter: the values up to
+// max from 0 are tried and, if the start is further off than that, those up to max from there. In the narrower channels a usual crystal can be
+// further off than that, so every third round is a wide one (t2_search_max()).
 //
 // The DMA ring can hold more than those frames when the reader is late. A try therefore begins to
 // count when the data is surely newer than the change: t2_search_block() is told of every block.
@@ -61,6 +63,7 @@ typedef struct {
     uint32_t ok0, bad0; // L1 decoded and failed at the lock in doubt
     int ring;           // blocks the DMA ring holds, 0 = t2_search_block() is not used
     int old_blocks;     // blocks to come that may be older than the last change
+    int rounds;         // times that all offsets were tried since the start
 } t2_search_t;
 
 enum { T2_SEARCH_STAY = 0, T2_SEARCH_ICFO = 1, T2_SEARCH_GI = 2 };   // GI: next guard interval, and write icfo
@@ -92,13 +95,21 @@ static inline void t2_search_start(t2_search_t* s, uint32_t l1_fail, double now)
     s->doubt = s->changed = 0;
     if (s->icfo != s->base) t2_search_step_(s, s->base);
     s->step = 0;
+    s->rounds = 0;
     t2_search_try(s, l1_fail, now);
+}
+
+// How far this round goes: max, or wide in the second round and every third one after it. Not every
+// second one: if two guard intervals lock, one of them would then never get a wide round.
+static inline int t2_search_max(const t2_search_t* s, int max, int wide) {
+    return (s->rounds % 3 == 1 && wide > max) ? wide : max;
 }
 
 // While there is no L1: what to do next. gi_locked: the core's guard interval lock. l1_fail: the
 // count of dvbt2_demod_status_t. max: whole carriers searched either way. slow: 3 with the 3x
 // decimator, else 1.
 static inline int t2_search_poll(t2_search_t* s, int gi_locked, uint32_t l1_fail, int max, double slow, double now) {
+    const int far = s->base < -max || s->base > max;    // then also up to max from there
     int last;
     if (!gi_locked) {
         if (now - s->t0 < T2_GI_TRY_S * slow) return T2_SEARCH_STAY;
@@ -111,11 +122,12 @@ static inline int t2_search_poll(t2_search_t* s, int gi_locked, uint32_t l1_fail
     last = 2 * (max + (s->base < 0 ? -s->base : s->base));
     while (++s->step <= last) {
         const int v = s->base + ((s->step & 1) ? (s->step + 1) / 2 : -(s->step / 2));
-        if (v < -max || v > max) continue;
+        if ((v < -max || v > max) && (!far || v < s->base - max || v > s->base + max)) continue;
         t2_search_step_(s, v);
         return T2_SEARCH_ICFO;
     }
     s->step = 0;        // all tried
+    s->rounds++;
     t2_search_step_(s, s->base);
     return T2_SEARCH_GI;
 }

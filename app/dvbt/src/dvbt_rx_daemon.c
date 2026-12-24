@@ -1037,12 +1037,15 @@ static void rx_cur_tuning(long long* freq_hz, double* bw_mhz) {
 }
 
 // The carrier offset the FPGA corrects, in Hz (positive: the signal is above the LO); valid with EQ lock
-static double rx_offset_now(const FpgaCtrl* f) {
+static double rx_modem_hz(const FpgaCtrl* f) {   // sample rate after the decimators, 0 = not known
     char b[32];
     if (sysfs_read_str("in_voltage_sampling_frequency", b, sizeof(b)) != 0) return 0.0;
+    return strtod(b, NULL) / (double)dvbt_bw_ratio(rx_bw_from_filter(g_cached_bw_hz), f->decim3);
+}
+static double rx_offset_now(const FpgaCtrl* f) {
     int icfo = (int)((f->regs[REG_STATUS] >> 9) & 0x7FU);
     if (icfo & 0x40) icfo -= 128;
-    const double fs = strtod(b, NULL) / (double)dvbt_bw_ratio(rx_bw_from_filter(g_cached_bw_hz), f->decim3);
+    const double fs = rx_modem_hz(f);
     return (double)icfo * fs / 2048.0 + (double)(int32_t)f->regs[REG_CFO_INC] / 4294967296.0 * fs;
 }
 
@@ -4593,6 +4596,20 @@ static void t2_restart_core(FpgaCtrl* f) {
     fpga_apply_ctrl(f, f->gi_sel, f->decim3);
 }
 
+// DVB-T2: the offset of the transmitter last received (g_rx_ppm) in whole carriers of this channel, and
+// how many RX_AFC_PPM are
+static long long rx_freq_now(void) {
+    char b[32];
+    if (g_cached_freq_hz > 0) return g_cached_freq_hz;
+    return sysfs_read_str("out_altvoltage0_RX_LO_frequency", b, sizeof(b)) == 0 ? rx_lo_nominal(strtoll(b, NULL, 10)) : 0;
+}
+static int t2_offset_carriers(const FpgaCtrl* f, double ppm) {
+    const double sp = rx_modem_hz(f) / 2048.0;
+    if (sp <= 0.0) return 0;
+    const double c = ppm * 1e-6 * (double)rx_freq_now() / sp;
+    return (int)lround(fmax(-60.0, fmin(60.0, c)));
+}
+
 static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t restore_blk) {
     static uint8_t tsbuf[188 * 256];
     static uint32_t filebuf[8192];
@@ -4642,7 +4659,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         be_on = 1;
     }
     if (have_fpga) {
-        fpga->regs[REG_T2_CFG] = 256U << 8;
+        srch.good = srch.icfo = t2_offset_carriers(fpga, g_rx_ppm);
+        fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
     }
     fprintf(stderr, "[t2] DVB-T2 reception on (%s%s)\n", in->use_dma ? "FPGA front end" : "recorded words",
@@ -4657,7 +4675,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     if (was_rt && sched_setscheduler(0, SCHED_OTHER, &norm_sp) != 0)
         fprintf(stderr, "[t2] cannot leave real time priority (errno=%d)\n", errno);
     srch.ring = in->use_dma ? (int)dma_blocks : 0;
-    double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0;
+    double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0, t_afc = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
     t2_search_start(&srch, 0, now);
     t2_align_restarted(&align, now);
@@ -4754,6 +4772,13 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             if (s->frames_bad == prev_bad) {    // a frame with every block decoded
                 t_frame = now;
                 t2_search_good(&srch);
+                if (have_fpga && !srch.doubt && s->locked && now - t_afc >= 1.0) {
+                    const double fs = rx_modem_hz(fpga);
+                    t_afc = now;
+                    if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart)
+                        rx_afc_note((double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs,
+                                    rx_freq_now());
+                }
             }
             prev_frames = s->frames;
             prev_bad = s->frames_bad;
@@ -4802,6 +4827,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 t_l1 = now;
                 align.broken = 0;
                 align.gap = 0.0;
+                srch.good = t2_offset_carriers(fpga, g_rx_ppm);
+                srch.doubt = 0;
                 t2_search_start(&srch, 0, now);
                 fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
                 t2_restart_core(fpga);      // what it had of the other channel must not stay in the FFT
@@ -4814,7 +4841,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             } else if (s->locked || be_on) {    // be_on: on its way to lock on the back end's stream, or back out of it above
                 t2_search_try(&srch, s->l1_fail, now);
             } else {
-                int todo = t2_search_poll(&srch, gi_l, s->l1_fail, g_t2_icfo_max, slow, now);
+                int todo = t2_search_poll(&srch, gi_l, s->l1_fail,
+                                          t2_search_max(&srch, g_t2_icfo_max, t2_offset_carriers(fpga, RX_AFC_PPM)), slow, now);
                 if (todo != T2_SEARCH_STAY) fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
                 if (todo == T2_SEARCH_GI) {
                     int ng = (fpga->gi_sel + 1) & 3;
