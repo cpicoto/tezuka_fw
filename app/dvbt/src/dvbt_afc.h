@@ -6,7 +6,11 @@
 // So with gi_sync locked and no equalizer lock for RX_AFC_SYMS symbols, the receive LO moves by RX_AFC_STEP
 // carriers and the core starts again. The tries begin at the offset of the last lock and go outwards to both
 // sides of it, up to RX_AFC_PPM from the nominal frequency; then the round ends and the guard interval
-// search has its turn. Header-only, no hardware access: host-tested by test/tb_afc.c.
+// search has its turn.
+//
+// An equalizer lock is not yet the signal: beside a signal, at an offset where only a part of it is in the
+// channel, the equalizer can lock on what looks like pilots (seen at 32 kHz, 1404 carriers off, MER 6 dB, for
+// ever). So a lock must bring TPS or packets within RX_AFC_SURE symbols, or the search goes on. Header-only, no hardware access: host-tested by test/tb_afc.c.
 #ifndef DVBT_AFC_H
 #define DVBT_AFC_H
 
@@ -16,6 +20,8 @@
 #define RX_AFC_STEP   50.0   // carriers per step: neighbouring tries overlap by 14 of 64 carriers
 #define RX_AFC_SYMS   55.0   // symbols a try gets
 #define RX_AFC_MIN_S  0.4    // and at least this long (the receiver looks every 50 ms)
+#define RX_AFC_SURE   200.0  // symbols a lock gets to bring a TPS frame (68 symbols, up to two to have a whole one)
+#define RX_AFC_SURE_S 1.5    // and at least this long
 
 typedef struct {
     double start_hz;   // offset the round began on
@@ -26,6 +32,9 @@ typedef struct {
     int    done;       // the round is over
     double t_try;      // since when gi_sync is locked in this try (0 = not timing)
     double try_s;
+    double t_eq;       // since when the equalizer is locked (0 = it is not)
+    double sure_s;
+    int    proven;     // this lock has brought TPS or packets
 } RxAfc;
 
 static inline double rx_afc_clamp(double hz, double max_hz) {
@@ -42,9 +51,24 @@ static inline void rx_afc_begin(RxAfc* a, double freq_hz, double bw_mhz, double 
     a->done = 0;
     a->t_try = 0.0;
     a->try_s = fmax(RX_AFC_MIN_S, RX_AFC_SYMS * 2112.0 / fs);
+    a->t_eq = 0.0;
+    a->sure_s = fmax(RX_AFC_SURE_S, RX_AFC_SURE * 2112.0 / fs);
+    a->proven = 0;
 }
 
-// One tick without equalizer lock. Returns 1 when *hz is the next offset to tune to, else 0.
+// Every tick, before rx_afc_step(). proof: TPS or packets came since t_eq. Returns 1 while the equalizer lock
+// counts as one; 0 without lock, and for a lock that proved nothing: rx_afc_step() then steps at once.
+static inline int rx_afc_lock(RxAfc* a, int eq_locked, int proof, double now) {
+    if (!eq_locked) { a->t_eq = 0.0; a->proven = 0; return 0; }
+    if (a->t_eq == 0.0) a->t_eq = now;
+    else if (proof) a->proven = 1;
+    a->t_try = 0.0;
+    if (a->proven || now - a->t_eq < a->sure_s) return 1;
+    a->t_try = now - 2.0 * a->try_s;   // time is up
+    return 0;
+}
+
+// One tick without equalizer lock (rx_afc_lock() returned 0). Returns 1 when *hz is the next offset to tune to, else 0.
 // Without gi_sync lock there is no signal on this guard interval to find: the time does not run.
 static inline int rx_afc_step(RxAfc* a, int gi_locked, double now, double* hz) {
     if (a->done) return 0;

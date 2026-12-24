@@ -26,6 +26,24 @@ static double find(double f, double bw, double known, double sig, int gi_ok, int
     return -1.0;
 }
 
+// The same with a spot beside the signal where the equalizer locks too, but brings no TPS
+static double find_fake(double f, double bw, double sig, double fake) {
+    RxAfc a;
+    rx_afc_begin(&a, f, bw, 0.0);
+    const double fs = bw * 8e6 / 7.0, sym = 2112.0 / fs, car = fs / 2048.0;
+    double t0 = 1.0, hz = 0.0;
+    for (double t = 1.0; t < 1000.0; t += 0.05) {
+        const int gi = t - t0 >= 10.0 * sym, up = t - t0 >= 40.0 * sym;
+        const int real = up && fabs(sig - a.cur_hz) <= 31.0 * car, eq = real || (up && fabs(fake - a.cur_hz) <= 31.0 * car);
+        const int proof = real && t - t0 >= (40.0 + 136.0) * sym;
+        const int lock = rx_afc_lock(&a, eq, proof, t);
+        if (a.proven) return real ? t - 1.0 : -2.0;
+        if (!lock && rx_afc_step(&a, gi, t, &hz)) t0 = t;
+        if (a.done) return -1.0;
+    }
+    return -3.0;
+}
+
 int main(void) {
     const double bws[] = { 0.032, 0.064, 0.128, 0.256, 1.0 / 3.0 }, fs[] = { 435.25e6, 1265e6, 2400e6 };
     int tries;
@@ -41,6 +59,12 @@ int main(void) {
                     if (t > worst) worst = t;
                 }
             printf("%.3f MHz wide at %7.2f MHz: all of +/- %.1f kHz found, at most %.1f s\n", bws[b], fs[k] / 1e6, m / 1e3, worst);
+            const double car = bws[b] * 8e6 / 7.0 / 2048.0;
+            for (int i = -20; i <= 20; ++i)
+                for (int d = -1404; d <= 1404; d += 156) {
+                    const double t = find_fake(fs[k], bws[b], m * i / 20.0, m * i / 20.0 + d * car);
+                    CHECK(t >= 0.0, "%.3f MHz wide at %.2f MHz: a false lock %d carriers beside %.0f Hz: %.0f", bws[b], fs[k] / 1e6, d, m * i / 20.0, t);
+                }
             const double t = find(fs[k], bws[b], 0.3 * m, 0.3 * m + 3.0, 1, &tries, &end);
             CHECK(t > 0.0 && tries == 1, "a known offset takes %d tries", tries);
             CHECK(find(fs[k], bws[b], 0.3 * m, 9.0 * m, 1, &tries, &end) < 0.0 && fabs(end - 0.3 * m) < 1e-6, "no match: ends at %.1f", end);

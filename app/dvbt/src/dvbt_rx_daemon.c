@@ -506,6 +506,14 @@ static void tps_poll(FpgaCtrl* f, int eq_locked, double now) {
     }
 }
 
+// 1 = a TPS frame has been decoded since t
+static int tps_since(double t) {
+    pthread_mutex_lock(&g_tps.mtx);
+    int r = g_tps.last.valid && g_tps.t_valid > t;
+    pthread_mutex_unlock(&g_tps.mtx);
+    return r;
+}
+
 // Act on a stable TPS reading: take its guard interval, and for a mode this receiver
 // decodes, its code rate (the 1/2 <-> 2/3 search is switched off while TPS gives the
 // rate). When TPS has been gone for TPS_EXPIRE_S with the equalizer unlocked, the
@@ -5277,6 +5285,7 @@ int main(int argc, char** argv) {
         GiFast gi_fast = {0, 0, 0.0};                    // fast GI round (dvbt_gi_search.h)
         RxAfc afc = {0};                                 // offset search of the narrow channels (dvbt_afc.h)
         int afc_begin = 1;
+        double t_afc_false = 0.0;                        // the false lock written to the log
         double gain_now = -1000.0, gain_lock = -1000.0;  // AGC gain: this tick, and at the last equalizer lock
         uint64_t last_rx_pkts = 0;
         uint32_t prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
@@ -5481,8 +5490,18 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    if (hw_eq_l || g_gi_search_restart) afc_begin = 1;
-                    if (!hw_eq_l && !g_gi_search_restart && g_rx_stretch > 1.0 && afc_begin) {
+                    // narrow channels: a lock beside the signal is none (dvbt_afc.h)
+                    int eq_true = hw_eq_l;
+                    if (g_rx_stretch > 1.0 && !afc_begin) {
+                        eq_true = rx_afc_lock(&afc, hw_eq_l, hw_ts_l || (afc.t_eq > 0.0 && tps_since(afc.t_eq)), now);
+                        if (hw_eq_l && !eq_true && t_afc_false != afc.t_eq) {
+                            t_afc_false = afc.t_eq;
+                            fprintf(stderr, "[afc] equalizer lock at %+lld Hz without TPS or packets: not the signal, going on\n",
+                                    (long long)g_rx_afc_hz);
+                        }
+                    }
+                    if (g_gi_search_restart || (eq_true && (g_rx_stretch <= 1.0 || afc.proven))) afc_begin = 1;
+                    if (!eq_true && !g_gi_search_restart && g_rx_stretch > 1.0 && afc_begin) {
                         long long cf;
                         double cbw;
                         rx_cur_tuning(&cf, &cbw);
@@ -5490,9 +5509,9 @@ int main(int argc, char** argv) {
                         rx_afc_begin(&afc, (double)cf, dvbt_bw_exact_mhz(cbw), (double)g_rx_afc_hz);
                         afc_begin = 0;
                     }
-                    if (hw_eq_l || t_gi_search == 0.0 || g_gi_search_restart) {
+                    if (eq_true || t_gi_search == 0.0 || g_gi_search_restart) {
                         if (g_gi_search_restart) gain_lock = -1000.0;   // retuned: another channel, another level
-                        if (hw_eq_l || g_gi_search_restart) gi_fast_stop(&gi_fast);
+                        if (eq_true || g_gi_search_restart) gi_fast_stop(&gi_fast);
                         t_gi_search = now;
                         g_gi_search_restart = 0;
                         gi_step = 0;
@@ -5500,7 +5519,7 @@ int main(int argc, char** argv) {
                         unsigned n_steps = gi_log_end(&gi_log);
                         if (n_steps)
                             fprintf(stderr, "[gi] search ended at t=%.3f after %u steps in %.0f s (%s)\n", now, n_steps,
-                                    now - t_log0, hw_eq_l ? "locked" : "search restarted");
+                                    now - t_log0, eq_true ? "locked" : "search restarted");
                     } else if ((fast_gi = gi_fast_step(&gi_fast, fpga.gi_sel, (int)(st & 1U), sig_present, now)) >= 0) {
                         fprintf(stderr, "[gi] signal present, GI sync not locked with GI %s: trying GI %s (fast)\n",
                                 dvbt_tps_gi_str(fpga.gi_sel), dvbt_tps_gi_str(fast_gi));
