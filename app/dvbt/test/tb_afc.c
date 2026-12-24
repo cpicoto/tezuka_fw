@@ -26,8 +26,9 @@ static double find(double f, double bw, double known, double sig, int gi_ok, int
     return -1.0;
 }
 
-// The same with a spot beside the signal where the equalizer locks too, but brings no TPS
-static double find_fake(double f, double bw, double sig, double fake) {
+// The same with a spot beside the signal where the equalizer locks too, but brings no TPS. slip: the core takes
+// the signal for one carrier beside where it is the first time, and brings no TPS then
+static double find_fake(double f, double bw, double sig, double fake, int slip) {
     RxAfc a;
     rx_afc_begin(&a, f, bw, 0.0);
     const double fs = bw * 8e6 / 7.0, sym = 2112.0 / fs, car = fs / 2048.0;
@@ -35,8 +36,10 @@ static double find_fake(double f, double bw, double sig, double fake) {
     for (double t = 1.0; t < 1000.0; t += 0.05) {
         const int gi = t - t0 >= 10.0 * sym, up = t - t0 >= 40.0 * sym;
         const int real = up && fabs(sig - a.cur_hz) <= 31.0 * car, eq = real || (up && fabs(fake - a.cur_hz) <= 31.0 * car);
-        const int proof = real && t - t0 >= (40.0 + 136.0) * sym;
-        const int lock = rx_afc_lock(&a, eq, proof, t);
+        const int proof = real && !slip && t - t0 >= (40.0 + 136.0) * sym;
+        const double off = (real ? sig : fake) - a.cur_hz + (real && slip ? car : 0.0);
+        const int lock = rx_afc_lock(&a, eq, proof, off, t);
+        if (lock == RX_AFC_AGAIN) { t0 = t; if (real) slip = 0; continue; }
         if (a.proven) return real ? t - 1.0 : -2.0;
         if (!lock && rx_afc_step(&a, gi, t, &hz)) t0 = t;
         if (a.done) return -1.0;
@@ -62,9 +65,14 @@ int main(void) {
             const double car = bws[b] * 8e6 / 7.0 / 2048.0;
             for (int i = -20; i <= 20; ++i)
                 for (int d = -1404; d <= 1404; d += 156) {
-                    const double t = find_fake(fs[k], bws[b], m * i / 20.0, m * i / 20.0 + d * car);
-                    CHECK(t >= 0.0, "%.3f MHz wide at %.2f MHz: a false lock %d carriers beside %.0f Hz: %.0f", bws[b], fs[k] / 1e6, d, m * i / 20.0, t);
+                    for (int slip = 0; slip <= 1; ++slip) {
+                        const double t = find_fake(fs[k], bws[b], m * i / 20.0, m * i / 20.0 + d * car, slip);
+                        CHECK(t >= 0.0, "%.3f MHz wide at %.2f MHz: a false lock %d carriers beside %.0f Hz, slip %d: %.0f", bws[b], fs[k] / 1e6, d, m * i / 20.0, slip, t);
+                    }
                 }
+            // on a known offset a slip costs one start, not a round
+            const double ts = find_fake(fs[k], bws[b], 0.0, 9.0 * m, 1), sy = 2112.0 / (bws[b] * 8e6 / 7.0);
+            CHECK(ts > 0.0 && ts < fmax(1.5, 200.0 * sy) + 230.0 * sy + 0.5, "%.3f MHz wide: a slip costs %.1f s", bws[b], ts);
             const double t = find(fs[k], bws[b], 0.3 * m, 0.3 * m + 3.0, 1, &tries, &end);
             CHECK(t > 0.0 && tries == 1, "a known offset takes %d tries", tries);
             CHECK(find(fs[k], bws[b], 0.3 * m, 9.0 * m, 1, &tries, &end) < 0.0 && fabs(end - 0.3 * m) < 1e-6, "no match: ends at %.1f", end);

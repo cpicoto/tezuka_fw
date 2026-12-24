@@ -5493,10 +5493,17 @@ int main(int argc, char** argv) {
                     // narrow channels: a lock beside the signal is none (dvbt_afc.h)
                     int eq_true = hw_eq_l;
                     if (g_rx_stretch > 1.0 && !afc_begin) {
-                        eq_true = rx_afc_lock(&afc, hw_eq_l, hw_ts_l || (afc.t_eq > 0.0 && tps_since(afc.t_eq)), now);
+                        const int r = rx_afc_lock(&afc, hw_eq_l, hw_ts_l || (afc.t_eq > 0.0 && tps_since(afc.t_eq)),
+                                                  hw_eq_l ? rx_offset_now(&fpga) : 0.0, now);
+                        eq_true = r != RX_AFC_NONE;
+                        if (r == RX_AFC_AGAIN) {
+                            fprintf(stderr, "[afc] equalizer lock at %+lld %+.0f Hz without TPS or packets: once more\n",
+                                    (long long)g_rx_afc_hz, afc.bad_hz);
+                            fpga_restart_core(&fpga);
+                        }
                         if (hw_eq_l && !eq_true && t_afc_false != afc.t_eq) {
                             t_afc_false = afc.t_eq;
-                            fprintf(stderr, "[afc] equalizer lock at %+lld Hz without TPS or packets: not the signal, going on\n",
+                            fprintf(stderr, "[afc] equalizer lock at %+lld Hz without TPS or packets again: not the signal, going on\n",
                                     (long long)g_rx_afc_hz);
                         }
                     }
