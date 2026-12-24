@@ -49,8 +49,13 @@ cp /path/to/maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa \
 
 The script also writes `fpga/dvbt/build/bitstream-plutoskyr2/system_top.bin` (for loading by hand
 as `/boot/system_top.bin`) and `timing_impl.log`; check that timing is met before using it. The
-current dvbt.xsa (with MER and TPS, 5 Dec 2026) met it with WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %
-(187 of 220), BRAM 62 %. With MER only: WHS +0.033 ns, LUT 74.3 %; before MER: WHS +0.022 ns, DSP 82.3 %. The LibreSDR dvbt.xsa with MER and TPS: WNS +0.173 ns, WHS +0.039 ns; LUT 80.7 %, DSP 90.5 %.
+current files (with DVB-T2 and the narrow channels, 24 Dec 2026):
+
+| Board | LUT | Block RAM tiles | DSP | WNS | WHS |
+|---|---|---|---|---|---|
+| PlutoSky R2 | 43336 (81.5 %) | 102 (72.9 %) | 188 (85.5 %) | +0.100 ns | +0.049 ns |
+| LibreSDR | 46541 (87.5 %) | 102 (72.9 %) | 200 (90.9 %) | +0.250 ns | +0.051 ns |
+| Pluto+ (transmit only) | 15280 (86.8 %), all 4400 slices | 53 (88.3 %) | 67 (83.8 %) | +0.312 ns | +0.049 ns |
 
 ## TX register map and the DVB-T2 symbol mode
 
