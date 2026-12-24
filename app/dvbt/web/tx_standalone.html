@@ -175,6 +175,11 @@
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
         <select id="f-bw" title="Channel Bandwidth">
+          <option value="0.032">32 kHz</option>
+          <option value="0.064">64 kHz</option>
+          <option value="0.128">128 kHz</option>
+          <option value="0.256">256 kHz</option>
+          <option value="0.333">333 kHz</option>
           <option value="1">1 MHz</option>
           <option value="1.7">1.7 MHz</option>
           <option value="2" selected>2 MHz</option>
@@ -529,13 +534,26 @@ function loadTxPrefs() {
   } catch (e) {}
   return null;
 }
+// Narrow channels (32 to 333 kHz) are DVB-T only and need a bitstream that has them.
+function isNarrowBw(v) { return Number(v) > 0 && Number(v) < 0.95; }
+function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1000)} kHz` : `${v} MHz`; }
+function bwHz(v) { return Math.abs(Number(v) - 0.333) < 0.0045 ? 1e6 / 3 : Number(v) * 1e6; }
+// ok: the board has them; t2: DVB-T2 is chosen. A choice that is not possible goes to 2 MHz.
+function limitNarrow(sel, ok, t2) {
+  [...sel.options].filter((o) => isNarrowBw(o.value)).forEach((o) => {
+    o.disabled = !ok || t2;
+    o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : t2 ? ' (DVB-T only)' : '');
+  });
+  if (isNarrowBw(sel.value) && t2) sel.value = '2';
+}
 function calcDvbtMuxBps(bw, fec, giSel, mod = 'QPSK') {
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
   const mBits = { 'QPSK': 2, '16QAM': 4, '64QAM': 6 }[mod] || 2;
   const gLen = [64, 128, 256, 512][giSel & 3] || 64;
-  const fs = Number(bw || 2) * (8e6 / 7);
+  const fs = bwHz(bw || 2) * (8 / 7);
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[fec] || 2/3) * (188 / 204));
 }
+let narrowOk = false;   // the bitstream has the narrow channels
 let fpgaHasV5 = false, savedModApplied = false;
 function syncFpgaModSupport(hasV5) {
   fpgaHasV5 = !!hasV5;
@@ -576,6 +594,7 @@ function syncStd() {
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
   document.getElementById('f-mod').disabled = t2;
   document.getElementById('f-fec').disabled = t2;
+  limitNarrow(document.getElementById('f-bw'), narrowOk, t2);
 }
 function syncT2Status(s) {
   const sup = !!(s.t2 && s.t2.supported);
@@ -636,14 +655,16 @@ function updateMuxLabel() {
     return;
   }
   const mux = isT2() ? t2Bps : calcDvbtMuxBps(bw, fec, gi, mod);
-  document.getElementById('lbl-mux-info').textContent = `${(mux / 1e6).toFixed(3)} Mbps`;
+  document.getElementById('lbl-mux-info').textContent = isNarrowBw(bw) ? `${(mux / 1e3).toFixed(1)} kbps` : `${(mux / 1e6).toFixed(3)} Mbps`;
   const clkEl = document.getElementById('lbl-clk-mode');
   if (clkEl) clkEl.textContent = '';
   const hint = document.getElementById('lbl-mod-hint');
   if (hint) {
+    const narrow = isNarrowBw(bw);
     const recKbps = Math.max(250, Math.floor(((mux / 1000) * 0.78 - 192) / 50) * 50);
     const recStr = recKbps >= 1000 ? `${(recKbps / 1000).toFixed(2)} Mbps` : `${recKbps} kbps`;
-    hint.textContent = `Video CBR ≤ ${recStr}` + (isT2() && Number(document.getElementById('f-bw').value) > 3.1 ? ' · our boards receive this width in QPSK only, up to 6 MHz' : '');
+    // a narrow channel has room for little: the figure is for everything in the transport stream
+    hint.textContent = narrow ? `Whole stream ≤ ${Math.floor(mux * 0.85 / 1000)} kbps, over the UDP input` : `Video CBR ≤ ${recStr}` + (isT2() && Number(document.getElementById('f-bw').value) > 3.1 ? ' · our boards receive this width in QPSK only, up to 6 MHz' : '');
     hint.style.color = 'var(--muted)';
   }
 }
@@ -885,7 +906,7 @@ function renderTxPresets() {
     chip.className = 'preset-chip';
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${p.bw_mhz} MHz · ${presetModeText(p)}`;
+    btn.title = `${Number(p.freq_mhz).toFixed(3)} MHz · ${bwText(p.bw_mhz)} · ${presetModeText(p)}`;
     btn.textContent = p.label;
     btn.addEventListener('click', () => setTxPreset(p.freq_mhz, p.bw_mhz, p.fec_rate, p.gi_sel, p.modulation, p));
     chip.appendChild(btn);
@@ -1055,6 +1076,7 @@ async function poll() {
 
     const fp = s.fpga || {};
     syncFpgaModSupport(!!fp.v5);
+    if (narrowOk !== !!fp.narrow) { narrowOk = !!fp.narrow; syncStd(); updateMuxLabel(); }
     const txPortSel = document.getElementById('f-tx-port');
     if (txPortSel) {
       const opt2 = txPortSel.querySelector('option[value="2"]');

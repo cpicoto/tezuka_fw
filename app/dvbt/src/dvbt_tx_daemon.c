@@ -4126,7 +4126,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\",\"last_change\":%s,\"control\":%s}",
              dev_name,
@@ -4165,7 +4165,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->unkey_idle_ms, d->catchup_ms,
              fpga_ok ? "true" : "false",
              fpga_v4 ? "true" : "false",
-             fpga_v5 ? "true" : "false",
+             fpga_v5 ? "true" : "false", g_tx_narrow ? "true" : "false",
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",

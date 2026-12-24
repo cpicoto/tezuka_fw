@@ -72,7 +72,7 @@ Receiver and transmitter share one sample clock. Both can run at the same time w
 | `t2_pp` | 0 (automatic), 1 to 5, 7 | optional |
 | `t2_frame_ms` | 10 to 250 | optional |
 | `t2_ti` | 0 (off), 1 (on) | optional |
-| `bw_mhz` | 1, 1.7, 2, 3 to 8 (DVB-T2: 1, 1.7, 2) | optional |
+| `bw_mhz` | 1, 1.7, 2, 3 to 8; in DVB-T also the [narrow channels](#narrow-channels) | optional |
 
 A field that is left out stays as it is. The reply is the one of `GET`. The whole request is checked first:
 after an error nothing has changed.
@@ -112,6 +112,34 @@ Unlike `/api/tx/standard`, an invalid `t2_modulation` or `t2_rate` here is ignor
 `"t2":{"supported","modulation","rate","pp","frame_ms","data_symbols","fec_blocks","ti"}`; `ti` is 1 with time
 interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 
+## Narrow channels
+
+DVB-T in channels of 32 to 333 kHz, for amateur use. No television receiver takes these: both ends need this
+firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0.333 in
+`capabilities.bandwidths_mhz` in the receiver's `/api/status`. A board without them refuses these widths.
+
+| `bw_mhz` | Channel | QPSK 1/2, guard interval 1/32 | 64-QAM 7/8, 1/32 | Sample clock |
+|---|---|---|---|---|
+| 0.032 | 32 kHz | 24.1 kbit/s | 126.7 kbit/s | 3.510857 MHz |
+| 0.064 | 64 kHz | 48.3 kbit/s | 253.4 kbit/s | 3.510857 MHz |
+| 0.128 | 128 kHz | 96.5 kbit/s | 506.8 kbit/s | 3.510857 MHz |
+| 0.256 | 256 kHz | 193.1 kbit/s | 1.014 Mbit/s | 3.510857 MHz |
+| 0.333 | 333.3 kHz | 251.3 kbit/s | 1.320 Mbit/s | 6.857143 MHz |
+
+- All DVB-T modulations, code rates and guard intervals can be set. See the release notes for the ones tested.
+- **Input:** send a transport stream over UDP that fits the channel, with few PCR, PAT and SDT packets (ffmpeg:
+  `-pcr_period 200 -pat_period 1 -sdt_period 5`; at 32 and 64 kHz `-pcr_period 500 -pat_period 2 -sdt_period 10`).
+  The multiplexer adds a PCR every 30 ms, about 50 kbit/s: switch it off at 32 and 64 kHz. The repeater and
+  webcam pages do not offer these widths.
+- **Delay:** a symbol lasts 5.5 ms at 333 kHz and 57.7 ms at 32 kHz, so locking takes longer in a narrower channel.
+- **Frequency:** two boards are off from each other by some parts per million, which is more than a narrow channel
+  forgives. The receiver looks up to 25 ppm to each side of the tuned frequency and remembers the last
+  transmitter's offset (`/boot/dvbt/rx_offset`, in ppm), so it locks at once the next time. Any DVB-T
+  lock teaches it, wide channels too: at 32 and 64 kHz, where the search takes from half a minute to some
+  minutes, receive the other station once at 256 kHz or more first.
+  `/api/status` has `cfo_hz` (the signal's offset from the tuned frequency) and `lo_offset_hz` (how much of it the
+  receiver took up by tuning).
+
 ## Receiver
 
 ### `GET /api/standard` and `POST /api/standard`
@@ -130,7 +158,8 @@ receiver starts looking for the signal again. Both calls reply:
 
 ### `POST /api/config`
 
-Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8. Without `standard` the current
+Takes `standard` next to its other fields, and `bw_mhz` 1, 1.7, 2 and 3 to 8, in DVB-T also the
+[narrow channels](#narrow-channels). Without `standard` the current
 one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and stays as it is in DVB-T2.
 
 The frequency, bandwidth, RF input and gain are kept over a restart of the board (`/boot/dvbt/rx_tune.json`, written

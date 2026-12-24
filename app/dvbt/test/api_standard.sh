@@ -237,6 +237,36 @@ start 000700FF 0006007F; sleep 1.5
 tuned "rx: a damaged file is ignored, the last good lock is used" "1265000000,6,'dvbt'"
 stop
 
+echo "== narrow channels (issue 101)"
+LO=$IIO/out_altvoltage0_RX_LO_frequency
+rm -f $F /boot/dvbt/rx_last.json /boot/dvbt/rx_offset; radio_boot; start 000700FF 0006007F; sleep 1
+t "rx: no narrow channels without them in the bitstream" 200 "0.333 not in j['capabilities']['bandwidths_mhz']" $RXP /api/status
+t "tx: the same" 200 "not j['fpga']['narrow']" $TXP /api/tx/status
+t "tx: 256 kHz refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.256}'
+stop; rm -f $F; radio_boot; start 000703FF 000600FF; sleep 1
+t "rx: narrow channels listed" 200 "all(b in j['capabilities']['bandwidths_mhz'] for b in (0.032,0.064,0.128,0.256,0.333))" $RXP /api/status
+t "tx: the same" 200 "j['fpga']['narrow']" $TXP /api/tx/status
+for b in 0.032:24128 0.064:48257 0.128:96513 0.256:193027 0.333:251337; do
+    t "tx: ${b%:*} MHz" 200 "j['bw_mhz']==${b%:*}" $TXP /api/tx/standard "{\"standard\":\"dvbt\",\"bw_mhz\":${b%:*}}"
+    t "tx: its rate" 200 "[m['muxrate_bps'] for m in j['modes'] if (m['modulation'],m['rate'])==('QPSK','1/2')]==[${b#*:}]" $TXP "/api/tx/modes?standard=dvbt&bw_mhz=${b%:*}&gi_sel=0"
+done
+t "tx: DVB-T2 in a narrow channel refused" 409 "j['code']=='t2_bandwidth'" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":0.256}'
+t "rx: 333 kHz" 200 "j['bw_mhz']==0.333 and j['lo_offset_hz']==0" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.333}'
+is "rx: ratio 6 and shift 11 in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 11"
+sleep 1.5; is "rx: without a signal the LO stays" "$(cat $LO)" 1265000000
+poke 43C30008=1; n=0; seen=""   # gi_sync locked, the equalizer not
+while [ $((n++)) -lt 40 ]; do l=$(cat $LO); case "$seen" in *"$l"*) ;; *) seen="$seen $l";; esac; [ "$l" -gt 1265015000 ] && { poke 43C30008=10003; break; }; sleep 0.1; done
+is "rx: off frequency: looks on both sides in steps of 50 carriers" "$seen" " 1265000000 1265009301 1264990699 1265018601"
+for n in 1 2 3 4 5 6 7 8 9 A; do poke 43C30024=$n; sleep 0.4; done   # packets arrive
+sleep 4; t "rx: locked there, reports the tuned frequency" 200 "j['freq_hz']==1265000000 and j['lo_offset_hz']==18601 and j['cfo_hz']==18601" $RXP /api/status
+is "rx: offset saved in ppm" "$(cat /boot/dvbt/rx_offset 2>&1)" 14.70
+curl -s -d '{"freq_mhz":1265,"bw_mhz":6}' localhost:$RXP/api/config > /dev/null; is "rx: a wide channel has no LO offset" "$(cat $LO)" 1265000000
+poke 43C30008=0; curl -s -d '{"freq_mhz":435.25,"bw_mhz":0.032}' localhost:$RXP/api/config > /dev/null; is "rx: a narrow one starts at the saved offset" "$(cat $LO)" 435256400
+sleep 4; stop; is "rx: the tuned frequency is saved, not the LO" "$(grep -o '"freq_hz":[0-9]*,"bw_mhz":[0-9.]*' $F)" '"freq_hz":435250000,"bw_mhz":0.032'
+radio_boot; start 000703FF 000600FF; sleep 1.5; tuned "rx: 32 kHz kept over a restart" "435250000,0.032,'dvbt'"
+is "rx: with the offset" "$(cat $LO)" 435256398
+stop
+
 # The choice of the FPGA file (doc/dvbt2/hardware_decoder.md), without loading one
 export DVBT_T2FPGA_BIN="$T/t2fpga" DVBT_T2FPGA_BIT="$T/be.bin.xz" DVBT_T2FPGA_ACTIVE="$T/t2fpga_active"
 install -m 755 "$(dirname "$0")/../t2fpga/dvbt_t2fpga" "$DVBT_T2FPGA_BIN"
