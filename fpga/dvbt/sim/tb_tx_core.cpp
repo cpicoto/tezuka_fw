@@ -60,6 +60,9 @@ int main(int argc, char** argv) {
     const int gi_sel     = (argc > 8) ? std::atoi(argv[8]) : 0;   // 0..3 = GI 1/32, 1/16, 1/8, 1/4
     const int mod_code   = (argc > 9) ? std::atoi(argv[9]) : 0;   // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM
     // usage: tb out.cs16 [interp3 rate packets stress win gain gi mod]
+    // Narrow channels: CIC_RATIO=R and CIC_SHIFT=n in the environment put the CIC interpolator (CTRL[27:17]) behind the 3x FIR
+    const int cic_ratio  = std::getenv("CIC_RATIO") ? std::atoi(std::getenv("CIC_RATIO")) : 1;
+    const int cic_shift  = std::getenv("CIC_SHIFT") ? std::atoi(std::getenv("CIC_SHIFT")) : 0;
     // argv[3] is the TPS code rate: 0 = 1/2, 1 = 2/3, 2 = 3/4, 3 = 5/6, 4 = 7/8
     static const char* const kRate[5] = {"1/2", "2/3", "3/4", "5/6", "7/8"};
     static const char* const kMod[3]  = {"QPSK", "16-QAM", "64-QAM"};
@@ -107,6 +110,8 @@ int main(int argc, char** argv) {
     dut.enable            = 1;
     dut.gi_sel            = static_cast<uint8_t>(gi_sel & 3);
     dut.interp3_en        = interp3 ? 1 : 0;
+    dut.cic_ratio_m1      = static_cast<uint8_t>((cic_ratio - 1) & 63);
+    dut.cic_shift         = static_cast<uint8_t>(cic_shift & 31);
     dut.fec_code          = static_cast<uint8_t>((fec23 >= 0 && fec23 <= 4) ? fec23 : 1);
     dut.mod_sel           = static_cast<uint8_t>(mod_code);
     dut.hw_fec_en         = 0;             // SW FEC symbol stream
@@ -142,7 +147,7 @@ int main(int argc, char** argv) {
     int max_abs = 0;
 
     const size_t sym_len = 2048U + (64U << (gi_sel & 3));   // samples per symbol with the guard interval
-    size_t max_cycles = total_syms * (interp3 ? 3 * sym_len : sym_len) * (stress ? 5 : 1) + 40000;
+    size_t max_cycles = total_syms * (interp3 ? 3 * sym_len : sym_len) * (stress ? 5 : 1) * static_cast<size_t>(cic_ratio) + 40000;
     for (size_t cyc = 0; cyc < max_cycles; ++cyc) {
         // Model util_ad9361_dac_upack 1-cycle read latency
         if (prev_upack_req && rd_idx < dma_words.size()) {

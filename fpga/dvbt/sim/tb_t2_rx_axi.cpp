@@ -347,14 +347,16 @@ int main(int argc, char** argv) {
         uint32_t cfg1 = axi_read(R_T2_CFG);
         check(cfg1 == (noT2 ? 0u : 0x0003FFFFu), "T2_CFG written with all ones reads 0x%08X", cfg1);
         axi_write(R_T2_CFG, cfg0);
-        // CTRL: bit 16 is stored (with the T2 front end), bits 31:17 are not, the low bits are untouched by it
+        // CTRL: bit 16 is stored (with the T2 front end), bits 27:17 are (the CIC decimator of the narrow
+        // channels, CAP_VER bit 9), bits 31:28 are not, the low bits are untouched by it
         axi_write(R_CTRL, 0xFFFF0000u);
         uint32_t c1 = axi_read(R_CTRL);
         axi_write(R_CTRL, 0x00000620u);
         uint32_t c2 = axi_read(R_CTRL);
         axi_write(R_CTRL, 0);
         uint32_t c3 = axi_read(R_CTRL);
-        check(c1 == (noT2 ? 0u : 0x00010000u), "CTRL written with 0xFFFF0000 reads 0x%08X", c1);
+        check(c1 == (noT2 ? 0x0FFE0000u : 0x0FFF0000u), "CTRL written with 0xFFFF0000 reads 0x%08X", c1);
+        check(((cap >> 9) & 1) == 1u, "CAP_VER bit 9 is %u", (cap >> 9) & 1);
         check(c2 == 0x00000620u && c3 == 0, "CTRL written with 0x620 reads 0x%08X, then with 0 reads 0x%08X", c2, c3);
         settle();
         uint32_t s0 = axi_read(R_T2_STAT), s1 = axi_read(R_T2_PEAK), s2 = axi_read(R_T2_REC), s3 = axi_read(R_T2_DROP);

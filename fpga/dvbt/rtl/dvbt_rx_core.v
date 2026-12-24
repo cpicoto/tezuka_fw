@@ -44,6 +44,8 @@ module dvbt_rx_core #(
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T RX
     input  wire [1:0]  gi_sel,       // 00=1/32, 01=1/16, 10=1/8, 11=1/4
     input  wire        decim3_en,    // 0 = 1x (6 MHz @ 6.857M), 1 = 3x FIR (2 MHz @ 2.286M)
+    input  wire [5:0]  cic_ratio_m1, // narrow channels: CIC decimator by this + 1 in front of the 3x FIR, 0 = none
+    input  wire [4:0]  cic_shift,    // its output shift (see cic_decim.v)
     input  wire [1:0]  sp_smooth,    // pilot channel-estimate smoothing: 0=off, 1/2/3 = 3/5/7 taps
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
@@ -146,13 +148,31 @@ module dvbt_rx_core #(
     wire signed [15:0] gi_in_i;
     wire signed [15:0] gi_in_q;
 
+    // CIC decimator for the narrow channels (32 to 333 kHz), by cic_ratio_m1 + 1
+    wire        cic_valid;
+    wire signed [15:0] cic_i;
+    wire signed [15:0] cic_q;
+
+    cic_decim u_cic_decim (
+        .clk       (clk),
+        .rst_n     (core_rst_n),
+        .ratio_m1  (cic_ratio_m1),
+        .shift     (cic_shift),
+        .in_valid  (in_valid),
+        .in_i      (in_i),
+        .in_q      (in_q),
+        .out_valid (cic_valid),
+        .out_i     (cic_i),
+        .out_q     (cic_q)
+    );
+
     decim3_fir u_decim3_fir (
         .clk       (clk),
         .rst_n     (core_rst_n),
         .decim3_en (decim3_en),
-        .in_valid  (in_valid),
-        .in_i      (in_i),
-        .in_q      (in_q),
+        .in_valid  (cic_valid),
+        .in_i      (cic_i),
+        .in_q      (cic_q),
         .out_valid (gi_in_valid),
         .out_i     (gi_in_i),
         .out_q     (gi_in_q)

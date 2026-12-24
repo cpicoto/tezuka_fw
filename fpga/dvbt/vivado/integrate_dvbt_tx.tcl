@@ -39,6 +39,7 @@ proc add_dvbt_tx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt_tx_fec.v" \
         "${dvbt_rtl_dir}/dvbt_tx_tps.v" \
         "${dvbt_rtl_dir}/interp3_fir.v" \
+        "${dvbt_rtl_dir}/cic_interp.v" \
     ]
     # dvbt_tx_core.v / dvbt_tx_fec.v include the PRBS & 2K perm tables. Add them
     # idempotently here too so a TX-only board (plutoplus) builds cleanly.
