@@ -73,12 +73,15 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_gi_search tb_afc tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+tb_afc: test/tb_afc.c src/dvbt_afc.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_rtmp_front: test/tb_rtmp_front.c src/dvbt_rtmp_front.h
@@ -117,6 +120,7 @@ tb_tx_card: test/tb_tx_card.c src/dvbt_aux.h src/dvbt_mux.h src/dvbt_rtmutex.h s
 test: $(TESTS)
 	./tb_mux_overload
 	./tb_gi_search
+	./tb_afc
 	./tb_control_claim
 	./tb_rtmp_front
 	./tb_t2_search

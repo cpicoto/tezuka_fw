@@ -36,7 +36,9 @@ module dvbt_tx_core #(
     // one iq_clk per output sample) needs to keep the 4-bank ring ahead of the readout.
     // Must match CONFIG.output_ordering in vivado/integrate_dvbt_tx.tcl.
     parameter integer FFT_OUT_BITREV = 1,
-    parameter integer ENABLE_HW_FEC  = 1
+    parameter integer ENABLE_HW_FEC  = 1,
+    parameter integer ENABLE_T2      = 1,   // 0 = no DVB-T2 symbol mode: keep sym_mode at 0
+    parameter integer CIC_DSP        = 0    // see cic_interp.v
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -45,6 +47,8 @@ module dvbt_tx_core #(
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T TX modulator
     input  wire [1:0]  gi_sel,       // 00=1/32 (64), 01=1/16 (128), 10=1/8 (256), 11=1/4 (512)
     input  wire        interp3_en,   // 0 = 1x (3..8 MHz), 1 = 3x 67.6 dB polyphase FIR (1..2 MHz)
+    input  wire [5:0]  cic_ratio_m1, // narrow channels: CIC interpolator by this + 1 after the 3x FIR, 0 = none
+    input  wire [4:0]  cic_shift,    // its output shift (see cic_interp.v)
     input  wire [2:0]  fec_code,     // TPS code rate: 000=1/2, 001=2/3, 010=3/4, 011=5/6, 100=7/8
     input  wire [1:0]  win_sel,      // Symbol-edge RC window: 00=off, 01=8-samp, 10/11=16-samp
     input  wire [1:0]  mod_sel,      // Constellation: 00=QPSK, 01=16-QAM, 10=64-QAM
@@ -377,8 +381,8 @@ module dvbt_tx_core #(
     wire mp_hdr_norm  = (fifo_rd_data[31:16] == 16'hD7B7);
     wire mp_hdr_valid = mp_hdr_sync || mp_hdr_norm;
 
-    wire        t2_hdr_sym   = (fifo_rd_data[31:12] == 20'hD25A0);
-    wire        t2_hdr_p1    = (fifo_rd_data[31:12] == 20'hD2C30);
+    wire        t2_hdr_sym   = (ENABLE_T2 != 0) && (fifo_rd_data[31:12] == 20'hD25A0);
+    wire        t2_hdr_p1    = (ENABLE_T2 != 0) && (fifo_rd_data[31:12] == 20'hD2C30);
     wire        t2_hdr_valid = t2_hdr_sym || t2_hdr_p1;
     wire [10:0] t2_last      = t2_p1 ? 11'd2047 : K_MAX[10:0];
     wire        t2_rec_done  = (mp_state == MP_T2) && t2_run && fifo_rd_ok && (mp_k == t2_last);
@@ -568,6 +572,12 @@ module dvbt_tx_core #(
     wire               tx_fir_clip;
     wire signed [15:0] tx_fir_i;
     wire signed [15:0] tx_fir_q;
+    wire               fir_out_req;
+    wire               fir3_valid;
+    wire               fir3_clip;
+    wire signed [15:0] fir3_i;
+    wire signed [15:0] fir3_q;
+    wire               cic_clip;
 
     interp3_fir u_interp3_fir (
         .clk        (clk),
@@ -577,12 +587,30 @@ module dvbt_tx_core #(
         .in_valid   (gi_out_valid),
         .in_i       (gi_out_i),
         .in_q       (gi_out_q),
-        .out_req    (dac_rd_req),
-        .out_valid  (tx_fir_valid),
-        .out_i      (tx_fir_i),
-        .out_q      (tx_fir_q),
-        .out_clip   (tx_fir_clip)
+        .out_req    (fir_out_req),
+        .out_valid  (fir3_valid),
+        .out_i      (fir3_i),
+        .out_q      (fir3_q),
+        .out_clip   (fir3_clip)
     );
+
+    // Stage 5: CIC interpolator for the narrow channels (32 to 333 kHz), by cic_ratio_m1 + 1
+    cic_interp #(.USE_DSP_INT(CIC_DSP)) u_cic_interp (
+        .clk       (clk),
+        .rst_n     (core_rst_n),
+        .ratio_m1  (cic_ratio_m1),
+        .shift     (cic_shift),
+        .in_req    (fir_out_req),
+        .in_valid  (fir3_valid),
+        .in_i      (fir3_i),
+        .in_q      (fir3_q),
+        .out_req   (dac_rd_req),
+        .out_valid (tx_fir_valid),
+        .out_i     (tx_fir_i),
+        .out_q     (tx_fir_q),
+        .out_clip  (cic_clip)
+    );
+    assign tx_fir_clip = fir3_clip || cic_clip;
 
     // ------------------------------------------------------------------------
     // Main Sequential Control Logic
@@ -925,7 +953,7 @@ module dvbt_tx_core #(
             end
 
             // Count clipped output samples across baseband gain & 3x polyphase FIR stages
-            if ((gi_out_valid && gi_out_clip) || (interp3_en && tx_fir_clip))
+            if ((gi_out_valid && gi_out_clip) || ((interp3_en || (cic_ratio_m1 != 6'd0)) && tx_fir_clip))
                 clip_count <= clip_count + 32'd1;
         end
     end

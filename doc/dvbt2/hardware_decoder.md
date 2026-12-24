@@ -56,11 +56,11 @@ DVBT_RX_ENABLE_T2_BE=1 DVBT_NO_MAIA=1 BOARD=plutoskyr2 ... fpga/dvbt/scripts/bui
 xz -9e -k -c <build>/system_top.bin > board/tezuka/plutoskyr2/dvbt2/dvbt2_rx_top.bin.xz
 ```
 
-The current files (15 Dec 2026, Vivado 2023.2, timing met):
+The current files (24 Dec 2026, Vivado 2023.2, timing met):
 
 | Board | LUT | Block RAM tiles | DSP | WNS | WHS |
 |---|---|---|---|---|---|
-| LibreSDR | 46067 (86.6 %) | 112.5 (80.4 %) | 196 (89.1 %) | +0.160 ns | +0.035 ns |
-| PlutoSky R2 | 42832 (80.5 %) | 112.5 (80.4 %) | 184 (83.6 %) | +0.100 ns | +0.035 ns |
+| LibreSDR | 48104 (90.4 %) | 112.5 (80.4 %) | 196 (89.1 %) | +0.072 ns | +0.035 ns |
+| PlutoSky R2 | 44889 (84.4 %) | 112.5 (80.4 %) | 184 (83.6 %) | +0.100 ns | +0.036 ns |
 
 The design of the decoder: [fpga/dvbt/docs/t2_rx_back_end.md](../../fpga/dvbt/docs/t2_rx_back_end.md).

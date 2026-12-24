@@ -4,6 +4,7 @@
 #include "../src/dvbt2_search.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail = 0;
@@ -27,7 +28,7 @@ static double find(int good, int real, int max, int* dup) {
         switch (t2_search_poll(&s, 1, fail, max, 3.0, now)) {
         case T2_SEARCH_GI: return -1.0;
         case T2_SEARCH_ICFO:
-            if (s.icfo < -max || s.icfo > max || seen[s.icfo + 32]++) ++*dup;
+            if (((s.icfo < -max || s.icfo > max) && (abs(good) <= max || s.icfo < good - max || s.icfo > good + max)) || seen[s.icfo + 32]++) ++*dup;
             break;
         default: break;
         }
@@ -72,7 +73,7 @@ static double settle(int good, int real, int lag, int ring, int phase) {
 
 int main(void) {
     int good, real, dup, bad = 0, dups = 0, n = 0, k;
-    double worst = 0, t;
+    double worst = 0, worst_wide = 0, t;
     for (good = -8; good <= 8; ++good)
         for (real = -8; real <= 8; ++real) {
             t = find(good, real, 8, &dup);
@@ -96,13 +97,51 @@ int main(void) {
         CHECK(bad == 0 && worst < 13.0, "results %d frames late: the right offset is kept (%d wrong), after %.2f s at most", lag, bad, worst);
     }
 
+    // the offset known of this transmitter is outside the usual range
+    for (k = 0, n = 0; k <= 16; ++k) {
+        int dup;
+        if (find(15, 7 + k, 8, &dup) < 0.0 || dup) ++n;
+        if (find(15, k - 8, 8, &dup) < 0.0 || dup) ++n;
+    }
+    CHECK(n == 0, "starting at 15 carriers: all from -8 to 8 and from 7 to 23 are tried, each once (%d wrong)", n);
+    n = 0;
+
+    // not known, and further off than the usual range: the second round is a wide one
     t2_search_t s;
+    for (int real = -33; real <= 33; ++real) {
+        uint32_t fail = 0;
+        memset(&s, 0, sizeof(s));
+        t2_search_start(&s, 0, 0.0);
+        for (t = 0.0; t < 60.0 && s.icfo != real; t += 0.05) {
+            fail = (uint32_t)(t / 0.192);
+            (void)t2_search_poll(&s, 1, fail, t2_search_max(&s, 8, 33), 3.0, t);
+        }
+        if (t > worst_wide) worst_wide = t;
+    }
+    CHECK(worst_wide < 60.0, "33 carriers off either way at 1.7 or 2 MHz: found after %.1f s at most", worst_wide);
+
     memset(&s, 0, sizeof(s));
     t2_search_start(&s, 0, 0.0);
     CHECK(t2_search_poll(&s, 0, 0, 8, 1.0, 0.1) == T2_SEARCH_STAY && t2_search_poll(&s, 0, 0, 8, 1.0, 0.25) == T2_SEARCH_GI,
           "no guard interval lock: next guard interval after %.1f s", T2_GI_TRY_S);
-    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 1.5) == T2_SEARCH_ICFO && s.icfo == 1,
-          "locked without any L1: next offset after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 2.1) == T2_SEARCH_STAY &&
+          t2_search_poll(&s, 1, 0, 8, 1.0, 2.25) == T2_SEARCH_AGAIN && s.icfo == 0, "locked without any L1: a restart after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 3.4) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 3.5) == T2_SEARCH_ICFO && s.icfo == 1,
+          "still without any L1: next offset after %.1f s more", T2_L1_TRY_S);
+
+    // failed L1 of frames found in the noise before the signal, some of them still in the ring at the lock
+    for (int ring = 0; ring <= 8; ring += 8) {
+        uint32_t fail = 0;
+        memset(&s, 0, sizeof(s));
+        s.good = -5;
+        s.ring = ring;
+        t2_search_start(&s, 0, 0.0);
+        for (t = 0.05; t < 3.0; t += 0.05) { ++fail; t2_search_block(&s, 1); (void)t2_search_poll(&s, 0, fail, 8, 1.0, t); }
+        n = t2_search_poll(&s, 1, fail, 8, 1.0, t);
+        n += t2_search_poll(&s, 1, fail + (ring ? 5 : 2), 8, 1.0, t + 0.05);
+        CHECK(n == 0 && s.icfo == -5, "failures on noise do not use up the first try (ring of %d)", ring);
+    }
+    n = 0;
 
     t2_align_t a;
     memset(&a, 0, sizeof(a));

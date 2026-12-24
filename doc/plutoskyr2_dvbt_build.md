@@ -73,7 +73,7 @@ silently when the launch is wrong.
 ### Check and install the result
 
 - `out/timing_impl.log` must say "All user specified timing constraints are met" (current dvbt.xsa:
-  WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %, BRAM 62 %; built in `D:\Xilinx\build\ww7ats-plutoskyr2-tps`).
+  WNS +0.100 ns, WHS +0.049 ns; LUT 81.5 %, DSP 85.5 %, BRAM 72.9 %; the other boards are in `fpga/dvbt/README.md`).
 - `out/system_top.bin` can be copied to `/boot/system_top.bin` on a board for a quick test (keep the old one).
 - For the image, copy `maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa` over
   `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, commit it, and rebuild the image.

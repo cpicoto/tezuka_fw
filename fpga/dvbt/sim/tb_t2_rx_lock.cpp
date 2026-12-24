@@ -165,8 +165,10 @@ int main(int argc, char** argv) {
             } else if (t2_align_poll(&al, dut->gi_locked, s->locked, s->frames_broken, s->mer_db, now)) {
                 restart(); t2_align_restarted(&al, now); t2_search_try(&srch, s->l1_fail, now);
             } else if (s->locked) t2_search_try(&srch, s->l1_fail, now);
-            else if (t2_search_poll(&srch, dut->gi_locked, s->l1_fail, 8, slow, now) == T2_SEARCH_GI) {
-                giSel = (giSel + 1) & 3; restart(); t2_align_restarted(&al, now);
+            else {
+                const int todo = t2_search_poll(&srch, dut->gi_locked, s->l1_fail, 8, slow, now);
+                if (todo == T2_SEARCH_GI) giSel = (giSel + 1) & 3;
+                if (todo == T2_SEARCH_GI || todo == T2_SEARCH_AGAIN) { restart(); t2_align_restarted(&al, now); }
             }
         }
         if (!plan[leg].second) continue;

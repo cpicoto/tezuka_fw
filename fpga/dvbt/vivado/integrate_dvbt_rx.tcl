@@ -44,6 +44,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt2_delay.v" \
         "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
+        "${dvbt_rtl_dir}/cic_decim.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
         "${dvbt_rtl_dir}/dvbt_rx_depunc.v" \

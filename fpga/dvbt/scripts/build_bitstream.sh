@@ -170,8 +170,10 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
             CONFIG.DAC_IQCORRECTION_DISABLE {1} CONFIG.ADC_DCFILTER_DISABLE {1}] [get_bd_cells axi_ad9361]
         add_dvbt_tx_to_tezuka_bd "$dvbt_repo/rtl"
         # No room for the v6 HW TX FEC on the 7010 (DSP 96 %, BRAM 91 %): the daemon keeps
-        # its software FEC (TX CAP_VER 0x0005002F: v5 + 1x full rate).
-        set_property CONFIG.ENABLE_HW_FEC {0} [get_bd_cells dvbt_tx_0]
+        # its software FEC (v5 + 1x full rate).
+        # Nor for DVB-T2 next to the narrow channels (4400 slices, all in use): no symbol mode, and
+        # the integrators of the narrow channels go into spare DSP blocks (TX CAP_VER 0x000500AF).
+        set_property -dict [list CONFIG.ENABLE_HW_FEC {0} CONFIG.ENABLE_T2 {0} CONFIG.CIC_DSP {1}] [get_bd_cells dvbt_tx_0]
     }
 }
 # ---- END TEZUKA DVB-T RX/TX hooks

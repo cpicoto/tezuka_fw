@@ -26,12 +26,12 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 # Verilator 5.020 now and then aborts with "Internal Error: attempted to destroy locked Thread
 # Pool" on a build that passes when run again: retry a failed build once.
 vb() { $V "$@" || $V "$@"; }
-RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
+RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v"
 cd "$D"
 vb --Mdir "$T/txcore" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v \
-  rtl/interp3_fir.v "$D/sim/tb_tx_core.cpp" -o tb >"$T/txcore_build.log" 2>&1 || { echo "FAIL  build tb_tx_core"; exit 1; }
+  rtl/interp3_fir.v rtl/cic_interp.v "$D/sim/tb_tx_core.cpp" -o tb >"$T/txcore_build.log" 2>&1 || { echo "FAIL  build tb_tx_core"; exit 1; }
 vb --Mdir "$T/rxaxi" --top-module dvbt_rx_axi $RX "$D/sim/tb_dvbt_rx_axi.cpp" -o tb >"$T/rxaxi_build.log" 2>&1 \
   || { echo "FAIL  build tb_dvbt_rx_axi"; exit 1; }
 

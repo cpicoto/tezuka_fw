@@ -12,11 +12,21 @@
 // (about 64 ms). Three such frames end a try: the one in the DMA ring and the
 // one the change fell into say nothing about the new value. Time alone only
 // decides when no frame comes at all. The search starts from the last offset
-// that gave good frames.
+// that gave good frames, or from the one the daemon knows of this transmitter: the values up to
+// max from 0 are tried and, if the start is further off than that, those up to max from there. In
+// the narrower channels a usual crystal can be further off, so every third round is a wide one
+// (t2_search_max()).
 //
 // The DMA ring can hold more than those frames when the reader is late. A try therefore begins to
 // count when the data is surely newer than the change: t2_search_block() is told of every block.
 // Frames before that need no decoding (t2_search_old()), and two failed ones after it are enough.
+//
+// On noise the P1 detector finds frames too, and their L1 fails. So a try starts afresh when the guard interval
+// locks. Without that, those failures and the ones still in the ring used up the first try, the one of the right
+// offset, 0.1 s after the signal came, and it took all the other offsets (7 s) to come back to it.
+// And a guard interval lock on noise that came and went between two polls leaves the FFT out of step (below),
+// so that the right offset cannot decode. So the offset the search starts on gets a second try after a restart of
+// the core (T2_SEARCH_AGAIN) before any other has its turn.
 //
 // An L1 that decodes soon after a change may still be of the offset before it: the frame was on
 // its way. Such a lock is in doubt until T2_SURE_N more L1 have decoded; if one fails before that,
@@ -61,9 +71,13 @@ typedef struct {
     uint32_t ok0, bad0; // L1 decoded and failed at the lock in doubt
     int ring;           // blocks the DMA ring holds, 0 = t2_search_block() is not used
     int old_blocks;     // blocks to come that may be older than the last change
+    int rounds;         // times that all offsets were tried since the start
+    int gi_was;         // guard interval lock at the last poll
+    int again;          // the first offset has had its second try
 } t2_search_t;
 
-enum { T2_SEARCH_STAY = 0, T2_SEARCH_ICFO = 1, T2_SEARCH_GI = 2 };   // GI: next guard interval, and write icfo
+// ICFO: write icfo. GI: next guard interval, and write icfo. AGAIN: restart the core as it is
+enum { T2_SEARCH_STAY = 0, T2_SEARCH_ICFO = 1, T2_SEARCH_GI = 2, T2_SEARCH_AGAIN = 3 };
 
 // A new try of the present offset
 static inline void t2_search_try(t2_search_t* s, uint32_t l1_fail, double now) { s->fail0 = l1_fail; s->t0 = now; }
@@ -92,30 +106,52 @@ static inline void t2_search_start(t2_search_t* s, uint32_t l1_fail, double now)
     s->doubt = s->changed = 0;
     if (s->icfo != s->base) t2_search_step_(s, s->base);
     s->step = 0;
+    s->rounds = s->gi_was = s->again = 0;
     t2_search_try(s, l1_fail, now);
+}
+
+// How far this round goes: max, or wide in the second round and every third one after it. Not every
+// second one: if two guard intervals lock, one of them would then never get a wide round.
+static inline int t2_search_max(const t2_search_t* s, int max, int wide) {
+    return (s->rounds % 3 == 1 && wide > max) ? wide : max;
 }
 
 // While there is no L1: what to do next. gi_locked: the core's guard interval lock. l1_fail: the
 // count of dvbt2_demod_status_t. max: whole carriers searched either way. slow: 3 with the 3x
 // decimator, else 1.
 static inline int t2_search_poll(t2_search_t* s, int gi_locked, uint32_t l1_fail, int max, double slow, double now) {
+    const int far = s->base < -max || s->base > max;    // then also up to max from there
     int last;
     if (!gi_locked) {
+        s->gi_was = 0;
         if (now - s->t0 < T2_GI_TRY_S * slow) return T2_SEARCH_STAY;
+        s->again = 0;
         t2_search_try(s, l1_fail, now);
         return T2_SEARCH_GI;
+    }
+    if (!s->gi_was) {
+        s->gi_was = 1;
+        s->old_blocks = s->ring > 0 ? s->ring + 1 : 0;
+        t2_search_try(s, l1_fail, now);
     }
     if (s->old_blocks > 0) s->fail0 = l1_fail;
     if (l1_fail - s->fail0 < (uint32_t)(s->ring > 0 ? T2_L1_TRY_NEW : T2_L1_TRY_N) && now - s->t0 < T2_L1_TRY_S * slow) return T2_SEARCH_STAY;
     t2_search_try(s, l1_fail, now);
+    if (s->step == 0 && !s->again) {
+        s->again = 1;
+        s->old_blocks = s->ring > 0 ? s->ring + 1 : 0;
+        return T2_SEARCH_AGAIN;
+    }
     last = 2 * (max + (s->base < 0 ? -s->base : s->base));
     while (++s->step <= last) {
         const int v = s->base + ((s->step & 1) ? (s->step + 1) / 2 : -(s->step / 2));
-        if (v < -max || v > max) continue;
+        if ((v < -max || v > max) && (!far || v < s->base - max || v > s->base + max)) continue;
         t2_search_step_(s, v);
         return T2_SEARCH_ICFO;
     }
     s->step = 0;        // all tried
+    s->rounds++;
+    s->gi_was = s->again = 0;
     t2_search_step_(s, s->base);
     return T2_SEARCH_GI;
 }
