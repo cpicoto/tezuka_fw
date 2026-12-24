@@ -1244,6 +1244,7 @@ function limitNarrow(sel, ok, t2) {
   if (isNarrowBw(sel.value) && t2) sel.value = '2';
 }
 let narrowOk = false;
+limitNarrow(document.getElementById('f-bw'), false, false);   // until the board says that it has them
 function limitBwForT2(sel, t2) {
   [...sel.options].forEach((o) => {
     const no = t2 && Number(o.value) > 6.1;
