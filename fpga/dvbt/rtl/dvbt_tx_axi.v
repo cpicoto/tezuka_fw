@@ -49,14 +49,16 @@
 //                          bit5=1x full rate: 3..8 MHz channels without 3x interpolation,
 //                          bit6=DVB-T2 symbol mode, CTRL[14],
 //                          bit7=CIC interpolator for narrow channels, CTRL[27:17]: 32'h000600FF);
-//                          32'h0005006F when built with ENABLE_HW_FEC=0
+//                          bit 4 is 0 (32'h0005....) with ENABLE_HW_FEC=0, bit 6 with ENABLE_T2=0
 // ============================================================================
 
 module dvbt_tx_axi #(
     parameter integer C_S_AXI_ADDR_WIDTH = 6,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
     parameter integer FFT_OUT_BITREV     = 1,  // must match the xfft IP output_ordering
-    parameter integer ENABLE_HW_FEC      = 1
+    parameter integer ENABLE_HW_FEC      = 1,
+    parameter integer ENABLE_T2          = 1,  // DVB-T2 symbol mode (CTRL[14], CAP_VER bit 6)
+    parameter integer CIC_DSP            = 0   // 1 = the narrow channels' integrators in 8 DSP blocks, not in LUTs
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
     input  wire                          s_axi_aclk,
@@ -123,7 +125,8 @@ module dvbt_tx_axi #(
     localparam [31:0] CORE_MAGIC = 32'h4456_5458; // "DVTX"
     // bit5 = 1x full rate (bit-reversed IFFT + 4-symbol pipeline): 3..8 MHz channels
     // bit6 = DVB-T2 symbol mode (CTRL[14])
-    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020 | 32'h0000_0040 | 32'h0000_0080;   // bit 7: CIC interpolator, CTRL[27:17]
+    localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020 |
+                                   ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0080;   // bit 7: CIC interpolator, CTRL[27:17]
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -294,7 +297,7 @@ module dvbt_tx_axi #(
                             reg_mod_sel   <= wr_data_eff[11:10];
                             reg_chan2     <= wr_data_eff[12];
                             reg_hw_fec_en <= (ENABLE_HW_FEC != 0) ? wr_data_eff[13] : 1'b0;
-                            reg_sym_mode  <= wr_data_eff[14];
+                            reg_sym_mode  <= (ENABLE_T2 != 0) ? wr_data_eff[14] : 1'b0;
                         end
                         if (wr_strb_eff[2]) begin
                             reg_cic_ratio    <= wr_data_eff[22:17];
@@ -374,7 +377,7 @@ module dvbt_tx_axi #(
     wire [1:0] iq_mod_sel   = iq_ctrl[11:10];
     wire       iq_chan2     = iq_ctrl[12];
     wire       iq_hw_fec_en = iq_ctrl[13];
-    wire       iq_sym_mode  = iq_ctrl[14];
+    wire       iq_sym_mode  = (ENABLE_T2 != 0) && iq_ctrl[14];
     wire [5:0] iq_cic_ratio = iq_ctrl[20:15];
     wire [4:0] iq_cic_shift = iq_ctrl[25:21];
 
@@ -416,7 +419,9 @@ module dvbt_tx_axi #(
 
     dvbt_tx_core #(
         .FFT_OUT_BITREV(FFT_OUT_BITREV),
-        .ENABLE_HW_FEC (ENABLE_HW_FEC)
+        .ENABLE_HW_FEC (ENABLE_HW_FEC),
+        .ENABLE_T2     (ENABLE_T2),
+        .CIC_DSP       (CIC_DSP)
     ) u_dvbt_tx_core (
         .clk               (iq_clk),
         .rst_n             (iq_rst_n && !iq_soft_rst),

@@ -36,7 +36,9 @@ module dvbt_tx_core #(
     // one iq_clk per output sample) needs to keep the 4-bank ring ahead of the readout.
     // Must match CONFIG.output_ordering in vivado/integrate_dvbt_tx.tcl.
     parameter integer FFT_OUT_BITREV = 1,
-    parameter integer ENABLE_HW_FEC  = 1
+    parameter integer ENABLE_HW_FEC  = 1,
+    parameter integer ENABLE_T2      = 1,   // 0 = no DVB-T2 symbol mode: keep sym_mode at 0
+    parameter integer CIC_DSP        = 0    // see cic_interp.v
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -379,8 +381,8 @@ module dvbt_tx_core #(
     wire mp_hdr_norm  = (fifo_rd_data[31:16] == 16'hD7B7);
     wire mp_hdr_valid = mp_hdr_sync || mp_hdr_norm;
 
-    wire        t2_hdr_sym   = (fifo_rd_data[31:12] == 20'hD25A0);
-    wire        t2_hdr_p1    = (fifo_rd_data[31:12] == 20'hD2C30);
+    wire        t2_hdr_sym   = (ENABLE_T2 != 0) && (fifo_rd_data[31:12] == 20'hD25A0);
+    wire        t2_hdr_p1    = (ENABLE_T2 != 0) && (fifo_rd_data[31:12] == 20'hD2C30);
     wire        t2_hdr_valid = t2_hdr_sym || t2_hdr_p1;
     wire [10:0] t2_last      = t2_p1 ? 11'd2047 : K_MAX[10:0];
     wire        t2_rec_done  = (mp_state == MP_T2) && t2_run && fifo_rd_ok && (mp_k == t2_last);
@@ -593,7 +595,7 @@ module dvbt_tx_core #(
     );
 
     // Stage 5: CIC interpolator for the narrow channels (32 to 333 kHz), by cic_ratio_m1 + 1
-    cic_interp u_cic_interp (
+    cic_interp #(.USE_DSP_INT(CIC_DSP)) u_cic_interp (
         .clk       (clk),
         .rst_n     (core_rst_n),
         .ratio_m1  (cic_ratio_m1),

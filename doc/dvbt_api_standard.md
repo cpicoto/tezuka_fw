@@ -137,6 +137,7 @@ firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0
   transmitter's offset (`/boot/dvbt/rx_offset`, in ppm), so it locks at once the next time. Any DVB-T
   lock teaches it, wide channels too: at 32 and 64 kHz, where the search takes from half a minute to some
   minutes, receive the other station once at 256 kHz or more first.
+  DVB-T2 at 1 to 8 MHz begins its search at the same saved offset, and saves the one it finds.
   `/api/status` has `cfo_hz` (the signal's offset from the tuned frequency) and `lo_offset_hz` (how much of it the
   receiver took up by tuning).
 

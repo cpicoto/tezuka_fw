@@ -311,7 +311,8 @@ the same in both modes.
 | 3 | 16-QAM and 64-QAM (`CTRL[11:10]`) |
 | 4 | HW TX FEC (`CTRL[13]`); only with version 6 |
 | 5 | 1x full rate: 3 to 8 MHz channels without the x3 interpolator |
-| 6 | DVB-T2 symbol mode (`CTRL[14]`) |
+| 6 | DVB-T2 symbol mode (`CTRL[14]`); not with `ENABLE_T2=0` |
+| 7 | narrow channels, 32 to 333 kHz: CIC interpolator behind the x3 interpolator (`CTRL[27:17]`) |
 
 Values by core:
 
@@ -319,7 +320,8 @@ Values by core:
 |---|---|
 | `0x00040007` | v4: window, clip count, CDC and resync (the Pluto+ and timing figures above) |
 | `0x0006003F` / `0x0005002F` | the RTL before the symbol mode, with / without the HW TX FEC (`ENABLE_HW_FEC`) |
-| `0x0006007F` / `0x0005006F` | the RTL now, with / without the HW TX FEC |
+| `0x0006007F` / `0x0005006F` | with the symbol mode, before the narrow channels |
+| `0x000600FF` | the RTL now: PlutoSky R2 and LibreSDR |
+| `0x000500AF` | the RTL now with `ENABLE_HW_FEC=0`, `ENABLE_T2=0` and `CIC_DSP=1`: Pluto+ |
 
-The symbol mode has passed simulation only: no bitstream with bit 6 has been built, so no board
-reports `0x0006007F` yet. `dvbt_tx_daemon` refuses DVB-T2 on a core without bit 6.
+`dvbt_tx_daemon` refuses DVB-T2 on a core without bit 6.

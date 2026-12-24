@@ -27,7 +27,9 @@
 // A change of ratio_m1 clears everything: integrators keep what they have.
 // ============================================================================
 
-module cic_interp (
+module cic_interp #(
+    parameter integer USE_DSP_INT = 0   // 1 = the 8 integrators in DSP blocks: about 200 LUTs and registers less
+) (
     input  wire               clk,
     input  wire               rst_n,
     input  wire [5:0]         ratio_m1,   // R - 1
@@ -74,11 +76,14 @@ module cic_interp (
     reg signed [19:0] pend_i, pend_q;
 
     // Integrators, at the high rate
-    reg signed [19:0] ii1, iq1;
-    reg signed [23:0] ii2, iq2;
-    reg signed [27:0] ii3, iq3;
+    /* verilator lint_off UNUSEDPARAM */   // for synthesis only
+    localparam INT_DSP = (USE_DSP_INT != 0) ? "yes" : "no";
+    /* verilator lint_on UNUSEDPARAM */
+    (* use_dsp = INT_DSP *) reg signed [19:0] ii1, iq1;
+    (* use_dsp = INT_DSP *) reg signed [23:0] ii2, iq2;
+    (* use_dsp = INT_DSP *) reg signed [27:0] ii3, iq3;
     /* verilator lint_off UNUSEDSIGNAL */   // no shift takes the lowest bits
-    reg signed [31:0] ii4, iq4;
+    (* use_dsp = INT_DSP *) reg signed [31:0] ii4, iq4;
     /* verilator lint_on UNUSEDSIGNAL */
     wire signed [19:0] inj_i = (slot && pend) ? pend_i : 20'sd0;
     wire signed [19:0] inj_q = (slot && pend) ? pend_q : 20'sd0;

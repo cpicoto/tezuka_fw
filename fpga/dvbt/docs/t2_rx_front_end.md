@@ -251,7 +251,9 @@ front end built into the receiver as before it.
   Software has to: with a wrong `icfo` the pilots of the P2 symbols do not add up, L1 does not
   decode. The search is in `app/dvbt/src/dvbt2_search.h`: frames received before a step are passed
   over, two whose L1 does not decode after it end a try (about 0.5 s a step at 2 MHz), and the
-  offsets are tried outwards from the last good one. A lock right after a step is in doubt until three
+  offsets are tried outwards from the last good one, at the start from the offset the daemon has saved
+  for the transmitter last received (`/boot/dvbt/rx_offset`, in ppm). A round covers 8 carriers to each side,
+  every third one 25 ppm. A lock right after a step is in doubt until three
   more L1 have decoded, since its frame may have been received before the step. One carrier is 3.35 kHz at 6.857 MHz sample
   rate, 0.9 kHz in a 1.7 MHz channel.
 - **Half a carrier.** Within 0.002 carriers of an exact half (at 25 dB SNR; 0.007 at 6 dB) the
