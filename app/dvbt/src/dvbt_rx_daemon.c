@@ -57,6 +57,7 @@
 // (1 MHz over the width; 1 for the widths of 1 MHz and more).
 static int    g_rx_narrow  = 0;
 static double g_rx_stretch = 1.0;
+static volatile int g_rx_fine = 1;   // narrow channels: the decimator keeps more bits (dvbt_narrow_fine)
 // Narrow channels: the receive LO stands this far from the tuned frequency, where the transmitter was found
 // (dvbt_afc.h). Everything that reads the LO back takes it off again (rx_lo_nominal).
 static volatile long long g_rx_afc_hz = 0;
@@ -838,7 +839,8 @@ static uint32_t rx_cic_bits_now(void) {
     const dvbt_narrow_t* n = g_rx_narrow ? dvbt_narrow_find(bw) : NULL;
     g_rx_stretch = n ? 1.0 / n->exact_mhz : 1.0;
     gi_fast_stretch = fmax(1.0, 0.15 * g_rx_stretch);   // gi_sync locks within about 10 symbols: 24 or more of them
-    return n ? dvbt_narrow_ctrl(bw, 0) : 0U;
+    if (!n) return 0U;
+    return (dvbt_narrow_ctrl(bw, 0) & ~(0x1FU << 23)) | ((uint32_t)(g_rx_fine ? n->sh_rx_fine : n->sh_rx) << 23);
 }
 // DVB-T2 is decoded in software. Measured on a PlutoSky R2 (dvbt2_rx_load, both cores), speed over that of the
 // signal: 3 MHz 2.2 (QPSK), 1.9 (16-QAM), 1.1 (64-QAM); 4 MHz 1.7 and 1.5; 5 MHz 1.5 (QPSK); 6 MHz 1.3 (QPSK).
@@ -5438,6 +5440,19 @@ int main(int argc, char** argv) {
                         (gain_now > -500.0 && gain_lock > -500.0 && gain_now <= gain_lock + GI_FAST_SIG_DB);
                     int fast_gi = -1;
                     double afc_to = 0.0;
+                    if (g_rx_stretch > 1.0 && gain_now > -500.0) {
+                        char rb[32], ra[48];
+                        snprintf(ra, sizeof(ra), "in_voltage%d_rssi", (g_rf_port == 2) ? 1 : 0);
+                        if (sysfs_read_str(ra, rb, sizeof(rb)) == 0) {
+                            const int fine = dvbt_narrow_fine(g_rx_fine, gain_now - strtod(rb, NULL));
+                            if (fine != g_rx_fine) {
+                                g_rx_fine = fine;
+                                fprintf(stderr, "[lvl] input level %.0f dB: %s\n", gain_now - strtod(rb, NULL),
+                                        fine ? "keeping more bits" : "near full scale, normal scaling");
+                                fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
+                            }
+                        }
+                    }
                     if (hw_eq_l || g_gi_search_restart) afc_begin = 1;
                     if (!hw_eq_l && !g_gi_search_restart && g_rx_stretch > 1.0 && afc_begin) {
                         long long cf;

@@ -252,7 +252,7 @@ for b in 0.032:24128 0.064:48257 0.128:96513 0.256:193027 0.333:251337; do
 done
 t "tx: DVB-T2 in a narrow channel refused" 409 "j['code']=='t2_bandwidth'" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":0.256}'
 t "rx: 333 kHz" 200 "j['bw_mhz']==0.333 and j['lo_offset_hz']==0" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.333}'
-is "rx: ratio 6 and shift 11 in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 11"
+is "rx: ratio 6 and shift 8 (3 bits more) in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 8"
 sleep 1.5; is "rx: without a signal the LO stays" "$(cat $LO)" 1265000000
 poke 43C30008=1; n=0; seen=""   # gi_sync locked, the equalizer not
 while [ $((n++)) -lt 40 ]; do l=$(cat $LO); case "$seen" in *"$l"*) ;; *) seen="$seen $l";; esac; [ "$l" -gt 1265015000 ] && { poke 43C30008=10003; break; }; sleep 0.1; done
