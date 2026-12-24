@@ -64,6 +64,11 @@ t "tx: DVB-T2 at 8 MHz" 200 "j['bw_mhz']==8" $TXP /api/tx/standard '{"standard":
 t "tx: and back to 2 MHz" 200 "j['bw_mhz']==2" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":2}'
 for b in 1 1.7 2; do t "tx: DVB-T2 at $b MHz" 200 "j['bw_mhz']==$b and j['standard']=='dvbt2'" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"bw_mhz\":$b}"; done
 t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==32" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
+t "tx: capabilities" 200 "j['schema']==1 and j['role']=='tx' and j['standards']==['dvbt','dvbt2'] and j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8] and j['dvbt']['modulations']==['QPSK','16QAM','64QAM'] and j['fpga']=={'present':True,'cap_ver':'0x0006007F','hw_fec':True} and j['mux']['services']==4 and j['output_stream']['max_clients']==4 and j['inputs']['udp_port']==5000" $TXP /api/tx/capabilities
+curl -s localhost:$TXP/api/tx/capabilities > "$T/caps"
+t "tx: capabilities and /api/tx/standard agree" 200 "j['t2_bandwidths_mhz']==json.load(open('$T/caps'))['dvbt2']['bandwidths_mhz'] and j['standards']==json.load(open('$T/caps'))['standards']" $TXP /api/tx/standard
+t "rx: capabilities" 200 "j['schema']==1 and j['role']=='rx' and j['standards']==['dvbt','dvbt2'] and j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[1,1.7,2,3,4,5,6] and j['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8] and j['fpga']['cap_ver']=='0x000700FF' and j['freq_mhz']=={'min':70,'max':6000}" $RXP /api/capabilities
+t "rx: the status lists every bandwidth" 200 "j['capabilities']['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8]" $RXP /api/status
 curl -s localhost:$RXP/api/status > "$T/before"
 t "rx: starts in DVB-T, DVB-T2 offered" 200 "j['standard']=='dvbt' and j['t2_supported'] and j['standards']==['dvbt','dvbt2']" $RXP /api/standard
 t "rx: to DVB-T2" 200 "j['standard']=='dvbt2'" $RXP /api/standard '{"standard":"dvbt2"}'
@@ -95,6 +100,10 @@ t "tx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/standard '
 t "tx: start in DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/start '{"freq_mhz":1265,"standard":"dvbt2"}'
 t "tx: still DVB-T" 200 "j['standard']=='dvbt' and not j['on_air']" $TXP /api/tx/status
 t "rx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $RXP /api/standard '{"standard":"dvbt2"}'
+t "tx: capabilities without DVB-T2" 200 "j['standards']==['dvbt'] and not j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[] and 8 in j['dvbt']['bandwidths_mhz']" $TXP /api/tx/capabilities
+t "rx: capabilities without DVB-T2" 200 "j['standards']==['dvbt'] and not j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[]" $RXP /api/capabilities
+stop; start 0006007F 0005000F
+t "tx: capabilities of a bitstream for 1 to 2 MHz" 200 "j['bandwidths_mhz']==[1,1.7,2] and j['dvbt']['bandwidths_mhz']==[1,1.7,2] and not j['fpga']['hw_fec']" $TXP /api/tx/capabilities
 stop
 
 echo "== TX INHIBIT (issue 68)"

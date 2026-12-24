@@ -14,6 +14,7 @@ Neither call ever puts the transmitter on the air or arms it. Every call needs a
 `Authorization: Bearer <token>`, as everywhere else in the API. A switch needs the operator or admin role.
 
 DVB-T2 needs an FPGA bitstream that has it. Ask `t2_supported`; do not go by a firmware version.
+Everything a board can do, in one call per daemon: `doc/dvbt_api_capabilities.md`.
 
 ## Limits
 

@@ -1428,6 +1428,41 @@ static void rx_standard_json(const WebServer* w, char* out, size_t sz) {
              rx_bw_from_filter(g_cached_bw_hz));
 }
 
+// GET /api/capabilities (doc/dvbt_api_capabilities.md): what this board and bitstream can receive, for a
+// program that fills its lists from the board. The DVB-T lists are those of "capabilities" in /api/status.
+static void rx_caps_json(const WebServer* w, char* out, size_t sz) {
+    const FpgaCtrl* f = w->fpga;
+    int have_fpga = (f && f->regs) ? 1 : 0;
+    uint32_t cap = have_fpga ? f->regs[REG_CAP_VER] : 0U;
+    int have_t2 = (f && f->t2_ok) ? 1 : 0;
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
+    snprintf(out, sz,
+        "{\"ok\":true,\"schema\":1,\"role\":\"rx\",\"device_name\":\"%s\","
+        "\"fpga\":{\"present\":%s,\"cap_ver\":\"0x%08X\",\"hw_fec\":%s,\"tps\":%s,\"mer\":%s},"
+        "\"standards\":[\"dvbt\"%s],"
+        "\"freq_mhz\":{\"min\":70,\"max\":6000},\"rf_ports\":[1%s],"
+        "\"gain_modes\":[\"slow_attack\",\"fast_attack\",\"manual\"],\"pilot_smooth\":[1%s],"
+        "\"bandwidths_mhz\":[1,1.7,2,3,4,5,6,7,8],"
+        "\"dvbt\":{\"bandwidths_mhz\":[1,1.7,2,3,4,5,6,7,8],\"modulations\":[%s],\"code_rates\":[%s],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],\"hierarchical\":false,"
+        "\"gi_search\":%s,\"code_rate_search\":%s},"
+        "\"dvbt2\":{\"supported\":%s,\"bandwidths_mhz\":%s,\"hw_decoder\":%s,"
+        "\"software_limits\":[{\"max_bw_mhz\":2,\"modulation\":\"256QAM\"},{\"max_bw_mhz\":4,\"modulation\":\"16QAM\"},"
+        "{\"max_bw_mhz\":6,\"modulation\":\"QPSK\"}]},"
+        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":[2,6]},"
+        "\"outputs\":{\"stream\":\"/stream.ts\",\"forward\":\"/api/forward\",\"spectrum_service\":\"/api/spectrum_service\"},"
+        "\"standard\":\"/api/standard\"}",
+        dev_name, have_fpga ? "true" : "false", (unsigned)cap,
+        (f && f->hw_fec_ok) ? "true" : "false", (f && f->tps_ok) ? "true" : "false", (f && f->mer_ok) ? "true" : "false",
+        have_t2 ? ",\"dvbt2\"" : "", (have_fpga && f->chan_sel_ok) ? ",2" : "",
+        (have_fpga && f->smooth_ok) ? ",3,5,7" : "",
+        g_fec_qam ? "\"QPSK\",\"16-QAM\",\"64-QAM\"" : "\"QPSK\"",
+        g_fec_all_rates ? "\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"" : "\"1/2\",\"2/3\"",
+        (f && f->tps_ok && f->hw_fec_en) ? "true" : "false", (f && f->fec_auto_default) ? "true" : "false",
+        have_t2 ? "true" : "false", have_t2 ? T2_LIVE_BW_JSON : "[]", (f && f->t2be_ok) ? "true" : "false");
+}
+
 static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, -1 = neither
     if (!strcasecmp(s, "dvbt") || !strcasecmp(s, "dvb-t")) return 0;
     if (!strcasecmp(s, "dvbt2") || !strcasecmp(s, "dvb-t2")) return 1;
@@ -1613,7 +1648,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     snprintf(caps_json, sizeof(caps_json),
              "{\"modulations\":[%s],\"code_rates\":[%s],"
              "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],"
-             "\"hierarchical\":false,\"bandwidths_mhz\":[2,4,6,7,8],"
+             "\"hierarchical\":false,\"bandwidths_mhz\":[1,1.7,2,3,4,5,6,7,8],"
              "\"hw_fec\":%s,\"tps\":%s,\"mer\":%s}",
              g_fec_qam ? "\"QPSK\",\"16-QAM\",\"64-QAM\"" : "\"QPSK\"",
              all_rates ? "\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"" : "\"1/2\",\"2/3\"",
@@ -2482,6 +2517,10 @@ static void* http_worker_fn(void* arg) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/standard") == 0) {
                 char jbuf[256];
                 rx_standard_json(w, jbuf, sizeof(jbuf));
+                send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/capabilities") == 0) {
+                char jbuf[2048];
+                rx_caps_json(w, jbuf, sizeof(jbuf));
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/standard") == 0) {
                 // The input standard, and the bandwidth when given; frequency, gain and RF port stay (doc/dvbt_api_standard.md)

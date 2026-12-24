@@ -3752,6 +3752,48 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     return n;
 }
 
+// GET /api/tx/capabilities (doc/dvbt_api_capabilities.md): what this board and bitstream can transmit, for a
+// program that fills its lists from the board. Nothing here changes while the daemon runs, except that a
+// list follows the bitstream found at start. Each entry comes from the test that refuses a request.
+static int tx_caps_json(TxDaemon* d, char* out, size_t sz) {
+    pthread_mutex_lock(&d->lock);
+    const TxFpga* f = d->fpga;
+    int have_fpga = (f && f->regs) ? 1 : 0;
+    uint32_t cap = have_fpga ? f->cap_ver : 0U;
+    int have_t2 = tx_fpga_has_t2(f), have_v5 = tx_fpga_has_v5(f), hw_fec = tx_fpga_has_hw_fec(f);
+    int full = (!have_fpga || (cap & 0x20U)) ? 1 : 0;    // 3 to 8 MHz: refused at key-up without CAP_VER bit 5
+    int port2 = (f && f->chan_sel_ok) ? 1 : 0;
+    int udp = d->udp_port, tcp = d->tcp_port, rtmp = d->rtmp_port;
+    pthread_mutex_unlock(&d->lock);
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
+    const char* bws = full ? "[1,1.7,2,3,4,5,6,7,8]" : "[1,1.7,2]";
+    return snprintf(out, sz,
+        "{\"ok\":true,\"schema\":1,\"role\":\"tx\",\"device_name\":\"%s\","
+        "\"fpga\":{\"present\":%s,\"cap_ver\":\"0x%08X\",\"hw_fec\":%s},"
+        "\"standards\":[\"dvbt\"%s],"
+        "\"freq_mhz\":{\"min\":70,\"max\":6000},\"atten_db\":{\"min\":-89,\"max\":0},\"rf_ports\":[1%s],"
+        "\"bandwidths_mhz\":%s,"
+        "\"dvbt\":{\"bandwidths_mhz\":%s,\"modulations\":[\"QPSK\"%s],"
+        "\"code_rates\":[\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"]},"
+        "\"dvbt2\":{\"supported\":%s,\"bandwidths_mhz\":%s,"
+        "\"modulations\":[\"QPSK\",\"16QAM\",\"64QAM\",\"256QAM\"],"
+        "\"code_rates\":[\"1/2\",\"3/5\",\"2/3\",\"3/4\",\"4/5\",\"5/6\"],\"lite_code_rates\":[\"1/3\",\"2/5\"],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],"
+        "\"pilot_patterns\":[0,1,2,3,4,5,7],\"frame_ms\":{\"min\":10,\"max\":250},\"time_interleaving\":true},"
+        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":[2,6]},"
+        "\"inputs\":{\"rtmp_port\":%d,\"udp_port\":%d,\"tcp_port\":%d,\"websocket\":\"/ws/tx\",\"cards\":\"/api/tx/cards\"},"
+        "\"mux\":{\"services\":%d,\"feed_slots\":[1,2,3],\"feeds\":\"/api/repeater/feeds\"},"
+        "\"output_stream\":{\"path\":\"/stream.ts\",\"max_clients\":%d,\"needs_on_air\":true},"
+        "\"modes\":\"/api/tx/modes\",\"standard\":\"/api/tx/standard\"}",
+        dev_name, have_fpga ? "true" : "false", (unsigned)cap, hw_fec ? "true" : "false",
+        have_t2 ? ",\"dvbt2\"" : "", port2 ? ",2" : "", bws,
+        bws, have_v5 ? ",\"16QAM\",\"64QAM\"" : "",
+        have_t2 ? "true" : "false", have_t2 ? bws : "[]",
+        rtmp, udp, tcp, MUX_MAX_SRC, TAP_MAX_CLIENTS);
+}
+
 // GET /api/repeater/status and the reply of POST /api/repeater/mode
 static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     pthread_mutex_lock(&d->lock);
@@ -6944,6 +6986,10 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
                 char j[6144];
                 tx_modes_json(&g_tx, raw_path, j, sizeof(j));
+                send_json(cfd, j);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/capabilities") == 0) {
+                char j[2048];
+                tx_caps_json(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/cards") == 0) {
                 char a[4096], j[4200];                      // the test cards on the SD card, with their codec
