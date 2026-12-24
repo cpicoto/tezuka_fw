@@ -300,7 +300,7 @@ static inline int aux_card_pump_src(AuxCard* c, Mux* m, int64_t now_ns, int si) 
         int64_t tt = aux_card_next_t27(c);
         int64_t t_ns = c->t0_ns + tt * 1000 / 27;
         if (t_ns > now_ns) break;
-        if (now_ns - t_ns > 1000000000LL) {       // more than 1 s behind (stalled): re-anchor on now
+        if (now_ns - t_ns > 1000000000LL + m->hold_ns) {   // more than 1 s behind (stalled): re-anchor on now
             c->t0_ns = now_ns - tt * 1000 / 27;
             t_ns = now_ns;
         }

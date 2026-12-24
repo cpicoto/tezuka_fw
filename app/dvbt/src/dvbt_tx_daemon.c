@@ -1647,6 +1647,7 @@ static void* tx_mod_thread(void* arg) {
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
+    int64_t  mux_hold_ns = 0;     // narrow channels: how far ahead of the air the packets are taken (mux_set_hold)
     static AuxCard tx_card;       // the test card file, played at its own speed (dvbt_aux.h)
     int      card_on = 0;         // it could be loaded; else the file goes out packet by packet (f_ts)
     int64_t  card_slot = 0;       // output packets since key-up
@@ -2080,6 +2081,16 @@ static void* tx_mod_thread(void* arg) {
                 batch_target = want_syms;
                 blk_bytes = (uint32_t)(want_syms * cur_sym_words * (int)sizeof(uint32_t));
             }
+            // A narrow channel takes the packets of a T2 frame, or of a DMA block, in one go and up to seconds ahead
+            mux_hold_ns = 0;
+            if (dvbt_narrow_find(bw)) {
+                double burst_s = t2_on ? (double)dvbt2_mod_cfg_frame_samples(&t2.f->cfg) / dvbt2_mod_fs_hz(bw)
+                               : use_hw_tx_fec ? (double)batch_target * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)
+                               : (double)batch_target / (dvbt_bw_exact_mhz(bw) * (8000000.0 / 7.0) / (2048.0 + (double)gi_samps[gi & 3]));
+                double queued = (double)dma_blocks * (t2_on ? (double)t2_blk_words / (double)t2.frame_words : 1.0);
+                mux_hold_ns = (int64_t)(1e9 * (burst_s * (1.0 + queued) + MUX_NB_SI_SLOTS * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)));
+            }
+            mux_set_hold(&g_mux, mux_hold_ns);
             if (iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, blk_bytes, dma_blocks,
                                 g_tx_port_live == 2 ? 2 : 0) == 0) {
                 use_direct_dma = 1;
@@ -2177,11 +2188,9 @@ static void* tx_mod_thread(void* arg) {
                 // CBR slot clock (re-anchored if it ever drifts far from real time)
                 int mr = dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
                 int64_t now_ns = mux_now_ns();
-                // DVB-T2 takes the packets of a whole frame in one go: up to 2 s in the narrow channels
-                const int64_t t2_ahead_ns = t2_on && dvbt_narrow_find(bw) ? (int64_t)(2e9 * dvbt_narrow_t2_limit_s(bw)) : 0;
                 if (!mux_t0) { mux_t0 = now_ns + 30000000LL; mux_k = 0; }
                 int64_t t_slot = mux_t0 + (int64_t)((double)mux_k * 1504.0e9 / (double)(mr > 0 ? mr : 1));
-                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL + t2_ahead_ns) {
+                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL + mux_hold_ns) {
                     fprintf(stderr, "[mux] slot clock re-anchored (%.0f ms off)\n", (double)(t_slot - now_ns) / 1e6);
                     mux_t0 = now_ns + 30000000LL; mux_k = 0; t_slot = mux_t0;
                 }
