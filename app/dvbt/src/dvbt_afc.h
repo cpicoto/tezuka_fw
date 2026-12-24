@@ -10,7 +10,9 @@
 //
 // An equalizer lock is not yet the signal: beside a signal, at an offset where only a part of it is in the
 // channel, the equalizer can lock on what looks like pilots (seen at 32 kHz, 1404 carriers off, MER 6 dB, for
-// ever). So a lock must bring TPS or packets within RX_AFC_SURE symbols, or the search goes on. Header-only, no hardware access: host-tested by test/tb_afc.c.
+// ever). So a lock must bring TPS or packets within RX_AFC_SURE symbols, or the search goes on.
+//
+// Header-only, no hardware access: host-tested by test/tb_afc.c.
 #ifndef DVBT_AFC_H
 #define DVBT_AFC_H
 

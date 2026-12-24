@@ -13,8 +13,9 @@
 // one the change fell into say nothing about the new value. Time alone only
 // decides when no frame comes at all. The search starts from the last offset
 // that gave good frames, or from the one the daemon knows of this transmitter: the values up to
-// max from 0 are tried and, if the start is further off than that, those up to max from there. In the narrower channels a usual crystal can be
-// further off than that, so every third round is a wide one (t2_search_max()).
+// max from 0 are tried and, if the start is further off than that, those up to max from there. In
+// the narrower channels a usual crystal can be further off, so every third round is a wide one
+// (t2_search_max()).
 //
 // The DMA ring can hold more than those frames when the reader is late. A try therefore begins to
 // count when the data is surely newer than the change: t2_search_block() is told of every block.
