@@ -1,6 +1,7 @@
 
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/DATV/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/dvbt/Config.in"
+source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/asl3-app-rpt/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/sdonly/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/maia-kmod/Config.in"
 source "$BR2_EXTERNAL_PLUTOSDR_PATH/package/maia-httpd/Config.in"
