@@ -16,6 +16,9 @@
 #define DVBT_GI_SEARCH_H
 
 #define GI_FAST_S       0.3   // gi_sync unlocked this long with a signal present: wrong guard interval
+// Narrow channels have long symbols (57.7 ms at 32 kHz): the times here are multiplied by this,
+// 1 for the widths of 1 MHz and more
+static double gi_fast_stretch = 1.0;
 #define GI_FAST_SIG_DB  3.0   // signal still present: AGC gain within this of its value at the last lock
 
 typedef struct {
@@ -48,7 +51,7 @@ static inline int gi_fast_step(GiFast* f, int cur_gi, int gi_locked, int signal,
     }
     if (gi_locked) { f->t_unl = 0.0; return -1; }    // this GI fits: wait for the equalizer (slow search times it)
     if (f->t_unl == 0.0) { f->t_unl = now; return -1; }
-    if (now - f->t_unl < GI_FAST_S) return -1;
+    if (now - f->t_unl < GI_FAST_S * gi_fast_stretch) return -1;
     f->t_unl = 0.0;
     f->left--;
     if (f->left == 0) return (cur_gi != f->start_gi) ? f->start_gi : -1;
