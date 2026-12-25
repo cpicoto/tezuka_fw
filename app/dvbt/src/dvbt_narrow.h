@@ -73,6 +73,20 @@ static inline int dvbt_bw_ratio(double bw_mhz, int x3) {
     return n ? 3 * n->cic : (x3 ? 3 : 1);
 }
 
+// DVB-T2 (dvbt2_mod.h): how many times longer than asked for a frame is made in a narrow channel.
+// P1 and the 8 P2 symbols take as many samples in every channel, so a frame of 64 ms would have room for them
+// alone, or not even for them. The duration grows as the width shrinks, and with it, below 250 kHz, the limit
+// of 250 ms: EN 302 755 has no such channels, and the shortest frame there is, 16 data symbols, lasts 0.36 s
+// at 128 kHz and 1.45 s at 32 kHz. The frame says in L1 how many symbols it has, as any other.
+static inline double dvbt_narrow_t2_stretch(double bw_mhz) {
+    const dvbt_narrow_t* n = dvbt_narrow_find(bw_mhz);
+    return n ? 1.0 / n->exact_mhz : 1.0;
+}
+static inline double dvbt_narrow_t2_limit_s(double bw_mhz) {
+    const double s = dvbt_narrow_t2_stretch(bw_mhz);
+    return s > 4.0 ? 0.250 * s / 4.0 : 0.250;
+}
+
 // Two widths are the same channel
 static inline int dvbt_bw_same(double a, double b) { return fabs(a - b) < 0.0045; }
 

@@ -139,6 +139,8 @@ typedef struct {
     size_t got;
     int expect_sym, frame_ok, l1_miss;
     int hold;                   // see dvbt2_demod_hold
+    void (*tap)(void* user, const uint32_t* rec);       // see dvbt2_demod_set_tap
+    void* tap_user;
     dvbt2_demod_l1_t* l1_seen;  // DVBT2_DEMOD_L1_KEEP of them
     int l1_next;                // the one to overwrite next
     // frames: job[sent % jobs] is being filled, those from `done` to `sent` wait for the decoder or
@@ -352,6 +354,12 @@ static inline void dvbt2_demod_set_async(dvbt2_demod_t* d, int frames, int wait)
 // have been changed since. An L1 that does not decode takes 90 ms and more on the Zynq, a frame 64 ms.
 static inline void dvbt2_demod_hold(dvbt2_demod_t* d, int on) { d->hold = on; }
 
+// fn sees every record that comes without a mode and without dvbt2_demod_hold: the search looks at them (dvbt2_offset.h)
+static inline void dvbt2_demod_set_tap(dvbt2_demod_t* d, void (*fn)(void* user, const uint32_t* rec), void* user) {
+    d->tap = fn;
+    d->tap_user = user;
+}
+
 // How much the decoder's thread gives way to others (nice value), before dvbt2_demod_set_async works
 static inline void dvbt2_demod_set_nice(dvbt2_demod_t* d, int add) { d->nice_ = add; }
 
@@ -443,6 +451,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
     dvbt2_demod_job_t* j;
     int sym, np;
     d->st.records++;
+    if (d->tap && !d->f && !d->hold) d->tap(d->tap_user, d->rec);
     sym = (int)(d->rec[0] & 0xfffu);
     if (sym == 0) {
         if (d->frame_ok && d->f && d->expect_sym > 0 && d->expect_sym < d->f->symbols) d->st.frames_broken++;

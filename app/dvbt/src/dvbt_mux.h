@@ -56,6 +56,15 @@
 #define MUX_Q_EXPIRE_NS 1500000000LL // scheduler: drop packets this far behind the output slot clock
                                      // (> MUX_Q_MAX_NS + the slot clock's max lead over real time, 1 s)
 #define MUX_RUN_NS      2000000000LL
+// A narrow channel takes its packets in bursts far apart (a DVB-T2 frame lasts 1.9 s at 32 kHz) and queues them
+// long before they go out. mux_set_hold() tells how long a packet may wait for that; the limits above and the
+// output PCR allow for it. The tables and the PCR-only packets get these shares of a channel of a few packets/s:
+#define MUX_NB_PAT_SLOTS 20          // PAT + PMT: at most one pair in this many packets
+#define MUX_NB_SDT_SLOTS 100         // SDT, NIT and EIT
+#define MUX_NB_TDT_SLOTS 400
+#define MUX_NB_DIR_SLOTS 200         // WW7T directory
+#define MUX_NB_PCR_SLOTS 10          // PCR-only packets
+#define MUX_NB_SI_SLOTS  12          // mux_set_hold() callers add this: all the tables at once, ahead of the media
 #define MUX_DATA_PID    0x0643
 #define MUX_CS_N        64           // recent PCR samples for the offset envelope
 #define MUX_CS_BLK      32           // 2 s blocks for the clock-rate fit (64 s)
@@ -119,6 +128,7 @@ typedef struct {
     int      map_gen;                // bumps whenever the ES map changes
     int      sess_gen;               // bumps when the source restarts (a new publisher session)
     int64_t  last_rx_ns;
+    int64_t  hold_ns;                // mux_set_hold(): 0 but in the narrow channels
     int      disc_pending;           // set the discontinuity flag on the next PCR (source restart)
     double   tokens_bits;
     int64_t  tok_ns;
@@ -187,6 +197,7 @@ typedef struct {
     int        aux_map_gen_sent;
     SiDelivery dv;
     int        muxrate_bps;
+    int64_t    hold_ns;              // mux_set_hold() (mod thread)
     // output state (mod thread)
     uint8_t    cc[8192];
     uint8_t    pend[64][188];
@@ -475,7 +486,7 @@ static inline void mux_cs_sample(MuxSource* s, uint64_t pcr27, int64_t t_ns) {
     s->pcr_last_raw = raw;
     double x = (raw + s->pcr_wraps * MUX_PCR_WRAP) / 0.027;                       // ns on the source clock
     double y = (double)t_ns;
-    if (s->cs_locked && fabs(y - (s->cs_off + s->cs_k * x)) > 5e8) {             // jump: restart
+    if (s->cs_locked && fabs(y - (s->cs_off + s->cs_k * x)) > 5e8 + (double)s->hold_ns) {             // jump: restart
         s->cs_n = 0; s->cs_head = 0; s->bn = 0; s->bhead = 0; s->blk_n = 0;   // the rings refill from 0
         s->cs_locked = 0; s->disc_pending = 1; s->cs_resets++;
     }
@@ -525,9 +536,10 @@ static inline void mux_cs_sample(MuxSource* s, uint64_t pcr27, int64_t t_ns) {
     s->cs_upd_ns = t_ns;
 }
 
-// output PCR (27 MHz, wrapped) for a packet leaving at t_slot_ns
+// output PCR (27 MHz, wrapped) for a packet leaving at t_slot_ns. It runs hold_ns late, as the packets do: their
+// time stamps would otherwise be in the past when they arrive.
 static inline uint64_t mux_cs_pcr(const MuxSource* s, int64_t t_slot_ns) {
-    double x = ((double)t_slot_ns - s->cs_off) / s->cs_k;      // ns on the source clock
+    double x = ((double)(t_slot_ns - s->hold_ns) - s->cs_off) / s->cs_k;      // ns on the source clock
     double p = fmod(x * 0.027, MUX_PCR_WRAP);
     if (p < 0) p += MUX_PCR_WRAP;
     return (uint64_t)llround(p) % (uint64_t)MUX_PCR_WRAP;
@@ -544,14 +556,14 @@ static inline void mux_drop_ovf(MuxSource* s, const uint8_t* p, int64_t t_ns) {
     if (e) e->drop_pkts++; else s->ovf_other_pkts++;
     s->drop_pkts++;
     s->ovf_pkts++;
-    if (!s->ovf_last_ns || t_ns - s->ovf_last_ns > MUX_OVF_GAP_NS) { s->ovf_t0_ns = t_ns; s->ovf_episodes++; }
+    if (!s->ovf_last_ns || t_ns - s->ovf_last_ns > MUX_OVF_GAP_NS + s->hold_ns) { s->ovf_t0_ns = t_ns; s->ovf_episodes++; }
     if (!s->ovf_last_ns || t_ns > s->ovf_last_ns) s->ovf_last_ns = t_ns;
 }
 
 // Overload state of a source at time now (caller holds s->lock): 1 while it has been dropping for at least
 // MUX_OVF_MIN_NS and the last drop is no older than MUX_OVF_GAP_NS. *secs: length of the episode so far.
 static inline int mux_src_overload(const MuxSource* s, int64_t now, double* secs) {
-    int on = s->ovf_last_ns && now - s->ovf_last_ns <= MUX_OVF_GAP_NS &&
+    int on = s->ovf_last_ns && now - s->ovf_last_ns <= MUX_OVF_GAP_NS + s->hold_ns &&
              s->ovf_last_ns - s->ovf_t0_ns >= MUX_OVF_MIN_NS;
     if (secs) *secs = on ? (double)(s->ovf_last_ns - s->ovf_t0_ns) * 1e-9 : 0.0;
     return on;
@@ -573,7 +585,7 @@ static inline int mux_overload_get(Mux* m, int si, double* secs, uint64_t* drops
 static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* pkts, int n, int64_t t_ns) {
     int si = first_service ? 0 : 1;
     pthread_mutex_lock(&s->lock);
-    if (s->last_rx_ns && t_ns - s->last_rx_ns > 1000000000LL) {    // source restarted: a new session
+    if (s->last_rx_ns && t_ns - s->last_rx_ns > 1000000000LL + s->hold_ns) {    // source restarted: a new session
         s->disc_pending = 1;
         s->sess_gen++;
         s->in_pmt_crc = 0;                           // re-read its PMT even if PID and version are the same
@@ -599,7 +611,7 @@ static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* 
         q->t_ns = t_ns;
         s->q_count++;
     }
-    while (s->q_count > 0 && t_ns - s->q[s->q_head].t_ns > MUX_Q_MAX_NS) {   // too old: shed
+    while (s->q_count > 0 && t_ns - s->q[s->q_head].t_ns > MUX_Q_MAX_NS + s->hold_ns) {   // too old: shed
         mux_drop_ovf(s, s->q[s->q_head].pkt, t_ns);
         s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
     }
@@ -640,7 +652,7 @@ static inline void mux_aux_restart(Mux* m, const char* origin) {
 
 // caller holds s->lock (last_rx_ns is written by the ingest threads under it)
 static inline int mux_src_running(const MuxSource* s, int64_t now) {
-    return s->enabled && s->last_rx_ns && (now - s->last_rx_ns) < MUX_RUN_NS;
+    return s->enabled && s->last_rx_ns && (now - s->last_rx_ns) < MUX_RUN_NS + s->hold_ns;
 }
 
 // for callers that hold only the mux lock
@@ -1084,7 +1096,18 @@ static inline int mux_aux_layout(Mux* m, int64_t now) {
 static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t now) {
     pthread_mutex_lock(&m->lock);
     int pps = m->muxrate_bps > 0 ? m->muxrate_bps / 1504 : 1300;
-    if (pps < 50) pps = 50;
+    int64_t iv_pat, iv_sdt, iv_tdt, iv_dir, pcr_gap_ns = MUX_PCR_GAP_NS;     // the first four in slots
+    if (pps < 50 && !m->hold_ns) pps = 50;
+    if (pps < 1) pps = 1;
+    iv_pat = pps / 10; iv_sdt = pps / 2; iv_tdt = pps * 5; iv_dir = pps;
+    if (m->hold_ns) {
+        if (iv_pat < MUX_NB_PAT_SLOTS) iv_pat = MUX_NB_PAT_SLOTS;
+        if (iv_sdt < MUX_NB_SDT_SLOTS) iv_sdt = MUX_NB_SDT_SLOTS;
+        if (iv_tdt < MUX_NB_TDT_SLOTS) iv_tdt = MUX_NB_TDT_SLOTS;
+        if (iv_dir < MUX_NB_DIR_SLOTS) iv_dir = MUX_NB_DIR_SLOTS;
+        int64_t g = (int64_t)MUX_NB_PCR_SLOTS * 1504000000000LL / (m->muxrate_bps > 0 ? m->muxrate_bps : 1504);
+        if (pcr_gap_ns < g) pcr_gap_ns = g;
+    }
     int64_t sl = m->slot++;
     // a source's ES map changed (first PMT, or a new version): signal it before any of its packets
     int remap = 0;
@@ -1101,13 +1124,13 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
         pthread_mutex_unlock(&a->lock);
         if (mux_aux_layout(m, t_slot_ns)) remap = 1;
     }
-    if (remap) { mux_emit_pat_pmt(m); m->next_pat = sl + pps / 10; m->pend_remap = 1; }
+    if (remap) { mux_emit_pat_pmt(m); m->next_pat = sl + iv_pat; m->pend_remap = 1; }
     if (m->pend_count == 0) {
-        if (sl >= m->next_pat) { mux_emit_pat_pmt(m); m->next_pat = sl + pps / 10; }
-        else if (sl >= m->next_sdt) { mux_emit_sdt_nit_eit(m, t_slot_ns, now); m->next_sdt = sl + pps / 2; }
-        else if (sl >= m->next_tdt) { mux_emit_time(m, now); m->next_tdt = sl + pps * 5; }
+        if (sl >= m->next_pat) { mux_emit_pat_pmt(m); m->next_pat = sl + iv_pat; }
+        else if (sl >= m->next_sdt) { mux_emit_sdt_nit_eit(m, t_slot_ns, now); m->next_sdt = sl + iv_sdt; }
+        else if (sl >= m->next_tdt) { mux_emit_time(m, now); m->next_tdt = sl + iv_tdt; }
     }
-    if (!m->dir_len && sl >= m->next_dir) { mux_emit_directory(m, t_slot_ns); m->next_dir = sl + pps; }
+    if (!m->dir_len && sl >= m->next_dir) { mux_emit_directory(m, t_slot_ns); m->next_dir = sl + iv_dir; }
     // PCR-only packet for a source whose PCRs are further apart than MUX_PCR_GAP_NS. It may interrupt an
     // SI burst (different PIDs), so a long carousel never pushes a PCR past 40 ms; not while a changed
     // PMT is still queued (its PCR PID may be new).
@@ -1121,7 +1144,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             int gen_ok = is_aux ? (s->map_gen == m->aux_map_gen_sent) : (s->map_gen == m->map_gen_sent[i]);
             int due = s->cs_locked && s->out_pcr_pid && gen_ok &&
                       mux_src_running(s, t_slot_ns) &&
-                      s->last_pcr_slot_ns && (t_slot_ns - s->last_pcr_slot_ns) > MUX_PCR_GAP_NS;
+                      s->last_pcr_slot_ns && (t_slot_ns - s->last_pcr_slot_ns) > pcr_gap_ns;
             if (due) {
                 uint16_t opid = s->out_pcr_pid;
                 memset(out, 0xFF, 188);
@@ -1162,7 +1185,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             sess = m->src[0].sess_gen;
             pthread_mutex_unlock(&m->src[0].lock);
         }
-        if (sess != m->data_trk_sess || t_slot_ns - m->data_trk_ns > MUX_DATA_SEC_STALE_NS) {
+        if (sess != m->data_trk_sess || t_slot_ns - m->data_trk_ns > MUX_DATA_SEC_STALE_NS + m->hold_ns) {
             m->data_trk.rem = 0; m->data_trk.hn = 0;
         }
     }
@@ -1191,7 +1214,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             if (is_aux ? (pass == 0 || !m->lay_aux) : (!s->enabled || (pass == 0) != (s->priority != 0))) continue;
             if (i == 0 && m->lay_aux && !m->lay_main) continue;   // the aux input stands in for it on 0x641
             pthread_mutex_lock(&s->lock);
-            while (s->q_count > 0 && t_slot_ns - s->q[s->q_head].t_ns > MUX_Q_EXPIRE_NS) {
+            while (s->q_count > 0 && t_slot_ns - s->q[s->q_head].t_ns > MUX_Q_EXPIRE_NS + s->hold_ns) {
                 mux_drop_ovf(s, s->q[s->q_head].pkt, t_slot_ns);
                 s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
             }
@@ -1255,7 +1278,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             uint64_t apcr;
             if (mux_pcr_get(out, &apcr)) {
                 if (main_clk.locked) {
-                    double x = ((double)t_slot_ns - main_clk.off) / main_clk.k;   // as mux_cs_pcr()
+                    double x = ((double)(t_slot_ns - m->hold_ns) - main_clk.off) / main_clk.k;   // as mux_cs_pcr()
                     double pp = fmod(x * 0.027, MUX_PCR_WRAP);
                     if (pp < 0) pp += MUX_PCR_WRAP;
                     mux_pcr_set(out, (uint64_t)llround(pp) % (uint64_t)MUX_PCR_WRAP);
@@ -1278,7 +1301,10 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             int64_t d = t_slot_ns - q->t_ns;                 // queue delay (stats)
             if (d < 0) d = 0;
             if (s->cs_locked) mux_pcr_set(out, mux_cs_pcr(s, t_slot_ns));
-            else mux_pcr_set(out, pcr + (uint64_t)((d * 27) / 1000));   // before lock: queue-delay re-stamp
+            else {                                           // before lock: queue-delay re-stamp
+                int64_t v = (int64_t)pcr + ((d - s->hold_ns) * 27) / 1000;
+                mux_pcr_set(out, (uint64_t)(v < 0 ? v + (int64_t)MUX_PCR_WRAP : v));
+            }
             if (s->disc_pending) { out[5] |= 0x80; s->disc_pending = 0; }   // discontinuity_indicator
             s->last_pcr_slot_ns = t_slot_ns;
             s->pcr_count++;
@@ -1301,6 +1327,24 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
 }
 
 // ---- helpers for the transmitter ----------------------------------------------------------------
+// At key-up: the longest time from the arrival of a packet to its slot that the output itself causes, that is one
+// burst (T2 frame or DMA block) and the bursts queued ahead, and MUX_NB_SI_SLOTS packets. 0 for the channels of
+// 1 MHz and more, where the limits have room for it.
+static inline void mux_set_hold(Mux* m, int64_t hold_ns) {
+    pthread_mutex_lock(&m->lock);
+    if (hold_ns != m->hold_ns) {
+        m->hold_ns = hold_ns;
+        for (int i = 0; i <= MUX_MAX_SRC; ++i) {
+            MuxSource* s = i < MUX_MAX_SRC ? &m->src[i] : &m->aux.s;
+            pthread_mutex_lock(&s->lock);
+            s->hold_ns = hold_ns;
+            s->disc_pending = 1;                         // the output PCR jumps with it
+            pthread_mutex_unlock(&s->lock);
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+}
+
 static inline int mux_enabled_count(Mux* m) {
     int n = 0;
     pthread_mutex_lock(&m->lock);

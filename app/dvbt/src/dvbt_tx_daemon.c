@@ -450,8 +450,10 @@ static long dvbt_bw_target_fs_hz(double bw_mhz) {
 
 // DVB-T2 is coded in software. Measured on both Zynq-7020 boards (dvbt2_bench, one core): the fastest mode,
 // 256-QAM 5/6, takes 39 % of real time at 6 MHz and 47 % at 8 MHz, so every width of the list runs live.
-#define T2_LIVE_BW_JSON "[1,1.7,2,3,4,5,6,7,8]"
-static int t2_bw_live(double bw_mhz) { return bw_mhz > 0.9 && bw_mhz < 8.05; }
+// The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
+static const char* t2_bw_json(void) { return g_tx_narrow ? "[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6,7,8]" : "[1,1.7,2,3,4,5,6,7,8]"; }
+static int t2_bw_live(double bw_mhz) { return tx_bw_narrow_ok(bw_mhz) || (bw_mhz > 0.9 && bw_mhz < 8.05); }
+#define T2_BW_ERR_FMT "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 does not transmit in this width on this board (t2_bandwidths_mhz lists the widths).\"}"
 
 static int parse_fec_code(const char* s, int def_code) {
     if (!s || !s[0]) return def_code;
@@ -1645,6 +1647,7 @@ static void* tx_mod_thread(void* arg) {
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
+    int64_t  mux_hold_ns = 0;     // narrow channels: how far ahead of the air the packets are taken (mux_set_hold)
     static AuxCard tx_card;       // the test card file, played at its own speed (dvbt_aux.h)
     int      card_on = 0;         // it could be loaded; else the file goes out packet by packet (f_ts)
     int64_t  card_slot = 0;       // output packets since key-up
@@ -1965,7 +1968,7 @@ static void* tx_mod_thread(void* arg) {
                     if (t2rc == -9)
                         snprintf(d->status_msg, sizeof(d->status_msg), "Error: this FPGA bitstream has no DVB-T2 mode; update the bitstream");
                     else if (t2rc == -10)
-                        snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 at %.3g MHz is too wide for this board; use 1 to 8 MHz", bw);
+                        snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 at %.3g MHz is not possible with this board and bitstream", bw);
                     else
                         snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 mode not usable (%s %s GI %s, code %d)",
                                  t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), gi_sel_to_str(gi), t2rc);
@@ -2078,6 +2081,16 @@ static void* tx_mod_thread(void* arg) {
                 batch_target = want_syms;
                 blk_bytes = (uint32_t)(want_syms * cur_sym_words * (int)sizeof(uint32_t));
             }
+            // A narrow channel takes the packets of a T2 frame, or of a DMA block, in one go and up to seconds ahead
+            mux_hold_ns = 0;
+            if (dvbt_narrow_find(bw)) {
+                double burst_s = t2_on ? (double)dvbt2_mod_cfg_frame_samples(&t2.f->cfg) / dvbt2_mod_fs_hz(bw)
+                               : use_hw_tx_fec ? (double)batch_target * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)
+                               : (double)batch_target / (dvbt_bw_exact_mhz(bw) * (8000000.0 / 7.0) / (2048.0 + (double)gi_samps[gi & 3]));
+                double queued = (double)dma_blocks * (t2_on ? (double)t2_blk_words / (double)t2.frame_words : 1.0);
+                mux_hold_ns = (int64_t)(1e9 * (burst_s * (1.0 + queued) + MUX_NB_SI_SLOTS * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)));
+            }
+            mux_set_hold(&g_mux, mux_hold_ns);
             if (iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, blk_bytes, dma_blocks,
                                 g_tx_port_live == 2 ? 2 : 0) == 0) {
                 use_direct_dma = 1;
@@ -2177,7 +2190,7 @@ static void* tx_mod_thread(void* arg) {
                 int64_t now_ns = mux_now_ns();
                 if (!mux_t0) { mux_t0 = now_ns + 30000000LL; mux_k = 0; }
                 int64_t t_slot = mux_t0 + (int64_t)((double)mux_k * 1504.0e9 / (double)(mr > 0 ? mr : 1));
-                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL) {
+                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL + mux_hold_ns) {
                     fprintf(stderr, "[mux] slot clock re-anchored (%.0f ms off)\n", (double)(t_slot - now_ns) / 1e6);
                     mux_t0 = now_ns + 30000000LL; mux_k = 0; t_slot = mux_t0;
                 }
@@ -2585,7 +2598,7 @@ static void tx_rf_prefs_load(TxDaemon* d) {
             g_tx_standard = 0;
         }
         // DVB-T starts at 2 MHz, as it always has
-        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && v >= 0.95 && t2_bw_live(v)) d->bw_mhz = normalize_bw_mhz(v);
+        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && t2_bw_live(v)) d->bw_mhz = normalize_bw_mhz(v);
         if (json_get_double(buf, "t2_mod", &v) == 0 && v >= 0.0 && v <= 3.0) g_t2_mod = (int)v;
         if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 7.0) g_t2_cod = (int)v;
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
@@ -3662,11 +3675,11 @@ static void tx_standard_json(TxDaemon* d, char* out, size_t sz) {
     int t2 = (g_tx_standard == 1), have = tx_fpga_has_t2(d->fpga);
     snprintf(out, sz,
              "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s],"
-             "\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ","
+             "\"t2_bandwidths_mhz\":%s,"
              "\"t2_modulation\":\"%s\",\"t2_rate\":\"%s\",\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,"
              "\"modulation\":\"%s\",\"fec_rate\":\"%s\",\"bw_mhz\":%.3g,\"gi_str\":\"%s\","
              "\"muxrate_bps\":%d,\"on_air\":%s}",
-             t2 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "",
+             t2 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "", t2_bw_json(),
              t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), g_t2_pp, g_t2_frame_ms, g_t2_ti,
              mod_code_to_str(d->mod_code), fec_code_to_str(d->fec_code), d->bw_mhz, gi_sel_to_str(d->gi_sel),
              dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code), d->on_air ? "true" : "false");
@@ -3704,7 +3717,7 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
         snprintf(out, sz, "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 transmit mode.\"}");
         rc = 409;
     } else if (std == 1 && !t2_bw_live(bw)) {
-        snprintf(out, sz, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 transmits at 1, 1.7 and 2 to 8 MHz on this board.\"}");
+        snprintf(out, sz, T2_BW_ERR_FMT, t2_bw_json());
         rc = 409;
     } else if (diff && (d->on_air || d->keying)) {
         snprintf(out, sz, "{\"ok\":false,\"code\":\"on_air\",\"on_air\":true,\"error\":\"Stop transmitting before changing the standard.\"}");
@@ -3743,8 +3756,8 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     if (q && (v = strstr(q, "gi_sel=")) != NULL && v[7] >= '0' && v[7] <= '3') gi = v[7] - '0';
     int n = snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"bw_mhz\":%.3g,\"gi_sel\":%d,\"gi_str\":\"%s\",\"supported\":%s,",
                      t2 ? "dvbt2" : "dvbt", bw, gi, gi_sel_to_str(gi), (!t2 || have_t2) ? "true" : "false");
-    if (t2) n += snprintf(out + n, sz - (size_t)n, "\"pp_setting\":%d,\"frame_ms\":%d,\"bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"live\":%s,",
-                         g_t2_pp, g_t2_frame_ms, t2_bw_live(bw) ? "true" : "false");
+    if (t2) n += snprintf(out + n, sz - (size_t)n, "\"pp_setting\":%d,\"frame_ms\":%d,\"bandwidths_mhz\":%s,\"live\":%s,",
+                         g_t2_pp, g_t2_frame_ms, t2_bw_json(), t2_bw_live(bw) ? "true" : "false");
     n += snprintf(out + n, sz - (size_t)n, "\"modes\":[");
     int cnt = 0;
     if (t2) {
@@ -7043,7 +7056,9 @@ int main(int argc, char** argv) {
                             send_json_ex(cfd, 409, "Conflict", NULL,
                                          "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 transmit mode.\"}");
                         } else if ((has_std_s ? tx_standard_parse(std_s) : g_tx_standard) == 1 && !t2_bw_live(normalize_bw_mhz(req_bw))) {
-                            send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 transmits at 1, 1.7 and 2 to 8 MHz on this board.\"}");
+                            char ebw[320];
+                            snprintf(ebw, sizeof(ebw), T2_BW_ERR_FMT, t2_bw_json());
+                            send_json_ex(cfd, 409, "Conflict", NULL, ebw);
                         } else if (req_mod > DVBT_MOD_QPSK && !tx_fpga_has_v5(g_tx.fpga)) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"16-QAM and 64-QAM require FPGA v5 bitstream (current FPGA v4 supports QPSK).\"}");

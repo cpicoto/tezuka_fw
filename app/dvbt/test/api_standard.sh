@@ -242,6 +242,8 @@ LO=$IIO/out_altvoltage0_RX_LO_frequency
 rm -f $F /boot/dvbt/rx_last.json /boot/dvbt/rx_offset; radio_boot; start 000700FF 0006007F; sleep 1
 t "rx: no narrow channels without them in the bitstream" 200 "0.333 not in j['capabilities']['bandwidths_mhz']" $RXP /api/status
 t "tx: the same" 200 "not j['fpga']['narrow']" $TXP /api/tx/status
+t "tx: DVB-T2 does not list them" 200 "j['t2_bandwidths_mhz'][0]==1" $TXP /api/tx/standard
+t "rx: the same" 200 "j['t2_bandwidths_mhz'][0]==1" $RXP /api/standard
 t "tx: 256 kHz refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.256}'
 stop; rm -f $F; radio_boot; start 000703FF 000600FF; sleep 1
 t "rx: narrow channels listed" 200 "all(b in j['capabilities']['bandwidths_mhz'] for b in (0.032,0.064,0.128,0.256,0.333))" $RXP /api/status
@@ -250,7 +252,16 @@ for b in 0.032:24128 0.064:48257 0.128:96513 0.256:193027 0.333:251337; do
     t "tx: ${b%:*} MHz" 200 "j['bw_mhz']==${b%:*}" $TXP /api/tx/standard "{\"standard\":\"dvbt\",\"bw_mhz\":${b%:*}}"
     t "tx: its rate" 200 "[m['muxrate_bps'] for m in j['modes'] if (m['modulation'],m['rate'])==('QPSK','1/2')]==[${b#*:}]" $TXP "/api/tx/modes?standard=dvbt&bw_mhz=${b%:*}&gi_sel=0"
 done
-t "tx: DVB-T2 in a narrow channel refused" 409 "j['code']=='t2_bandwidth'" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":0.256}'
+t "tx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:6]==[0.032,0.064,0.128,0.256,0.333,1]" $TXP /api/tx/standard
+for b in 0.032:18256 0.128:73025 0.333:179294; do   # QPSK 1/2, the rates of fpga/dvbt/sim/run_t2_narrow.sh
+    t "tx: DVB-T2 at ${b%:*} MHz" 200 "(j['standard'],j['bw_mhz'],j['muxrate_bps'])==('dvbt2',${b%:*},${b#*:})" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"t2_modulation\":\"QPSK\",\"t2_rate\":\"1/2\",\"bw_mhz\":${b%:*}}"
+done
+t "tx: its modes" 200 "j['live'] and len(j['modes'])==32 and all(16<=m['data_symbols']<=30 for m in j['modes'])" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=0.032&gi_sel=0"
+t "tx: back to DVB-T" 200 "j['standard']=='dvbt'" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.333}'
+t "rx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:6]==[0.032,0.064,0.128,0.256,0.333,1]" $RXP /api/standard
+t "rx: DVB-T2 at 256 kHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.256,"standard":"dvbt2"}'
+sleep 0.5; is "rx: DVB-T2 bit and CIC ratio 4 in CTRL" "$((0x$(ctrl 43C30000) >> 16 & 1)) $((0x$(ctrl 43C30000) >> 17 & 63))" "1 3"
+t "rx: back to DVB-T" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":6,"standard":"dvbt"}'
 t "rx: 333 kHz" 200 "j['bw_mhz']==0.333 and j['lo_offset_hz']==0" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.333}'
 is "rx: ratio 6 and shift 8 (3 bits more) in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 8"
 sleep 1.5; is "rx: without a signal the LO stays" "$(cat $LO)" 1265000000

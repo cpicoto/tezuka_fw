@@ -1231,20 +1231,19 @@ setInterval(pollSp, 3000);
 // This only shows what it found; the page never sends them.
 // DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
 // (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
-// Narrow channels (32 to 333 kHz) are DVB-T only and need a bitstream that has them.
+// Narrow channels (32 to 333 kHz) need a bitstream that has them.
 function isNarrowBw(v) { return Number(v) > 0 && Number(v) < 0.95; }
 function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1000)} kHz` : `${v} MHz`; }
 function bwHz(v) { return Math.abs(Number(v) - 0.333) < 0.0045 ? 1e6 / 3 : Number(v) * 1e6; }
-// ok: the board has them; t2: DVB-T2 is chosen. A choice that is not possible goes to 2 MHz.
-function limitNarrow(sel, ok, t2) {
+// ok: the board has them
+function limitNarrow(sel, ok) {
   [...sel.options].filter((o) => isNarrowBw(o.value)).forEach((o) => {
-    o.disabled = !ok || t2;
-    o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : t2 ? ' (DVB-T only)' : '');
+    o.disabled = !ok;
+    o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : '');
   });
-  if (isNarrowBw(sel.value) && t2) sel.value = '2';
 }
 let narrowOk = false;
-limitNarrow(document.getElementById('f-bw'), false, false);   // until the board says that it has them
+limitNarrow(document.getElementById('f-bw'), false);   // until the board says that it has them
 function limitBwForT2(sel, t2) {
   [...sel.options].forEach((o) => {
     const no = t2 && Number(o.value) > 6.1;
@@ -1252,7 +1251,7 @@ function limitBwForT2(sel, t2) {
     o.textContent = bwText(o.value) + (no ? ' (DVB-T only)' : '');
   });
   if (t2 && Number(sel.value) > 6.1) sel.value = '6';
-  limitNarrow(sel, narrowOk, t2);
+  limitNarrow(sel, narrowOk);
 }
 function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
 document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });

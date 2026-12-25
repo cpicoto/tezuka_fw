@@ -12,6 +12,7 @@
 //   tb T2.cf32 --ref IN.ts [--gi 0..3] [--snr dB] [--cfo carriers] [--icfo N] [--level rms]
 //      [--decim3] [--rx2] [--thr N] [--frames N] [--fftcfg HEX] [--lat clocks] [--bitrev]
 //      [--dvbt DVBT.cs16 [--dvbt-gi 0..3] [--dvbt-samples N]] [--no-t2]
+//      [--cic R:shift] [--words OUT.bin]
 //
 //   T2.cf32   2K SISO T2 samples from sim/grdtv/t2_tx_model.cpp (complex float, unit power)
 //   --gi      guard interval written to CTRL[2:1] for the T2 signal
@@ -20,6 +21,10 @@
 //             --icfo (software's job), the core finds the fraction (checked on CFO_INC)
 //   --level   RMS of the samples in LSB (default 400)
 //   --decim3  the 2 MHz path: samples interpolated by 3, CTRL[4]
+//   --cic     a narrow channel: T2.cf32 is instead the DAC output of tb_t2_narrow_tx (complex int16), 3 R
+//             samples per sample of the signal, and goes through the CIC decimator (CTRL[27:17]) and the 3x
+//             FIR. --snr is then the SNR in the channel: the noise is 3 R times as strong over the ADC rate
+//   --words   write the DMA words to this file
 //   --rx2     the T2 samples on the RX2 inputs (CTRL[5]), garbage on RX1
 //   --thr     P1 threshold written to T2_CFG (default: left at its reset value, checked to be 256)
 //   --frames  T2 frames that must decode (default 4 of the 5 in the signals of run_checks.sh)
@@ -140,6 +145,8 @@ int main(int argc, char** argv) {
     size_t dvbtSamples = 400000;
     double snr = 1e9, cfo = 0, level = 400;
     bool decim3 = false, rx2 = false, noT2 = false, bitrev = false;
+    int cicR = 0, cicShift = 0;
+    std::string wordsPath;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(2); } return std::string(argv[++i]); };
@@ -157,6 +164,8 @@ int main(int argc, char** argv) {
         else if (a == "--dvbt-gi") dvbtGi = atoi(val().c_str()) & 3;
         else if (a == "--dvbt-samples") dvbtSamples = strtoull(val().c_str(), nullptr, 10);
         else if (a == "--decim3") decim3 = true;
+        else if (a == "--cic") { std::string v = val(); if (sscanf(v.c_str(), "%d:%d", &cicR, &cicShift) != 2) return 2; decim3 = true; }
+        else if (a == "--words") wordsPath = val();
         else if (a == "--rx2") rx2 = true;
         else if (a == "--no-t2") noT2 = true;
         else if (a == "--bitrev") bitrev = true;
@@ -176,23 +185,31 @@ int main(int argc, char** argv) {
     std::vector<int16_t> t2i, t2q;
     size_t t2Signal = 0;   // samples before the zeros that flush the pipeline
     if (!noT2) {
-        auto src = load<dvbt2_cf>(in);
-        std::vector<cd> x(src.size());
-        for (size_t n = 0; n < src.size(); n++) x[n] = cd(src[n].re, src[n].im);
+        std::vector<cd> x;
+        if (cicR) {
+            auto src = load<int16_t>(in);
+            x.resize(src.size() / 2);
+            for (size_t n = 0; n < x.size(); n++) x[n] = cd(src[2 * n], src[2 * n + 1]);
+        } else {
+            auto src = load<dvbt2_cf>(in);
+            x.resize(src.size());
+            for (size_t n = 0; n < src.size(); n++) x[n] = cd(src[n].re, src[n].im);
+        }
+        const double os = cicR ? 3.0 * cicR : 1.0;   // samples here per sample of the signal
         double p = 0;
         for (auto& v : x) p += std::norm(v);
         p /= (double)x.size();
         if (cfo != 0)
-            for (size_t n = 0; n < x.size(); n++) x[n] *= std::polar(1.0, 2.0 * M_PI * cfo * (double)n / DVBT2_FFT);
+            for (size_t n = 0; n < x.size(); n++) x[n] *= std::polar(1.0, 2.0 * M_PI * cfo * (double)n / (DVBT2_FFT * os));
         if (snr < 1e8) {
             std::mt19937 rng(4321);
-            std::normal_distribution<double> g(0.0, std::sqrt(0.5 * p * std::pow(10.0, -snr / 10.0)));
+            std::normal_distribution<double> g(0.0, std::sqrt(0.5 * p * os * std::pow(10.0, -snr / 10.0)));
             for (auto& v : x) v += cd(g(rng), g(rng));
         }
-        if (decim3) x = resample(x, 1.0 / 3.0);
+        if (decim3 && !cicR) x = resample(x, 1.0 / 3.0);
         double sc = level / std::sqrt(p);
         t2Signal = x.size();
-        size_t flush = decim3 ? 36000 : 12000;
+        size_t flush = cicR ? (size_t)12000 * 3 * (size_t)cicR : decim3 ? 36000 : 12000;
         t2i.assign(x.size() + flush, 0);
         t2q.assign(x.size() + flush, 0);
         for (size_t n = 0; n < x.size(); n++) {
@@ -416,7 +433,8 @@ int main(int argc, char** argv) {
         int cfgCount0 = fftCfgCount;
         uint32_t t2cfg = ((uint32_t)(thr < 0 ? 256 : thr) << 8) | (uint32_t)(uint8_t)(int8_t)icfo;
         if (thr >= 0 || icfo != 0) axi_write(R_T2_CFG, t2cfg);
-        uint32_t ctrl = 0x10001u | ((uint32_t)gi << 1) | (decim3 ? 0x10u : 0u) | (rx2 ? 0x20u : 0u);
+        uint32_t ctrl = 0x10001u | ((uint32_t)gi << 1) | (decim3 ? 0x10u : 0u) | (rx2 ? 0x20u : 0u) |
+                        (cicR ? ((uint32_t)(cicR - 1) << 17) | ((uint32_t)cicShift << 23) : 0u);
         axi_write(R_CTRL, ctrl);   // from DVB-T (when --dvbt) straight to T2: no soft reset
         uint32_t rbCtrl = axi_read(R_CTRL), rbCfg = axi_read(R_T2_CFG);
         check(rbCtrl == ctrl && rbCfg == t2cfg, "CTRL reads 0x%08X (written 0x%08X), T2_CFG reads 0x%08X (expected 0x%08X)", rbCtrl, ctrl, rbCfg, t2cfg);
@@ -429,11 +447,13 @@ int main(int argc, char** argv) {
         // status polled while the samples run, as the daemon does; the words go to the demodulator in pieces
         uint32_t lastRec = 0, lastP1 = 0, stEnd = 0, t2sEnd = 0, cfoEnd = 0, peakEnd = 0;
         size_t words = 0;
+        FILE* fw = wordsPath.empty() ? nullptr : fopen(wordsPath.c_str(), "wb");
         int polls = 0, pollBad = 0;
         bool endRead = false;
         auto drain = [&]() {
             size_t got = dvbt2_demod_push(dm, dma.data(), dma.size(), buf.data(), buf.size());
             words += dma.size();
+            if (fw) fwrite(dma.data(), 4, dma.size(), fw);
             dma.clear();
             ts.insert(ts.end(), buf.begin(), buf.begin() + (long)got);
             while ((got = dvbt2_demod_push(dm, nullptr, 0, buf.data(), buf.size())) != 0) ts.insert(ts.end(), buf.begin(), buf.begin() + (long)got);
@@ -460,6 +480,7 @@ int main(int argc, char** argv) {
         settle();
         uint32_t t2s = axi_read(R_T2_STAT), p1peak = axi_read(R_T2_PEAK), rec = axi_read(R_T2_REC), drop = axi_read(R_T2_DROP);
         uint32_t syms = axi_read(R_SYMS), dw = axi_read(R_DMA), st = axi_read(R_STATUS);
+        if (fw) fclose(fw);
         const dvbt2_demod_status_t* s = dvbt2_demod_status(dm);
         double cfoEst = (double)(int32_t)cfoEnd / 4294967296.0 * DVBT2_FFT;
         double peakRel = (double)p1peak * 256.0 / (level * level);
@@ -480,9 +501,9 @@ int main(int argc, char** argv) {
         check((stEnd & 1) == 1, "STATUS near the end of the signal: gi_locked is 0 (0x%08X)", stEnd);
         check((stEnd & 0x00010002u) == 0, "STATUS in T2 mode: eq_locked or ts_locked set (0x%08X)", stEnd);
         check((t2sEnd & 1) == 1, "T2_STAT near the end of the signal: frame_sync is 0 (0x%08X)", t2sEnd);
-        check((t2s >> 16) >= (uint32_t)needFrames && (t2s >> 16) <= (uint32_t)needFrames + 2, "T2_STAT: %u P1 symbols", t2s >> 16);
-        check(peakRel > 256 && peakRel < 2000, "T2_P1_PEAK %u is %.0f x the mean power", p1peak, peakRel);
-        check(rec >= (uint32_t)needFrames * 32u && (uint64_t)rec * DVBT2_RXWORD_RECORD == words && dw == words,
+        check((t2s >> 16) >= (uint32_t)needFrames && (cicR || (t2s >> 16) <= (uint32_t)needFrames + 2), "T2_STAT: %u P1 symbols", t2s >> 16);
+        check(cicR || (peakRel > 256 && peakRel < 2000), "T2_P1_PEAK %u is %.0f x the mean power", p1peak, peakRel);
+        check(rec >= (uint32_t)needFrames * (cicR ? 24u : 32u) && (uint64_t)rec * DVBT2_RXWORD_RECORD == words && dw == words,
               "T2_REC_COUNT %u, DMA_WORDS %u, %zu words seen on the DMA port", rec, dw, words);
         check(s->records == rec, "dvbt2_demod found %llu records, T2_REC_COUNT is %u", (unsigned long long)s->records, rec);
         check(drop == 0, "T2_DROP %u", drop);
