@@ -34,6 +34,22 @@ core_present() {
 	[ "$(devmem $(printf '0x%X' $(($1 + 4))) 2>/dev/null)" = "$2" ]
 }
 
+# Seen in one of nine starts of a Fishball 7020: the driver fails its interface check ("Tuning TX FAILED") and the
+# board has no receiver until the next restart. Another try is enough.
+rx_device() {
+	DRV=/sys/bus/platform/drivers/cf_axi_adc
+	for n in 1 2 3; do
+		grep -qs '^cf-ad9361-lpc$' /sys/bus/iio/devices/iio:device*/name && return 0
+		for d in /sys/bus/platform/devices/*.cf-ad9361-lpc; do
+			[ -d "$d" ] && [ -d "$DRV" ] || return 0
+			echo "S99dvbt: no receiver device, probing it again ($n)" > /dev/kmsg
+			echo "${d##*/}" > "$DRV/bind" 2>/dev/null
+		done
+		sleep 1
+		tx_mute
+	done
+}
+
 start_tls() {
 	CRT=/mnt/jffs2/maia-httpd.crt
 	KEY=/mnt/jffs2/maia-httpd.key
@@ -65,6 +81,7 @@ start() {
 	grep -q " /boot " /proc/mounts && mkdir -p "$CONF"
 	# The RX core shares the AD9361 receive path with tezuka's IQ consumers.
 	killall -q classifier iio_readdev 2> /dev/null
+	rx_device
 	rf_defaults
 	start_tls
 	/usr/bin/dvbt_ssdpd -c "$CONF" > /tmp/dvbt_ssdpd.log 2>&1 < /dev/null &
