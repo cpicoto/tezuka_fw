@@ -189,6 +189,10 @@ if ! grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL"; then
 fi
 grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch system_project.tcl" >&2; exit 1; }
 
+# Vivado's IP cache does not notice a change in a file below the top of the DVB-T cores (gi_sync.v,
+# pilot_eq.v ...) and hands back the old netlist: drop their entries, so that they are always synthesized.
+find "$MAIA_DIR/maia-hdl/adi-hdl/ipcache" -name 'system_dvbt_*.dcp' 2>/dev/null | while read -r f; do rm -rf "$(dirname "$f")"; done
+
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)
 # PROJECT_NAME must come from the environment: ADI's project-xilinx.mk moves
 # the project into a renamed subdirectory for make command-line variables.
