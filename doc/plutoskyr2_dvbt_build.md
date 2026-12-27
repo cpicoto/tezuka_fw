@@ -134,6 +134,10 @@ setting hung was never measured, so this supports the fix but does not prove it.
    "Boot normaly". Linux was on the network about 25 s later.
 3. Or move the USB cable from the PC to a charger, which also restarts the board (expected to work, not tested yet).
 
+From v0.3.24-dvbt.14 the DVB-T images skip the menu (`bootdelay=0` in `uEnv.txt`): it waited 10 s, and any character
+on the serial port ended the countdown for good. Seen again on 27 Dec 2026 on a board without USB data, so USB is not
+the only way to stay there; that this was the cause is not proven. To have the menu, set `bootdelay=10` on the card.
+
 ## Traps that already cost a build
 
 - **Vivado looks missing**: it is on D:, see the table above.
