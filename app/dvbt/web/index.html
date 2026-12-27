@@ -1551,7 +1551,7 @@ async function pollStatus() {
       setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
       setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
       const effFs = s.fpga.decim3 ? (s.fs_hz / 3.0) : s.fs_hz;
-      const totalCfo = s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
+      const totalCfo = s.standard === 'dvbt2' ? (s.cfo_hz || 0) : s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
       document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
       document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}`;
     } else {

@@ -189,6 +189,7 @@ static volatile int g_fec_qam = 0;
 static volatile int g_constel = 0;
 // DVB-T2 (CAP_VER bit 7; fpga/dvbt/docs/t2_rx_front_end.md, dvbt2_demod.h): the FPGA sends equalized
 // symbols, everything after that is software in this daemon (rx_t2_run)
+static volatile double g_t2_cfo_hz = 0.0;     // DVB-T2: the signal's offset from the tuned frequency, 0 without lock
 static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard")
 static volatile int g_t2_icfo_max = 8;      // whole carriers of frequency offset searched either way
                                             // (POST /api/config "t2_icfo_max", 0..40; a carrier is fs/2048)
@@ -1733,7 +1734,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
 
     // Carrier frequency offset: integer part (whole 2K carriers) + fractional part (NCO), valid with EQ lock
     // counted from the tuned frequency, also when a narrow channel was found beside it (g_rx_afc_hz)
-    double cfo_hz = (fpga_present && eq_hw) ? (double)icfo * carrier_hz + fcfo + (double)g_rx_afc_hz : 0.0;
+    double cfo_hz = g_rx_standard == 1 ? g_t2_cfo_hz : (fpga_present && eq_hw) ? (double)icfo * carrier_hz + fcfo + (double)g_rx_afc_hz : 0.0;
     char dev_name[DVBT_DEVNAME_MAX + 1];
     dvbt_device_name(dev_name, sizeof(dev_name));
     long long ts_bps = ts_l ? llround(ts_r * 1e6) : 0;
@@ -4763,6 +4764,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     pthread_mutex_unlock(&g_t2_mtx);
 
     int ring_empty = 0;     // the reader had to wait for the block
+    g_t2_cfo_hz = 0.0;
     while (!g_stop && g_rx_standard == 1 && !eof) {
         const uint32_t* w = NULL;
         size_t cnt = 0, n;
@@ -4846,9 +4848,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 if (have_fpga && !srch.doubt && s->locked && now - t_afc >= 1.0) {
                     const double fs = rx_modem_hz(fpga);
                     t_afc = now;
-                    if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart)
-                        rx_afc_note((narrow ? (double)g_rx_afc_hz : 0.0) + (double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs,
-                                    rx_freq_now());
+                    if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart) {
+                        g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + (double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs;
+                        rx_afc_note(g_t2_cfo_hz, rx_freq_now());
+                    }
                 }
             }
             prev_frames = s->frames;
@@ -4868,6 +4871,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         }
         was_locked = s->locked;
+        if (!s->locked) g_t2_cfo_hz = 0.0;
         const double slow = narrow ? t2_offs_slow(dvbt_bw_exact_mhz(rx_bw_from_filter(g_cached_bw_hz)) * (8e6 / 7.0))
                                    : (have_fpga && fpga->decim3) ? 3.0 : 1.0;
         const double loss_s = narrow ? T2_LOSS_S + 3.0 * nb_limit : T2_LOSS_S * slow;     // narrow: three frames and more
