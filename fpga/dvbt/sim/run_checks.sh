@@ -430,11 +430,16 @@ if [ $t2rx_ready = 1 ]; then
     t2lock b PASS "16-qam, offset 4.4 carriers, starts on the next guard interval" --cfo 4.4 --gi 3 --seconds 6
     t2lock a PASS "offset 0.5 carriers" --cfo 0.5 --gi 0 --seconds 4
     t2lock b PASS "16-qam, offset -2.5 carriers, starts on the next guard interval" --cfo -2.5 --gi 3 --seconds 6
-    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 2
+    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 3
     t2lock a PASS "signal away for 4, 44 and 163 ms" --off 7655 --off 80586 --off 300060 --on 4 --seconds 4
     t2lock b PASS "16-qam, signal away for 10, 6 and 5 ms" --off 17800 --off 10923 --off 8646 --on 4 --seconds 4
+    # Near half a carrier each restart of the core may take the fraction from the other side: a gap of a few
+    # frames, and not the 2 to 5 s of a search
+    t2lock a PASS "offset 1.5 carriers, core restarted every 1.5 s" --cfo 1.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a PASS "offset -0.5 carriers, core restarted every 1.5 s" --cfo -0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a FAIL "offset 0.5 carriers, core restarted, without the correction (must fail)" --cfo 0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17 --no-side
     t2lock a FAIL "the old search, offset -5.8 carriers (must fail)" --cfo -5.826 --gi 1 --seconds 6 --old
-    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 2 --old
+    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 3 --old
     rm -f "$T"/t2lock_*.cf32
   else bad "build tb_t2_rx_lock"; fi
 

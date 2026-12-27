@@ -4661,12 +4661,16 @@ static void rx_level_fine(FpgaCtrl* fpga, double gain_db) {
     fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
 }
 
-static int t2_offset_carriers(const FpgaCtrl* f, double ppm) {
+static double t2_offset_total(const FpgaCtrl* f, double ppm) {
     const double sp = rx_modem_hz(f) / 2048.0;
-    if (sp <= 0.0) return 0;
+    if (sp <= 0.0) return 0.0;
     const double c = ppm * 1e-6 * (double)rx_freq_now() / sp;
-    return (int)lround(fmax(-60.0, fmin(60.0, c)));
+    return fmax(-60.0, fmin(60.0, c));
 }
+static int t2_offset_carriers(const FpgaCtrl* f, double ppm) { return (int)lround(t2_offset_total(f, ppm)); }
+
+// The fraction of a carrier the FPGA takes out (one carrier is 2^32 / 2048 in CFO_INC)
+static double t2_offset_frac(const FpgaCtrl* f) { return (double)(int32_t)f->regs[REG_CFO_INC] / 2097152.0; }
 
 static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t restore_blk) {
     static uint8_t tsbuf[188 * 256];
@@ -4731,6 +4735,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     }
     if (have_fpga) {
         srch.good = srch.icfo = narrow ? 0 : t2_offset_carriers(fpga, g_rx_ppm);   // narrow: the LO is there already
+        t2_search_expect(&srch, !narrow && g_rx_ppm != 0.0, t2_offset_total(fpga, g_rx_ppm));
         offs_start = (double)g_rx_afc_hz;
         fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
         fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
@@ -4848,8 +4853,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 if (have_fpga && !srch.doubt && s->locked && now - t_afc >= 1.0) {
                     const double fs = rx_modem_hz(fpga);
                     t_afc = now;
-                    if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart) {
-                        g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + (double)srch.icfo * fs / 2048.0 + (double)(int32_t)fpga->regs[REG_CFO_INC] / 4294967296.0 * fs;
+                    // frames reach this place late: only when the core was not restarted for a while
+                    if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart && now / align_t - align.t0 >= 1.0 &&
+                        t2_search_total(&srch, t2_offset_frac(fpga))) {
+                        g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + srch.total * fs / 2048.0;
                         rx_afc_note(g_t2_cfo_hz, rx_freq_now());
                     }
                 }
@@ -4904,6 +4911,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
                 if (sysfs_read_str(ga, gb, sizeof(gb)) == 0) rx_level_fine(fpga, strtod(gb, NULL));
             }
+            if (gi_l && !g_gi_search_restart && now / align_t - align.t0 >= 0.04 && t2_search_side(&srch, t2_offset_frac(fpga))) {
+                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                t2_search_try(&srch, s->l1_fail, now);
+            }
             double off_sure = 0.0;
             const int off = (narrow && !s->locked && gi_l && !g_gi_search_restart && offs.n >= T2_OFFS_MIN_N) ? t2_offs_find(&offs, &off_sure) : 0;
             if (off) {
@@ -4916,6 +4927,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     t2_search_start(&srch, s->l1_fail, now);
                     fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
                     rx_afc_tune(fpga, llround(to));
+                    t2_search_expect(&srch, 0, 0.0);
                     srch.old_blocks = srch.ring + 1;    // the LO moved, whatever became of icfo
                     offs_gi = 0;
                     dvbt2_demod_hold(d, 1);
@@ -4938,6 +4950,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 align.broken = 0;
                 align.gap = 0.0;
                 srch.good = narrow ? 0 : t2_offset_carriers(fpga, g_rx_ppm);
+                t2_search_expect(&srch, !narrow && g_rx_ppm != 0.0, t2_offset_total(fpga, g_rx_ppm));
                 offs_start = (double)g_rx_afc_hz;
                 offs_n = offs_gi = 0;
                 t2_offs_reset(&offs);
@@ -4968,6 +4981,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     if (t2_offs_next(&offs_n, offs_start, T2_OFFS_STEP * rx_modem_hz(fpga) / 2048.0,
                                      RX_AFC_PPM * 1e-6 * (double)rx_freq_now(), &to)) {
                         rx_afc_tune(fpga, llround(to));
+                        t2_search_expect(&srch, 0, 0.0);
                         srch.old_blocks = srch.ring + 1;
                     }
                 }
@@ -5532,6 +5546,9 @@ int main(int argc, char** argv) {
                 // means a signal has just appeared. On the channel of the last good lock, go to
                 // the saved GI at once and give it a full search step, rather than finishing a
                 // step on another GI (up to GI_SEARCH_S lost). No effect with manual gain.
+                // The equalizer may have locked on something weak on the channel before that (what is left
+                // of a transmitter that is off the air), with no packets from it. It then stays locked on
+                // the new signal, whose guard interval is another, until the 3 s watchdog: restart the core.
                 gain_now = -1000.0;
                 if (web_port > 0 && fpga.tps_ok) {
                     char gb[32], ga[48];
@@ -5543,8 +5560,14 @@ int main(int argc, char** argv) {
                         if (gain_ref < -500.0 || g > gain_ref) gain_ref = g;
                         else gain_ref += (g - gain_ref) * 0.01;   // follows a steady level in ~5 s
                         if (g >= gain_ref - 2.0) sig_edge_fired = 0;
-                        if (!hw_eq_l && !sig_edge_fired && g <= gain_ref - 6.0) {
+                        const int eq_empty = hw_eq_l && !hw_ts_l && g_rx_stretch <= 1.0;
+                        if ((!hw_eq_l || eq_empty) && !sig_edge_fired && g <= gain_ref - 6.0) {
                             sig_edge_fired = 1;
+                            if (eq_empty) {
+                                fpga_restart_core(&fpga);
+                                st = 0;
+                                hw_eq_l = 0;
+                            }
                             long long cf;
                             double cbw;
                             rx_cur_tuning(&cf, &cbw);
