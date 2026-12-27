@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
         uint32_t c2 = axi_read(R_CTRL);
         axi_write(R_CTRL, 0);
         uint32_t c3 = axi_read(R_CTRL);
-        check(c1 == (noT2 ? 0x0FFE0000u : 0x0FFF0000u), "CTRL written with 0xFFFF0000 reads 0x%08X", c1);
+        check(c1 == (noT2 ? 0x3FFE0000u : 0x3FFF0000u), "CTRL written with 0xFFFF0000 reads 0x%08X", c1);
         check(((cap >> 9) & 1) == 1u, "CAP_VER bit 9 is %u", (cap >> 9) & 1);
         check(c2 == 0x00000620u && c3 == 0, "CTRL written with 0x620 reads 0x%08X, then with 0 reads 0x%08X", c2, c3);
         settle();

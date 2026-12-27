@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
     const int fec_ratio  = (argc > 6) ? std::max(1, std::atoi(argv[6])) : 2;   // fec_clk cycles per iq_clk
     const size_t n_fec   = (argc > 7) ? std::strtoull(argv[7], nullptr, 10) : 600000ULL;  // HW FEC run samples
     const unsigned rx_const = (argc > 8) ? (unsigned)(std::atoi(argv[8]) & 3) : 0U;   // CTRL[15:14]: 0 QPSK, 1 16-QAM, 2 64-QAM
+    // PILOT_AVG=0..3 in the environment sets the averaging of the channel estimate (CTRL[29:28]) for the HW FEC run
+    const unsigned pilot_avg = std::getenv("PILOT_AVG") ? (unsigned)std::atoi(std::getenv("PILOT_AVG")) & 3U : 0U;
     // Narrow channels: CIC_RATIO=R and CIC_SHIFT=n in the environment set the CIC decimator (CTRL[27:17]) for the HW FEC run
     const unsigned cic_ratio = std::getenv("CIC_RATIO") ? (unsigned)std::atoi(std::getenv("CIC_RATIO")) : 1U;
     const unsigned cic_shift = std::getenv("CIC_SHIFT") ? (unsigned)std::atoi(std::getenv("CIC_SHIFT")) : 0U;
@@ -295,7 +297,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 16; ++i) tick_both();
         // enable=1, gi, hw_fec_en=1 (bit6), decim3 (bit4); fec_sel < 0: fec_auto=1 (bit8) from rate 1/2,
         // else the code rate in CTRL[13:11] (CAP_VER bit 5) with auto off
-        const uint32_t ctrl_hw = 0x00000041U | (rx_gi << 1) | (rx_decim3 ? 0x10U : 0U) |
+        const uint32_t ctrl_hw = 0x00000041U | ((uint32_t)pilot_avg << 28) | (rx_gi << 1) | (rx_decim3 ? 0x10U : 0U) |
                                  (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11)) |
                                  (rx_const << 14) | (((cic_ratio - 1U) & 63U) << 17) | ((cic_shift & 31U) << 23);
         axi_write(0x00, ctrl_hw);

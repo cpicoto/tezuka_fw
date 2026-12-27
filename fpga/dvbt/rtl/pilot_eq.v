@@ -13,6 +13,7 @@
 //      frequency in-line while the pilots are extracted (sp_smooth: off / 3 / 5 / 7
 //      taps, power-of-2 FIR, no extra cycles), then linear interpolation + divider-free
 //      CSI-weighted matched-filter QPSK equalization: Z = Y[k] * conj(H[k])
+//      (pilot_avg != 0: the estimate is averaged over symbols, see "Averaging" below)
 //   5. Automatic power-of-2 barrel-shift AGC to signed 8-bit soft bits [-127..127]
 // Emits exactly 1512 data-carrier soft pairs (out_re, out_im) per OFDM symbol.
 // ============================================================================
@@ -29,6 +30,9 @@ module pilot_eq #(
     // Pilot channel-estimate smoothing across frequency, latched per symbol:
     //   0 = off (original estimator), 1 = [1 2 1]/4, 2 = [1 2 2 2 1]/8, 3 = [1 2 3 4 3 2 1]/16
     input  wire [1:0]  sp_smooth,
+    // Averaging of the channel estimate over symbols, latched per symbol: 0 = off (the estimator
+    //   above, bit for bit), 1 / 2 / 3 = a new pilot counts 1/2, 1/4, 1/8. See "Averaging" below.
+    input  wire [1:0]  pilot_avg,
 
     // Data-carrier constellation for the soft demapper (dvbt_qam_demap.v):
     //   0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK)
@@ -222,6 +226,7 @@ module pilot_eq #(
     localparam [2:0] ST_RUN_SP_TAIL = 3'd4;
     localparam [2:0] ST_RUN_EQ      = 3'd5;
     localparam [2:0] ST_RUN_IDLE    = 3'd6;
+    localparam [2:0] ST_RUN_AV      = 3'd7;   // averaging: phase and tilt of this symbol
 
     reg [2:0]  state;
     reg [10:0] wr_cnt;
@@ -327,6 +332,7 @@ module pilot_eq #(
     reg [7:0]  sp_last_p;
     reg [10:0] sp_last_k;
 
+    reg        av_on;   // this symbol uses the averaged estimate ("Averaging" below)
     // Pilot smoothing: per-symbol selection, half-width h (0..3) and the last 6 pilots
     reg [1:0]  sm_sel;
     reg [31:0] spw1, spw2, spw3, spw4, spw5, spw6;
@@ -342,6 +348,7 @@ module pilot_eq #(
 
     reg [10:0] eq_k;
     reg [3:0]  eq_mod12;
+    reg [1:0]  eq_m3;
     reg [3:0]  eq_d_off;
     reg [10:0] eq_next_sp_k;
 
@@ -428,10 +435,14 @@ module pilot_eq #(
                 default: ;
             endcase
         end else if (state == ST_RUN_EQ) begin
-            if (eq_k <= K_MAX[10:0] && eq_k == eq_next_sp_k && eq_k > sp_first_k && eq_k < sp_last_k) begin
+            if (!av_on && eq_k <= K_MAX[10:0] && eq_k == eq_next_sp_k && eq_k > sp_first_k && eq_k < sp_last_k) begin
                 sp_rd_en   = 1'b1;
                 sp_rd_addr = sp_rd_next;
             end
+        end
+        if (up_slot && up_is_sp) begin     // averaging: raw pilot of this symbol
+            sp_rd_en   = 1'b1;
+            sp_rd_addr = up_j[9:2];
         end
     end
 
@@ -664,6 +675,450 @@ module pilot_eq #(
         icfo_rd_data <= icfo_acc[icfo_rd_addr];
     end
 
+    // ------------------------------------------------------------------------
+    // Averaging of the channel estimate over symbols (pilot_avg != 0)
+    // ------------------------------------------------------------------------
+    // est_mem keeps the channel at every 3rd carrier (k = 3j, j = 0..568), which is where the
+    // scattered pilots fall over 4 symbols. For each symbol:
+    //   1. While the pilots are extracted, raw * conj(kept) is summed in 4 parts of the band.
+    //   2. ST_RUN_AV: the angle between neighbouring parts is the tilt (a timing step of gi_sync
+    //      is one sample, and the sample clocks of transmitter and receiver differ), the angle of
+    //      the parts with the tilt removed is the phase. Averaging without this makes the
+    //      estimate worse than a single symbol.
+    //   3. The kept estimate is turned by that phase and tilt, the pilots of this symbol are
+    //      averaged in (weight 1/2, 1/4 or 1/8), and the result goes through [1 1 1 2 1 1 1]/8
+    //      over frequency to the interpolator, about 20 clocks ahead of the equalizer.
+    // It takes about 80 clocks more than the single-symbol estimator, of the 2112 there are at
+    // 6, 7 and 8 MHz. The first symbol after lock, or after a pilot slip, uses the single-symbol
+    // estimate and fills est_mem with it.
+    // est_mem: {im[17:0], re[17:0]}, one fraction bit.
+    (* ram_style = "block" *) reg [35:0] est_mem [0:1023];
+    initial begin
+        for (init_i = 0; init_i < 1024; init_i = init_i + 1)
+            est_mem[init_i] = 36'd0;
+    end
+
+    // sin(i * pi / 256) * 65536, i = 0..128
+    function [16:0] sin_q;
+        input [7:0] i;
+        begin
+            case (i)
+                8'd0: sin_q = 17'd0; 8'd1: sin_q = 17'd804; 8'd2: sin_q = 17'd1608; 8'd3: sin_q = 17'd2412;
+                8'd4: sin_q = 17'd3216; 8'd5: sin_q = 17'd4019; 8'd6: sin_q = 17'd4821; 8'd7: sin_q = 17'd5623;
+                8'd8: sin_q = 17'd6424; 8'd9: sin_q = 17'd7224; 8'd10: sin_q = 17'd8022; 8'd11: sin_q = 17'd8820;
+                8'd12: sin_q = 17'd9616; 8'd13: sin_q = 17'd10411; 8'd14: sin_q = 17'd11204; 8'd15: sin_q = 17'd11996;
+                8'd16: sin_q = 17'd12785; 8'd17: sin_q = 17'd13573; 8'd18: sin_q = 17'd14359; 8'd19: sin_q = 17'd15143;
+                8'd20: sin_q = 17'd15924; 8'd21: sin_q = 17'd16703; 8'd22: sin_q = 17'd17479; 8'd23: sin_q = 17'd18253;
+                8'd24: sin_q = 17'd19024; 8'd25: sin_q = 17'd19792; 8'd26: sin_q = 17'd20557; 8'd27: sin_q = 17'd21320;
+                8'd28: sin_q = 17'd22078; 8'd29: sin_q = 17'd22834; 8'd30: sin_q = 17'd23586; 8'd31: sin_q = 17'd24335;
+                8'd32: sin_q = 17'd25080; 8'd33: sin_q = 17'd25821; 8'd34: sin_q = 17'd26558; 8'd35: sin_q = 17'd27291;
+                8'd36: sin_q = 17'd28020; 8'd37: sin_q = 17'd28745; 8'd38: sin_q = 17'd29466; 8'd39: sin_q = 17'd30182;
+                8'd40: sin_q = 17'd30893; 8'd41: sin_q = 17'd31600; 8'd42: sin_q = 17'd32303; 8'd43: sin_q = 17'd33000;
+                8'd44: sin_q = 17'd33692; 8'd45: sin_q = 17'd34380; 8'd46: sin_q = 17'd35062; 8'd47: sin_q = 17'd35738;
+                8'd48: sin_q = 17'd36410; 8'd49: sin_q = 17'd37076; 8'd50: sin_q = 17'd37736; 8'd51: sin_q = 17'd38391;
+                8'd52: sin_q = 17'd39040; 8'd53: sin_q = 17'd39683; 8'd54: sin_q = 17'd40320; 8'd55: sin_q = 17'd40951;
+                8'd56: sin_q = 17'd41576; 8'd57: sin_q = 17'd42194; 8'd58: sin_q = 17'd42806; 8'd59: sin_q = 17'd43412;
+                8'd60: sin_q = 17'd44011; 8'd61: sin_q = 17'd44604; 8'd62: sin_q = 17'd45190; 8'd63: sin_q = 17'd45769;
+                8'd64: sin_q = 17'd46341; 8'd65: sin_q = 17'd46906; 8'd66: sin_q = 17'd47464; 8'd67: sin_q = 17'd48015;
+                8'd68: sin_q = 17'd48559; 8'd69: sin_q = 17'd49095; 8'd70: sin_q = 17'd49624; 8'd71: sin_q = 17'd50146;
+                8'd72: sin_q = 17'd50660; 8'd73: sin_q = 17'd51166; 8'd74: sin_q = 17'd51665; 8'd75: sin_q = 17'd52156;
+                8'd76: sin_q = 17'd52639; 8'd77: sin_q = 17'd53114; 8'd78: sin_q = 17'd53581; 8'd79: sin_q = 17'd54040;
+                8'd80: sin_q = 17'd54491; 8'd81: sin_q = 17'd54934; 8'd82: sin_q = 17'd55368; 8'd83: sin_q = 17'd55794;
+                8'd84: sin_q = 17'd56212; 8'd85: sin_q = 17'd56621; 8'd86: sin_q = 17'd57022; 8'd87: sin_q = 17'd57414;
+                8'd88: sin_q = 17'd57798; 8'd89: sin_q = 17'd58172; 8'd90: sin_q = 17'd58538; 8'd91: sin_q = 17'd58896;
+                8'd92: sin_q = 17'd59244; 8'd93: sin_q = 17'd59583; 8'd94: sin_q = 17'd59914; 8'd95: sin_q = 17'd60235;
+                8'd96: sin_q = 17'd60547; 8'd97: sin_q = 17'd60851; 8'd98: sin_q = 17'd61145; 8'd99: sin_q = 17'd61429;
+                8'd100: sin_q = 17'd61705; 8'd101: sin_q = 17'd61971; 8'd102: sin_q = 17'd62228; 8'd103: sin_q = 17'd62476;
+                8'd104: sin_q = 17'd62714; 8'd105: sin_q = 17'd62943; 8'd106: sin_q = 17'd63162; 8'd107: sin_q = 17'd63372;
+                8'd108: sin_q = 17'd63572; 8'd109: sin_q = 17'd63763; 8'd110: sin_q = 17'd63944; 8'd111: sin_q = 17'd64115;
+                8'd112: sin_q = 17'd64277; 8'd113: sin_q = 17'd64429; 8'd114: sin_q = 17'd64571; 8'd115: sin_q = 17'd64704;
+                8'd116: sin_q = 17'd64827; 8'd117: sin_q = 17'd64940; 8'd118: sin_q = 17'd65043; 8'd119: sin_q = 17'd65137;
+                8'd120: sin_q = 17'd65220; 8'd121: sin_q = 17'd65294; 8'd122: sin_q = 17'd65358; 8'd123: sin_q = 17'd65413;
+                8'd124: sin_q = 17'd65457; 8'd125: sin_q = 17'd65492; 8'd126: sin_q = 17'd65516; 8'd127: sin_q = 17'd65531;
+                default: sin_q = 17'd65536;
+            endcase
+        end
+    endfunction
+
+    /* verilator lint_off BLKSEQ */       // the functions below are called from clocked blocks
+    // Sine of a phase in 1/512 turns
+    function signed [17:0] sin_512;
+        input [8:0] ph;
+        reg [7:0] a;
+        begin
+            a = ph[7] ? (8'd128 - {1'b0, ph[6:0]}) : {1'b0, ph[6:0]};
+            sin_512 = ph[8] ? -$signed({1'b0, sin_q(a)}) : $signed({1'b0, sin_q(a)});
+        end
+    endfunction
+
+    // atan(2^-i) as a fraction of a turn, 32 bits
+    function [31:0] av_atan;
+        input [3:0] i;
+        begin
+            case (i)
+                4'd0: av_atan = 32'h20000000;
+                4'd1: av_atan = 32'h12E4051E;
+                4'd2: av_atan = 32'h09FB385B;
+                4'd3: av_atan = 32'h051111D4;
+                4'd4: av_atan = 32'h028B0D43;
+                4'd5: av_atan = 32'h0145D7E1;
+                4'd6: av_atan = 32'h00A2F61E;
+                4'd7: av_atan = 32'h00517C55;
+                4'd8: av_atan = 32'h0028BE53;
+                4'd9: av_atan = 32'h00145F2F;
+                4'd10: av_atan = 32'h000A2F98;
+                4'd11: av_atan = 32'h000517CC;
+                4'd12: av_atan = 32'h00028BE6;
+                4'd13: av_atan = 32'h000145F3;
+                4'd14: av_atan = 32'h0000A2FA;
+                default: av_atan = 32'h0000517D;
+            endcase
+        end
+    endfunction
+
+    localparam [2:0] AV_NONE = 3'd0, AV_CORR = 3'd1, AV_VEC = 3'd2, AV_ROT = 3'd3;
+
+    reg        av_init;                    // this symbol fills est_mem
+    reg        est_valid;
+    reg [1:0]  av_sel;
+    reg [5:0]  av_step;
+    reg [35:0] est_q, est_d;
+
+    // Multiplier a * conj(b), 3 registers
+    reg [2:0]  mt1, mt2, mt3;
+    reg [1:0]  mx1, mx2, mx3;
+    reg signed [17:0] ma_r, ma_i, mb_r, mb_i;
+    reg signed [35:0] mp_rr, mp_ii, mp_ir, mp_ri;
+    reg signed [36:0] m_re, m_im;
+
+    // Sums of the 4 parts of the band, then scaled to 17 bits
+    reg signed [43:0] av_cr [0:3];
+    reg signed [43:0] av_ci [0:3];
+    reg signed [17:0] av_nr [0:3];
+    reg signed [17:0] av_ni [0:3];
+    reg [42:0] av_or;
+    reg [5:0]  av_sh;
+    reg signed [39:0] av_tr, av_ti;
+
+    // Angle of a vector (CORDIC, 16 clocks)
+    reg               cv_busy;
+    reg [3:0]         cv_step;
+    reg signed [41:0] cv_x, cv_y;
+    reg signed [31:0] cv_z;
+
+    reg signed [31:0] av_theta;            // turn between neighbouring parts (144 steps of j)
+    reg signed [31:0] av_tilt;             // turn per step of j
+    reg signed [31:0] av_off;              // turn from j = 0 to the middle of the band
+    reg [31:0]        sc_ph;
+    reg signed [17:0] sc_cos, sc_sin;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [31:0]        sc_rnd   = sc_ph + 32'h0040_0000;
+    wire signed [34:0] tilt_mul = $signed(av_theta[31:8]) * $signed(11'sd455);   // 455 / 65536 = 1 / 144
+    wire signed [36:0] off_mul  = $signed(av_tilt[25:0]) * $signed({2'b00, 9'd286 + {7'd0, cur_l_mod4}});
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // Update of est_mem: one j every 3 clocks; j = 569..571 only push the last value again
+    reg        up_run;
+    reg [1:0]  up_c;
+    reg [9:0]  up_j;
+    reg [31:0] up_ph;
+    reg [7:1]  up_v;
+    reg [9:0]  up_wj;
+    reg signed [17:0] rot_re, rot_im, new_hr, new_hi;
+    reg [35:0] fr0, fr1, fr2, fr3, fr4, fr5, fr6;
+    reg        fr_v, fo_v, fo_seen;
+    reg [31:0] fo_h;
+    wire       up_slot = up_run && (up_c == 2'd0);
+    wire       up_is_sp = (up_j[1:0] == cur_l_mod4) && (up_j <= 10'd568);
+
+    function [5:0] msb43;
+        input [42:0] v;
+        integer i;
+        begin
+            msb43 = 6'd0;
+            for (i = 0; i < 43; i = i + 1)
+                if (v[i]) msb43 = i[5:0];
+        end
+    endfunction
+
+    function signed [17:0] av_blend;       // old + (new - old) / 2^sel, rounded
+        input signed [17:0] old_v;
+        input signed [15:0] raw_v;
+        input [1:0]         sel;
+        reg signed [19:0] d;
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg signed [19:0] r;
+        /* verilator lint_on UNUSEDSIGNAL */
+        begin
+            d = $signed({{3{raw_v[15]}}, raw_v, 1'b0}) - $signed({{2{old_v[17]}}, old_v});
+            case (sel)
+                2'd1:    r = (d + 20'sd1) >>> 1;
+                2'd2:    r = (d + 20'sd2) >>> 2;
+                default: r = (d + 20'sd4) >>> 3;
+            endcase
+            r = r + $signed({{2{old_v[17]}}, old_v});
+            av_blend = r[17:0];
+        end
+    endfunction
+
+    function [15:0] av_fir;                // [1 1 1 2 1 1 1] / 8, fraction bit removed, clamped
+        input signed [17:0] a0, a1, a2, a3, a4, a5, a6;
+        reg signed [21:0] t;
+        begin
+            t = 22'sd8 + {{4{a0[17]}}, a0} + {{4{a1[17]}}, a1} + {{4{a2[17]}}, a2} + {{3{a3[17]}}, a3, 1'b0}
+                + {{4{a4[17]}}, a4} + {{4{a5[17]}}, a5} + {{4{a6[17]}}, a6};
+            t = $signed(t) >>> 4;
+            av_fir = (t > 22'sd32767) ? 16'h7FFF : ((t < -22'sd32767) ? 16'h8001 : t[15:0]);
+        end
+    endfunction
+
+    // Pilot of this symbol at j = up_wj: scattered, or the continual pilots at both ends
+    wire        up_w_sp  = (up_wj[1:0] == cur_l_mod4);
+    wire        up_w_new = up_w_sp || (up_wj == 10'd0) || (up_wj == 10'd568);
+    wire [31:0] up_raw   = up_w_sp ? sp_mem_q : ((up_wj == 10'd0) ? cp0_h : cp1704_h);
+
+    // est_mem ports. sp index p of this symbol is j = 4p + l_mod4
+    reg  [1:0]  ini_c;
+    reg  [9:0]  ini_j;
+    wire        ini_we   = av_init && eq2_v && (ini_c == 2'd0);
+    wire        est_we   = ini_we || (up_v[7] && (up_wj <= 10'd568));
+    wire [9:0]  est_wa   = ini_we ? ini_j : up_wj;
+    wire [35:0] est_wd   = ini_we ? {eq2_hi[15], eq2_hi, 1'b0, eq2_hr[15], eq2_hr, 1'b0} : {new_hi, new_hr};
+    wire [9:0]  est_ra   = (state == ST_RUN_SP) ? {sp_ext_p, cur_l_mod4} : up_j;
+    always @(posedge clk) begin
+        if (est_we) est_mem[est_wa] <= est_wd;
+        est_q <= est_mem[est_ra];
+    end
+
+    integer av_i;
+    // Datapath without reset: everything here is qualified by the flags below
+    always @(posedge clk) begin
+        est_d  <= est_q;
+        sc_sin <= sin_512(sc_rnd[31:23]);
+        sc_cos <= sin_512(sc_rnd[31:23] + 9'd128);
+
+        // Multiplier inputs
+        mx1 <= 2'd0;
+        if (state == ST_RUN_SP) begin
+            ma_r <= {{2{sp_raw_new[15]}}, sp_raw_new[15:0]};
+            ma_i <= {{2{sp_raw_new[31]}}, sp_raw_new[31:16]};
+            mb_r <= est_q[17:0];
+            mb_i <= est_q[35:18];
+            mx1  <= (sp_ext_p1_idx < 8'd36) ? 2'd0 : ((sp_ext_p1_idx < 8'd72) ? 2'd1 :
+                    ((sp_ext_p1_idx < 8'd108) ? 2'd2 : 2'd3));
+        end else if (up_v[2]) begin
+            ma_r <= est_d[17:0];
+            ma_i <= est_d[35:18];
+            mb_r <= sc_cos;                // a * exp(+j ph) = a * conj(cos - j sin)
+            mb_i <= -sc_sin;
+        end else if (av_step < 6'd32) begin
+            ma_r <= av_nr[av_step[1:0] - 2'd1];   // steps 6..8: part i + 1 against part i
+            ma_i <= av_ni[av_step[1:0] - 2'd1];
+            mb_r <= av_nr[av_step[1:0] - 2'd2];
+            mb_i <= av_ni[av_step[1:0] - 2'd2];
+        end else begin
+            ma_r <= av_nr[av_step[1:0]];          // steps 32..35: parts with the tilt removed
+            ma_i <= av_ni[av_step[1:0]];
+            mb_r <= sc_cos;
+            mb_i <= sc_sin;
+        end
+        mp_rr <= ma_r * mb_r;
+        mp_ii <= ma_i * mb_i;
+        mp_ir <= ma_i * mb_r;
+        mp_ri <= ma_r * mb_i;
+        mx2   <= mx1;
+        m_re  <= mp_rr + mp_ii;
+        m_im  <= mp_ir - mp_ri;
+        mx3   <= mx2;
+
+        // 1. Sums of raw * conj(kept)
+        if (state == ST_RUN_IDLE) begin
+            for (av_i = 0; av_i < 4; av_i = av_i + 1) begin
+                av_cr[av_i] <= 44'sd0;
+                av_ci[av_i] <= 44'sd0;
+            end
+        end else if (mt3 == AV_CORR) begin
+            av_cr[mx3] <= av_cr[mx3] + {{7{m_re[36]}}, m_re};
+            av_ci[mx3] <= av_ci[mx3] + {{7{m_im[36]}}, m_im};
+        end
+
+        // 2. Tilt and phase
+        if (mt3 == AV_VEC) begin
+            av_tr <= av_tr + {{3{m_re[36]}}, m_re};
+            av_ti <= av_ti + {{3{m_im[36]}}, m_im};
+        end
+        if (state == ST_RUN_AV) begin
+            case (av_step)
+                6'd0: begin
+                    av_or <= (av_cr[0][42:0] ^ {43{av_cr[0][43]}}) | (av_ci[0][42:0] ^ {43{av_ci[0][43]}})
+                           | (av_cr[1][42:0] ^ {43{av_cr[1][43]}}) | (av_ci[1][42:0] ^ {43{av_ci[1][43]}})
+                           | (av_cr[2][42:0] ^ {43{av_cr[2][43]}}) | (av_ci[2][42:0] ^ {43{av_ci[2][43]}})
+                           | (av_cr[3][42:0] ^ {43{av_cr[3][43]}}) | (av_ci[3][42:0] ^ {43{av_ci[3][43]}});
+                end
+                6'd1: av_sh <= (msb43(av_or) > 6'd15) ? (msb43(av_or) - 6'd15) : 6'd0;
+                6'd2, 6'd3, 6'd4, 6'd5: begin
+                    av_nr[av_step[1:0] - 2'd2] <= shr18(av_cr[av_step[1:0] - 2'd2], av_sh);
+                    av_ni[av_step[1:0] - 2'd2] <= shr18(av_ci[av_step[1:0] - 2'd2], av_sh);
+                end
+                6'd6, 6'd31: begin
+                    av_tr <= 40'sd0;
+                    av_ti <= 40'sd0;
+                end
+                6'd29: av_theta <= cv_z;
+                6'd30: av_tilt  <= {{5{tilt_mul[34]}}, tilt_mul[34:8]};
+                default: ;
+            endcase
+            av_off <= off_mul[31:0];
+        end
+
+        // Phase to look up
+        if (up_slot)                 sc_ph <= up_ph;
+        else if (av_step == 6'd30)   sc_ph <= -av_theta - (av_theta >>> 1);
+        else                         sc_ph <= sc_ph + av_theta;
+
+        // CORDIC: turn the vector onto the x axis
+        if (state == ST_RUN_AV && (av_step == 6'd12 || av_step == 6'd39)) begin
+            cv_step <= 4'd0;
+            if (av_tr[39]) begin
+                cv_x <= av_ti[39] ? -{{2{av_ti[39]}}, av_ti} : {{2{av_ti[39]}}, av_ti};
+                cv_y <= av_ti[39] ? {{2{av_tr[39]}}, av_tr} : -{{2{av_tr[39]}}, av_tr};
+                cv_z <= av_ti[39] ? 32'hC000_0000 : 32'h4000_0000;
+            end else begin
+                cv_x <= {{2{av_tr[39]}}, av_tr};
+                cv_y <= {{2{av_ti[39]}}, av_ti};
+                cv_z <= 32'd0;
+            end
+        end else if (cv_busy) begin
+            cv_step <= cv_step + 4'd1;
+            if (!cv_y[41]) begin
+                cv_x <= cv_x + (cv_y >>> cv_step);
+                cv_y <= cv_y - (cv_x >>> cv_step);
+                cv_z <= cv_z + $signed(av_atan(cv_step));
+            end else begin
+                cv_x <= cv_x - (cv_y >>> cv_step);
+                cv_y <= cv_y + (cv_x >>> cv_step);
+                cv_z <= cv_z - $signed(av_atan(cv_step));
+            end
+        end
+
+        // 3. Turned estimate, new pilot averaged in, smoothing over frequency
+        if (mt3 == AV_ROT) begin
+            rot_re <= rnd16(m_re);
+            rot_im <= rnd16(m_im);
+        end
+        if (up_v[6]) begin
+            new_hr <= up_w_new ? av_blend(rot_re, up_raw[15:0],  av_sel) : rot_re;
+            new_hi <= up_w_new ? av_blend(rot_im, up_raw[31:16], av_sel) : rot_im;
+        end
+        if (up_v[7]) begin
+            fr0 <= (up_wj > 10'd568) ? fr0 : {new_hi, new_hr};
+            fr1 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr0;
+            fr2 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr1;
+            fr3 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr2;
+            fr4 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr3;
+            fr5 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr4;
+            fr6 <= (up_wj == 10'd0) ? {new_hi, new_hr} : fr5;
+        end
+        if (fr_v)
+            fo_h <= {av_fir(fr0[35:18], fr1[35:18], fr2[35:18], fr3[35:18], fr4[35:18], fr5[35:18], fr6[35:18]),
+                     av_fir(fr0[17:0],  fr1[17:0],  fr2[17:0],  fr3[17:0],  fr4[17:0],  fr5[17:0],  fr6[17:0])};
+    end
+
+    function signed [17:0] shr18;
+        input signed [43:0] v;
+        input [5:0]         n;
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg signed [43:0] t;
+        /* verilator lint_on UNUSEDSIGNAL */
+        begin
+            t = v >>> n;
+            shr18 = t[17:0];
+        end
+    endfunction
+
+    function signed [17:0] rnd16;          // / 65536, rounded (|kept| < 2^16.6, the turn has gain 1)
+        input signed [36:0] v;
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg signed [36:0] t;
+        /* verilator lint_on UNUSEDSIGNAL */
+        begin
+            t = v + 37'sd32768;
+            rnd16 = t[33:16];
+        end
+    endfunction
+
+    /* verilator lint_on BLKSEQ */
+
+    // Flags and counters
+    wire av_rst = !rst_n || !gi_locked;
+    always @(posedge clk) begin
+        if (av_rst) begin
+            mt1     <= AV_NONE;
+            mt2     <= AV_NONE;
+            mt3     <= AV_NONE;
+            av_step <= 6'd0;
+            cv_busy <= 1'b0;
+            up_run  <= 1'b0;
+            up_c    <= 2'd0;
+            up_j    <= 10'd0;
+            up_ph   <= 32'd0;
+            up_v    <= 7'd0;
+            up_wj   <= 10'd0;
+            fr_v    <= 1'b0;
+            fo_v    <= 1'b0;
+            fo_seen <= 1'b0;
+            ini_c   <= 2'd0;
+            ini_j   <= 10'd0;
+        end else begin
+            mt1 <= AV_NONE;
+            mt2 <= mt1;
+            mt3 <= mt2;
+            if (state == ST_RUN_SP && sp_ext_p1_v && av_on)
+                mt1 <= AV_CORR;
+            else if (up_v[2])
+                mt1 <= AV_ROT;
+            else if (state == ST_RUN_AV && ((av_step >= 6'd6 && av_step <= 6'd8) || (av_step >= 6'd32 && av_step <= 6'd35)))
+                mt1 <= AV_VEC;
+
+            if (state != ST_RUN_AV)      av_step <= 6'd0;
+            else if (av_step != 6'd57)   av_step <= av_step + 6'd1;
+
+            if (state == ST_RUN_AV && (av_step == 6'd12 || av_step == 6'd39)) cv_busy <= 1'b1;
+            else if (cv_step == 4'd15)   cv_busy <= 1'b0;
+
+            up_v <= {up_v[6:1], up_slot};
+            fr_v <= up_v[7] && (up_wj >= 10'd3);
+            fo_v <= fr_v;
+            if (state == ST_RUN_AV && av_step == 6'd56) begin
+                up_run  <= 1'b1;
+                up_c    <= 2'd0;
+                up_j    <= 10'd0;
+                up_wj   <= 10'd0;
+                up_ph   <= cv_z - av_off;
+                fo_seen <= 1'b0;
+            end else begin
+                if (up_run) begin
+                    up_c <= (up_c == 2'd2) ? 2'd0 : (up_c + 2'd1);
+                    if (up_c == 2'd0) up_ph <= up_ph + av_tilt;
+                    if (up_c == 2'd2) begin
+                        up_j <= up_j + 10'd1;
+                        if (up_j == 10'd571) up_run <= 1'b0;
+                    end
+                end
+                if (up_v[7]) up_wj <= up_wj + 10'd1;
+                if (fo_v)    fo_seen <= 1'b1;
+            end
+
+            if (state == ST_RUN_IDLE) begin
+                ini_c <= 2'd0;
+                ini_j <= 10'd0;
+            end else if (eq2_v) begin
+                ini_c <= (ini_c == 2'd2) ? 2'd0 : (ini_c + 2'd1);
+                if (ini_c == 2'd2) ini_j <= ini_j + 10'd1;
+            end
+        end
+    end
+
     // Main sequential logic
     wire [10:0] sp_first_k = {7'd0, cur_l_mod4, 2'b00} - {9'd0, cur_l_mod4}; // 3 * cur_l_mod4
 
@@ -671,6 +1126,11 @@ module pilot_eq #(
         if (!rst_n || !gi_locked) begin
             state          <= ST_ICFO_ACC;
             sm_sel         <= 2'd0;
+            av_on          <= 1'b0;
+            av_init        <= 1'b0;
+            av_sel         <= 2'd0;
+            est_valid      <= 1'b0;
+            eq_m3          <= 2'd0;
             wr_cnt         <= 11'd0;
             wr_bank        <= 1'b0;
             rd_bank        <= 1'b0;
@@ -915,7 +1375,11 @@ module pilot_eq #(
                 ST_RUN_IDLE: begin
                     if (sym_ready) begin
                         l_mod4_out <= cur_l_mod4;
-                        sm_sel     <= sp_smooth;
+                        // averaging keeps the raw pilots in sp_mem
+                        sm_sel     <= (pilot_avg != 2'd0 && est_valid) ? 2'd0 : sp_smooth;
+                        av_sel     <= pilot_avg;
+                        av_on      <= (pilot_avg != 2'd0) && est_valid;
+                        av_init    <= (pilot_avg != 2'd0) && !est_valid;
                         sp_ext_p   <= 8'd0;
                         sp_ext_k   <= sp_first_k;
                         state      <= ST_RUN_SP;
@@ -985,9 +1449,17 @@ module pilot_eq #(
                             eq_next_sp_k  <= sp_first_k;
                             eq_q_cnt      <= 11'd0;
                             agc_abs_sum   <= 44'd0;
-                            state         <= ST_RUN_EQ;
+                            eq_m3         <= 2'd0;
+                            state         <= av_on ? ST_RUN_AV : ST_RUN_EQ;
                         end
                     endcase
+                end
+
+                // ------------------------------------------------------------
+                // 5c. Averaging: wait until the first two values of the estimate are there
+                // ------------------------------------------------------------
+                ST_RUN_AV: begin
+                    if (fo_v && fo_seen) state <= ST_RUN_EQ;
                 end
 
                 // ------------------------------------------------------------
@@ -1026,10 +1498,19 @@ module pilot_eq #(
                             eq1_h1   <= cur_h1;
                         end
 
+                        if (av_on) begin
+                            // Averaged estimate: one value every 3 carriers
+                            eq1_edge <= 1'b0;
+                            eq1_d    <= {eq_m3, 2'b00};
+                            eq1_h0   <= cur_h0;
+                            eq1_h1   <= cur_h1;
+                        end
+                        eq_m3 <= (eq_m3 == 2'd2) ? 2'd0 : (eq_m3 + 2'd1);
+
                         // Advance scattered-pilot segment trackers + single-BRAM prefetch
                         if (eq_k == eq_next_sp_k) begin
                             eq_next_sp_k <= eq_next_sp_k + 11'd12;
-                            if (eq_k > sp_first_k && eq_k < sp_last_k) begin
+                            if (!av_on && eq_k > sp_first_k && eq_k < sp_last_k) begin
                                 cur_h0     <= cur_h1;
                                 cur_h1     <= sp_mem_q;
                                 sp_rd_next <= sp_rd_next + 8'd1;
@@ -1046,6 +1527,11 @@ module pilot_eq #(
 
                 default: state <= ST_ICFO_ACC;
             endcase
+
+            if (av_on && fo_v) begin
+                cur_h0 <= cur_h1;
+                cur_h1 <= fo_h;
+            end
 
             // ----------------------------------------------------------------
             // Equalizer Pipeline Stages 1 -> 2 -> 3 (runs during ST_RUN_EQ)
@@ -1091,9 +1577,11 @@ module pilot_eq #(
                     // Update AGC shift for next symbol & advance l_mod4 (auto-correct on 4-sym SP slip)
                     agc_shift     <= next_agc_shift;
                     agc_shift_out <= next_agc_shift;
+                    est_valid     <= av_on || av_init;
                     if (run_sp_strong && (best_run_l != cur_l_mod4)) begin
                         if (sp_slip_cnt == 3'd3) begin
                             cur_l_mod4  <= best_run_l + 2'd1;
+                            est_valid   <= 1'b0;
                             sp_slip_cnt <= 3'd0;
                         end else begin
                             cur_l_mod4  <= cur_l_mod4 + 2'd1;

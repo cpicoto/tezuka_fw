@@ -179,6 +179,34 @@ for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
 done
 
+# 4b. Channel estimate averaged over symbols (CTRL[29:28], CAP_VER bit 10): against the single-symbol
+# estimate on the same signal, it must lock, lose no more packets and read a better MER.
+# label mod rate gi snr interp3 packets fec samples min-gain(dB) echo(delay_gain_hz or -)
+for cfg in "QPSK_1/2_weak 0 0 0 2.5 0 1500 0 1500000 0.4 -" "16-QAM_2/3_GI_1/4 1 1 3 20 0 2400 1 1500000 0.4 -" \
+           "64-QAM_7/8 2 4 0 28 0 3000 4 600000 0.4 -" "QPSK_7/8_2_MHz 0 4 0 20 1 700 4 1400000 0.4 -" \
+           "QPSK_1/2_moving_echo 0 0 0 8 0 1500 0 1500000 0.2 7_0.5_20"; do
+  set -- $cfg
+  tag="avg_$(echo "$1" | tr '/ ' '__')"; ech=""; [ "${11}" != - ] && ech="$(echo "${11}" | tr _ ' ')"
+  "$T/txcore/tb" "$T/$tag.cs16" "$6" "$3" "$7" 0 0 4096 "$4" "$2" >"$T/tx_$tag.log" 2>&1 || bad "tb_tx_core $tag"
+  ECHO="$ech" python3 "$D/sim/addnoise.py" "$T/$tag.cs16" "$T/$tag" "$5" >/dev/null 2>&1 || bad "addnoise.py $tag"
+  for a in 0 1 2; do
+    PILOT_AVG=$a "$T/rxaxi/tb" "$T/${tag}_$5dB.cs16" 0 "$4" "$8" "$6" 5 "$9" "$2" >"$T/rx_${tag}_$a.log" 2>&1 &
+  done; wait
+  for a in 0 1 2; do
+    l=$(grep '\[axi\]\[HW_FEC\] ts_locked=' "$T/rx_${tag}_$a.log")
+    eval "lk$a=$(echo "$l" | sed -n 's/.*ts_locked=\([01]\) .*/\1/p') bp$a=$(echo "$l" | sed -n 's/.* bad_pkts=\([0-9]*\) .*/\1/p')"
+    eval "mr$a=$(sed -n 's/.*\[HW_FEC\] MER .*-> MER \([0-9.]*\) dB.*/\1/p' "$T/rx_${tag}_$a.log")"
+  done
+  for a in 1 2; do
+    eval "lk=\$lk$a bp=\$bp$a mr=\$mr$a"
+    if [ "$lk" = 1 ] && [ "${bp:-9999}" -le "${bp0:-0}" ] && \
+       awk -v m="${mr:-0}" -v z="${mr0:-99}" -v g="${10}" 'BEGIN { exit !(m >= z + g) }'; then
+      ok "averaged estimate (weight 1/$((1 << a))) $1 at $5 dB: MER $mr dB, $bp bad packets (single symbol $mr0 dB, $bp0)"
+    else bad "averaged estimate (weight 1/$((1 << a))) $1 at $5 dB: lock '$lk' MER '$mr' bad '$bp' (single symbol '$mr0', '$bp0')"; fi
+  done
+  rm -f "$T/$tag.cs16" "$T/${tag}_$5dB.cs16"
+done
+
 # 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
 vb --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"

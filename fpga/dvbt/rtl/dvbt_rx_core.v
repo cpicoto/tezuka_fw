@@ -47,6 +47,7 @@ module dvbt_rx_core #(
     input  wire [5:0]  cic_ratio_m1, // narrow channels: CIC decimator by this + 1 in front of the 3x FIR, 0 = none
     input  wire [4:0]  cic_shift,    // its output shift (see cic_decim.v)
     input  wire [1:0]  sp_smooth,    // pilot channel-estimate smoothing: 0=off, 1/2/3 = 3/5/7 taps
+    input  wire [1:0]  pilot_avg,    // averaging of it over symbols: 0=off, 1/2/3 = weight 1/2, 1/4, 1/8
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
@@ -280,6 +281,7 @@ module dvbt_rx_core #(
         .rst_n         (dvbt_rst_n),
         .gi_locked     (gi_locked),
         .sp_smooth     (sp_smooth),
+        .pilot_avg     (pilot_avg),
         .constel       (constel),
         .llr_hi_rate   (fec_code >= 3'd2),
         .s_axis_tvalid (s_axis_fft_tvalid),

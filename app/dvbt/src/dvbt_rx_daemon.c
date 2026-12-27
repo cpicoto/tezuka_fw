@@ -101,6 +101,7 @@ typedef struct {
     int chan_sel_ok;  // bitstream supports CTRL[5] (read-back probe in fpga_open)
     int sp_smooth;    // CTRL[10:9]: pilot channel-estimate smoothing, 0=off, 1/2/3 = 3/5/7 taps
     int smooth_ok;    // bitstream supports CTRL[10:9] (read-back probe in fpga_open)
+    int avg_ok;       // CAP_VER[10]: channel estimate averaged over symbols (CTRL[29:28])
     int hw_fec_ok;    // CAP_VER[2]: bitstream includes Phase 2 HW RX FEC core
     int mer_ok;       // CAP_VER[3]: bitstream has the MER telemetry registers 0x30..0x3C
     int tps_ok;       // CAP_VER[4]: bitstream decodes TPS (registers 0x40..0x48)
@@ -116,6 +117,11 @@ typedef struct {
 
 // Pilot smoothing requested on the command line / API, in taps (1 = off, 3, 5, 7)
 static volatile int g_pilot_taps = 5;
+// Averaging of the DVB-T channel estimate over symbols: 0 = off, 1 / 2 / 3 = a new pilot counts 1/2,
+// 1/4, 1/8 (CTRL[29:28], CAP_VER bit 10). 1/2 has nearly all of the gain (0.5 to 0.7 dB on a weak
+// signal) and still follows reflections that change up to about 40 times per second at 6 MHz. Not
+// used in the narrow channels: their symbols last up to 200 times longer.
+static volatile int g_pilot_avg = 1;
 
 // Pre-Viterbi BER totals (defined with pv_ber_chunk), reported in /api/status
 static pthread_mutex_t g_pv_mtx;
@@ -242,6 +248,7 @@ static const char* fec_rate_text(void) {
 #define CAP_TPS_BIT     (1U << 4)
 #define CAP_ALL_RATES_BIT (1U << 5)
 #define CAP_QAM_BIT       (1U << 6)
+#define CAP_AVG_BIT       (1U << 10)  // channel estimate averaged over symbols: CTRL[29:28]
 #define CAP_T2_BIT        (1U << 7)   // DVB-T2 front end: CTRL[16], registers 0x4C..0x5C
 
 // ---------------------------------------------------------------------------------------------
@@ -291,6 +298,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
                     ((uint32_t)(f->fec_rate_23 && f->hw_fec_en && code == 0) << 7) |
                     ((uint32_t)(f->hw_fec_en && f->hw_fec_ok) << 6) |
                     ((uint32_t)(f->chan2 && f->chan_sel_ok) << 5) |
+                    ((uint32_t)((f->avg_ok && cic == 0U) ? (g_pilot_avg & 3) : 0) << 28) |
                     ((uint32_t)f->decim3 << 4) | ((uint32_t)f->gi_sel << 1) | 1U | cic;
     // DVB-T2: CTRL[16]; the DVB-T equalizer and FEC are not used, their bits stay 0
     if (g_rx_standard == 1 && f->t2_ok)
@@ -674,6 +682,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     uint32_t cap = f->regs[REG_CAP_VER];
     f->hw_fec_ok = (cap & CAP_HW_FEC_BIT) ? 1 : 0;
     f->mer_ok    = (cap & CAP_MER_BIT) ? 1 : 0;
+    f->avg_ok    = (cap & CAP_AVG_BIT) ? 1 : 0;
     f->tps_ok    = (cap & CAP_TPS_BIT) ? 1 : 0;
     f->all_rates_ok = (cap & CAP_ALL_RATES_BIT) ? 1 : 0;
     f->qam_ok    = (cap & CAP_QAM_BIT) ? 1 : 0;
@@ -1552,6 +1561,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     int rf_port = (g_rf_port == 2) ? 2 : 1;
     int port_sel_ok = (w->fpga && w->fpga->regs && w->fpga->chan_sel_ok) ? 1 : 0;
     int smooth_ok = (w->fpga && w->fpga->regs && w->fpga->smooth_ok) ? 1 : 0;
+    int avg_ok = (w->fpga && w->fpga->regs && w->fpga->avg_ok) ? 1 : 0;
     // Pre-Viterbi BER over the window since the previous status call (>= 0.5 s), and the
     // QPSK SNR that gives it: BER = Q(sqrt(Es/N0)) -> Es/N0 by bisection on erfc.
     static double pv_ber = -1.0, pv_t_last = 0.0;
@@ -1746,7 +1756,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"stream_drops\":%llu,\"proc_cpu_pct\":%.1f,\"pipe_used\":%d,\"pipe_max\":%d,\"pipe_stalls\":%llu,"
              "\"freq_hz\":%lld,\"bw_hz\":%ld,\"bw_mhz\":%.3g,\"fs_hz\":%ld,\"fec_rate\":\"%s\","
              "\"gain_mode\":\"%s\",\"gain_db\":%.2f,\"rssi_db\":%.2f,\"gi_sel\":%d,"
-             "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,"
+             "\"rf_port\":%d,\"rf_port_select\":%s,\"pilot_smooth\":%d,\"pilot_smooth_select\":%s,\"pilot_avg\":%d,\"pilot_avg_select\":%s,"
              "\"soft_target\":%d,\"soft_gain\":%.3f,\"soft_mean\":%.1f,\"vit_bits\":%d,"
              "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"mer_db\":%.1f,\"tps\":%s,\"rx_note\":\"%s\","
              "\"input_strong\":%s,\"input_note\":\"%s\",\"input_strong_gain_db\":%.0f,"
@@ -1768,6 +1778,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              gain_mode, gain_db, rssi_db, gi_s,
              rf_port, port_sel_ok ? "true" : "false",
              smooth_taps, smooth_ok ? "true" : "false",
+             avg_ok ? (int)g_pilot_avg : 0, avg_ok ? "true" : "false",
              g_soft_target, soft_gain_snap / 8.0, soft_mean_snap, g_vit_bits,
              ts_l ? cur_pv_ber : -1.0, ts_l ? snr_est : -99.0, mer_db, tps_json, rx_note,
              input_strong ? "true" : "false", input_note, rx_strong_gain_db(freq_hz), chg_json, ctl_json,
@@ -2525,6 +2536,10 @@ static void* http_worker_fn(void* arg) {
                                 if (w->fpga && w->fpga->smooth_ok) w->fpga->sp_smooth = pilot_taps_to_sel(taps);
                             }
                         }
+                        double avg_d = 0.0;
+                        if (parse_json_double(body, "pilot_avg", &avg_d) == 0 &&
+                            (avg_d == 0.0 || avg_d == 1.0 || avg_d == 2.0 || avg_d == 3.0))
+                            g_pilot_avg = (int)avg_d;
                         double vb_d = 0.0;
                         if (parse_json_double(body, "vit_bits", &vb_d) == 0 && (vb_d == 3.0 || vb_d == 4.0)) {
                             g_vit_bits = (int)vb_d;

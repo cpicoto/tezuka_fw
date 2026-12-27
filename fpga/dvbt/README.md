@@ -123,6 +123,26 @@ reading of about 35 dB or more therefore means "at least that", not an exact val
 looped from its own TX2 to RX2 (906 MHz, -30 dB, 2 MHz QPSK 2/3; 4 Dec 2026) it read 36.1 to 38.5 dB,
 mean 37.4 dB, over 30 s, i.e. at the ceiling.
 
+## RX channel estimate averaged over symbols
+
+The DVB-T equalizer estimates the channel from the scattered pilots of one symbol, so the noise of
+those pilots adds to that of the data. With `CTRL[29:28]` (`CAP_VER` bit 10) `pilot_eq.v` keeps the
+channel at every 3rd carrier and averages the new pilots in with weight 1/2, 1/4 or 1/8 (values 1, 2,
+3; 0 = off, the single-symbol estimator bit for bit). It first measures, for every symbol, the phase
+and the tilt over the band between the new pilots and the kept estimate, and turns the kept estimate
+by them. That step is needed: `gi_sync` moves its window by one sample from time to time and the
+sample clocks of the two ends differ, and averaging without it was worse than not averaging.
+
+In simulation, on six stretches of a weak signal recorded off the air at 6 MHz (QPSK 1/2, MER 6.3 to
+8.5 dB), weight 1/2 raised the MER by 0.5 to 0.7 dB, 1/4 by 0.7 to 0.8 dB and 1/8 by hardly more. With
+noise added until packets were lost, weight 1/2 lost 2 packets where the single-symbol estimator lost
+45, 13 where it lost 98, and 105 where it lost 286. The price is speed: with an added echo of 0.7
+times the signal, weight 1/2 was better than the single-symbol estimator up to 40 turns of the echo per
+second and worse at 80, 1/4 better up to 10, 1/8 up to 5.
+
+`dvbt_rx_daemon` uses 1/2 when the bitstream has it, except in the narrow channels (long symbols).
+`/api/status` has `pilot_avg` and `pilot_avg_select`; the tune request takes `pilot_avg` (0 to 3).
+
 ## RX TPS: the transmitter's parameters
 
 Every DVB-T signal announces its own parameters on 17 TPS carriers (ETSI EN 300 744 4.6): a 68-bit

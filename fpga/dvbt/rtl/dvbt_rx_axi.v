@@ -42,6 +42,10 @@
 //                             [15:6] are not used. A change of this bit resets the receiver
 //                             and the FFT for 16 sample clocks by itself (no soft reset
 //                             needed). Reads 0 on a core built without the T2 front end.
+//                           [29:28] pilot_avg (CAP_VER bit 10): averaging of the DVB-T channel
+//                             estimate over symbols, 0 = off, 1 / 2 / 3 = a new pilot counts
+//                             1/2, 1/4, 1/8 (pilot_eq.v). [10:9] is then used only for the
+//                             first symbol after lock. No effect in T2 mode.
 //   0x04 MAGIC       (RO) : 32'h44564254 ("DVBT")
 //   0x08 STATUS      (RO) : [0] gi_locked (also in T2 mode, where eq_locked and ts_locked are 0),
 //                           [1] eq_locked, [3:2] l_mod4,
@@ -224,7 +228,8 @@ module dvbt_rx_axi #(
     localparam integer HAS_BE    = (ENABLE_T2 != 0 && ENABLE_T2_BE != 0) ? 1 : 0;
     localparam [31:0] CAP_VER_F  = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
     // bit 9: CIC decimator for the narrow channels (CTRL[27:17]); the version stays
-    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0200;
+    // bit 10: channel estimate averaged over symbols (CTRL[29:28]); the version stays
+    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0600;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)
@@ -264,6 +269,7 @@ module dvbt_rx_axi #(
     reg        reg_decim3;
     reg        reg_chan2;
     reg [1:0]  reg_sp_smooth;
+    reg [1:0]  reg_pilot_avg;       // CTRL[29:28]
     reg        reg_hw_fec_en;
     reg        reg_fec_rate_23;
     reg        reg_fec_auto;
@@ -289,7 +295,7 @@ module dvbt_rx_axi #(
     reg [10:0] reg_be_l1post;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
-    reg [27:0] cdc_ctrl_shadow;
+    reg [29:0] cdc_ctrl_shadow;
     reg [17:0] cdc_t2_shadow;
     reg [61:0] cdc_be_shadow;
     reg [15:0] cdc_fft_shadow;
@@ -392,6 +398,7 @@ module dvbt_rx_axi #(
             reg_decim3           <= 1'b0;       // Default 1x (6 MHz)
             reg_chan2            <= 1'b0;       // Default RX1
             reg_sp_smooth        <= 2'b00;      // Default: no pilot smoothing
+            reg_pilot_avg        <= 2'b00;      // Default: no averaging over symbols
             reg_hw_fec_en        <= 1'b0;       // Default legacy soft-bit mode
             reg_fec_rate_23      <= 1'b0;       // Default Rate 1/2
             reg_fec_auto         <= 1'b0;       // Default manual rate
@@ -415,7 +422,7 @@ module dvbt_rx_axi #(
             reg_be_plp_cells     <= 21'd0;
             reg_be_l1post        <= 11'd0;
 
-            cdc_ctrl_shadow      <= 28'd0;
+            cdc_ctrl_shadow      <= 30'd0;
             cdc_t2_shadow        <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
             cdc_be_shadow        <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             cdc_fft_shadow       <= 16'h0AAB;
@@ -462,7 +469,7 @@ module dvbt_rx_axi #(
 
             // Launch coalesced control shadow transfer when previous req has been acked
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
-                cdc_ctrl_shadow      <= {reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
+                cdc_ctrl_shadow      <= {reg_pilot_avg, reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                 cdc_t2_shadow        <= {reg_t2_p1_thr, reg_t2_icfo};
                 cdc_be_shadow        <= {reg_be_l1post, reg_be_plp_cells, reg_be_data_symbols, reg_be_ti, reg_be_cod,
@@ -550,6 +557,7 @@ module dvbt_rx_axi #(
                         end
                         if (wr_strb_eff[3]) begin
                             reg_cic_shift[4:1] <= wr_data_eff[27:24];
+                            reg_pilot_avg   <= wr_data_eff[29:28];
                             cdc_ctrl_dirty     <= 1'b1;
                         end
                         // The T2 back end goes off with the receiver, with a soft reset and with a
@@ -633,7 +641,7 @@ module dvbt_rx_axi #(
                 s_axi_rvalid  <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 case (s_axi_araddr[6:2])
-                    5'h00: s_axi_rdata <= {4'd0, reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
+                    5'h00: s_axi_rdata <= {2'd0, reg_pilot_avg, reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23,
                                           reg_hw_fec_en, reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
                     5'h01: s_axi_rdata <= CORE_MAGIC;
                     5'h02: s_axi_rdata <= {5'd0, axi_stat_snap};
@@ -682,7 +690,7 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq1;
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
-    reg [27:0] iq_ctrl;
+    reg [29:0] iq_ctrl;
     reg [17:0] iq_t2_cfg;
     reg [61:0] iq_be_cfg;
     reg [15:0] iq_fft_cfg;
@@ -698,6 +706,7 @@ module dvbt_rx_axi #(
     wire       iq_fec_rate_23 = iq_ctrl[7];
     wire       iq_fec_auto    = iq_ctrl[8];
     wire [1:0] iq_sp_smooth   = iq_ctrl[10:9];
+    wire [1:0] iq_pilot_avg   = iq_ctrl[29:28];
     wire [1:0] iq_constel     = iq_ctrl[15:14];
     // Code rate: CTRL[13:11] when set, else CTRL[7] (older software)
     wire [2:0] iq_fec_code    = (iq_ctrl[13:11] != 3'd0) ? iq_ctrl[13:11] : {2'b00, iq_fec_rate_23};
@@ -796,6 +805,7 @@ module dvbt_rx_axi #(
         .cic_ratio_m1      (iq_cic_ratio),
         .cic_shift         (iq_cic_shift),
         .sp_smooth         (iq_sp_smooth),
+        .pilot_avg         (iq_pilot_avg),
         .hw_fec_en         (iq_hw_fec_en),
         .fec_code          (iq_fec_code),
         .fec_auto          (iq_fec_auto),
@@ -883,7 +893,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq1      <= 1'b0;
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
-            iq_ctrl               <= 28'd0;
+            iq_ctrl               <= 30'd0;
             iq_t2_cfg             <= (ENABLE_T2 != 0) ? {10'd256, 8'd0} : 18'd0;
             iq_be_cfg             <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             iq_fft_cfg            <= 16'h0AAB;
