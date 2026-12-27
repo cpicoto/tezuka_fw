@@ -1113,7 +1113,7 @@ static void rx_gain_free(void) {
     rx_gain_free_locked();
     pthread_mutex_unlock(&g_gain_hold_mtx);
 }
-static void rx_gain_hold(int eq, int ts, int tps, double now) {
+static void rx_gain_hold(int gi, int ts, double now) {
     char attr[48], b[32];
     const int ch = (g_rf_port == 2) ? 1 : 0;
     double gain, rssi = 0.0;
@@ -1131,7 +1131,7 @@ static void rx_gain_hold(int eq, int ts, int tps, double now) {
         if (sysfs_read_str(attr, b, sizeof(b)) != 0) goto out;
         rssi = strtod(b, NULL);
     }
-    switch (gain_hold_poll(&g_gain_hold, eq, ts, tps, gain, rssi, now)) {
+    switch (gain_hold_poll(&g_gain_hold, gi, ts, gain, rssi, now)) {
     case GAIN_HOLD_FIX:
         g_gain_hold_ch = ch;
         g_gain_held = 1;
@@ -1140,10 +1140,10 @@ static void rx_gain_hold(int eq, int ts, int tps, double now) {
         snprintf(attr, sizeof(attr), "in_voltage%d_hardwaregain", ch);
         snprintf(b, sizeof(b), "%.0f", g_gain_hold.gain_db);
         (void)sysfs_write_str(attr, b);
-        fprintf(stderr, "[gain] narrow channel locked: gain fixed at %s dB\n", b);
+        fprintf(stderr, "[gain] narrow channel: gain fixed at %s dB\n", b);
         break;
     case GAIN_HOLD_FREE:
-        fprintf(stderr, "[gain] lock lost or another level: automatic again\n");
+        fprintf(stderr, "[gain] signal lost or another level: automatic again\n");
         rx_gain_free_locked();
         break;
     default: break;
@@ -4968,7 +4968,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 fprintf(stderr, "[t2] another channel width: reception starts again\n");
                 break;
             }
-            rx_gain_hold(s->locked, s->locked, 0, now);
+            rx_gain_hold(gi_l, s->locked, now);
             if (narrow && now - t_fine >= 0.5) {
                 char ga[48], gb[32];
                 t_fine = now;
@@ -5653,7 +5653,7 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                rx_gain_hold(hw_eq_l, hw_ts_l, hw_eq_l && afc.t_eq > 0.0 && tps_since(afc.t_eq), now);
+                rx_gain_hold((int)(st & 1U), hw_ts_l, now);
 
                 // Blind guard-interval search: TPS can only give the guard interval once the
                 // receiver has locked, and it only locks with the right one. With no equalizer
