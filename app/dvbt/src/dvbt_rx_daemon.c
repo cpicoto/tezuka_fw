@@ -1118,7 +1118,7 @@ static void rx_gain_hold(int eq, int ts, int tps, double now) {
     const int ch = (g_rf_port == 2) ? 1 : 0;
     double gain, rssi = 0.0;
     pthread_mutex_lock(&g_gain_hold_mtx);
-    if (strcmp(g_cached_gmode, "manual") == 0 || !dvbt_narrow_find(rx_bw_from_filter(g_cached_bw_hz)) ||
+    if (strcmp(g_cached_gmode, "manual") == 0 || rx_bw_from_filter(g_cached_bw_hz) > GAIN_HOLD_BW_MHZ ||
         (g_gain_held && ch != g_gain_hold_ch)) {
         rx_gain_free_locked();
         goto out;

@@ -1,8 +1,8 @@
 // ============================================================================
 // Narrow channels: keep the receiver's gain still while there is a lock
 // ============================================================================
-// The AGC of the AD9361 measures the power for about 2 ms at most, and a symbol of a channel of 62.5 to
-// 667 kHz takes 3 to 28 ms: the gain follows the signal's own ups and downs, over 4 to 5 dB and about once a
+// The AGC of the AD9361 measures the power for about 2 ms at most, and a symbol of a channel of 62.5 kHz
+// to 1 MHz takes 2 to 30 ms: the gain follows the signal's own ups and downs, over 4 to 5 dB and about once a
 // second. Each step falls into the middle of a symbol. QPSK stands that, 16-QAM and 64-QAM lose packets
 // (435 MHz, 125 kHz, 64-QAM 2/3 at 23 dB: 56 in 70 s, and none with the gain fixed). A longer measurement in
 // the AD9361 does not cure it at 62.5 kHz.
@@ -19,6 +19,7 @@
 
 #include <math.h>
 
+#define GAIN_HOLD_BW_MHZ   1.05   // for channels up to 1 MHz
 #define GAIN_HOLD_SEE_S    1.0    // s of lock before the gain is fixed
 #define GAIN_HOLD_SPAN_DB  8.0    // the AGC is still on its way when the gain moved by more than this
 #define GAIN_HOLD_LOST_S   1.0    // s without an equalizer lock: back to the AGC
