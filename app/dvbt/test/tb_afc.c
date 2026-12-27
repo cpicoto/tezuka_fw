@@ -48,10 +48,10 @@ static double find_fake(double f, double bw, double sig, double fake, int slip) 
 }
 
 int main(void) {
-    const double bws[] = { 0.032, 0.064, 0.128, 0.256, 1.0 / 3.0 }, fs[] = { 435.25e6, 1265e6, 2400e6 };
+    const double bws[] = { 0.0625, 0.125, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0 }, fs[] = { 435.25e6, 1265e6, 2400e6 };
     int tries;
     double end;
-    for (int b = 0; b < 5; ++b)
+    for (int b = 0; b < 6; ++b)
         for (int k = 0; k < 3; ++k) {
             const double m = fs[k] * RX_AFC_PPM * 1e-6;
             double worst = 0.0;

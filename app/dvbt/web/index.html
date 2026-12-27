@@ -386,11 +386,12 @@
     <div class="form-row">
       <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
-        <option value="0.032">32 kHz</option>
-        <option value="0.064">64 kHz</option>
-        <option value="0.128">128 kHz</option>
-        <option value="0.256">256 kHz</option>
+        <option value="0.0625">62.5 kHz</option>
+        <option value="0.125">125 kHz</option>
+        <option value="0.25">250 kHz</option>
         <option value="0.333">333 kHz</option>
+        <option value="0.5">500 kHz</option>
+        <option value="0.667">667 kHz</option>
         <option value="1">1 MHz</option>
         <option value="1.7">1.7 MHz</option>
         <option value="2">2 MHz</option>
@@ -748,7 +749,7 @@ function saveRxPrefs() {
 const savedRxPrefs = loadRxPrefs();
 if (savedRxPrefs) {
   if (savedRxPrefs.freq_mhz != null && isFinite(savedRxPrefs.freq_mhz) && Number(savedRxPrefs.freq_mhz) >= 70 && Number(savedRxPrefs.freq_mhz) <= 6000) document.getElementById('f-freq').value = Number(savedRxPrefs.freq_mhz).toFixed(3);
-  if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = String(savedRxPrefs.bw_mhz);
+  if (savedRxPrefs.bw_mhz != null) document.getElementById('f-bw').value = savedBw(savedRxPrefs.bw_mhz);
   if (savedRxPrefs.gain_mode) document.getElementById('f-gmode').value = savedRxPrefs.gain_mode;
   if (isFinite(savedRxPrefs.gain_db)) document.getElementById('f-gain').value = String(savedRxPrefs.gain_db);
 }
@@ -781,7 +782,7 @@ function sanitizeRxPresets(arr) {
     if (!p || typeof p !== 'object') continue;
     const freq = Number(p.freq_mhz);
     if (!isFinite(freq) || freq < 70 || freq > 6000) continue;
-    const bw = Number(p.bw_mhz) || 6;
+    const bw = Number(savedBw(p.bw_mhz)) || 6;
     const label = String(p.label || '').trim().slice(0, 47) || `${freq.toFixed(2)} MHz`;
     out.push({ label, freq_mhz: Number(freq.toFixed(3)), bw_mhz: bw });
     if (out.length >= 24) break;
@@ -1231,19 +1232,22 @@ setInterval(pollSp, 3000);
 // This only shows what it found; the page never sends them.
 // DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
 // (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
-// Narrow channels (32 to 333 kHz) need a bitstream that has them.
+// Narrow channels (62.5 to 667 kHz) need a bitstream that has them.
+// Settings and presets of an older firmware: the width that took the place of theirs
+function savedBw(v) { return { '0.032': '0.0625', '0.064': '0.0625', '0.128': '0.125', '0.256': '0.25' }[String(v)] || String(v); }
 function isNarrowBw(v) { return Number(v) > 0 && Number(v) < 0.95; }
-function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1000)} kHz` : `${v} MHz`; }
-function bwHz(v) { return Math.abs(Number(v) - 0.333) < 0.0045 ? 1e6 / 3 : Number(v) * 1e6; }
-// ok: the board has them
-function limitNarrow(sel, ok) {
+function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1e4) / 10} kHz` : `${v} MHz`; }
+function bwHz(v) { const t = [1 / 3, 2 / 3].find((x) => Math.abs(Number(v) - x) < 0.001); return (t || Number(v)) * 1e6; }
+// list: the widths the board has
+function limitNarrow(sel, list) {
   [...sel.options].filter((o) => isNarrowBw(o.value)).forEach((o) => {
+    const ok = list.includes(Number(o.value));
     o.disabled = !ok;
     o.textContent = bwText(o.value) + (!ok ? ' (needs a newer FPGA image)' : '');
   });
 }
-let narrowOk = false;
-limitNarrow(document.getElementById('f-bw'), false);   // until the board says that it has them
+let narrowList = [];
+limitNarrow(document.getElementById('f-bw'), []);   // until the board says that it has them
 function limitBwForT2(sel, t2) {
   [...sel.options].forEach((o) => {
     const no = t2 && Number(o.value) > 6.1;
@@ -1251,7 +1255,7 @@ function limitBwForT2(sel, t2) {
     o.textContent = bwText(o.value) + (no ? ' (DVB-T only)' : '');
   });
   if (t2 && Number(sel.value) > 6.1) sel.value = '6';
-  limitNarrow(sel, narrowOk);
+  limitNarrow(sel, narrowList);
 }
 function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
 document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });
@@ -1582,8 +1586,8 @@ async function pollStatus() {
       document.getElementById('s-rf').style.color = s.input_strong ? 'var(--red)' : '';
       document.getElementById('s-rf').title = s.input_strong ? (s.input_note || 'Input very strong') : '';
       if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
-      const nOk = !!(s.capabilities && (s.capabilities.bandwidths_mhz || []).includes(0.333));
-      if (nOk !== narrowOk) { narrowOk = nOk; syncStdForm(); }
+      const nList = ((s.capabilities && s.capabilities.bandwidths_mhz) || []).filter(isNarrowBw);
+      if (String(nList) !== String(narrowList)) { narrowList = nList; syncStdForm(); }
       const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {

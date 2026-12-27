@@ -38,7 +38,7 @@
 //   0x0C SYM_COUNT  (RO) : 32-bit OFDM symbols transmitted (symbol mode: P1 records count too)
 //   0x10 UNDERRUNS  (RO) : 32-bit DMA underrun count
 //                          [22:17] cic_ratio - 1 and [27:23] cic_shift (CAP_VER bit 7): CIC interpolator
-//                               after the 3x FIR for the narrow channels, 32 to 333 kHz (cic_interp.v).
+//                               after the 3x FIR for the narrow channels, 62.5 to 667 kHz (cic_interp.v).
 //                               0 = none. Set [4] with it. shift = 3 * log2(ratio), rounded up.
 //   0x14 TX_GAIN    (R/W): [15:0] Q12 digital output gain (def 4096 = 1.0x)
 //   0x18 FFT_CFG    (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AB4:
@@ -48,7 +48,8 @@
 //   0x24 CAP_VER    (RO) : 32'h0006007F (v6: bit0=RC win, bit1=clip, bit2=CDC, bit3=16/64-QAM, bit4=HW TX FEC,
 //                          bit5=1x full rate: 3..8 MHz channels without 3x interpolation,
 //                          bit6=DVB-T2 symbol mode, CTRL[14],
-//                          bit7=CIC interpolator for narrow channels, CTRL[27:17]: 32'h000600FF);
+//                          bit7=CIC interpolator for narrow channels, CTRL[27:17],
+//                          bit8=its shifts for the ratios 2 and 3 (1 MHz and 667 kHz): 32'h000601FF);
 //                          bit 4 is 0 (32'h0005....) with ENABLE_HW_FEC=0, bit 6 with ENABLE_T2=0
 // ============================================================================
 
@@ -126,7 +127,7 @@ module dvbt_tx_axi #(
     // bit5 = 1x full rate (bit-reversed IFFT + 4-symbol pipeline): 3..8 MHz channels
     // bit6 = DVB-T2 symbol mode (CTRL[14])
     localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020 |
-                                   ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0080;   // bit 7: CIC interpolator, CTRL[27:17]
+                                   ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0180;   // bit 7: CIC interpolator, CTRL[27:17]
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)

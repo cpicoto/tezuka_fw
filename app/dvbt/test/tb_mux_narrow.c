@@ -127,7 +127,7 @@ int main(void) {
     // DVB-T2 QPSK 1/2, GI 1/32: bit rate and packets of a frame, as the transmitter makes them; the 8 DMA blocks
     // hold 0.58 of the smallest frame. DVB-T QPSK 1/2: 3 blocks of 16 packets.
     static const struct { double bw, t2_bps; int t2_pkts; } W[] = {
-        {0.032, 18256, 23}, {0.064, 36512, 23}, {0.128, 73024, 23}, {0.256, 146048, 23}, {0.333, 190167, 23}};
+        {0.0625, 35657, 23}, {0.125, 71314, 23}, {0.25, 142627, 23}, {0.333, 179294, 23}, {0.5, 268940, 23}, {0.667, 358587, 23}};
     for (size_t i = 0; i < sizeof(W) / sizeof(W[0]); ++i) {
         double t_bps = 6.0321e6 / 8.0 * dvbt_bw_exact_mhz(W[i].bw);
         for (int t2 = 1; t2 >= 0; --t2) for (int dg = 1; dg <= 7; dg += 6) {

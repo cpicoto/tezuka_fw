@@ -1,7 +1,7 @@
 // dvbt2_offset.h - how far a narrow DVB-T2 channel is off frequency (issue 100)
 //
 // The FPGA finds the fraction of a carrier; the whole carriers are software's (dvbt2_search.h), which tries
-// one after the other and waits for L1 each time, a T2 frame or two. In a channel of 32 kHz a carrier is 18 Hz
+// one after the other and waits for L1 each time, a T2 frame or two. In a channel of 32 kHz (no longer offered) a carrier is 18 Hz
 // and a frame up to 2 s: 1 ppm at 1265 MHz is 71 carriers, and trying them would take minutes.
 //
 // But the records of the front end show the offset at once. They hold the 1705 carriers where the signal should

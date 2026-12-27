@@ -618,7 +618,7 @@ static void* perf_thread_fn(void* arg) {
                 // Rebaseline if RX counters decreased (core soft-reset / reacquisition) instead of wrapping 32-bit
                 if (f_have_rx0 && rxsym >= f_rxsym0 && rxw >= f_rxw0) {
                     double fs = perf_jnum(rxj, "fs_hz", 0);
-                    if (perf_jnum(rxj, "fpga_decim3", 0) > 0.5) fs /= 3.0;
+                    fs /= fmax(1.0, perf_jnum(rxj, "fpga_decim", 1));
                     double rate = perf_sym_rate(fs, (int)perf_jnum(rxj, "gi_sel", 0));
                     double busy = (rate > 0) ? 100.0 * (double)(rxsym - f_rxsym0) / dt / rate : 0.0;
                     if (busy > 100.0) busy = 100.0;

@@ -52,10 +52,11 @@
 #include "dvbt_narrow.h"
 #include "dvbt_afc.h"
 
-// Narrow channels (32 to 333 kHz, dvbt_narrow.h): CAP_VER bit 9 of the receive core. Their symbols are
+// Narrow channels (62.5 to 667 kHz, dvbt_narrow.h): CAP_VER bit 9 of the receive core. Their symbols are
 // long, so the times that wait for symbols, TPS frames or packets are multiplied by g_rx_stretch
 // (1 MHz over the width; 1 for the widths of 1 MHz and more).
 static int    g_rx_narrow  = 0;
+static int    g_rx_cic_low = 0;      // CAP_VER bit 11: 667 kHz, and 1 MHz on the clock of 6 MHz
 static double g_rx_stretch = 1.0;
 static volatile int g_rx_fine = 1;   // narrow channels: the decimator keeps more bits (dvbt_narrow_fine)
 // Narrow channels: the receive LO stands this far from the tuned frequency, where the transmitter was found
@@ -679,6 +680,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->qam_ok    = (cap & CAP_QAM_BIT) ? 1 : 0;
     f->t2_ok     = (cap & CAP_T2_BIT) ? 1 : 0;
     g_rx_narrow  = (cap & 0x200U) ? 1 : 0;   // CAP_VER[9]: CIC decimator for the narrow channels, CTRL[27:17]
+    g_rx_cic_low = (g_rx_narrow && (cap & 0x800U)) ? 1 : 0;   // CAP_VER[11]: its shifts for the ratios 2 and 3
     f->t2be_ok   = (f->t2_ok && (cap & CAP_T2BE_BIT)) ? 1 : 0;
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     g_fec_all_rates = (f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
@@ -815,7 +817,7 @@ static pthread_mutex_t g_rx_last_mtx = PTHREAD_MUTEX_INITIALIZER;
 // Channel bandwidths: 1 to 2 MHz run the AD9363 at three times the rate, with the FPGA's 3x decimator.
 // 1.7 MHz has a sample rate of its own in DVB-T2 (131/71 MS/s, EN 302 755).
 static const double g_rx_bws[] = { 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
-static int rx_bw_narrow_ok(double bw) { return g_rx_narrow && dvbt_narrow_find(bw) != NULL; }
+static int rx_bw_narrow_ok(double bw) { return dvbt_narrow_have(bw, g_rx_narrow, g_rx_cic_low) != NULL; }
 static double rx_bw_nearest(double bw) {
     if (rx_bw_narrow_ok(bw)) return dvbt_narrow_find(bw)->bw_mhz;
     double best = 6.0, d = 1e9;
@@ -825,37 +827,45 @@ static double rx_bw_nearest(double bw) {
 }
 static int rx_bw_decim3(double bw) { return bw < 2.1; }
 static long rx_bw_clock_hz(double bw, int t2) {   // of the AD9363
-    if (dvbt_narrow_find(bw)) return dvbt_narrow_find(bw)->clock_hz;
+    const dvbt_narrow_t* n = dvbt_cic_have(bw, g_rx_narrow, g_rx_cic_low);
+    if (n) return n->clock_hz;
     if (fabs(bw - 2.0) < 0.05 || fabs(bw - 6.0) < 0.05) return 6857143L;
     double fs = (t2 && fabs(bw - 1.7) < 0.05) ? 131e6 / 71.0 : bw * (8e6 / 7.0);
     return (long)(fs * (rx_bw_decim3(bw) ? 3.0 : 1.0) + 0.5);
 }
 // The RF filter setting also tells which width is tuned (it is read back after a restart). The narrow
-// channels all get about 400 kHz, the least that leaves the widest of them alone: 401 kHz for the first
-// of DVBT_NARROW, 402 kHz for the second, and so on.
+// channels have theirs in DVBT_NARROW: about 400 kHz up to 333 kHz, more for the wider ones.
 static long rx_bw_filter_hz(double bw) {
     const dvbt_narrow_t* n = dvbt_narrow_find(bw);
-    if (n) return 401000L + 1000L * (long)(n - DVBT_NARROW);
+    if (n) return n->filter_hz;
     return (long)(bw * 1e6 + 500000.5);
 }
 static double rx_bw_from_filter(long hz) {
-    if (hz >= 400500L && hz < 400500L + 1000L * DVBT_NARROW_N) return DVBT_NARROW[(hz - 400500L) / 1000L].bw_mhz;
+    for (size_t i = 0; i < DVBT_NARROW_N; ++i)
+        if (labs(hz - DVBT_NARROW[i].filter_hz) < 500L) return DVBT_NARROW[i].bw_mhz;
     return hz > 0 ? rx_bw_nearest((double)hz / 1e6 - 0.5) : 6.0;
 }
 static long g_cached_bw_hz_fwd(void);
 static uint32_t rx_cic_bits_now(void) {
     const double bw = rx_bw_from_filter(g_cached_bw_hz_fwd());
-    const dvbt_narrow_t* n = g_rx_narrow ? dvbt_narrow_find(bw) : NULL;
+    const dvbt_narrow_t* n = dvbt_narrow_have(bw, g_rx_narrow, g_rx_cic_low);
     g_rx_stretch = n ? 1.0 / n->exact_mhz : 1.0;
     gi_fast_stretch = fmax(1.0, 0.15 * g_rx_stretch);   // gi_sync locks within about 10 symbols: 24 or more of them
-    if (!n) return 0U;
-    return (dvbt_narrow_ctrl(bw, 0) & ~(0x1FU << 23)) | ((uint32_t)(g_rx_fine ? n->sh_rx_fine : n->sh_rx) << 23);
+    if (!n) {   // 1 MHz on the clock of 6 MHz, or no CIC
+        n = dvbt_cic_have(bw, g_rx_narrow, g_rx_cic_low);
+        return dvbt_cic_ctrl(n, n ? n->sh_rx : 0);
+    }
+    return dvbt_cic_ctrl(n, !g_rx_fine ? n->sh_rx : g_rx_cic_low ? n->sh_rx_low : n->sh_rx_fine);
 }
 // DVB-T2 is decoded in software. Measured on a PlutoSky R2 (dvbt2_rx_load, both cores), speed over that of the
 // signal: 3 MHz 2.2 (QPSK), 1.9 (16-QAM), 1.1 (64-QAM); 4 MHz 1.7 and 1.5; 5 MHz 1.5 (QPSK); 6 MHz 1.3 (QPSK).
 // A mode that is too fast loses frames (frames_skipped) and the pages say so.
 // The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
-static const char* t2_bw_json(void) { return g_rx_narrow ? "[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6]" : "[1,1.7,2,3,4,5,6]"; }
+static const char* t2_bw_json(void) {
+    static char b[80];   // the same text every time: set once the bitstream is known
+    snprintf(b, sizeof(b), "[%s1,1.7,2,3,4,5,6]", dvbt_narrow_json(g_rx_narrow, g_rx_cic_low));
+    return b;
+}
 static int t2_bw_live(double bw) { return rx_bw_narrow_ok(bw) || (bw > 0.9 && bw < 6.1); }
 
 static int rx_last_num(const char* s, const char* key, long long* out) {
@@ -879,7 +889,7 @@ static void rx_last_load(void) {
     buf[n] = '\0';
     long long fq, gi, code;
     const char* bp = strstr(buf, "\"bw_mhz\":");
-    double bw = bp ? strtod(bp + 9, NULL) : 0.0;
+    double bw = bp ? dvbt_narrow_saved(strtod(bp + 9, NULL)) : 0.0;
     if (rx_last_num(buf, "freq_hz", &fq) || bw <= 0.0 ||
         rx_last_num(buf, "gi", &gi) || rx_last_num(buf, "code", &code)) return;
     long long con = 0;
@@ -989,7 +999,7 @@ static int rx_tune_load(RxTune* out) {
         buf[n] = '\0';
         long long fq = 0, port = 1, gain = 0;
         const char* bp = strstr(buf, "\"bw_mhz\":");
-        double bw = bp ? strtod(bp + 9, NULL) : 0.0;
+        double bw = bp ? dvbt_narrow_saved(strtod(bp + 9, NULL)) : 0.0;
         (void)rx_last_num(buf, "rf_port", &port);
         (void)rx_last_num(buf, "gain_db", &gain);
         if (rx_last_num(buf, "freq_hz", &fq) == 0 && fq >= 70000000LL && fq <= 6000000000LL && (bw >= 0.95 || rx_bw_narrow_ok(bw)) && bw <= 8.05) {
@@ -1050,7 +1060,7 @@ static void rx_cur_tuning(long long* freq_hz, double* bw_mhz) {
 static double rx_modem_hz(const FpgaCtrl* f) {   // sample rate after the decimators, 0 = not known
     char b[32];
     if (sysfs_read_str("in_voltage_sampling_frequency", b, sizeof(b)) != 0) return 0.0;
-    return strtod(b, NULL) / (double)dvbt_bw_ratio(rx_bw_from_filter(g_cached_bw_hz), f->decim3);
+    return strtod(b, NULL) / (double)dvbt_cic_ratio(dvbt_cic_have(rx_bw_from_filter(g_cached_bw_hz), g_rx_narrow, g_rx_cic_low), f->decim3);
 }
 static double rx_offset_now(const FpgaCtrl* f) {
     int icfo = (int)((f->regs[REG_STATUS] >> 9) & 0x7FU);
@@ -1627,7 +1637,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
         agc  = (int)((st >> 4) & 0x1FU);
         icfo = (int)((st >> 9) & 0x7FU);
         if (icfo & 0x40) icfo -= 128;
-        double eff_fs = (double)fs_hz / (double)dvbt_bw_ratio(rx_bw_from_filter(g_cached_bw_hz), decim3);
+        double eff_fs = (double)fs_hz / (double)dvbt_cic_ratio(dvbt_cic_have(rx_bw_from_filter(g_cached_bw_hz), g_rx_narrow, g_rx_cic_low), decim3);
         fcfo = (double)cfo / 4294967296.0 * eff_fs;
         carrier_hz = eff_fs / 2048.0;            // 2K carrier spacing (one integer-CFO bin)
         mer_ok = w->fpga->mer_ok ? 1 : 0;
@@ -1718,7 +1728,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
              "\"hw_fec\":%s,\"tps\":%s,\"mer\":%s}",
              g_fec_qam ? "\"QPSK\",\"16-QAM\",\"64-QAM\"" : "\"QPSK\"",
              all_rates ? "\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"" : "\"1/2\",\"2/3\"",
-             g_rx_narrow ? "0.032,0.064,0.128,0.256,0.333," : "",
+             dvbt_narrow_json(g_rx_narrow, g_rx_cic_low),
              (fc && fc->hw_fec_ok) ? "true" : "false", tps_ok_cap ? "true" : "false", mer_ok ? "true" : "false");
 
     // Carrier frequency offset: integer part (whole 2K carriers) + fractional part (NCO), valid with EQ lock
@@ -4094,11 +4104,11 @@ static void rx_write_perf_file(int ts_locked, uint64_t okp, uint64_t badp, uint6
     sysfs_cache_get(&g_web, &freq_hz, &bw_hz, &fs_hz, gmode, sizeof(gmode), &gain_db, &rssi_db, &net_lock, NULL);
     // Raw PL counters for /api/perf "fpga" (the TX daemon's sampler turns them into rates)
     unsigned fsym = 0, fwords = 0;
-    int fdec3 = 0, have_f = 0, hwfec = 0;
+    int fdec = 1, have_f = 0, hwfec = 0;   // fdec: samples of the AD9363 per modem sample
     if (g_web.fpga && g_web.fpga->regs) {
         fsym = g_web.fpga->regs[REG_SYM_COUNT];
         fwords = g_web.fpga->regs[REG_DMA_WORDS];   // soft-bit words, or 47 TS words/packet in HW FEC mode
-        fdec3 = g_web.fpga->decim3 ? 1 : 0;
+        fdec = dvbt_cic_ratio(dvbt_cic_have(rx_bw_from_filter(bw_hz), g_rx_narrow, g_rx_cic_low), g_web.fpga->decim3);
         hwfec = g_web.fpga->hw_fec_en ? 1 : 0;
         have_f = 1;
     }
@@ -4116,14 +4126,14 @@ static void rx_write_perf_file(int ts_locked, uint64_t okp, uint64_t badp, uint6
     char j[1400];
     int n = snprintf(j, sizeof(j),
                      "{%s\"ts_locked\":%s,\"hw_fec\":%s,\"freq_hz\":%lld,\"bw_hz\":%ld,\"fs_hz\":%ld,\"gi_sel\":%d,"
-                     "\"fpga_present\":%d,\"fpga_decim3\":%d,\"fpga_sym_count\":%u,\"fpga_dma_words\":%u,\"gain_db\":%.1f,\"rssi_db\":%.2f,"
+                     "\"fpga_present\":%d,\"fpga_decim\":%d,\"fpga_sym_count\":%u,\"fpga_dma_words\":%u,\"gain_db\":%.1f,\"rssi_db\":%.2f,"
                      "\"rf_port\":%d,\"fec_rate\":\"%s\",\"ok_pkts\":%llu,"
                      "\"bad_pkts\":%llu,\"rs_fixes\":%llu,\"ts_mbps\":%.3f,\"fec_mbps\":%.3f,\"vit_mbps\":%.2f,"
                      "\"stage2_mbps\":%.2f,\"pipe_used\":%d,\"pipe_max\":%d,\"pipe_cap\":%d,\"pipe_stalls\":%llu,"
                      "\"pre_vit_ber\":%.3e,\"snr_est_db\":%.1f,\"proc_cpu_pct\":%.1f,\"rss_kb\":%ld,"
                      "\"cpu\":{\"total_pct\":%.0f,\"main_pct\":%.0f,\"viterbi_pct\":%.0f,\"ber_pct\":%.0f,"
                      "\"stage2_pct\":%.0f,\"ber_every\":%d}}\n",
-                     extra, ts_locked ? "true" : "false", hwfec ? "true" : "false", freq_hz, bw_hz, fs_hz, gi_s, have_f, fdec3, fsym, fwords,
+                     extra, ts_locked ? "true" : "false", hwfec ? "true" : "false", freq_hz, bw_hz, fs_hz, gi_s, have_f, fdec, fsym, fwords,
                      gain_db, rssi_db, g_rf_port == 2 ? 2 : 1,
                      fec_rate_text(), (unsigned long long)okp, (unsigned long long)badp,
                      (unsigned long long)rsf, ts_mbps, fec_mbps, vit_mbps, st2_mbps, p_used, p_max, PIPE_SLOTS,
@@ -4619,12 +4629,12 @@ static long long rx_freq_now(void) {
     if (g_cached_freq_hz > 0) return g_cached_freq_hz;
     return sysfs_read_str("out_altvoltage0_RX_LO_frequency", b, sizeof(b)) == 0 ? rx_lo_nominal(strtoll(b, NULL, 10)) : 0;
 }
-// Narrow channels (32 to 333 kHz): all in software, in small DMA blocks, and the LO moves to the signal
+// Narrow channels (62.5 to 667 kHz): all in software, in small DMA blocks, and the LO moves to the signal
 // (g_rx_afc_hz, as in DVB-T) instead of T2_CFG alone
 static int t2_narrow_now(void) { return g_rx_narrow && dvbt_narrow_find(rx_bw_from_filter(g_cached_bw_hz)) != NULL; }
 
-// The DMA blocks for the channel that is tuned: 48 symbols would be 0.27 s at 333 kHz and 2.8 s at 32 kHz.
-// The records may be cut anywhere, so a block is about 15 ms of the stream, or 4096 bytes (35 ms at 32 kHz).
+// The DMA blocks for the channel that is tuned: 48 symbols would be 0.14 s at 667 kHz and 1.4 s at 62.5 kHz.
+// The records may be cut anywhere, so a block is about 15 ms of the stream, or 4096 bytes (18 ms at 62.5 kHz).
 static void t2_dma_size(int be_hw, uint32_t* blk, uint32_t* blocks) {
     *blk = be_hw ? T2BE_DMA_BLK : T2_DMA_BLK;
     *blocks = be_hw ? T2BE_DMA_BLOCKS : T2_DMA_BLOCKS;

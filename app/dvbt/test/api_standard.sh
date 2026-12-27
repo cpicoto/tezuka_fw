@@ -244,26 +244,38 @@ t "rx: no narrow channels without them in the bitstream" 200 "0.333 not in j['ca
 t "tx: the same" 200 "not j['fpga']['narrow']" $TXP /api/tx/status
 t "tx: DVB-T2 does not list them" 200 "j['t2_bandwidths_mhz'][0]==1" $TXP /api/tx/standard
 t "rx: the same" 200 "j['t2_bandwidths_mhz'][0]==1" $RXP /api/standard
-t "tx: 256 kHz refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.256}'
+t "tx: 250 kHz refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.25}'
+t "tx: 1 MHz has a clock of its own" 200 "j['fpga']['duplex_mhz']==[2,6]" $TXP /api/tx/status
 stop; rm -f $F; radio_boot; start 000703FF 000600FF; sleep 1
-t "rx: narrow channels listed" 200 "all(b in j['capabilities']['bandwidths_mhz'] for b in (0.032,0.064,0.128,0.256,0.333))" $RXP /api/status
+t "rx: a bitstream without the shifts of 667 kHz" 200 "j['capabilities']['bandwidths_mhz'][:6]==[0.0625,0.125,0.25,0.333,0.5,1]" $RXP /api/status
+t "tx: the same" 200 "j['fpga']['duplex_mhz']==[0.0625,0.125,0.25,0.333,0.5,2,6]" $TXP /api/tx/status
+t "tx: 667 kHz refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.667}'
+t "rx: 1 MHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":1}'
+is "rx: on its own clock, no CIC" "$(cat $IIO/in_voltage_sampling_frequency) $((0x$(ctrl 43C30000) >> 17 & 2047))" "3428571 0"
+stop; rm -f $F; radio_boot; start 00070BFF 000601FF; sleep 1
+t "tx: widths that leave the receiver 6 MHz" 200 "j['fpga']['duplex_mhz']==[0.0625,0.125,0.25,0.333,0.5,0.667,1,2,6]" $TXP /api/tx/status
+t "tx: a width of the older firmware is refused" 400 "not j['ok']" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.256}'
+t "rx: 1 MHz on the clock of 6 MHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":1}'
+is "rx: its clock, ratio 2 and shift 4 in CTRL" "$(cat $IIO/in_voltage_sampling_frequency) $((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "6857143 1 4"
+t "rx: 1 MHz is not a narrow channel" 200 "j['bw_mhz']==1 and j['lo_offset_hz']==0" $RXP /api/status
+t "rx: narrow channels listed" 200 "all(b in j['capabilities']['bandwidths_mhz'] for b in (0.0625,0.125,0.25,0.333,0.5,0.667))" $RXP /api/status
 t "tx: the same" 200 "j['fpga']['narrow']" $TXP /api/tx/status
-for b in 0.032:24128 0.064:48257 0.128:96513 0.256:193027 0.333:251337; do
+for b in 0.0625:47126 0.125:94251 0.25:188503 0.333:251337 0.5:377005 0.667:502674; do
     t "tx: ${b%:*} MHz" 200 "j['bw_mhz']==${b%:*}" $TXP /api/tx/standard "{\"standard\":\"dvbt\",\"bw_mhz\":${b%:*}}"
     t "tx: its rate" 200 "[m['muxrate_bps'] for m in j['modes'] if (m['modulation'],m['rate'])==('QPSK','1/2')]==[${b#*:}]" $TXP "/api/tx/modes?standard=dvbt&bw_mhz=${b%:*}&gi_sel=0"
 done
-t "tx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:6]==[0.032,0.064,0.128,0.256,0.333,1]" $TXP /api/tx/standard
-for b in 0.032:18256 0.128:73025 0.333:179294; do   # QPSK 1/2, the rates of fpga/dvbt/sim/run_t2_narrow.sh
+t "tx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1]" $TXP /api/tx/standard
+for b in 0.0625:35657 0.125:71314 0.333:179294 0.5:268940 0.667:358587; do   # QPSK 1/2, the rates of fpga/dvbt/sim/run_t2_narrow.sh
     t "tx: DVB-T2 at ${b%:*} MHz" 200 "(j['standard'],j['bw_mhz'],j['muxrate_bps'])==('dvbt2',${b%:*},${b#*:})" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"t2_modulation\":\"QPSK\",\"t2_rate\":\"1/2\",\"bw_mhz\":${b%:*}}"
 done
-t "tx: its modes" 200 "j['live'] and len(j['modes'])==32 and all(16<=m['data_symbols']<=30 for m in j['modes'])" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=0.032&gi_sel=0"
+t "tx: its modes" 200 "j['live'] and len(j['modes'])==32 and all(16<=m['data_symbols']<=30 for m in j['modes'])" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=0.0625&gi_sel=0"
 t "tx: back to DVB-T" 200 "j['standard']=='dvbt'" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.333}'
-t "rx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:6]==[0.032,0.064,0.128,0.256,0.333,1]" $RXP /api/standard
-t "rx: DVB-T2 at 256 kHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.256,"standard":"dvbt2"}'
+t "rx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1]" $RXP /api/standard
+t "rx: DVB-T2 at 500 kHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.5,"standard":"dvbt2"}'
 sleep 0.5; is "rx: DVB-T2 bit and CIC ratio 4 in CTRL" "$((0x$(ctrl 43C30000) >> 16 & 1)) $((0x$(ctrl 43C30000) >> 17 & 63))" "1 3"
 t "rx: back to DVB-T" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":6,"standard":"dvbt"}'
 t "rx: 333 kHz" 200 "j['bw_mhz']==0.333 and j['lo_offset_hz']==0" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.333}'
-is "rx: ratio 6 and shift 8 (3 bits more) in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 8"
+is "rx: ratio 6 and shift 7 (4 bits more) in CTRL" "$((0x$(ctrl 43C30000) >> 17 & 63)) $((0x$(ctrl 43C30000) >> 23 & 31))" "5 7"
 sleep 1.5; is "rx: without a signal the LO stays" "$(cat $LO)" 1265000000
 poke 43C30008=1; n=0; seen=""   # gi_sync locked, the equalizer not
 while [ $((n++)) -lt 40 ]; do l=$(cat $LO); case "$seen" in *"$l"*) ;; *) seen="$seen $l";; esac; [ "$l" -gt 1265015000 ] && { poke 43C30008=10003; break; }; sleep 0.1; done
@@ -272,9 +284,10 @@ for n in 1 2 3 4 5 6 7 8 9 A; do poke 43C30024=$n; sleep 0.4; done   # packets a
 sleep 4; t "rx: locked there, reports the tuned frequency" 200 "j['freq_hz']==1265000000 and j['lo_offset_hz']==18601 and j['cfo_hz']==18601" $RXP /api/status
 is "rx: offset saved in ppm" "$(cat /boot/dvbt/rx_offset 2>&1)" 14.70
 curl -s -d '{"freq_mhz":1265,"bw_mhz":6}' localhost:$RXP/api/config > /dev/null; is "rx: a wide channel has no LO offset" "$(cat $LO)" 1265000000
-poke 43C30008=0; curl -s -d '{"freq_mhz":435.25,"bw_mhz":0.032}' localhost:$RXP/api/config > /dev/null; is "rx: a narrow one starts at the saved offset" "$(cat $LO)" 435256400
-sleep 4; stop; is "rx: the tuned frequency is saved, not the LO" "$(grep -o '"freq_hz":[0-9]*,"bw_mhz":[0-9.]*' $F)" '"freq_hz":435250000,"bw_mhz":0.032'
-radio_boot; start 000703FF 000600FF; sleep 1.5; tuned "rx: 32 kHz kept over a restart" "435250000,0.032,'dvbt'"
+poke 43C30008=0; curl -s -d '{"freq_mhz":435.25,"bw_mhz":0.0625}' localhost:$RXP/api/config > /dev/null; is "rx: a narrow one starts at the saved offset" "$(cat $LO)" 435256400
+sleep 4; stop; is "rx: the tuned frequency is saved, not the LO" "$(grep -o '"freq_hz":[0-9]*,"bw_mhz":[0-9.]*' $F)" '"freq_hz":435250000,"bw_mhz":0.0625'
+sed -i 's/"bw_mhz":0.0625/"bw_mhz":0.064/' $F   # as an older firmware saved it
+radio_boot; start 00070BFF 000601FF; sleep 1.5; tuned "rx: 64 kHz of an older firmware is 62.5 kHz after the restart" "435250000,0.0625,'dvbt'"
 is "rx: with the offset" "$(cat $LO)" 435256398
 stop
 

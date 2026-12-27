@@ -57,7 +57,7 @@
 //   0x18 DMA_WORDS   (RO) : 32-bit DMA words emitted (soft bits or 188B TS)
 //   0x1C FFT_CFG     (R/W): [15:0] xfft s_axis_config_tdata (def 16'h0AAB)
 //                           [22:17] cic_ratio - 1 and [27:23] cic_shift (CAP_VER bit 9): CIC decimator
-//                             in front of the 3x FIR for the narrow channels, 32 to 333 kHz
+//                             in front of the 3x FIR for the narrow channels, 62.5 to 667 kHz
 //                             (cic_decim.v). 0 = none. Set [4] with it. shift = 4 * log2(ratio),
 //                             rounded up.
 //   0x20 CAP_VER     (RO) : 32'h000700FF (v7 RX: bit0=CDC, bit1=SP slip, bit2=HW FEC,
@@ -224,7 +224,7 @@ module dvbt_rx_axi #(
     localparam integer HAS_BE    = (ENABLE_T2 != 0 && ENABLE_T2_BE != 0) ? 1 : 0;
     localparam [31:0] CAP_VER_F  = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
     // bit 9: CIC decimator for the narrow channels (CTRL[27:17]); the version stays
-    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0200;
+    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0A00;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)

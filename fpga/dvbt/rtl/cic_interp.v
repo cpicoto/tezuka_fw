@@ -4,13 +4,14 @@
 // CIC interpolator by an integer ratio R = 1..32, for the narrow channels
 // ============================================================================
 // Sits between interp3_fir and the DAC path. The AD9361 cannot run below about
-// 2.08 MSPS with its FIR off, so a channel of 32 to 333 kHz (modem rate
+// 2.08 MSPS with its FIR off, so a channel of 62.5 to 667 kHz (modem rate
 // bw * 8/7) needs more than the x3 of interp3_fir: R * 3 in all.
 //
 // N = 4 stages: combs at the low rate, R - 1 zeros between samples, integrators
 // at the high rate. The signal in front of it is the output of interp3_fir, so
 // it reaches to 0.139 of the low rate at most. There the response is -1.1 dB
-// (droop at the channel edge), and the nearest image, at 0.861, is at -64 dB.
+// (droop at the channel edge), and the nearest image, at 0.861, is at -64 dB
+// (R = 3: -60 dB, R = 2: -53 dB).
 // No multipliers.
 //
 // Gain R^(N-1); `shift` takes it out (3 * log2 R for a power of two, else the
@@ -18,12 +19,14 @@
 // boards that are nearly full:
 //   - R is 1..32, and each integrator has the width its own gain needs
 //     (8, 4 R, 2 R^2, R^3: 20, 24, 28 and 32 bits);
-//   - `shift` is one of 6, 8, 9, 12, 15 (R = 4, 6, 8, 16, 32); any other value
+//   - `shift` is one of 3, 5, 6, 8, 9, 12, 15 (R = 2, 3, 4, 6, 8, 16, 32); any other value
 //     is taken as 15.
 //
 // ratio_m1 = 0: not there (combinational bypass, as interp3_en = 0).
 // One sample is pulled from upstream every R requests and goes into the
-// integrators at the next such request, so gaps in the requests do not move it.
+// integrators two such requests later, so gaps in the requests do not move it:
+// interp3_fir answers after 3 clocks, and at R = 2 and 3 the next request can
+// come before that. So up to two samples wait here.
 // A change of ratio_m1 clears everything: integrators keep what they have.
 // ============================================================================
 
@@ -72,8 +75,10 @@ module cic_interp #(
     wire signed [19:0] yi4 = $signed({yi3[18], yi3}) - $signed({di4[18], di4});
     wire signed [19:0] yq4 = $signed({yq3[18], yq3}) - $signed({dq4[18], dq4});
 
-    reg               pend;
-    reg signed [19:0] pend_i, pend_q;
+    reg        [1:0]  held;             // samples that wait, 0..2: the newest in new_*, the one before in old_*
+    reg        [1:0]  first;            // the first two requests find none: 2, 1, 0
+    reg signed [19:0] new_i, new_q, old_i, old_q;
+    wire              take = slot && (first == 2'd0) && (held != 2'd0);
 
     // Integrators, at the high rate
     /* verilator lint_off UNUSEDPARAM */   // for synthesis only
@@ -85,13 +90,15 @@ module cic_interp #(
     /* verilator lint_off UNUSEDSIGNAL */   // no shift takes the lowest bits
     (* use_dsp = INT_DSP *) reg signed [31:0] ii4, iq4;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire signed [19:0] inj_i = (slot && pend) ? pend_i : 20'sd0;
-    wire signed [19:0] inj_q = (slot && pend) ? pend_q : 20'sd0;
+    wire signed [19:0] inj_i = !take ? 20'sd0 : held[1] ? old_i : new_i;
+    wire signed [19:0] inj_q = !take ? 20'sd0 : held[1] ? old_q : new_q;
 
     // 16 bits and 2 more for the clip test
     reg signed [17:0] sh_i, sh_q;
     always @(*) begin
         case (shift)
+            5'd3:    begin sh_i = ii4[ 3 +: 18]; sh_q = iq4[ 3 +: 18]; end
+            5'd5:    begin sh_i = ii4[ 5 +: 18]; sh_q = iq4[ 5 +: 18]; end
             5'd6:    begin sh_i = ii4[ 6 +: 18]; sh_q = iq4[ 6 +: 18]; end
             5'd8:    begin sh_i = ii4[ 8 +: 18]; sh_q = iq4[ 8 +: 18]; end
             5'd9:    begin sh_i = ii4[ 9 +: 18]; sh_q = iq4[ 9 +: 18]; end
@@ -110,8 +117,8 @@ module cic_interp #(
         ratio_d <= ratio_m1;
         if (clr) begin
             cnt  <= 6'd0;
-            pend <= 1'b0;
-            pend_i <= 20'sd0; pend_q <= 20'sd0;
+            held <= 2'd0; first <= 2'd2;
+            new_i <= 20'sd0; new_q <= 20'sd0; old_i <= 20'sd0; old_q <= 20'sd0;
             di1 <= 16'sd0; dq1 <= 16'sd0; di2 <= 17'sd0; dq2 <= 17'sd0;
             di3 <= 18'sd0; dq3 <= 18'sd0; di4 <= 19'sd0; dq4 <= 19'sd0;
             ii1 <= 20'sd0; ii2 <= 24'sd0; ii3 <= 28'sd0; ii4 <= 32'sd0;
@@ -122,14 +129,16 @@ module cic_interp #(
             if (out_req)
                 cnt <= (cnt == ratio_m1) ? 6'd0 : (cnt + 6'd1);
 
-            if (slot) pend <= 1'b0;
+            if (slot && first != 2'd0) first <= first - 2'd1;
+            if (in_valid && !take && !held[1]) held <= held + 2'd1;
+            if (!in_valid && take)             held <= held - 2'd1;
             if (in_valid) begin
                 di1 <= in_i; dq1 <= in_q;
                 di2 <= yi1;  dq2 <= yq1;
                 di3 <= yi2;  dq3 <= yq2;
                 di4 <= yi3;  dq4 <= yq3;
-                pend_i <= yi4; pend_q <= yq4;
-                pend   <= 1'b1;
+                old_i <= new_i; old_q <= new_q;
+                new_i <= yi4;   new_q <= yq4;
             end
 
             o_valid <= out_req;

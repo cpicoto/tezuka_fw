@@ -148,7 +148,7 @@ module dvbt_rx_core #(
     wire signed [15:0] gi_in_i;
     wire signed [15:0] gi_in_q;
 
-    // CIC decimator for the narrow channels (32 to 333 kHz), by cic_ratio_m1 + 1
+    // CIC decimator for the narrow channels (62.5 to 667 kHz), by cic_ratio_m1 + 1
     wire        cic_valid;
     wire signed [15:0] cic_i;
     wire signed [15:0] cic_q;
