@@ -179,6 +179,25 @@ for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
 done
 
+# 4b. Frequency offset at and across half a carrier spacing, where the fractional estimate of gi_sync is
+# at the end of its range: it must follow the offset on, not jump back by a whole carrier (the lock is lost then).
+# sim/addoffset.py arguments: offset in carriers at the start and at the end of the signal
+if "$T/txcore/tb" "$T/tx_half.cs16" 0 0 1200 0 0 4096 0 >"$T/tx_half.log" 2>&1; then
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    ( n="half_$1_$2_$3"
+      python3 "$D/sim/addoffset.py" "$T/tx_half.cs16" "$T/$n.cs16" "$1" "$2" \
+        && python3 "$D/sim/addnoise.py" "$T/$n.cs16" "$T/$n" "$3" >/dev/null \
+        && "$T/rxaxi/tb" "$T/${n}_$3dB.cs16" 0 0 0 0 2 600000 >"$T/rx_$n.log" 2>&1
+      rm -f "$T/$n.cs16" "$T/${n}_$3dB.cs16" ) &
+  done; wait
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    fec_check "QPSK 1/2 GI 1/32 at $3 dB, frequency offset $1 to $2 carriers" "$T/rx_half_$1_$2_$3.log" 1/2 0
+  done
+  rm -f "$T/tx_half.cs16"
+else bad "tb_tx_core for the frequency offsets"; fi
+
 # 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
 vb --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"
@@ -409,6 +428,8 @@ if [ $t2rx_ready = 1 ]; then
     }
     t2lock a PASS "offset -5.8 carriers, starts on the next guard interval" --cfo -5.826 --gi 1 --seconds 6
     t2lock b PASS "16-qam, offset 4.4 carriers, starts on the next guard interval" --cfo 4.4 --gi 3 --seconds 6
+    t2lock a PASS "offset 0.5 carriers" --cfo 0.5 --gi 0 --seconds 4
+    t2lock b PASS "16-qam, offset -2.5 carriers, starts on the next guard interval" --cfo -2.5 --gi 3 --seconds 6
     t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 2
     t2lock a PASS "signal away for 4, 44 and 163 ms" --off 7655 --off 80586 --off 300060 --on 4 --seconds 4
     t2lock b PASS "16-qam, signal away for 10, 6 and 5 ms" --off 17800 --off 10923 --off 8646 --on 4 --seconds 4
