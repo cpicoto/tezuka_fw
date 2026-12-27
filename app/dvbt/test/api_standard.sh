@@ -209,6 +209,16 @@ rm -f $F /boot/dvbt/rx_last.json; echo dvbt > /boot/dvbt/rx_standard; radio_boot
 start 000700FF 0006007F; sleep 1.5
 tuned "rx: no saved channel: the radio stays as it is" "2400000000,6,'dvbt'"
 t "rx: tune" 200 "j['ok']" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":2,"rf_port":1}'
+t "rx: automatic is offered and off" 200 "j['auto']['supported'] and not j['auto']['enabled'] and j['auto']['state']=='off'" $RXP /api/status
+t "rx: automatic on" 200 "j['ok'] and j['auto']['enabled'] and j['auto']['state']=='searching' and j['freq_hz']==1265000000" $RXP /api/config '{"freq_mhz":1265,"auto":true}'
+is "rx: automatic is saved" "$(cat /boot/dvbt/rx_auto)" 1
+t "rx: another frequency alone leaves it on" 200 "j['auto']['enabled'] and j['freq_hz']==435250000" $RXP /api/config '{"freq_mhz":435.25}'
+t "rx: a bandwidth ends it" 200 "not j['auto']['enabled'] and j['bw_mhz']==2" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":2}'
+is "rx: and that is saved" "$(cat /boot/dvbt/rx_auto)" 0
+t "rx: on again" 200 "j['auto']['enabled']" $RXP /api/config '{"freq_mhz":435.25,"auto":true}'
+t "rx: a standard ends it" 200 "j['standard']=='dvbt'" $RXP /api/standard '{"standard":"dvbt","bw_mhz":2}'
+t "rx: it is off" 200 "not j['auto']['enabled'] and j['bw_mhz']==2" $RXP /api/status
+t "rx: automatic off by name" 200 "not j['auto']['enabled']" $RXP /api/config '{"freq_mhz":435.25,"bw_mhz":2,"auto":false}'
 [ -e $F ] && { echo "FAIL rx: channel written at once"; fail=1; }
 sleep 5; [ -e $F ] && echo "PASS rx: channel saved after it settled" || { echo "FAIL rx: channel not saved"; fail=1; }
 M=$(stat -c %Y%i $F); curl -s -d '{"freq_mhz":435.25,"bw_mhz":2,"rf_port":1}' localhost:$RXP/api/config > /dev/null; sleep 5

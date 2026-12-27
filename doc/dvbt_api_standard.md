@@ -192,6 +192,23 @@ one stays. Without a valid `bw_mhz` the bandwidth becomes 6 MHz in DVB-T and sta
 The frequency, bandwidth, RF input and gain are kept over a restart of the board (`/boot/dvbt/rx_tune.json`, written
 about 3 s after the last change). Older firmware starts at 2400 MHz after every restart.
 
+### Automatic reception
+
+`POST /api/config` with `"auto":true` and `freq_mhz` (also `rf_port`, `gain_mode`, `gain_db`): the receiver measures the
+width of the signal on that frequency, tries DVB-T and DVB-T2 with it and stays where packets arrive. `bw_mhz` and
+`standard` are not used then. When the signal is gone for some seconds it looks again. The setting is kept over a
+restart (`/boot/dvbt/rx_auto`).
+
+- A request with `bw_mhz` or `standard`, or with `"auto":false`, ends it, so older programs work as before. One with
+  only a frequency leaves it on and starts the search there.
+- `auto` in `GET /api/status`: `supported`, `enabled`, `state` (`off`, `searching`, `trying`, `locked`), `bw_mhz` and
+  `standard` being tried or received, `width_khz`, `offset_hz` and `level_db` as measured, and the counters `looks`,
+  `tries` and `locks`. Older firmware has no `auto`: treat it as not supported.
+- While it searches, the `bw_mhz` of the status is that of the search, not of a signal.
+- The signal must be within 25 ppm of the frequency and stand out by about 4 dB.
+- 7 and 8 MHz are found only while this board does not transmit: they need another sample clock.
+- 409 `auto_unsupported`: this receiver cannot do it.
+
 ### `GET /api/status`
 
 - `standard`, and `bw_mhz`, the channel width. Use `bw_mhz`. Do not derive the width from `fs_hz`: at 1 to 2 MHz

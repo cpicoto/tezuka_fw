@@ -386,6 +386,7 @@
     <div class="form-row">
       <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
+        <option value="auto" disabled>Automatic: find bandwidth and standard</option>
         <option value="0.0625">62.5 kHz</option>
         <option value="0.125">125 kHz</option>
         <option value="0.25">250 kHz</option>
@@ -400,6 +401,7 @@
         <option value="7">7 MHz</option>
         <option value="8">8 MHz</option>
       </select>
+      <div class="mono" id="lbl-auto" style="margin-top:6px;display:none;"></div>
     </div>
 
     <div class="form-row">
@@ -763,6 +765,7 @@ let player = null;
 let wantPlay = false;
 let reconnectTimer = null;
 let initializedForm = false;
+let lastBwMhz = 6;
 let lastVideoTime = -1;
 let stallTicks = 0;
 let tsLockedNow = false;
@@ -900,7 +903,7 @@ document.getElementById('btn-add-preset').addEventListener('click', () => {
     document.getElementById('cfg-msg').textContent = 'Enter a valid frequency (70–6000 MHz) first.';
     return;
   }
-  const bw = parseFloat(document.getElementById('f-bw').value);
+  const bw = autoChosen() ? lastBwMhz : parseFloat(document.getElementById('f-bw').value);   // a preset has a width: the one received
   const nameInput = document.getElementById('f-preset-name');
   const label = (nameInput.value || '').trim() || `${freq.toFixed(2)} MHz`;
   const cur = loadCustomPresets();
@@ -1098,9 +1101,8 @@ async function applyConfig() {
   msg.textContent = 'Applying configuration...';
   const payload = {
     freq_mhz: freqVal,
-    bw_mhz: parseFloat(document.getElementById('f-bw').value),
+    ...(autoChosen() ? { auto: true } : { bw_mhz: parseFloat(document.getElementById('f-bw').value), standard: document.getElementById('f-std').value, auto: false }),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
-    standard: document.getElementById('f-std').value,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
   };
@@ -1236,7 +1238,7 @@ setInterval(pollSp, 3000);
 // Settings and presets of an older firmware: the width that took the place of theirs
 function savedBw(v) { return { '0.032': '0.0625', '0.064': '0.0625', '0.128': '0.125', '0.256': '0.25' }[String(v)] || String(v); }
 function isNarrowBw(v) { return Number(v) > 0 && Number(v) < 0.95; }
-function bwText(v) { return isNarrowBw(v) ? `${Math.round(Number(v) * 1e4) / 10} kHz` : `${v} MHz`; }
+function bwText(v) { return v === 'auto' ? 'Automatic: find bandwidth and standard' : isNarrowBw(v) ? `${Math.round(Number(v) * 1e4) / 10} kHz` : `${v} MHz`; }
 function bwHz(v) { const t = [1 / 3, 2 / 3].find((x) => Math.abs(Number(v) - x) < 0.001); return (t || Number(v)) * 1e6; }
 // list: the widths the board has
 function limitNarrow(sel, list) {
@@ -1257,7 +1259,24 @@ function limitBwForT2(sel, t2) {
   if (t2 && Number(sel.value) > 6.1) sel.value = '6';
   limitNarrow(sel, narrowList);
 }
-function syncStdForm() { limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2'); }
+let autoOk = false;
+function autoChosen() { return document.getElementById('f-bw').value === 'auto'; }
+function syncStdForm() {
+  limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2');
+  document.querySelector('#f-bw option[value="auto"]').disabled = !autoOk;
+  document.getElementById('f-std').disabled = autoChosen();   // the receiver finds it
+}
+document.getElementById('f-bw').addEventListener('change', syncStdForm);
+// Automatic reception: what the receiver is doing about it
+function updateAuto(s) {
+  const a = s.auto || {}, el = document.getElementById('lbl-auto');
+  if (!!a.supported !== autoOk) { autoOk = !!a.supported; syncStdForm(); }
+  el.style.display = a.enabled ? '' : 'none';
+  if (!a.enabled) return;
+  const what = `${bwText(a.bw_mhz)} ${a.standard === 'dvbt2' ? 'DVB-T2' : 'DVB-T'}`;
+  el.textContent = a.state === 'locked' ? `Automatic: receiving ${what}`
+    : a.state === 'trying' ? `Automatic: signal found, trying ${what}` : 'Automatic: looking for a signal on this frequency';
+}
 document.getElementById('f-std').addEventListener('change', () => { stdInit = true; syncStdForm(); saveRxPrefs(); });
 let stdInit = false;
 function updateStandard(s) {
@@ -1274,6 +1293,7 @@ function updateDetected(s) {
   const set = (id, v) => { document.getElementById(id).textContent = v; };
   const note = document.getElementById('d-note');
   updateStandard(s);
+  updateAuto(s);
   if (s.standard === 'dvbt2') {
     // DVB-T2: everything comes from the L1 signalling of the signal
     const t2 = s.t2 || {};
@@ -1577,6 +1597,7 @@ async function pollStatus() {
       }
     }
 
+    if (Number(s.bw_mhz) > 0) lastBwMhz = Number(s.bw_mhz);
     if (s.freq_hz > 0) {
       document.getElementById('lbl-cur-freq').textContent = `${(s.freq_hz/1e6).toFixed(3)} MHz`;
       const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
@@ -1594,7 +1615,8 @@ async function pollStatus() {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
         if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
         const bwSel = document.getElementById('f-bw');
-        if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
+        if (s.auto && s.auto.enabled) { bwSel.value = 'auto'; syncStdForm(); }
+        else if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
         else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
         else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
         else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';

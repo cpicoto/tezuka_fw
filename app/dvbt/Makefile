@@ -61,7 +61,7 @@ dvbt2_fast_check: test/dvbt2_fast_check.cpp src/dvbt2_rx.h $(T2_HDRS) $(T2_OBJS)
 
 # DVB-T2 reception (dvbt2_demod.h) is C++ behind a C interface, as the transmit side
 T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_demod_be.h src/dvbt2_search.h src/dvbt2_offset.h src/dvbt_narrow.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
-dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_gain_hold.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_spectrum_cfg.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
+dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_gain_hold.h src/dvbt_auto.h src/dvbt_detect.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_spectrum_cfg.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
@@ -73,7 +73,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_mux_narrow tb_gi_search tb_gain_hold tb_afc tb_t2_search tb_t2_offset tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_mux_narrow tb_gi_search tb_gain_hold tb_auto tb_afc tb_t2_search tb_t2_offset tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -87,6 +87,8 @@ tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
 
 # Narrow channels: when the gain is fixed and when the AGC gets it back
 tb_gain_hold: test/tb_gain_hold.c src/dvbt_gain_hold.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+tb_auto: test/tb_auto.c src/dvbt_auto.h src/dvbt_detect.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_afc: test/tb_afc.c src/dvbt_afc.h
@@ -134,6 +136,7 @@ test: $(TESTS)
 	./tb_mux_narrow
 	./tb_gi_search
 	./tb_gain_hold
+	./tb_auto
 	./tb_afc
 	./tb_control_claim
 	./tb_rtmp_front
