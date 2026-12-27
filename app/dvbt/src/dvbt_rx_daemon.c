@@ -47,6 +47,7 @@
 #include "dvbt_auth.h"
 #include "dvbt_tps.h"
 #include "dvbt_gi_search.h"
+#include "dvbt_gain_hold.h"
 #include "dvbt_devname.h"
 #include "dvbt_clock.h"
 #include "dvbt_narrow.h"
@@ -1091,6 +1092,66 @@ static void rx_last_hint_current(FpgaCtrl* f) {
     if (f && f->regs) fpga_apply_ctrl(f, f->gi_sel, f->decim3);
 }
 
+// Narrow channels: the gain stays fixed while there is a lock (dvbt_gain_hold.h). The status keeps showing the
+// gain mode that was asked for. The receive loop polls, and requests that tune give the gain back first.
+static pthread_mutex_t g_gain_hold_mtx = PTHREAD_MUTEX_INITIALIZER;
+static gain_hold_t     g_gain_hold;
+static int             g_gain_hold_ch = 0;
+static volatile int    g_gain_held = 0;     // for the status
+
+static void rx_gain_free_locked(void) {
+    if (g_gain_held) {
+        char attr[48];
+        snprintf(attr, sizeof(attr), "in_voltage%d_gain_control_mode", g_gain_hold_ch);
+        (void)sysfs_write_str(attr, g_cached_gmode);
+    }
+    g_gain_held = 0;
+    gain_hold_reset(&g_gain_hold);
+}
+static void rx_gain_free(void) {
+    pthread_mutex_lock(&g_gain_hold_mtx);
+    rx_gain_free_locked();
+    pthread_mutex_unlock(&g_gain_hold_mtx);
+}
+static void rx_gain_hold(int eq, int ts, int tps, double now) {
+    char attr[48], b[32];
+    const int ch = (g_rf_port == 2) ? 1 : 0;
+    double gain, rssi = 0.0;
+    pthread_mutex_lock(&g_gain_hold_mtx);
+    if (strcmp(g_cached_gmode, "manual") == 0 || !dvbt_narrow_find(rx_bw_from_filter(g_cached_bw_hz)) ||
+        (g_gain_held && ch != g_gain_hold_ch)) {
+        rx_gain_free_locked();
+        goto out;
+    }
+    snprintf(attr, sizeof(attr), "in_voltage%d_hardwaregain", ch);
+    if (sysfs_read_str(attr, b, sizeof(b)) != 0) goto out;
+    gain = strtod(b, NULL);
+    if (g_gain_held) {
+        snprintf(attr, sizeof(attr), "in_voltage%d_rssi", ch);
+        if (sysfs_read_str(attr, b, sizeof(b)) != 0) goto out;
+        rssi = strtod(b, NULL);
+    }
+    switch (gain_hold_poll(&g_gain_hold, eq, ts, tps, gain, rssi, now)) {
+    case GAIN_HOLD_FIX:
+        g_gain_hold_ch = ch;
+        g_gain_held = 1;
+        snprintf(attr, sizeof(attr), "in_voltage%d_gain_control_mode", ch);
+        (void)sysfs_write_str(attr, "manual");
+        snprintf(attr, sizeof(attr), "in_voltage%d_hardwaregain", ch);
+        snprintf(b, sizeof(b), "%.0f", g_gain_hold.gain_db);
+        (void)sysfs_write_str(attr, b);
+        fprintf(stderr, "[gain] narrow channel locked: gain fixed at %s dB\n", b);
+        break;
+    case GAIN_HOLD_FREE:
+        fprintf(stderr, "[gain] lock lost or another level: automatic again\n");
+        rx_gain_free_locked();
+        break;
+    default: break;
+    }
+out:
+    pthread_mutex_unlock(&g_gain_hold_mtx);
+}
+
 static int rx_clock_blocked(long want_fs);
 // freq_mhz 0 and gain_mode NULL leave those as they are. Returns 0; -1 without a local radio, or when it did not
 // take the frequency; -2 the transmitter is on the air at another sample clock; -3 the radio did not take
@@ -1099,6 +1160,7 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, int t2, const char* 
     long fs_hz = rx_bw_clock_hz(bw_mhz, t2);
     long bw_hz = rx_bw_filter_hz(bw_mhz);
 
+    rx_gain_free();     // before another mode is noted below
     const long long was_freq = g_cached_freq_hz;
     const long was_fs = g_cached_fs_hz, was_bw = g_cached_bw_hz;
     if (freq_mhz >= 70.0 && freq_mhz <= 6000.0) {
@@ -1453,7 +1515,7 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
         char rattr[48];
         snprintf(rattr, sizeof(rattr), "in_voltage%d_gain_control_mode", rf_port - 1);
         if (sysfs_read_str(rattr, sbuf, sizeof(sbuf)) == 0) {
-            snprintf(gm, sizeof(gm), "%.31s", sbuf);
+            if (!g_gain_held) snprintf(gm, sizeof(gm), "%.31s", sbuf);
         }
         snprintf(rattr, sizeof(rattr), "in_voltage%d_hardwaregain", rf_port - 1);
         if (sysfs_read_str(rattr, sbuf, sizeof(sbuf)) == 0) gdb = strtod(sbuf, NULL);
@@ -4241,6 +4303,7 @@ static void* rx_housekeeping_fn(void* arg) {
     }
     if (adc) munmap((void*)adc, 0x1000);
     rx_tune_flush(1);
+    rx_gain_free();
     return NULL;
 }
 
@@ -4905,6 +4968,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 fprintf(stderr, "[t2] another channel width: reception starts again\n");
                 break;
             }
+            rx_gain_hold(s->locked, s->locked, 0, now);
             if (narrow && now - t_fine >= 0.5) {
                 char ga[48], gb[32];
                 t_fine = now;
@@ -5588,6 +5652,8 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+
+                rx_gain_hold(hw_eq_l, hw_ts_l, hw_eq_l && afc.t_eq > 0.0 && tps_since(afc.t_eq), now);
 
                 // Blind guard-interval search: TPS can only give the guard interval once the
                 // receiver has locked, and it only locks with the right one. With no equalizer
