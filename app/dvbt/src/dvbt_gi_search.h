@@ -11,7 +11,10 @@
 // One round visits the three other GIs in turn and comes back to the one it started on, then stops:
 // a signal that is not DVB-T (or no signal after all) costs four core restarts and no more, and the slow
 // search carries on as before. A round is armed when a signal appears or the equalizer loses lock with
-// the signal still there. Header-only, no hardware access: host-tested by test/tb_gi_search.c.
+// the signal still there. It is also armed after a retune: the receiver starts on the GI of the last good
+// lock on that channel, and when the transmitter has changed its GI since then the slow search needed 4 to
+// 12 s. Nothing says yet whether the new channel has a signal, so that round runs without knowing.
+// Header-only, no hardware access: host-tested by test/tb_gi_search.c.
 #ifndef DVBT_GI_SEARCH_H
 #define DVBT_GI_SEARCH_H
 
@@ -25,12 +28,20 @@ typedef struct {
     int    left;       // GI changes left in this round (0 = idle)
     int    start_gi;   // GI the round started on; the round ends back on it
     double t_unl;      // since when gi_sync has been unlocked on the current GI (0 = not timing)
+    int    blind;      // the round runs whether or not a signal is known to be present
 } GiFast;
 
 static inline void gi_fast_arm(GiFast* f, int cur_gi) {
     f->left = 4;
     f->start_gi = cur_gi & 3;
     f->t_unl = 0.0;
+    f->blind = 0;
+}
+
+// After a retune: one round, signal or not.
+static inline void gi_fast_arm_blind(GiFast* f, int cur_gi) {
+    gi_fast_arm(f, cur_gi);
+    f->blind = 1;
 }
 
 static inline void gi_fast_stop(GiFast* f) {
@@ -44,7 +55,7 @@ static inline int gi_fast_active(const GiFast* f) { return f->left > 0; }
 // bit; signal: a signal is present. Returns the GI to switch to now, or -1 to stay.
 static inline int gi_fast_step(GiFast* f, int cur_gi, int gi_locked, int signal, double now) {
     if (f->left <= 0) return -1;
-    if (!signal) {                                   // the signal went: back to where the round began
+    if (!signal && !f->blind) {                                   // the signal went: back to where the round began
         int back = (cur_gi != f->start_gi) ? f->start_gi : -1;
         gi_fast_stop(f);
         return back;

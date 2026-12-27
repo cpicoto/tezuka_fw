@@ -5407,7 +5407,7 @@ int main(int argc, char** argv) {
         int gi_step = 0, last_recorded = 0, prev_eq_l = 0, prev_ts_l = 0, sig_edge_fired = 0;
         double t_last_acq = 0.0, gain_ref = -1000.0;
         GiLog gi_log = {0, 0.0, 0.0};                    // what the slow GI search logs (dvbt_gi_search.h)
-        GiFast gi_fast = {0, 0, 0.0};                    // fast GI round (dvbt_gi_search.h)
+        GiFast gi_fast = {0, 0, 0.0, 0};                   // fast GI round (dvbt_gi_search.h)
         RxAfc afc = {0};                                 // offset search of the narrow channels (dvbt_afc.h)
         int afc_begin = 1;
         double t_afc_false = 0.0;                        // the false lock written to the log
@@ -5632,6 +5632,8 @@ int main(int argc, char** argv) {
                     if (eq_true || t_gi_search == 0.0 || g_gi_search_restart) {
                         if (g_gi_search_restart) gain_lock = -1000.0;   // retuned: another channel, another level
                         if (eq_true || g_gi_search_restart) gi_fast_stop(&gi_fast);
+                        // retuned: the GI in use is a guess (the last one on this channel), try them all once
+                        if (g_gi_search_restart && !eq_true && g_rx_stretch <= 1.0) gi_fast_arm_blind(&gi_fast, fpga.gi_sel);
                         t_gi_search = now;
                         g_gi_search_restart = 0;
                         gi_step = 0;
