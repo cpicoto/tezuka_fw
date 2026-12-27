@@ -70,10 +70,12 @@ and the P1, the FPGA does the IFFT, guard interval, window, gain and interpolati
 mode the TX `CAP_VER` is `0x0006007F` (`0x0005006F` without the HW TX FEC); before it,
 `0x0006003F` / `0x0005002F`. The module parameter `ENABLE_T2 = 0` builds without it.
 
-`CAP_VER` bit 7 (`0x000600FF`) announces the narrow channels of 32 to 333 kHz: `rtl/cic_interp.v` behind
-the 3x FIR, set by `CTRL[27:17]`; in the receiver it is bit 9 and `rtl/cic_decim.v`. `sim/run_narrow.sh`
+`CAP_VER` bit 7 (`0x000600FF`) announces the narrow channels of 62.5 to 667 kHz: `rtl/cic_interp.v` behind
+the 3x FIR, set by `CTRL[27:17]`; in the receiver it is bit 9 and `rtl/cic_decim.v`.
+Bit 8 (`0x000601FF`), bit 11 in the receiver, announces the output shifts for the ratios 2 and 3: 1 MHz on
+the clock of 6 MHz, and 667 kHz. `sim/run_narrow.sh`
 tests both. The Pluto+ is built with `ENABLE_T2 = 0` and `CIC_DSP = 1` (the integrators in DSP blocks,
-not in LUTs), since its FPGA is full: `CAP_VER` `0x000500AF`.
+not in LUTs), since its FPGA is full: `CAP_VER` `0x000501AF`.
 
 ## RX DVB-T2 front end
 

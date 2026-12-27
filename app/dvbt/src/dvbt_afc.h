@@ -1,7 +1,7 @@
 // dvbt_afc.h - finding a narrow channel that is off frequency (issue 99)
 //
 // The FPGA looks for the carrier offset over 32 carriers to each side. In a narrow channel that is little:
-// 5.9 kHz at 333 kHz, 571 Hz at 32 kHz. Two boards differ by more (measured: 13 ppm, 16.6 kHz at 1265 MHz).
+// 5.9 kHz at 333 kHz, 1.1 kHz at 62.5 kHz. Two boards differ by more (measured: 13 ppm, 16.6 kHz at 1265 MHz).
 // gi_sync locks at any offset, since the cyclic prefix is correlated with itself, but the equalizer does not.
 // So with gi_sync locked and no equalizer lock for RX_AFC_SYMS symbols, the receive LO moves by RX_AFC_STEP
 // carriers and the core starts again. The tries begin at the offset of the last lock and go outwards to both
@@ -9,7 +9,7 @@
 // search has its turn.
 //
 // An equalizer lock is not yet the signal: beside a signal, at an offset where only a part of it is in the
-// channel, the equalizer can lock on what looks like pilots (seen at 32 kHz, 1404 carriers off, MER 6 dB, for
+// channel, the equalizer can lock on what looks like pilots (seen at 32 kHz, an older width, 1404 carriers off, MER 6 dB, for
 // ever). So a lock must bring TPS or packets within RX_AFC_SURE symbols, or the search goes on. But first the
 // core starts once more on the same offset: now and then it takes the right signal for one carrier beside where
 // it is (MER 3 dB, no TPS), and does not the next time. A second lock on the same carrier is no signal.

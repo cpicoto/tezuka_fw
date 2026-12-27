@@ -16,7 +16,7 @@
 #define DVBT_GI_SEARCH_H
 
 #define GI_FAST_S       0.3   // gi_sync unlocked this long with a signal present: wrong guard interval
-// Narrow channels have long symbols (57.7 ms at 32 kHz): the times here are multiplied by this,
+// Narrow channels have long symbols (29.6 ms at 62.5 kHz): the times here are multiplied by this,
 // 1 for the widths of 1 MHz and more
 static double gi_fast_stretch = 1.0;
 #define GI_FAST_SIG_DB  3.0   // signal still present: AGC gain within this of its value at the last lock

@@ -34,7 +34,7 @@ When the processor does not keep up, the board mutes itself (see "Why the transm
 
 Receiver and transmitter share one sample clock. Both can run at the same time when:
 
-- each is at 2 or 6 MHz, in any combination, or
+- each is at 2 or 6 MHz or in a narrow channel (with a newer FPGA file also 1 MHz), in any combination, or
 - both have the same bandwidth. At 1.7 MHz they also need the same standard, because DVB-T2 has its own
   sample rate there.
 
@@ -114,30 +114,38 @@ interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 
 ## Narrow channels
 
-DVB-T and DVB-T2 in channels of 32 to 333 kHz, for amateur use. No television receiver takes these: both ends need this
+DVB-T and DVB-T2 in channels of 62.5 to 667 kHz, for amateur use. No television receiver takes these: both ends need this
 firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0.333 in
 `capabilities.bandwidths_mhz` in the receiver's `/api/status`. A board without them refuses these widths.
 `t2_bandwidths_mhz` has them when DVB-T2 can use them on this board (firmware up to v0.3.24-dvbt.12: DVB-T only).
 
-| `bw_mhz` | Channel | QPSK 1/2, guard interval 1/32 | 64-QAM 7/8, 1/32 | Sample clock |
-|---|---|---|---|---|
-| 0.032 | 32 kHz | 24.1 kbit/s | 126.7 kbit/s | 3.510857 MHz |
-| 0.064 | 64 kHz | 48.3 kbit/s | 253.4 kbit/s | 3.510857 MHz |
-| 0.128 | 128 kHz | 96.5 kbit/s | 506.8 kbit/s | 3.510857 MHz |
-| 0.256 | 256 kHz | 193.1 kbit/s | 1.014 Mbit/s | 3.510857 MHz |
-| 0.333 | 333.3 kHz | 251.3 kbit/s | 1.320 Mbit/s | 6.857143 MHz |
+| `bw_mhz` | Channel | QPSK 1/2, guard interval 1/32 | 64-QAM 7/8, 1/32 |
+|---|---|---|---|
+| 0.0625 | 62.5 kHz | 47.1 kbit/s | 247 kbit/s |
+| 0.125 | 125 kHz | 94.3 kbit/s | 495 kbit/s |
+| 0.25 | 250 kHz | 188.5 kbit/s | 990 kbit/s |
+| 0.333 | 333.3 kHz | 251.3 kbit/s | 1.32 Mbit/s |
+| 0.5 | 500 kHz | 377.0 kbit/s | 1.98 Mbit/s |
+| 0.667 | 666.7 kHz | 502.7 kbit/s | 2.64 Mbit/s |
 
+- **Receiving 6 MHz at the same time:** the radio has one sample clock for both directions. All of these widths, 2 MHz
+  and 6 MHz run on 6.857143 MHz, so the board receives 6 MHz while it transmits any of them. `fpga.duplex_mhz` in
+  `/api/tx/status` lists the widths that do. 1 MHz is one of them, and 667 kHz exists, only with a newer FPGA file
+  (`CAP_VER` bit 8 of the transmitter and bit 11 of the receiver); without it 1 MHz has a clock of its own, as 1.7, 3, 4,
+  5, 7 and 8 MHz have, and receiving 6 MHz stops while it is on the air.
+- **Older firmware** (up to v0.3.24-dvbt.13) had 0.032, 0.064, 0.128 and 0.256 on another clock. They are refused now,
+  and a board that still has them does not work with this one in those widths. Saved settings go to the nearest width.
 - All DVB-T modulations, code rates and guard intervals can be set. See the release notes for the ones tested.
 - **Input:** send a transport stream over UDP that fits the channel, with few PCR, PAT and SDT packets (ffmpeg:
-  `-pcr_period 200 -pat_period 1 -sdt_period 5`; at 32 and 64 kHz `-pcr_period 500 -pat_period 2 -sdt_period 10`).
-  The multiplexer adds a PCR every 30 ms, about 50 kbit/s: switch it off at 32 and 64 kHz. The repeater and
+  `-pcr_period 200 -pat_period 1 -sdt_period 5`; at 62.5 kHz `-pcr_period 500 -pat_period 2 -sdt_period 10`).
+  The multiplexer adds a PCR every 30 ms, about 50 kbit/s: switch it off at 62.5 kHz. The repeater and
   webcam pages do not offer these widths.
-- **Delay:** a symbol lasts 5.5 ms at 333 kHz and 57.7 ms at 32 kHz, so locking takes longer in a narrower channel.
+- **Delay:** a symbol lasts 2.8 ms at 667 kHz and 29.6 ms at 62.5 kHz, so locking takes longer in a narrower channel.
 - **Frequency:** two boards are off from each other by some parts per million, which is more than a narrow channel
   forgives. The receiver looks up to 25 ppm to each side of the tuned frequency and remembers the last
   transmitter's offset (`/boot/dvbt/rx_offset`, in ppm), so it locks at once the next time. Any DVB-T
-  lock teaches it, wide channels too: at 32 and 64 kHz, where the search takes from half a minute to some
-  minutes, receive the other station once at 256 kHz or more first.
+  lock teaches it, wide channels too: at 62.5 kHz, where the search takes from half a minute to some
+  minutes, receive the other station once at 250 kHz or more first.
   DVB-T2 at 1 to 8 MHz begins its search at the same saved offset, and saves the one it finds.
   `/api/status` has `cfo_hz` (the signal's offset from the tuned frequency) and `lo_offset_hz` (how much of it the
   receiver took up by tuning).
@@ -146,15 +154,16 @@ In DVB-T2, with the frame the board makes by itself (`t2_frame_ms` 64) and guard
 
 | `bw_mhz` | QPSK 1/2 | Frame | Data symbols |
 |---|---|---|---|
-| 0.032 | 18.3 kbit/s | 1.90 s | 24 |
-| 0.064 | 36.5 kbit/s | 0.95 s | 24 |
-| 0.128 | 73.0 kbit/s | 0.48 s | 24 |
-| 0.256 | 146 kbit/s | 0.24 s | 24 |
+| 0.0625 | 35.7 kbit/s | 0.97 s | 24 |
+| 0.125 | 71.3 kbit/s | 0.49 s | 24 |
+| 0.25 | 143 kbit/s | 0.24 s | 24 |
 | 0.333 | 179 kbit/s | 0.19 s | 26 |
+| 0.5 | 269 kbit/s | 0.13 s | 26 |
+| 0.667 | 359 kbit/s | 0.10 s | 26 |
 
 - `t2_frame_ms` counts for a 1 MHz channel: a frame is made longer by as much as the channel is narrower, up to
-  250 ms, and below 250 kHz up to 2 s at 32 kHz. EN 302 755 has no such channels and no such frames.
-- The packets of a frame are sent and received together, so the delay is at least two frames: 4 s at 32 kHz.
+  250 ms, and below 250 kHz up to 1 s at 62.5 kHz. EN 302 755 has no such channels and no such frames.
+- The packets of a frame are sent and received together, so the delay is at least two frames: 2 s at 62.5 kHz.
 - The receiver sees from the edge of the signal how far off the transmitter is, up to 900 carriers, and tunes to it.
   It does not have to receive a wide channel first.
 
@@ -171,7 +180,7 @@ receiver starts looking for the signal again. Both calls reply:
 
 ```json
 {"ok":true,"standard":"dvbt2","t2_supported":true,"standards":["dvbt","dvbt2"],
- "t2_bandwidths_mhz":[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6],"bw_mhz":2}
+ "t2_bandwidths_mhz":[0.0625,0.125,0.25,0.333,0.5,0.667,1,1.7,2,3,4,5,6],"bw_mhz":2}
 ```
 
 ### `POST /api/config`

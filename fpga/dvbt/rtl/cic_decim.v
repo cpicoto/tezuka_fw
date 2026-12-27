@@ -4,19 +4,19 @@
 // CIC decimator by an integer ratio R = 1..32, for the narrow channels
 // ============================================================================
 // Sits in front of decim3_fir. The AD9361 cannot run below about 2.08 MSPS with
-// its FIR off, so a channel of 32 to 333 kHz (modem rate bw * 8/7) needs more
+// its FIR off, so a channel of 62.5 to 667 kHz (modem rate bw * 8/7) needs more
 // than the x3 of decim3_fir: R * 3 in all.
 //
 // N = 4 stages: integrators at the input rate, combs at the output rate. What
 // folds onto the channel (up to 0.139 of the output rate) comes from 0.861 and
-// above and is at -64 dB or less; the rest of what folds lands in the stopband
+// above and is at -64 dB or less (R = 3: -60 dB, R = 2: -53 dB); the rest of what folds lands in the stopband
 // of decim3_fir. Droop at the channel edge 1.1 dB, which the equaliser takes
 // out. No multipliers.
 //
 // Gain R^N; `shift` takes it out (4 * log2 R for a power of two, else the next
 // whole number). To stay small on the boards that are nearly full:
 //   - R is 1..32 (the registers are 16 + N * 5 = 36 bits);
-//   - `shift` is one of 8, 11, 12, 16, 20 (R = 4, 6, 8, 16, 32); any other value
+//   - `shift` is one of 4, 7, 8, 11, 12, 16, 20 (R = 2, 3, 4, 6, 8, 16, 32); any other value
 //     is taken as 20;
 //   - all but the last 4 bits of the shift are done before the combs, which then
 //     need 20 bits only (the arithmetic is modulo 2^20; the result has 16). The
@@ -52,10 +52,8 @@ module cic_decim (
     reg [5:0] cnt;
     wire      clr = !rst_n || !on || (ratio_d != ratio_m1);
 
-    /* verilator lint_off UNUSEDSIGNAL */   // no shift takes the lowest bits of ii4 and iq4
     reg signed [W-1:0] ii1, ii2, ii3, ii4;
     reg signed [W-1:0] iq1, iq2, iq3, iq4;
-    /* verilator lint_on UNUSEDSIGNAL */
 
     reg                take;
 
@@ -63,6 +61,8 @@ module cic_decim (
     reg signed [WC-1:0] pre_i, pre_q;
     always @(*) begin
         case (shift)
+            5'd4:    begin pre_i = ii4[ 0 +: WC]; pre_q = iq4[ 0 +: WC]; end
+            5'd7:    begin pre_i = ii4[ 3 +: WC]; pre_q = iq4[ 3 +: WC]; end
             5'd8:    begin pre_i = ii4[ 4 +: WC]; pre_q = iq4[ 4 +: WC]; end
             5'd11:   begin pre_i = ii4[ 7 +: WC]; pre_q = iq4[ 7 +: WC]; end
             5'd12:   begin pre_i = ii4[ 8 +: WC]; pre_q = iq4[ 8 +: WC]; end

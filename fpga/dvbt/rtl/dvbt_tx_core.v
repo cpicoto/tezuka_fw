@@ -594,7 +594,7 @@ module dvbt_tx_core #(
         .out_clip   (fir3_clip)
     );
 
-    // Stage 5: CIC interpolator for the narrow channels (32 to 333 kHz), by cic_ratio_m1 + 1
+    // Stage 5: CIC interpolator for the narrow channels (62.5 to 667 kHz), by cic_ratio_m1 + 1
     cic_interp #(.USE_DSP_INT(CIC_DSP)) u_cic_interp (
         .clk       (clk),
         .rst_n     (core_rst_n),

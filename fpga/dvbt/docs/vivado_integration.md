@@ -312,7 +312,8 @@ the same in both modes.
 | 4 | HW TX FEC (`CTRL[13]`); only with version 6 |
 | 5 | 1x full rate: 3 to 8 MHz channels without the x3 interpolator |
 | 6 | DVB-T2 symbol mode (`CTRL[14]`); not with `ENABLE_T2=0` |
-| 7 | narrow channels, 32 to 333 kHz: CIC interpolator behind the x3 interpolator (`CTRL[27:17]`) |
+| 7 | narrow channels, 62.5 to 500 kHz: CIC interpolator behind the x3 interpolator (`CTRL[27:17]`) |
+| 8 | its output shifts for the ratios 2 and 3: 1 MHz on the clock of 6 MHz, and 667 kHz |
 
 Values by core:
 
