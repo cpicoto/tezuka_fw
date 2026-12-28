@@ -29,6 +29,13 @@ static inline double auto_try_s(double bw_mhz) { return 3.0 + 0.7 / bw_mhz; }
 // Time without packets before the search starts again: a fade is not the end of a transmission
 static inline double auto_hold_s(double bw_mhz) { return 2.0 + 0.2 / bw_mhz; }
 
+// Do packets arrive? n: what was decoded so far (packets or their blocks). within: s, the longest time between two frames of them
+typedef struct { unsigned long long n; double t; } auto_pkts_t;
+static inline int auto_pkts(auto_pkts_t* p, unsigned long long n, double within, double now) {
+    if (n != p->n) { p->n = n; p->t = now; }
+    return p->t > 0.0 && now - p->t <= within;
+}
+
 static inline void auto_start(auto_rx_t* a) {      // on, or another frequency
     const auto_try_t last = a->last;
     memset(a, 0, sizeof(*a));

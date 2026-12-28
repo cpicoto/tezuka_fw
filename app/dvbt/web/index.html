@@ -1609,19 +1609,22 @@ async function pollStatus() {
       if (s.input_strong) document.getElementById('s-rf').textContent += ' (too strong)';
       const nList = ((s.capabilities && s.capabilities.bandwidths_mhz) || []).filter(isNarrowBw);
       if (String(nList) !== String(narrowList)) { narrowList = nList; syncStdForm(); }
-      const curHwKey = `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
+      // Automatic reception tunes by itself: what it tries is no change of the settings
+      const curHwKey = s.auto && s.auto.enabled ? `${s.freq_hz}|auto`
+        : `${s.freq_hz}|${s.bw_hz}|${s.fpga && s.fpga.decim3 ? 1 : 0}|${s.standard || ''}`;
       const editingFreq = (document.activeElement && document.activeElement.id === 'f-freq');
       if (!initializedForm || (window.__lastHwKey && window.__lastHwKey !== curHwKey && !editingFreq)) {
         document.getElementById('f-freq').value = (s.freq_hz / 1e6).toFixed(3);
         if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
         const bwSel = document.getElementById('f-bw');
-        if (s.auto && s.auto.enabled) { bwSel.value = 'auto'; syncStdForm(); }
+        if (s.auto && s.auto.enabled) bwSel.value = 'auto';
         else if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
         else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
         else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';
         else if (s.fs_hz < 7500000) document.getElementById('f-bw').value = '6';
         else if (s.fs_hz < 8600000) document.getElementById('f-bw').value = '7';
         else document.getElementById('f-bw').value = '8';
+        syncStdForm();
         if (!initializedForm) {
           document.getElementById('f-gmode').value = s.gain_mode || 'slow_attack';
           document.getElementById('f-gain').value = Math.round(s.gain_db || 50);
