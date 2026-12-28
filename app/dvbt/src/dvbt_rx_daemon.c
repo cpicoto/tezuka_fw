@@ -4779,7 +4779,7 @@ static void rx_auto_scan(FpgaCtrl* f, RxInput* in, uint32_t restore_blk) {
     int rc = 0;
     pthread_mutex_lock(&g_rx_lo_mtx);
     if (retune) rc = ad9361_configure(0.0, bw, 0, NULL, 0);
-    if (rc != -2) f->decim3 = rx_bw_decim3(bw);     // written with the next fpga_apply_ctrl
+    if (rc >= -1) f->decim3 = rx_bw_decim3(bw);     // the clock was set; written with the next fpga_apply_ctrl
     pthread_mutex_unlock(&g_rx_lo_mtx);
     const long long freq = g_cached_freq_hz > 0 ? g_cached_freq_hz : 435000000LL;
     const int port = g_rf_port;
@@ -5188,8 +5188,9 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 fprintf(stderr, "[t2] another channel width: reception starts again\n");
                 break;
             }
-            // L1 is the most robust part of the signal: it decodes long before the first packets do
-            const int have_pkts = auto_pkts(&pkts, s->packets - s->crc_errors, loss_s, now) && s->locked;
+            // L1 is the most robust part of the signal: it decodes long before the first packets do. The blocks that
+            // were decoded count, not the packets: in one that was not, a CRC-8 is right by chance now and then.
+            const int have_pkts = auto_pkts(&pkts, s->blocks - s->bad_blocks, loss_s, now) && s->locked;
             rx_gain_hold(gi_l, have_pkts, now);
             if (have_fpga) rx_auto_tick(have_pkts, s->locked || (fpga->regs[REG_T2_STAT] & 1U), now);
             if (narrow && now - t_fine >= 0.5) {
@@ -5591,7 +5592,7 @@ int main(int argc, char** argv) {
         int rc = ad9361_configure(0.0, std_bw, 1, NULL, 0);
         fprintf(stderr, "[t2] input standard DVB-T2, %.3g MHz (saved)%s\n", std_bw,
                 rc == -2 ? ": the transmitter is on the air, the bandwidth stays" : "");
-        if (rc != -2) fpga.decim3 = rx_bw_decim3(std_bw);
+        if (rc >= -1) fpga.decim3 = rx_bw_decim3(std_bw);
         g_rx_standard = 1;
     }
     if (g_rx_standard == 1 && fpga_base != 0 && !fpga.t2_ok) {
