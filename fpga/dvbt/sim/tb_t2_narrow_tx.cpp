@@ -1,4 +1,4 @@
-// DVB-T2 in a narrow channel (32 to 333 kHz), transmit side: a transport stream through app/dvbt/src/dvbt2_mod.h,
+// DVB-T2 in a narrow channel (62.5 to 667 kHz), transmit side: a transport stream through app/dvbt/src/dvbt2_mod.h,
 // with the frame layout the transmit daemon would choose, into rtl/dvbt_tx_core.v in symbol mode with the 3x FIR
 // and the CIC interpolator behind it. Writes what goes to the DAC, for tb_t2_rx_axi --cic.
 //

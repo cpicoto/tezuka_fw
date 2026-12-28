@@ -1,5 +1,5 @@
 // cic_interp and cic_decim: a tone through both, and the image of it at the high rate.
-//   tb R shift_tx shift_rx tone(of the low rate, e.g. 0.1) gaps(0/1)
+//   tb R shift_tx shift_rx tone(of the low rate, e.g. 0.1) gaps(0 none, 1 at random, 2 a pause of 1 to 8 clocks now and then, 3 one request in 4 clocks)
 // Prints the gain and the error of the tone after interpolation and decimation, against the
 // 4 stage CIC response, and the level of the strongest image at the DAC.
 #include "Vtb_cic.h"
@@ -33,11 +33,14 @@ int main(int argc, char** argv) {
     std::vector<cd> dac, rx;
     int pipe[3] = {0, 0, 0};
     long n_src = 0, clips = 0;
-    unsigned lfsr = 0xACE1u;
+    unsigned lfsr = 0xACE1u, clk4 = 0;
+    int pause = 0;
     const size_t want = 4096;
     while (rx.size() < want) {
         lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u);
-        d->dac_req = gaps ? ((lfsr & 3) != 0) : 1;
+        if (gaps == 2 && !pause && (lfsr & 63) == 0) pause = 1 + ((lfsr >> 8) & 7);
+        d->dac_req = gaps == 1 ? ((lfsr & 3) != 0) : gaps == 2 ? pause == 0 : gaps == 3 ? (clk4++ & 3) == 0 : 1;
+        if (pause) pause--;
         // the sample asked for 3 clocks ago
         d->src_valid = pipe[2];
         if (pipe[2]) {
@@ -70,8 +73,9 @@ int main(int argc, char** argv) {
     }
     const double e_tx = 20 * std::log10(g_tx / (k_tx * h4)), e_rx = 20 * std::log10(g_rx / (k_tx * k_rx * h4 * h4));
     const double img_db = 20 * std::log10(img / (g_tx * amp) + 1e-12), snr = 10 * std::log10(sig / (err + 1e-9));
+    // below about -74 dB the 16 bit rounding is what is measured
     const double img_want = 20 * std::log10(std::pow(sinc_r(1 - f, R) / sinc_r(f, R), 4));
-    const int ok = std::fabs(e_tx) < 0.05 && std::fabs(e_rx) < 0.05 && img_db < std::fmax(img_want + 1.0, -75.0) && snr > 60.0 && clips == 0;
+    const int ok = std::fabs(e_tx) < 0.05 && std::fabs(e_rx) < 0.05 && img_db < std::fmax(img_want + 1.0, -73.0) && snr > 60.0 && clips == 0;
     std::printf("R %d tone %.3f gaps %d: DAC gain %.3f (error %.3f dB), loop gain %.3f (error %.3f dB), image %.1f dB (CIC %.1f), tone to rest %.1f dB, clips %ld: %s\n",
                 R, f, gaps, g_tx, e_tx, g_rx, e_rx, img_db, img_want, snr, clips, ok ? "OK" : "FAIL");
     delete d;

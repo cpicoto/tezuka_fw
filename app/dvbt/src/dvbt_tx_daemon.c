@@ -178,8 +178,9 @@ static int tx_fpga_has_v5(const TxFpga* f) {
 
 // DVB-T2 symbol mode (fpga/dvbt/docs/t2_symbol_mode.md): CTRL[14], announced by CAP_VER bit 6
 static int tx_fpga_has_t2(const TxFpga* f) { return (f && f->regs && (f->cap_ver & 0x40U)) ? 1 : 0; }
-// CAP_VER bit 7: CIC interpolator for the narrow channels, 32 to 333 kHz (dvbt_narrow.h)
+// CAP_VER bit 7: CIC interpolator for the narrow channels, 62.5 to 667 kHz (dvbt_narrow.h)
 static int g_tx_narrow = 0;
+static int g_tx_cic_low = 0;   // CAP_VER bit 8: 667 kHz, and 1 MHz on the clock of 6 MHz
 static int tx_fpga_has_narrow(const TxFpga* f) { return (f && f->regs && (f->cap_ver & 0x80U)) ? 1 : 0; }
 
 // Transmission standard and the DVB-T2 settings (POST /api/tx/start, saved in the RF prefs).
@@ -292,6 +293,7 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
                           tx_fpga_has_v5(f) ? " v5 (QPSK/16-QAM/64-QAM)" :
                           ((f->cap_ver != 0U) ? " v4" : " v3");
     g_tx_narrow = tx_fpga_has_narrow(f);
+    g_tx_cic_low = (g_tx_narrow && (f->cap_ver & 0x100U)) ? 1 : 0;
     fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s)\n",
             base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "", g_tx_narrow ? ", narrow channels" : "");
     return 0;
@@ -413,7 +415,7 @@ static void rf_tx_set_atten(double atten_db) {
 // ============================================================================
 static double normalize_bw_mhz(double bw) {
     static const double valid[] = { 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
-    const dvbt_narrow_t* nb = g_tx_narrow ? dvbt_narrow_find(bw) : NULL;
+    const dvbt_narrow_t* nb = dvbt_narrow_have(bw, g_tx_narrow, g_tx_cic_low);
     if (nb) return nb->bw_mhz;
     double best = 2.0, best_d = 1e9;
     for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
@@ -423,8 +425,13 @@ static double normalize_bw_mhz(double bw) {
     return best;
 }
 
-// A narrow channel (32 to 333 kHz) that this bitstream can do
-static int tx_bw_narrow_ok(double bw_mhz) { return g_tx_narrow && dvbt_narrow_find(bw_mhz) != NULL; }
+// A narrow channel (62.5 to 667 kHz) that this bitstream can do
+static int tx_bw_narrow_ok(double bw_mhz) { return dvbt_narrow_have(bw_mhz, g_tx_narrow, g_tx_cic_low) != NULL; }
+// CTRL[27:17]
+static uint32_t tx_cic_bits(double bw_mhz) {
+    const dvbt_narrow_t* n = dvbt_cic_have(bw_mhz, g_tx_narrow, g_tx_cic_low);
+    return dvbt_cic_ctrl(n, n ? n->sh_tx : 0);
+}
 
 static int dvbt_bw_uses_interp3(double bw_mhz) {
     // 1.0, 1.7, 2.0 MHz use FPGA 3x 57-tap -67.6 dB FIR (keeps AD9363A Fs >= 3.43 MSPS
@@ -433,14 +440,13 @@ static int dvbt_bw_uses_interp3(double bw_mhz) {
 }
 
 static int dvbt_bw_is_duplex(double bw_mhz) {
-    const dvbt_narrow_t* nb = dvbt_narrow_find(bw_mhz);
+    const dvbt_narrow_t* nb = dvbt_cic_have(bw_mhz, g_tx_narrow, g_tx_cic_low);
     if (nb) return nb->clock_hz == 6857143L;
     return (fabs(bw_mhz - 2.0) < 0.05 || fabs(bw_mhz - 6.0) < 0.05) ? 1 : 0;
 }
 
 static long dvbt_bw_target_fs_hz(double bw_mhz) {
     if (dvbt_bw_is_duplex(bw_mhz)) return 6857143L;
-    if (dvbt_narrow_find(bw_mhz)) return dvbt_narrow_find(bw_mhz)->clock_hz;
     double mult = dvbt_bw_uses_interp3(bw_mhz) ? 3.0 : 1.0;
     // DVB-T2 at 1.7 MHz: the standard's elementary period is 71/131 us, not 7/8 of 1/1.7 us
     // (EN 302 755); the AD9363 runs at 3 x 131/71 = 5.535211 MS/s with the x3 filter
@@ -451,7 +457,17 @@ static long dvbt_bw_target_fs_hz(double bw_mhz) {
 // DVB-T2 is coded in software. Measured on both Zynq-7020 boards (dvbt2_bench, one core): the fastest mode,
 // 256-QAM 5/6, takes 39 % of real time at 6 MHz and 47 % at 8 MHz, so every width of the list runs live.
 // The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
-static const char* t2_bw_json(void) { return g_tx_narrow ? "[0.032,0.064,0.128,0.256,0.333,1,1.7,2,3,4,5,6,7,8]" : "[1,1.7,2,3,4,5,6,7,8]"; }
+static const char* t2_bw_json(void) {
+    static char b[80];   // the same text every time: set once the bitstream is known
+    snprintf(b, sizeof(b), "[%s1,1.7,2,3,4,5,6,7,8]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low));
+    return b;
+}
+// The widths that leave the receiver its 6 MHz, as a JSON list
+static const char* duplex_bw_json(void) {
+    static char b[64];   // the same text every time: set once the bitstream is known
+    snprintf(b, sizeof(b), "[%s%s2,6]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low), g_tx_cic_low ? "1," : "");
+    return b;
+}
 static int t2_bw_live(double bw_mhz) { return tx_bw_narrow_ok(bw_mhz) || (bw_mhz > 0.9 && bw_mhz < 8.05); }
 #define T2_BW_ERR_FMT "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 does not transmit in this width on this board (t2_bandwidths_mhz lists the widths).\"}"
 
@@ -2049,7 +2065,7 @@ static void* tx_mod_thread(void* arg) {
             int use_hw_tx_fec = !t2_on && tx_fpga_has_hw_fec(d->fpga);
             g_tx_t2_live = t2_on;
             g_tx_port_live = tx_rf_port_active(d->fpga);
-            tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), dvbt_narrow_ctrl(bw, 1), fec_c, mod_c, gn, use_hw_tx_fec);
+            tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), tx_cic_bits(bw), fec_c, mod_c, gn, use_hw_tx_fec);
             und_win_base = 0;
             und_win_t0 = 0.0;
             memset(&g_tx_wd, 0, sizeof(g_tx_wd));
@@ -2598,7 +2614,7 @@ static void tx_rf_prefs_load(TxDaemon* d) {
             g_tx_standard = 0;
         }
         // DVB-T starts at 2 MHz, as it always has
-        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && t2_bw_live(v)) d->bw_mhz = normalize_bw_mhz(v);
+        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && t2_bw_live(v = dvbt_narrow_saved(v))) d->bw_mhz = normalize_bw_mhz(v);
         if (json_get_double(buf, "t2_mod", &v) == 0 && v >= 0.0 && v <= 3.0) g_t2_mod = (int)v;
         if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 7.0) g_t2_cod = (int)v;
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
@@ -2716,7 +2732,7 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
         pr.freq_mhz = fm;
 
         double bw = 2.0;
-        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && (bw >= 1.0 || tx_bw_narrow_ok(bw)) && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
+        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && ((bw = dvbt_narrow_saved(bw)) >= 1.0 || tx_bw_narrow_ok(bw)) && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
         else pr.bw_mhz = (strcmp(key, "rx") == 0) ? 6.0 : 2.0;
 
         char fec_raw[16] = "";
@@ -4139,7 +4155,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"duplex_mhz\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\",\"last_change\":%s,\"control\":%s}",
              dev_name,
@@ -4178,7 +4194,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->unkey_idle_ms, d->catchup_ms,
              fpga_ok ? "true" : "false",
              fpga_v4 ? "true" : "false",
-             fpga_v5 ? "true" : "false", g_tx_narrow ? "true" : "false",
+             fpga_v5 ? "true" : "false", g_tx_narrow ? "true" : "false", duplex_bw_json(),
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
@@ -4348,7 +4364,7 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
         (void)sysfs_read_ll("out_voltage_sampling_frequency", &hw_tx_fs);
         (void)sysfs_read_ll("in_voltage_filter_fir_en", &hw_rx_fir);
         (void)sysfs_read_ll("out_voltage_filter_fir_en", &hw_tx_fir);
-        // The clock of the narrow channels below 333 kHz is not the duplex clock
+        // The clock of the other widths is not the duplex clock
         long long want_fs = g_tx_clock_custom ? (long long)dvbt_bw_target_fs_hz(g_tx.bw_mhz) : 6857143LL;
         if ((hw_rx_fs >= 0 && llabs(hw_rx_fs - 6857143LL) > 50LL && llabs(hw_rx_fs - want_fs) > 50LL) ||
             (hw_tx_fs >= 0 && llabs(hw_tx_fs - 6857143LL) > 50LL && llabs(hw_tx_fs - want_fs) > 50LL) ||

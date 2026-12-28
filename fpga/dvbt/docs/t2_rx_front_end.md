@@ -115,7 +115,7 @@ bit 16 and the registers `0x4C`..`0x5C` read 0 and writes to them do nothing.
 | `0x58` `T2_REC_COUNT` (RO) | 31:0 | records sent |
 | `0x5C` `T2_DROP` (RO) | 15:0 | FFT frames not turned into a record |
 | `0x08` `STATUS` | 0 `gi_locked` | as in DVB-T. `eq_locked` and `ts_locked` are 0 in T2 mode |
-| `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`); `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
+| `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`): within half a carrier when it locks, then it follows the offset on past that, so that an offset near half a carrier does not make it jump by a whole one; `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
 | `0x1C` `FFT_CFG` | | as in DVB-T. The reset value (FFT output divided by 64) is what the checks of section 9 use; divided by 32 (`0x0AA9`) is checked too |
 
 How the wrapper handles the mode:
@@ -188,7 +188,8 @@ signal is spent on the guard interval lock.
   GI 1/32 PP4, 256-QAM 3/4 GI 1/4 PP1, 16-QAM 3/5 GI 1/16 PP2, 64-QAM 2/3 GI 1/8 PP3, QPSK 3/4
   GI 1/16 PP5. Five of them have a frame closing symbol. Noise on the pilots 48 to 54 dB below
   the cells: the floor of the fixed point arithmetic.
-- White noise; frequency offsets of 0.37, -0.45 and 3.3 carriers (3 of them through `icfo`);
+- White noise; frequency offsets of 0.37, -0.45 and 3.3 carriers (3 of them through `icfo`), and
+  0.5 and -2.5 carriers with the search software (`tb_t2_rx_lock`);
   timing offsets; an echo of -6 dB at 40 and at 120 samples and of -10 dB at 24 samples; a sample
   clock off by +20 and -20 ppm; the x3 decimator; one sample every third clock; an FFT with 3000
   clocks of latency; input levels of 100 and 700 LSB RMS (nominal 400); a combination.

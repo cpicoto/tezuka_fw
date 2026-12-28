@@ -97,8 +97,8 @@ grep qspi-uboot-env /proc/mtd      # expect mtd1
 flash_erase /dev/mtd1 0 0
 ```
 
-U-Boot then starts from its built-in defaults. The boot menu counts down 10
-seconds and boots the SD card on its own.
+U-Boot then starts from its built-in defaults. It boots the SD card at once; images
+before v0.3.24-dvbt.14 show the boot menu for 10 seconds first.
 
 On an old image, the Ethernet IP may have come from `ipaddr_eth` in the SD
 card's `uboot.env`. The new U-Boot does not read that file, so eth0 uses DHCP

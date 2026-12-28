@@ -19,7 +19,8 @@
 #   (python3 on PATH must provide amaranth>=0.5,<0.6, numpy, scipy -- e.g.
 #    activate a venv first; maia-hdl generates its IP cores with Amaranth)
 #   BOARD         libre (default; DVB-T RX + TX), plutoskyr2 (PlutoSky R2,
-#                 xc7z020; DVB-T RX + TX) or plutoplus (xc7z010; TX only)
+#                 xc7z020; DVB-T RX + TX), fishball7020 (Fishball / PlutoSky 7020,
+#                 xc7z020clg400; DVB-T RX + TX) or plutoplus (xc7z010; TX only)
 #   DVBT_RX_ENABLE_T2_BE  1: DVB-T2 hardware back end in the receiver (default 0)
 #   DVBT_NO_MAIA  1: leave out maia_sdr (spectrum, recorder), the fastlock sweeper and
 #                 the DDS to make room for it (vivado/no_maia.tcl). Default 0
@@ -38,14 +39,14 @@ else
     MAIA_DIR="$REPO/../maia-sdr"
 fi
 MAIA_REF="${MAIA_REF:-refactor}"
-# Board (tezuka project name). libre, plutoskyr2 (both xc7z020): DVB-T RX + TX.
+# Board (tezuka project name). libre, plutoskyr2, fishball7020 (all xc7z020): DVB-T RX + TX.
 # plutoplus (xc7z010): DVB-T TX only -- the RX core alone (~20k LUT) is larger
 # than the 7010.
 BOARD="${BOARD:-libre}"
 case "$BOARD" in
     libre)     OUT_DIR="${OUT_DIR:-$REPO/build/bitstream}" ;;
-    plutoplus|plutoskyr2) OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-$BOARD}" ;;
-    *) echo "ERROR: BOARD must be libre, plutoskyr2 or plutoplus (got '$BOARD')" >&2; exit 1 ;;
+    plutoplus|plutoskyr2|fishball7020) OUT_DIR="${OUT_DIR:-$REPO/build/bitstream-$BOARD}" ;;
+    *) echo "ERROR: BOARD must be libre, plutoskyr2, fishball7020 or plutoplus (got '$BOARD')" >&2; exit 1 ;;
 esac
 PROJECT_NAME="$BOARD"
 
@@ -115,14 +116,19 @@ case "$(echo "$MAIA_HDL_PY" | tr 'A-Z' 'a-z')" in
 esac
 
 # 2. Patch system_bd.tcl (idempotent across machines/paths via LIBRESDR_DVBT_REPO env var)
-# DVB-S2 modulator off for the RX + TX boards (libre, plutoskyr2): frees ~9k LUT /
+# DVB-S2 modulator off for the RX + TX boards (libre, plutoskyr2, fishball7020): frees ~9k LUT /
 # 60 DSP for DVB-T RX+TX. Idempotent: a commented-out line no longer matches.
-for b in libre plutoskyr2; do
+for b in libre plutoskyr2 fishball7020; do
     sed -i '/"'"$b"'" {/,/^    }/ s/^\(\s*\)set dvb "dvb"/\1# set dvb "dvb" ;# Tezuka DVB-T: disabled/' "$BD"
     if sed -n '/"'"$b"'" {/,/^    }/p' "$BD" | grep -q '^\s*set dvb "dvb"'; then
         echo "ERROR: failed to disable DVB-S2 for $b" >&2; exit 1
     fi
 done
+# The Fishball design also has the DVB-S2 symbol front end on receive: off as well, for room.
+sed -i '/"fishball7020" {/,/^    }/ s/^\(\s*\)set symfront "symfront"/\1# set symfront "symfront" ;# Tezuka DVB-T: disabled/' "$BD"
+if sed -n '/"fishball7020" {/,/^    }/p' "$BD" | grep -q '^\s*set symfront "symfront"'; then
+    echo "ERROR: failed to disable the DVB-S2 symbol front end for fishball7020" >&2; exit 1
+fi
 
 # Strip any previous DVB-T hook block (old absolute-path or marked block) and rewrite cleanly
 python3 - "$BD" <<'PY'
@@ -152,14 +158,14 @@ if "DVBT_NO_MAIA" not in txt:
         sys.exit("ERROR: maia / sweeper lines not found in system_bd.tcl")
 hook = """
 # ---- TEZUKA DVB-T RX/TX hooks (portable via LIBRESDR_DVBT_REPO)
-if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {
+if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "fishball7020" || $project_name eq "plutoplus"} {
     if {![info exists ::env(LIBRESDR_DVBT_REPO)] || $::env(LIBRESDR_DVBT_REPO) eq ""} {
         error "LIBRESDR_DVBT_REPO environment variable is not set"
     }
     set dvbt_repo $::env(LIBRESDR_DVBT_REPO)
     source "$dvbt_repo/vivado/integrate_dvbt_rx.tcl"
     source "$dvbt_repo/vivado/integrate_dvbt_tx.tcl"
-    if {$project_name eq "libre" || $project_name eq "plutoskyr2"} {
+    if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "fishball7020"} {
         add_dvbt_rx_to_tezuka_bd "$dvbt_repo/rtl"
         add_dvbt_tx_to_tezuka_bd "$dvbt_repo/rtl"
     } elseif {$project_name eq "plutoplus"} {
@@ -188,6 +194,10 @@ if ! grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL"; then
     sed -i 's/^adi_project_run \$project_name/if {[llength [info procs set_dvbt_rx_synth_options]]} { set_dvbt_rx_synth_options }\n&/' "$PRJ_TCL"
 fi
 grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch system_project.tcl" >&2; exit 1; }
+
+# Vivado's IP cache does not notice a change in a file below the top of the DVB-T cores (gi_sync.v,
+# pilot_eq.v ...) and hands back the old netlist: drop their entries, so that they are always synthesized.
+find "$MAIA_DIR/maia-hdl/adi-hdl/ipcache" -name 'system_dvbt_*.dcp' 2>/dev/null | while read -r f; do rm -rf "$(dirname "$f")"; done
 
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)
 # PROJECT_NAME must come from the environment: ADI's project-xilinx.mk moves

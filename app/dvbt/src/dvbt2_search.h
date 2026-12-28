@@ -34,6 +34,13 @@
 // go on for ever: the wrong offset was also kept as the last good one, and the next search, which
 // started there, missed by one again (seen at 1265 MHz, where the offset is not 0).
 //
+// Half a carrier. The FPGA takes out the fraction of a carrier and says which: -0.5 to 0.5 at each new lock,
+// and it follows it from there. With an offset near half a carrier, 1.47 say, noise decides at every lock
+// whether that is 0.47 on top of 1 or -0.53 on top of 2. A restart of the core could so turn a right offset
+// into one that is wrong by one, and the search took 2 to 5 s to find that. The sum of both does not change:
+// t2_search_total() keeps the one of the last good frames, and t2_search_side() after a lock puts the whole
+// carriers right for the fraction the FPGA has now.
+//
 // FFT out of step (issue 62). In T2 mode the FFT window is behind the symbol
 // counter, and the core drops its guard interval lock at a point where 13
 // samples of a window have gone to the FFT already. The FFT counts samples and
@@ -46,6 +53,7 @@
 #ifndef DVBT2_SEARCH_H
 #define DVBT2_SEARCH_H
 
+#include <math.h>
 #include <stdint.h>
 
 // Times in seconds for a sample rate of 6.857 MHz; three times as long with the 3x decimator
@@ -58,6 +66,7 @@
 #define T2_ALIGN_DROP 3.0f    // dB; a fall of the MER to below T2_ALIGN_MER by this much is suspicious
 #define T2_ALIGN_OWN  0.75    // s; frames broken this soon after a restart are the restart's doing
 #define T2_ALIGN_SEE  0.4     // s; after a broken frame: until the MER is that of the frames after it
+#define T2_ALIGN_SURE 1.5     // s; not one frame with a MER of T2_ALIGN_MER this long after the broken one: restart
 #define T2_ALIGN_MAX  32.0    // s; longest wait between restarts for a low MER; twice this without one: short again
 
 typedef struct {
@@ -74,6 +83,8 @@ typedef struct {
     int rounds;         // times that all offsets were tried since the start
     int gi_was;         // guard interval lock at the last poll
     int again;          // the first offset has had its second try
+    double total;       // carriers of offset with the fraction, of the last good frames
+    int total_ok;       // there is one
 } t2_search_t;
 
 // ICFO: write icfo. GI: next guard interval, and write icfo. AGAIN: restart the core as it is
@@ -181,6 +192,33 @@ static inline int t2_search_confirm(t2_search_t* s, uint32_t l1_ok, uint32_t l1_
 // A frame with every block decoded
 static inline void t2_search_good(t2_search_t* s) { if (!s->doubt) s->good = s->icfo; }
 
+// Another transmitter, or the LO was moved: what is known of the offset with its fraction. known = 0: nothing
+static inline void t2_search_expect(t2_search_t* s, int known, double total) { s->total = total; s->total_ok = known; }
+
+// Good frames for a while on this lock: icfo is right, and frac is the FPGA's fraction. 0 = that does not
+// go together (the FPGA has locked anew meanwhile): t2_search_side() has to see to it
+static inline int t2_search_total(t2_search_t* s, double frac) {
+    const double total = (double)s->icfo + frac;
+    if (s->doubt || (s->total_ok && s->step == 0 && fabs(total - s->total) > 0.7)) return 0;
+    s->total = total;
+    s->total_ok = 1;
+    s->base = s->icfo;
+    s->step = 0;
+    return 1;
+}
+
+// The guard interval is locked. 1 = the FPGA took the fraction from the other side: write icfo.
+// Only while the offset is the one of the last good frames: the search has its own way.
+static inline int t2_search_side(t2_search_t* s, double frac) {
+    const double d = s->total - (double)s->icfo - frac;
+    if (!s->total_ok || s->step != 0 || s->doubt || fabs(d) <= 0.7 || fabs(d) >= 1.5) return 0;
+    s->icfo += d > 0 ? 1 : -1;
+    s->good = s->base = s->icfo;
+    s->changed = 0;     // the frames on their way are of the same offset
+    s->old_blocks = s->ring > 0 ? s->ring + 1 : 0;
+    return 1;
+}
+
 typedef struct {
     int gi_was;         // guard interval lock at the last poll
     uint32_t broken;    // frames_broken at the last poll
@@ -208,10 +246,12 @@ static inline int t2_align_poll(t2_align_t* a, int gi_locked, int decoding, uint
     else if (a->mer > 0 && a->mer - mer_db >= T2_ALIGN_DROP) { broke = 1; a->mer = 0; }
     // Frames break for other reasons too (words lost on the way to the decoder), so only with a MER
     // that an FFT out of step would give, and less and less often: a weak or fading signal looks the
-    // same, and each restart costs it a frame or two.
+    // same, and each restart costs it a frame or two. One frame above T2_ALIGN_MER shows that the FFT is
+    // in step: a signal of 15 to 21 dB is not restarted for the frames that happen to be below.
     if (broke && !a->wanted && now - a->t0 > T2_ALIGN_OWN) { a->wanted = 1; a->t_broke = now; }
     if (!a->wanted || now - a->t_broke < T2_ALIGN_SEE) return 0;
     if (mer_db >= T2_ALIGN_MER) { a->wanted = 0; return 0; }
+    if (now - a->t_broke < T2_ALIGN_SURE) return 0;
     if (now - a->t_mer >= 2 * T2_ALIGN_MAX) a->gap = 0;
     if (now - a->t_mer < a->gap) return 0;
     a->gap = a->gap <= 0 ? 1.0 : a->gap * 2.0 > T2_ALIGN_MAX ? T2_ALIGN_MAX : a->gap * 2.0;

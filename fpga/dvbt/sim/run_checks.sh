@@ -179,6 +179,25 @@ for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
 done
 
+# 4b. Frequency offset at and across half a carrier spacing, where the fractional estimate of gi_sync is
+# at the end of its range: it must follow the offset on, not jump back by a whole carrier (the lock is lost then).
+# sim/addoffset.py arguments: offset in carriers at the start and at the end of the signal
+if "$T/txcore/tb" "$T/tx_half.cs16" 0 0 1200 0 0 4096 0 >"$T/tx_half.log" 2>&1; then
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    ( n="half_$1_$2_$3"
+      python3 "$D/sim/addoffset.py" "$T/tx_half.cs16" "$T/$n.cs16" "$1" "$2" \
+        && python3 "$D/sim/addnoise.py" "$T/$n.cs16" "$T/$n" "$3" >/dev/null \
+        && "$T/rxaxi/tb" "$T/${n}_$3dB.cs16" 0 0 0 0 2 600000 >"$T/rx_$n.log" 2>&1
+      rm -f "$T/$n.cs16" "$T/${n}_$3dB.cs16" ) &
+  done; wait
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    fec_check "QPSK 1/2 GI 1/32 at $3 dB, frequency offset $1 to $2 carriers" "$T/rx_half_$1_$2_$3.log" 1/2 0
+  done
+  rm -f "$T/tx_half.cs16"
+else bad "tb_tx_core for the frequency offsets"; fi
+
 # 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
 vb --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"
@@ -402,18 +421,25 @@ if [ $t2rx_ready = 1 ]; then
     t2lock() {   # <signal> <expected: PASS or FAIL> <what> <bench options...>
       local n=$1 want=$2 what=$3; shift 3
       local l="$T/t2lock_$(echo "$what" | tr -c 'a-z0-9\n' _).log"
-      "$T/t2lock/tb" "$T/t2lock_$n.cf32" "$@" --max-lock 5.5 --min-mer 23 >"$l" 2>&1
+      "$T/t2lock/tb" "$T/t2lock_$n.cf32" --max-lock 5.5 --min-mer 23 "$@" >"$l" 2>&1
       if grep -q "VERDICT: $want" "$l"; then
         ok "T2 lock, $what: $(grep -o 'after [0-9.-]* s' "$l" | tr '\n' ' ')/ MER $(grep -o 'end [0-9.-]* dB' "$l" | sed 's/end //' | tr '\n' ' ')"
       else bad "T2 lock, $what ($l)"; cat "$l"; fi
     }
     t2lock a PASS "offset -5.8 carriers, starts on the next guard interval" --cfo -5.826 --gi 1 --seconds 6
     t2lock b PASS "16-qam, offset 4.4 carriers, starts on the next guard interval" --cfo 4.4 --gi 3 --seconds 6
-    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 2
+    t2lock a PASS "offset 0.5 carriers" --cfo 0.5 --gi 0 --seconds 4
+    t2lock b PASS "16-qam, offset -2.5 carriers, starts on the next guard interval" --cfo -2.5 --gi 3 --seconds 6
+    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 3
     t2lock a PASS "signal away for 4, 44 and 163 ms" --off 7655 --off 80586 --off 300060 --on 4 --seconds 4
     t2lock b PASS "16-qam, signal away for 10, 6 and 5 ms" --off 17800 --off 10923 --off 8646 --on 4 --seconds 4
+    # Near half a carrier each restart of the core may take the fraction from the other side: a gap of a few
+    # frames, and not the 2 to 5 s of a search
+    t2lock a PASS "offset 1.5 carriers, core restarted every 1.5 s" --cfo 1.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a PASS "offset -0.5 carriers, core restarted every 1.5 s" --cfo -0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a FAIL "offset 0.5 carriers, core restarted, without the correction (must fail)" --cfo 0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17 --no-side
     t2lock a FAIL "the old search, offset -5.8 carriers (must fail)" --cfo -5.826 --gi 1 --seconds 6 --old
-    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 2 --old
+    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 3 --old
     rm -f "$T"/t2lock_*.cf32
   else bad "build tb_t2_rx_lock"; fi
 

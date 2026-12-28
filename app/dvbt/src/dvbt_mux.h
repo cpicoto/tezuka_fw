@@ -56,7 +56,7 @@
 #define MUX_Q_EXPIRE_NS 1500000000LL // scheduler: drop packets this far behind the output slot clock
                                      // (> MUX_Q_MAX_NS + the slot clock's max lead over real time, 1 s)
 #define MUX_RUN_NS      2000000000LL
-// A narrow channel takes its packets in bursts far apart (a DVB-T2 frame lasts 1.9 s at 32 kHz) and queues them
+// A narrow channel takes its packets in bursts far apart (a DVB-T2 frame lasts 0.97 s at 62.5 kHz) and queues them
 // long before they go out. mux_set_hold() tells how long a packet may wait for that; the limits above and the
 // output PCR allow for it. The tables and the PCR-only packets get these shares of a channel of a few packets/s:
 #define MUX_NB_PAT_SLOTS 20          // PAT + PMT: at most one pair in this many packets

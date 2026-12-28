@@ -63,9 +63,9 @@ jobs:
       - name: Resolve build matrix
         id: set-matrix
         env:
-          # The DVB-T branch and its release tags (v*-dvbt.*) build only the three DVB-T boards;
+          # The DVB-T branch and its release tags (v*-dvbt.*) build only the DVB-T boards;
           # other SemVer tags still build every board.
-          INPUT: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/feat/plutoskyr2-dvbt' || startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-dvbt')) && 'plutoskyr2_dvbt,libre_dvbt,plutoplus_dvbt' || inputs.boards || 'all' }}
+          INPUT: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/feat/plutoskyr2-dvbt' || startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-dvbt')) && 'plutoskyr2_dvbt,libre_dvbt,plutoplus_dvbt,fishball7020_dvbt' || inputs.boards || 'all' }}
         run: |
           set -euo pipefail
           if [ "$INPUT" = "all" ]; then
@@ -656,7 +656,7 @@ jobs:
     permissions:
       contents: read
     env:
-      FW_BOARDS: plutoskyr2_dvbt libre_dvbt plutoplus_dvbt
+      FW_BOARDS: plutoskyr2_dvbt libre_dvbt plutoplus_dvbt fishball7020_dvbt
       FW_URL: ${{ vars.FWUPDATE_URL || 'https://ad7np.us/tezuka/dvbt/manifest.json' }}
     steps:
       - uses: actions/checkout@v6

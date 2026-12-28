@@ -7,12 +7,15 @@
 // core (enable = 0), as fft_aresetn of dvbt_rx_axi.v does.
 //
 //   tb IQ.cf32 [--cfo carriers] [--gi START] [--snr dB] [--fs HZ] [--off N]... [--on S] [--seconds S]
-//      [--start N] [--old] [--max-lock S] [--min-mer dB]
+//      [--start N] [--old] [--max-lock S] [--min-mer dB] [--kick S] [--no-side] [--max-gap S]
 //
 //   --gi       guard interval the core starts with; --start: first sample of IQ played
 //   --off N    the signal goes away for N samples (noise), each time after --on seconds of signal (1)
 //   --old      the search as it was before issues 61 and 62: 3.6 s for an offset, 1.8 s for a guard
 //              interval, no restarts but those of a change of guard interval
+//   --kick S   the core is restarted every S seconds, as for a low MER (t2_align_poll())
+//   --no-side  without t2_search_side(): near half a carrier a restart can leave the offset one off
+//   --max-gap  limit for the longest time between two good frames of a signal
 //   --max-lock, --min-mer   limits for the exit code: seconds from the start of the signal to the first
 //              good frame, every time; MER of the frames of the last half second of signal
 //
@@ -58,8 +61,8 @@ static int16_t sat16(double v) { return (int16_t)std::lround(v > 32767 ? 32767 :
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
-    double cfo = 0, snr = 25, fs = 131e6 / 71, seconds = 2, on = 1, maxLock = 1e9, minMer = -1e9;
-    int gi = 0; bool old = false; size_t start = 0;
+    double cfo = 0, snr = 25, fs = 131e6 / 71, seconds = 2, on = 1, maxLock = 1e9, minMer = -1e9, kick = 0, maxGap = 1e9;
+    int gi = 0; bool old = false, side = true; size_t start = 0;
     std::vector<long> offs;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -67,6 +70,7 @@ int main(int argc, char** argv) {
         if (a == "--cfo") cfo = val(); else if (a == "--gi") gi = (int)val(); else if (a == "--snr") snr = val();
         else if (a == "--fs") fs = val(); else if (a == "--off") offs.push_back((long)val());
         else if (a == "--seconds") seconds = val(); else if (a == "--on") on = val(); else if (a == "--start") start = (size_t)val();
+        else if (a == "--kick") kick = val(); else if (a == "--max-gap") maxGap = val(); else if (a == "--no-side") side = false;
         else if (a == "--old") old = true; else if (a == "--max-lock") maxLock = val(); else if (a == "--min-mer") minMer = val();
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
@@ -91,7 +95,7 @@ int main(int argc, char** argv) {
     dvbt2_demod_t* d = dvbt2_demod_open();
     const dvbt2_demod_status_t* s = dvbt2_demod_status(d);
     auto* dut = new Vdvbt2_rx_core;
-    int giSel = gi, hold = 8, restarts = 0, wasLocked = 0, fail = 0;
+    int giSel = gi, hold = 8, restarts = 0, wasLocked = 0, fail = 0, sides = 0;
     t2_search_t srch; t2_align_t al;
     memset(&srch, 0, sizeof srch); memset(&al, 0, sizeof al);
     t2_search_start(&srch, 0, 0);
@@ -106,14 +110,14 @@ int main(int argc, char** argv) {
     const double loss = 1.5 * slow;
     long n = 0, nextPoll = 0;
     size_t sp = start;
-    double ph = 0, tL1 = 0;
+    double ph = 0, tL1 = 0, tKick = kick;
     uint32_t l1Prev = 0;
     auto restart = [&] { hold = (int)(0.002 * fs); restarts++; };
     for (size_t leg = 0; leg < plan.size(); leg++) {
         const double tOn = (double)n / fs;
         const uint32_t framesOn = s->frames;
         uint32_t good = s->frames - s->frames_bad;
-        double tGood = -1, merSum = 0; int merN = 0; uint32_t fr = framesOn;
+        double tGood = -1, merSum = 0, tLast = -1, gap = 0; int merN = 0; uint32_t fr = framesOn;
         for (long k = 0; k < plan[leg].first; k++, n++) {
             cd v(g(rng), g(rng));
             if (plan[leg].second) v += std::polar(scale, ph) * cd(x[sp].real(), x[sp].imag());
@@ -144,14 +148,24 @@ int main(int argc, char** argv) {
             nextPoll = n + (long)(0.05 * fs);
             const double now = (double)n / fs;
             if (s->l1_ok != l1Prev) { l1Prev = s->l1_ok; tL1 = now; }
-            if (s->frames - s->frames_bad != good) { good = s->frames - s->frames_bad; t2_search_good(&srch); if (tGood < 0) tGood = now; }
+            if (s->frames - s->frames_bad != good) { good = s->frames - s->frames_bad; t2_search_good(&srch); if (tGood < 0) tGood = now;
+                if (tLast >= 0 && now - tLast > gap) gap = now - tLast;
+                tLast = now;
+                if (side && s->locked && dut->gi_locked && now - al.t0 >= 1.0) t2_search_total(&srch, (double)(int32_t)dut->cfo_phase_inc / 2097152.0); }
             if (s->frames != fr) { fr = s->frames; if ((double)(plan[leg].first - k) < 0.5 * fs) { merSum += s->mer_db; merN++; } }
             if (wasLocked && !s->locked) t2_search_start(&srch, s->l1_fail, now);
             if (s->locked && !wasLocked) t2_search_locked(&srch, s->l1_ok, s->l1_fail);
             else if (s->locked) t2_search_confirm(&srch, s->l1_ok, s->l1_fail);
             wasLocked = s->locked;
             if (s->locked && now - tL1 >= loss) { dvbt2_demod_unlock(d); wasLocked = 0; t2_search_start(&srch, s->l1_fail, now); }
-            if (old) {
+            if (side && dut->gi_locked && now - al.t0 >= 0.04 && t2_search_side(&srch, (double)(int32_t)dut->cfo_phase_inc / 2097152.0)) {
+                sides++;
+                t2_search_try(&srch, s->l1_fail, now);
+            }
+            if (kick > 0 && now >= tKick) {
+                tKick += kick;
+                restart(); t2_align_restarted(&al, now); t2_search_try(&srch, s->l1_fail, now);
+            } else if (old) {
                 int step = 0;
                 if (s->locked) srch.t0 = now;
                 else if (!dut->gi_locked && now - srch.t0 >= 0.6 * slow) step = 2;
@@ -172,10 +186,11 @@ int main(int argc, char** argv) {
             }
         }
         if (!plan[leg].second) continue;
+        if (tLast >= 0 && (double)n / fs - tLast > gap) gap = (double)n / fs - tLast;
         const double mer = merN ? merSum / merN : -99.0;
-        printf("signal %zu: first good frame after %.2f s, %u frames, MER at the end %.1f dB, offset %d, %d restarts so far\n",
-               leg / 2 + 1, tGood < 0 ? -1.0 : tGood - tOn, s->frames - framesOn, mer, srch.icfo, restarts);
-        if (tGood < 0 || tGood - tOn > maxLock || mer < minMer) fail = 1;
+        printf("signal %zu: first good frame after %.2f s, %u frames, MER at the end %.1f dB, offset %d, %d restarts so far, longest gap %.2f s, %d times from the other side\n",
+               leg / 2 + 1, tGood < 0 ? -1.0 : tGood - tOn, s->frames - framesOn, mer, srch.icfo, restarts, gap, sides);
+        if (tGood < 0 || tGood - tOn > maxLock || mer < minMer || gap > maxGap) fail = 1;
     }
     printf("VERDICT: %s\n", fail ? "FAIL" : "PASS");
     dvbt2_demod_close(d);
