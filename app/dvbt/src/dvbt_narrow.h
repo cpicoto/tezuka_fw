@@ -80,6 +80,10 @@ static inline const dvbt_narrow_t* dvbt_cic_have(double bw_mhz, int have, int lo
 static inline const char* dvbt_narrow_json(int have, int low) {
     return !have ? "" : low ? "0.0625,0.125,0.25,0.333,0.5,0.667," : "0.0625,0.125,0.25,0.333,0.5,";
 }
+// A JSON list of widths: the narrow ones the bitstream has, then `wide` (a string literal). Constant texts, as
+// several requests may ask at the same time.
+#define DVBT_WIDTHS_JSON(have, low, wide) (!(have) ? "[" wide "]" : (low) ? "[0.0625,0.125,0.25,0.333,0.5,0.667," wide "]" \
+                                                                        : "[0.0625,0.125,0.25,0.333,0.5," wide "]")
 
 // The width the sample and bit rates follow from (1/3 MHz for "0.333")
 static inline double dvbt_bw_exact_mhz(double bw_mhz) {

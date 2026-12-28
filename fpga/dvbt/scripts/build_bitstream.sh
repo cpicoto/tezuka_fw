@@ -197,7 +197,10 @@ grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch
 
 # Vivado's IP cache does not notice a change in a file below the top of the DVB-T cores (gi_sync.v,
 # pilot_eq.v ...) and hands back the old netlist: drop their entries, so that they are always synthesized.
-find "$MAIA_DIR/maia-hdl/adi-hdl/ipcache" -name 'system_dvbt_*.dcp' 2>/dev/null | while read -r f; do rm -rf "$(dirname "$f")"; done
+IPCACHE="$MAIA_DIR/maia-hdl/adi-hdl/ipcache"      # not there before the first build
+if [ -d "$IPCACHE" ]; then
+    find "$IPCACHE" -name 'system_dvbt_*.dcp' | while read -r f; do rm -rf "$(dirname "$f")"; done
+fi
 
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)
 # PROJECT_NAME must come from the environment: ADI's project-xilinx.mk moves

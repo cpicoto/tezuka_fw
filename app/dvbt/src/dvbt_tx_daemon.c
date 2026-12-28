@@ -458,15 +458,11 @@ static long dvbt_bw_target_fs_hz(double bw_mhz) {
 // 256-QAM 5/6, takes 39 % of real time at 6 MHz and 47 % at 8 MHz, so every width of the list runs live.
 // The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
 static const char* t2_bw_json(void) {
-    static char b[80];   // the same text every time: set once the bitstream is known
-    snprintf(b, sizeof(b), "[%s1,1.7,2,3,4,5,6,7,8]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low));
-    return b;
+    return DVBT_WIDTHS_JSON(g_tx_narrow, g_tx_cic_low, "1,1.7,2,3,4,5,6,7,8");
 }
 // The widths that leave the receiver its 6 MHz, as a JSON list
 static const char* duplex_bw_json(void) {
-    static char b[64];   // the same text every time: set once the bitstream is known
-    snprintf(b, sizeof(b), "[%s%s2,6]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low), g_tx_cic_low ? "1," : "");
-    return b;
+    return g_tx_cic_low ? DVBT_WIDTHS_JSON(g_tx_narrow, 1, "1,2,6") : DVBT_WIDTHS_JSON(g_tx_narrow, 0, "2,6");
 }
 static int t2_bw_live(double bw_mhz) { return tx_bw_narrow_ok(bw_mhz) || (bw_mhz > 0.9 && bw_mhz < 8.05); }
 #define T2_BW_ERR_FMT "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 does not transmit in this width on this board (t2_bandwidths_mhz lists the widths).\"}"

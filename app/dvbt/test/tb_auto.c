@@ -121,6 +121,17 @@ int main(int argc, char** argv) {
     auto_start(&a);
     auto_resume(&a, 0.333, 1, 0);
     CHECK(auto_poll(&a, 0, 0, 3) == AUTO_STAY && auto_poll(&a, 1, 0, 4) == AUTO_STAY && a.state == AUTO_LOCK, "after a restart: the saved channel without a look");
+    // DVB-T2: L1 decodes, but no packets come
+    auto_pkts_t p = { 0, 0.0 };
+    CHECK(!auto_pkts(&p, 0, 1.5, 50) && !auto_pkts(&p, 0, 1.5, 51), "no packets yet");
+    CHECK(auto_pkts(&p, 40, 1.5, 52) && auto_pkts(&p, 40, 1.5, 53.4) && !auto_pkts(&p, 40, 1.5, 53.6), "packets, then none for longer than between two frames");
+    p = (auto_pkts_t){ 0, 0.0 };
+    auto_start(&a);
+    (void)auto_found(&a, six, 0, 6.1, 0);
+    (void)auto_found(&a, six, 0, 6.1, 0);
+    int st = AUTO_STAY;
+    for (double t = 0; t < 30 && a.state == AUTO_TRY; t += 0.05) st = auto_poll(&a, auto_pkts(&p, 0, 1.5, t), 1, t);
+    CHECK(st == AUTO_LOOK && a.state == AUTO_SCAN && a.locks == 0, "the right standard without a packet is no lock: looks again");
     auto_stop(&a);
     CHECK(auto_found(&a, six, 0, 6.1, 0) == AUTO_STAY && auto_poll(&a, 0, 0, 99) == AUTO_STAY, "switched off during a look: nothing is tuned");
     puts(g_fail ? "FAIL" : "ALL PASS");

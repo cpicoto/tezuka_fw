@@ -870,9 +870,7 @@ static uint32_t rx_cic_bits_now(void) {
 // A mode that is too fast loses frames (frames_skipped) and the pages say so.
 // The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
 static const char* t2_bw_json(void) {
-    static char b[80];   // the same text every time: set once the bitstream is known
-    snprintf(b, sizeof(b), "[%s1,1.7,2,3,4,5,6]", dvbt_narrow_json(g_rx_narrow, g_rx_cic_low));
-    return b;
+    return DVBT_WIDTHS_JSON(g_rx_narrow, g_rx_cic_low, "1,1.7,2,3,4,5,6");
 }
 static int t2_bw_live(double bw) { return rx_bw_narrow_ok(bw) || (bw > 0.9 && bw < 6.1); }
 
@@ -2070,7 +2068,8 @@ static int rx_channel_set(WebServer* w, int want, double bw, int save) {
     const double cur_bw = rx_bw_from_filter(g_cached_bw_hz);
     // another bandwidth, or 1.7 MHz, whose sample rate depends on the standard
     const int reclock = !dvbt_bw_same(bw, cur_bw) || rx_bw_clock_hz(bw, want) != rx_bw_clock_hz(cur_bw, g_rx_standard);
-    if (want == g_rx_standard && !reclock) return 0;
+    // the decimator too: a look of the automatic reception changes the clock without it
+    if (want == g_rx_standard && !reclock && (!w->fpga || !w->fpga->regs || w->fpga->decim3 == rx_bw_decim3(bw))) return 0;
     // let go of the lock and start the searches over
     int rc = 0;
     pthread_mutex_lock(&g_rx_lo_mtx);
@@ -4780,6 +4779,7 @@ static void rx_auto_scan(FpgaCtrl* f, RxInput* in, uint32_t restore_blk) {
     int rc = 0;
     pthread_mutex_lock(&g_rx_lo_mtx);
     if (retune) rc = ad9361_configure(0.0, bw, 0, NULL, 0);
+    if (rc != -2) f->decim3 = rx_bw_decim3(bw);     // written with the next fpga_apply_ctrl
     pthread_mutex_unlock(&g_rx_lo_mtx);
     const long long freq = g_cached_freq_hz > 0 ? g_cached_freq_hz : 435000000LL;
     const int port = g_rf_port;
@@ -5036,6 +5036,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     srch.ring = in->use_dma ? (int)dma_blocks : 0;
     double now = now_sec(), t_stat = now, t_acq = now, t_l1 = now, t_perf = 0.0, t_frame = 0.0, t_afc = 0.0;
     uint32_t prev_l1_ok = 0, prev_frames = 0, prev_bad = 0;
+    auto_pkts_t pkts = {0, 0.0};
     t2_search_start(&srch, 0, now);
     t2_align_restarted(&align, now / align_t);
     uint64_t last_pkts = ts->ok_pkts;
@@ -5187,8 +5188,10 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 fprintf(stderr, "[t2] another channel width: reception starts again\n");
                 break;
             }
-            rx_gain_hold(gi_l, s->locked, now);
-            if (have_fpga) rx_auto_tick(s->locked, (int)(fpga->regs[REG_T2_STAT] & 1U), now);
+            // L1 is the most robust part of the signal: it decodes long before the first packets do
+            const int have_pkts = auto_pkts(&pkts, s->packets - s->crc_errors, loss_s, now) && s->locked;
+            rx_gain_hold(gi_l, have_pkts, now);
+            if (have_fpga) rx_auto_tick(have_pkts, s->locked || (fpga->regs[REG_T2_STAT] & 1U), now);
             if (narrow && now - t_fine >= 0.5) {
                 char ga[48], gb[32];
                 t_fine = now;
@@ -5229,6 +5232,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 }
                 dvbt2_demod_reset(d);
                 prev_l1_ok = 0; prev_frames = 0; prev_bad = 0;
+                pkts = (auto_pkts_t){0, 0.0};
                 was_locked = 0;
                 t_l1 = now;
                 align.broken = 0;
