@@ -37,6 +37,21 @@ ok "the image is configured with the node (BR2_PACKAGE_ASL3_APP_RPT)" cfg BR2_PA
 ok "Asterisk is selected" cfg BR2_PACKAGE_ASTERISK
 ok "the DVB-T package is still selected" cfg BR2_PACKAGE_DVBT
 
+# Parts of the DVB-T package are picked by the defconfig's name, so a name
+# ending in _asl can lose them without any build error.
+defconfig=$(sed -n 's/^BR2_DEFCONFIG="\(.*\)"/\1/p' "$O/.config")
+board=$(basename "$defconfig" _dvbt_asl_defconfig)
+t2="$TOP/board/tezuka/$board/dvbt2/dvbt2_rx_top.bin.xz"
+if [ ! -d "$TOP/board/tezuka/$board" ]; then
+	fail "the image's defconfig names a board ($board)"
+elif [ -f "$t2" ]; then
+	ok "the $board DVB-T2 hardware decoder file is in the image" cmp "$t2" "$T/usr/share/dvbt/dvbt2_rx_top.bin.xz"
+else
+	info "$board has no DVB-T2 hardware decoder file"
+fi
+# Its own update channel: a *_dvbt update would remove the node.
+ok "the updater's board id is ${board}_dvbt_asl" grep -qx "${board}_dvbt_asl" "$T/etc/dvbt_fwupdate/board"
+
 autoconf=$(ls "$O"/build/asterisk-*/include/asterisk/autoconfig.h 2> /dev/null | head -1)
 ok "Asterisk was configured with timerfd" grep -q '^#define HAVE_TIMERFD 1' "${autoconf:-/nonexistent}"
 

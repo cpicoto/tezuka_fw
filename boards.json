@@ -6,6 +6,7 @@
   {"board": "e310",               "defconfig": "e310_maiasdr_defconfig"},
   {"board": "libre",              "defconfig": "libre_maiasdr_defconfig"},
   {"board": "libre_dvbt",         "defconfig": "libre_dvbt_defconfig"},
+  {"board": "libre_dvbt_asl",     "defconfig": "libre_dvbt_asl_defconfig"},
   {"board": "fishball",           "defconfig": "fishball_maiasdr_defconfig"},
   {"board": "fishball7020",       "defconfig": "fishball_maiasdr_7020_defconfig"},
   {"board": "fishball_sync_7020",  "defconfig": "fishball_sync_7020_defconfig"},

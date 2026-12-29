@@ -1,23 +1,32 @@
 # AllStarLink node: validation tests
 
-How to check that the AllStarLink (ASL3) node in the `plutoskyr2_dvbt_asl`
-image works. The plan and the design are in `doc/allstar_port_plan.md`.
+How to check that the AllStarLink (ASL3) node in the `*_dvbt_asl` images
+works. The plan and the design are in `doc/allstar_port_plan.md`.
+
+| Image | Board |
+|---|---|
+| `libre_dvbt_asl` | LibreSDR: the one to test on a board first |
+| `plutoskyr2_dvbt_asl` | PlutoSky R2 |
+
+Each is its board's `*_dvbt` image plus the node, and is a development image:
+its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
+released `libre_dvbt` updates, which would remove the node.
 
 There are four steps. The first three need no board; the fourth is the only
 one that proves anything about real hardware, and it has not been run yet.
 
 | Step | Script | Needs | What it proves |
 |---|---|---|---|
-| 1. Defconfig | `tools/asl3/test_defconfig.sh` | this repository only | The asl image is the DVB-T image plus the node and nothing else; no other image turns the node on. |
-| 2. Built image | `tools/asl3/test_image.sh` | a finished build | The node's files are in the image, are 32-bit ARM hard-float, link against what the image carries, follow the image's hardening options, and the image still fits `/boot`. |
+| 1. Defconfig | `tools/asl3/test_defconfig.sh` | this repository only | Each asl defconfig is its board's DVB-T defconfig plus the node and nothing else; no other image turns the node on. |
+| 2. Built image | `tools/asl3/test_image.sh` | a finished build | The node's files are in the image, are 32-bit ARM hard-float, link against what the image carries, follow the image's hardening options; the board's DVB-T2 hardware decoder file is there too; and the image still fits `/boot`. |
 | 3. Emulated nodes | `tools/asl3/test_emulated.sh` | a finished build, `qemu-arm-static`, `python3` | The image's own Asterisk starts two nodes, links them over IAX2, carries a tone from one node's audio input to the other's audio output, unlinks and stops cleanly. |
 | 4. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
 
 ## Steps 1 to 3 (build machine)
 
 ```bash
-./build.sh plutoskyr2_dvbt_asl
-tools/asl3/run_all.sh                 # or: tools/asl3/run_all.sh output/<board>
+./build.sh libre_dvbt_asl
+tools/asl3/run_all.sh output/libre_dvbt_asl    # default: output/plutoskyr2_dvbt_asl
 ```
 
 `run_all.sh` prints one `PASS` or `FAIL` line per check and ends with
@@ -26,8 +35,9 @@ tools/asl3/run_all.sh                 # or: tools/asl3/run_all.sh output/<board>
 Step 3 needs user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
 `QEMU=/path/to/qemu-arm-static`.
 
-After a change to `configs/plutoskyr2_dvbt_defconfig`, step 1 fails until the
-asl defconfig follows: `tools/asl3/test_defconfig.sh --fix` rewrites it.
+After a change to `configs/libre_dvbt_defconfig` or
+`configs/plutoskyr2_dvbt_defconfig`, step 1 fails until the asl defconfigs
+follow: `tools/asl3/test_defconfig.sh --fix` rewrites them.
 
 ## What the node test does
 
@@ -78,13 +88,15 @@ registration line or a listener that is not on localhost.
 
 ## Step 4 (on a board)
 
-The board must run an image built from `plutoskyr2_dvbt_asl`. Loading an
-image is described in `doc/plutoskyr2_dvbt_build.md`; do it on a bench board
-first, not on the on-air station.
+The board must run an image built from its own `*_dvbt_asl` variant. An image
+is for one board only: never load the LibreSDR image on a PlutoSky or the
+other way round. Loading an image is described in
+`doc/plutoskyr2_dvbt_build.md`; use the LibreSDR first, not the on-air
+PlutoSky station.
 
 ```bash
-tools/asl3/make_board_bundle.sh       # prints the two commands below
-scp output/plutoskyr2_dvbt_asl/images/asl3-board-test.tar.gz root@<board-ip>:/tmp/
+tools/asl3/make_board_bundle.sh output/libre_dvbt_asl    # prints the two commands below
+scp output/libre_dvbt_asl/images/asl3-board-test.tar.gz root@<board-ip>:/tmp/
 ssh root@<board-ip> 'cd /tmp && tar xzf asl3-board-test.tar.gz && sh asl3-test/node_test.sh'
 ```
 

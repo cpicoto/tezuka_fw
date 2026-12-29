@@ -39,7 +39,7 @@ nothing pushed.
 
 The branch was merged up with `feat/plutoskyr2-dvbt` (hardening flags, trimmed
 ffmpeg) and rebuilt, and validation tests were added: `tools/asl3/`, described
-in `doc/allstar_validation.md`. 71 checks, all passing on the build machine.
+in `doc/allstar_validation.md`. 71 checks at that point, all passing on the build machine.
 
 | Check | Result |
 |---|---|
@@ -48,6 +48,15 @@ in `doc/allstar_validation.md`. 71 checks, all passing on the build machine.
 | ASL3's patches to Asterisk | **Found by the tests.** On Buildroot's stock Asterisk a node ignored the `rxchannel` in its own stanza and kept the template's. ASL3's Asterisk package patches the configuration reader; its four `config_c_*` patches for 22.8 and later are now applied (`package/asl3-app-rpt/asterisk-patches/`). The 12 Dec emulation runs did not show it because the test node used the template's channel anyway. |
 | `chan_usrp` | The stock `modules.conf` has `noload = chan_usrp.so`; the node's own module list (phase 3) must load it. It listens on all interfaces and has no setting for that: phase 4 must firewall its port or patch it. |
 | Audio through a link (emulated) | A keyed 1 kHz tone sent into node 1999 over `chan_usrp` comes out of node 1998 over `chan_usrp`, across an IAX2 link: 200 frames sent, about 205 frames with the tone received. This is the path the DVB-T audio bridge will use. |
+
+Later on 29 Dec 2026, a LibreSDR variant was added, `libre_dvbt_asl`, so the
+board test can run on .156 before the on-air PlutoSky. Both variants now pass
+all 75 checks.
+
+| Check | Result |
+|---|---|
+| Missing DVB-T2 decoder file | **Found while adding the variant, fixed.** `package/dvbt/dvbt.mk` picks the board's DVB-T2 hardware decoder file from the defconfig name and did not know names ending in `_dvbt_asl`, so node images built before this lack `dvbt2_rx_top.bin.xz`. `test_image.sh` now compares the file. |
+| Sizes with that file | Ramdisk 29.1 MB (LibreSDR) and 29.0 MB (PlutoSky R2), boot files 45.7 and 45.6 MB. These replace the figures in the table above; two copies still fit a 118 MB `/boot`, three do not. |
 
 Not covered by emulation, so still to do on a board (needs your OK): real
 memory and CPU figures, audio quality on a real link, registration with a
@@ -60,8 +69,9 @@ announcement in the link test found none), the node's own `modules.conf`
 `/boot/asl` handling.
 
 What is in the tree: `package/asl3-app-rpt/` (package, hash file, the patch,
-`Makefile.modules`, `modules.keep`), `configs/plutoskyr2_dvbt_asl_defconfig`,
-one line each in `Config.in` and `boards.json`. All uncommitted.
+`Makefile.modules`, `modules.keep`), `configs/plutoskyr2_dvbt_asl_defconfig`
+and `configs/libre_dvbt_asl_defconfig`, one line in `Config.in`, one per
+variant in `boards.json`, and the tests in `tools/asl3/`.
 
 Goal: run a full AllStarLink node (Asterisk with `app_rpt`, its channel
 drivers and the node's supporting services) on the two Cortex-A9 cores of the
@@ -213,8 +223,9 @@ Two Buildroot details, as settled in phase 1:
 
 The option `BR2_PACKAGE_ASL3_APP_RPT` (and later `BR2_PACKAGE_ASL3_NODE`),
 **off in every existing defconfig**.
-For development: a new variant `plutoskyr2_dvbt_asl_defconfig` (the dvbt
-defconfig plus the node) with its own `boards.json` entry, so the
+For development: new variants `plutoskyr2_dvbt_asl_defconfig` and
+`libre_dvbt_asl_defconfig` (each board's dvbt defconfig plus the node) with
+their own `boards.json` entries, so the
 released `*_dvbt` images, their size and their updater channel do not change
 until you decide the node ships in them (open question 4).
 
