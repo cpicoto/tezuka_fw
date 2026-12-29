@@ -46,8 +46,20 @@ in `doc/allstar_validation.md`. 71 checks at that point, all passing on the buil
 | Ramdisk now | **27.8 MB** with the node; boot files 43.3 MB; root filesystem 79 MB unpacked. Two copies of the boot files fit the 118 MB `/boot`, three do not, so an update on that card cannot also keep a backup on it. The sizes in the table above are from 12 Dec. |
 | Hardening | The node modules follow the image's options: full RELRO, stack protection, fortified libc calls. Still zero compiler warnings. |
 | ASL3's patches to Asterisk | **Found by the tests.** On Buildroot's stock Asterisk a node ignored the `rxchannel` in its own stanza and kept the template's. ASL3's Asterisk package patches the configuration reader; its four `config_c_*` patches for 22.8 and later are now applied (`package/asl3-app-rpt/asterisk-patches/`). The 12 Dec emulation runs did not show it because the test node used the template's channel anyway. |
-| `chan_usrp` | The stock `modules.conf` has `noload = chan_usrp.so`; the node's own module list (phase 3) must load it. It listens on all interfaces and has no setting for that: phase 4 must firewall its port or patch it. |
+| `chan_usrp` | The stock `modules.conf` has `noload = chan_usrp.so`; the node's own module list (phase 3) must load it. It listens on all interfaces, unless its peer address starts with 127: then on 127.0.0.1 only (corrected on 29 Dec, phase 4 needs no firewall and no patch). |
 | Audio through a link (emulated) | A keyed 1 kHz tone sent into node 1999 over `chan_usrp` comes out of node 1998 over `chan_usrp`, across an IAX2 link: 200 frames sent, about 205 frames with the tone received. This is the path the DVB-T audio bridge will use. |
+
+Phase 4, the direction from AllStar to DVB-T, was also written on 29 Dec 2026:
+`asl_dvbt_bridge` in `package/asl3-node/src`, "link audio" in `dvbt_mux.h`,
+`DVBT_AUDIO` in `node.conf`. It follows the recommended answers 3i and 3iii in
+section 10: the sound has an input of its own in the multiplexer, so a PC can go
+on using the aux port, and it never keys the transmitter. What differs from the
+drawing in section 5: the bridge sends bare MPEG audio frames, not a transport
+stream, and the multiplexer stamps them with the clock of the signal they join.
+
+**The direction from DVB-T to AllStar is not built, on purpose** (question 3ii).
+A plain on/off setting would send every received user, flagged or not. It needs
+a way for the board to know the transmitting user and their redirect flag first.
 
 Later on 29 Dec 2026, a LibreSDR variant was added, `libre_dvbt_asl`, so the
 board test can run on .156 before the on-air PlutoSky. Both variants now pass
@@ -454,7 +466,7 @@ small proxy route, made last and rebased on whatever that branch is then.
 | 1. Build (**done**) | Buildroot `asterisk` (timerfd on, modules trimmed from `asl3-app-rpt.mk`), `asl3-app-rpt`, new `plutoskyr2_dvbt_asl_defconfig`. WSL only, own clone (`/root/tezuka-asl`), not `/root/tezuka`. | Image builds clean; `app_rpt.so`, `chan_usrp.so`, `res_rpt_http_registrations.so` are ARM EABI5 hard-float; no new compiler warning class left unexamined in `app_rpt` (pointer/integer size, format, `time_t`); ramdisk and `sdimg` sizes recorded against section 2. |
 | 2. Runs, no network identity (emulation: **done**; board: waiting) | Start Asterisk under `qemu-arm` user mode in WSL with the board's sysroot, then (your OK) on a board from `/tmp`, nothing installed, with a private node number (1999-style, not registered). | `rpt localnodes` lists the node; `core show version`; no crash in 24 h; RSS and CPU recorded; DVB-T figures unchanged. |
 | 3. Hub node on the network | `asl3-node`: init script, templates, `/boot/asl/node.conf`. Real node number. | HTTP registration succeeds; an outbound link to a test node (for example a parrot node) passes audio both ways; an inbound link works after the port forward; survives reboot and a firmware update; node stays off when `node.conf` is absent. |
-| 4. DVB-T audio bridge | `asl_dvbt_bridge` and `chan_usrp`; AllStar audio to aux 0x645; receive direction behind the gate. | AllStar audio plays on a HiDes receiver from PID 0x645; with the gate off, a packet capture on `lo` shows zero USRP audio packets from the bridge; with it on, a linked node hears the received audio; AllStar activity never changes TX keying; DVB-T figures unchanged. |
+| 4. DVB-T audio bridge (**AllStar to DVB-T written 29 Dec**, tested in emulation; DVB-T to AllStar not built) | `asl_dvbt_bridge` and `chan_usrp`; AllStar audio to aux 0x645; receive direction behind the gate. | AllStar audio plays on a HiDes receiver from PID 0x645; with the gate off, a packet capture on `lo` shows zero USRP audio packets from the bridge; with it on, a linked node hears the received audio; AllStar activity never changes TX keying; DVB-T figures unchanged. |
 | 5. Dashboard (**written 29 Dec**, tested in emulation) | `/api/asl/*`, AllStar page, `g_perf_procs`. | Links can be listed, connected and disconnected from a paired device; an unpaired device gets 401; passwords are never returned. |
 | 6. Extras | EchoLink (`chan_echolink`), autopatch trunk, announcement files; upstreaming the 32-bit fixes. | EchoLink test server (node 9999) echoes audio; an autopatch call completes; an uploaded announcement plays on a link. |
 

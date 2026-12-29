@@ -3473,15 +3473,7 @@ static void mux_aux_config_apply_locked(Mux* m, const char* b) {
         pthread_mutex_lock(&a->lock);
         a->cap_kbps = m->aux.cap_kbps;
         pthread_mutex_unlock(&a->lock);
-        // the input's audio PIDs step around 0x644 / 0x645 while the aux input is on
-        MuxSource* s0 = &m->src[0];
-        pthread_mutex_lock(&s0->lock);
-        int want = m->aux.enabled ? 1 : 0;
-        if (s0->reserve_aux != want) {
-            s0->reserve_aux = want;
-            if (s0->n_es > 0) mux_map_es(s0, 1);
-        }
-        pthread_mutex_unlock(&s0->lock);
+        mux_reserve_aux(m);                          // the input's audio PIDs step around 0x644 / 0x645
     }
 }
 
@@ -3864,8 +3856,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         out_t2_ok && rx_standard_saved(g_tx.fpga) ? "dvbt2" : "dvbt", out_t2 ? "dvbt2" : "dvbt", out_mod, out_rate, out_gi, out_bw, out_bps, out_t2_ok ? "true" : "false",
         netmode ? "true" : "false", NETMODE_HOLD_SEC, nm_rem, nm_age, nm_call, by, end,
         dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
-        MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_aux ? aa : 0, m->default_audio_pid,
-        (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
+        MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_link ? MUX_AUX_APID : m->lay_aux ? aa : 0, m->default_audio_pid,
+        m->lay_owner_link ? "link" : (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
         m->lay_main_video ? codec_stream_type_name(in_vtype) : "", m->lay_aux ? codec_stream_type_name(aux_vtype) : "",
         m->aux.enabled ? "true" : "false", org, aux_run ? "true" : "false", m->lay_aux ? "true" : "false", m->aux.port,
         (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
@@ -6006,6 +5998,8 @@ int main(int argc, char** argv) {
     {
         pthread_t at;
         if (pthread_create(&at, NULL, mux_aux_ingest_thread, NULL) == 0) pthread_detach(at);
+        // audio of the board's AllStarLink node, on images that have one
+        if (access(asl_bin(), X_OK) == 0 && pthread_create(&at, NULL, asl_audio_thread, NULL) == 0) pthread_detach(at);
     }
     pthread_t net_tid, mod_tid, rtmp_tid, ntp_tid;
     pthread_create(&net_tid, NULL, net_ingest_thread, &g_tx);

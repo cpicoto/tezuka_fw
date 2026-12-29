@@ -9,11 +9,9 @@
 # It is safe for a station that is on the air:
 #   - no registration and no node lookup: nothing is sent to AllStarLink
 #   - IAX2 and the manager port listen on 127.0.0.1 only
-#   - the only audio channel is chan_usrp, which sends to 127.0.0.1 only: no
-#     radio driver is loaded and nothing can key a transmitter. chan_usrp
-#     cannot be told to listen on localhost alone, so while the test runs UDP
-#     ports 32001 and 32002 accept audio from the network into the two test
-#     nodes; that audio goes nowhere but the other test node
+#   - the only audio channel is chan_usrp, which sends to and listens on
+#     127.0.0.1 only here (its peer is 127.0.0.1): no radio driver is loaded
+#     and nothing can key a transmitter
 #   - everything it writes is under $WORK (default /tmp/asl3-test)
 #   - it refuses to run when an Asterisk is already running on the board
 #

@@ -17,12 +17,20 @@
 #
 # Exit status: 0 done, 1 failed or wrong settings, 3 no node.conf / not running.
 #
-# ASL_ROOT, ASL_CONF, ASL_RUN and ASL_AST are for the tests (tools/asl3).
+# With DVBT_AUDIO=yes the node's radio is the DVB-T transmitter: asl_dvbt_bridge
+# takes what the node transmits to dvbt_tx_daemon. Nothing goes the other way.
+#
+# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE and ASL_AUDIO_PORT are for the
+# tests (tools/asl3).
 
 ROOT="${ASL_ROOT:-}"
 CONF="${ASL_CONF:-/boot/asl}"
 RUN="${ASL_RUN:-/run/asl3}"
 AST="${ASL_AST:-/usr/sbin/asterisk}"
+BRIDGE="${ASL_BRIDGE:-/usr/sbin/asl_dvbt_bridge}"
+# On 127.0.0.1: the DVB-T daemon's port for the node's audio, then the node's
+# and the bridge's port of the USRP channel.
+AUDIO_PORT="${ASL_AUDIO_PORT:-15645}"
 SHARE="$ROOT/usr/share/asl3-node"
 VARLIB="$ROOT/usr/lib/asterisk"
 ETC="$RUN/etc"
@@ -41,7 +49,7 @@ err() { echo "asl_node: $1" >&2; NERR=$((NERR + 1)); }
 read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
-	STATS=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
+	STATS=no; DVBT_AUDIO=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line#"$BOM"}; line=${line%"$CR"}
 		line=${line#"${line%%[! 	]*}"}
@@ -58,6 +66,7 @@ read_settings() {
 		IAX_PORT) IAX_PORT=$val ;;
 		IAX_BIND) IAX_BIND=$val ;;
 		STATS) STATS=$val ;;
+		DVBT_AUDIO) DVBT_AUDIO=$val ;;
 		LOOKUP) LOOKUP=$val ;;
 		REGISTRAR) REGISTRAR=$val ;;
 		*) err "unknown setting in node.conf: $key" ;;
@@ -84,6 +93,7 @@ read_settings() {
 	esac
 	case "$IAX_BIND" in ''|*[!0-9.]*) err "IAX_BIND must be an IPv4 address" ;; esac
 	case "$STATS" in yes|no) ;; *) err "STATS must be yes or no" ;; esac
+	case "$DVBT_AUDIO" in yes|no) ;; *) err "DVBT_AUDIO must be yes or no" ;; esac
 	case "$LOOKUP" in dns|file) ;; *) err "LOOKUP must be dns or file" ;; esac
 	case "$REGISTRAR" in ''|*[!A-Za-z0-9.-]*) err "REGISTRAR must be a host name" ;; esac
 	[ "$NERR" -eq 0 ] || return 1
@@ -128,6 +138,13 @@ EOF
 	cp "$SHARE/modules.conf" "$SHARE/logger.conf" "$SHARE/dnsmgr.conf" \
 		"$SHARE/manager.conf" "$ETC/" || return 1
 
+	channel=Local/pseudo
+	if [ "$DVBT_AUDIO" = yes ]; then
+		# With 127.0.0.1 as its peer, chan_usrp listens there too and nowhere else.
+		channel="USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1))"
+		echo "load = chan_usrp.so" >> "$ETC/modules.conf"
+	fi
+
 	# Parts of Asterisk a node does not use: off, or empty so that they do not
 	# log an error about a missing file at every start.
 	for f in cdr cel; do printf '[general]\nenable = no\n' > "$ETC/$f.conf"; done
@@ -140,7 +157,7 @@ EOF
 		echo "$NODE = radio@127.0.0.1:$IAX_PORT/$NODE,127.0.0.1"
 		cat "$SHARE/rpt.conf"
 		echo "[$NODE](node-main)"
-		echo "rxchannel = Local/pseudo"
+		echo "rxchannel = $channel"
 		echo "idrecording = |i$CALLSIGN"
 		[ "$STATS" = no ] || echo "statpost_url = http://stats.allstarlink.org/uhandler"
 		local_part rpt.local.conf
@@ -192,6 +209,18 @@ trim_logs() {
 	done
 }
 
+# Runs the audio bridge for as long as the node runs, and again when it ends.
+bridge() {
+	trap 'exit 0' TERM
+	while :; do
+		# shellcheck disable=SC2086 # ASL_BRIDGE may be a command with arguments
+		$BRIDGE -u asterisk -i $((AUDIO_PORT + 2)) -o "$AUDIO_PORT" >> "$RUN/log/console.log" 2>&1 &
+		wait $!
+		echo "$(date '+%F %T') asl_dvbt_bridge ended with status $?, starting it again" >> "$RUN/log/restarts.log"
+		sleep 5
+	done
+}
+
 # Starts Asterisk again when it dies, more slowly each time it dies early.
 supervise() {
 	CHILD=; STOPPING=0
@@ -205,6 +234,11 @@ supervise() {
 	done
 	while sleep 60; do trim_logs; done &
 	TRIMMER=$!
+	BRIDGER=
+	if read_settings "$CONF/node.conf" 2> /dev/null && [ "$DVBT_AUDIO" = yes ]; then
+		bridge &
+		BRIDGER=$!
+	fi
 	delay=5
 	while [ $STOPPING = 0 ]; do
 		t0=$(date +%s)
@@ -226,7 +260,8 @@ supervise() {
 		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
 		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
 	done
-	kill "$TRIMMER" 2> /dev/null
+	# shellcheck disable=SC2086 # BRIDGER may be empty
+	kill "$TRIMMER" $BRIDGER 2> /dev/null
 	save_db
 	rm -f "$PIDFILE"
 }
@@ -300,8 +335,8 @@ json_status() {
 	load_settings; have=$?
 	up=false; ! running || up=true
 	configured=true; [ $have != 3 ] || configured=false
-	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,' \
-		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")"
+	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,"dvbt_audio":%s,' \
+		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")" "$(yesno "${DVBT_AUDIO:-no}")"
 	{
 		if [ $up = true ] && [ $have = 0 ]; then
 			quick "rpt xnode $NODE"
@@ -358,12 +393,12 @@ json_config() {
 	configured=true
 	if [ $have = 3 ]; then
 		configured=false
-		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; IAX_BIND=0.0.0.0; LOOKUP=dns
+		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; DVBT_AUDIO=no; IAX_BIND=0.0.0.0; LOOKUP=dns
 	fi
 	set=no; [ -z "$PASSWORD" ] || set=yes
-	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"lookup":"%s"}\n' \
+	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"lookup":"%s"}\n' \
 		$configured "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno $set)" \
-		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(clean "$LOOKUP")"
+		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(yesno "$DVBT_AUDIO")" "$(clean "$LOOKUP")"
 }
 
 need_node() {
@@ -441,7 +476,7 @@ json_set() {
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
-		NODE|CALLSIGN|IAX_PORT|STATS) ;;
+		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO) ;;
 		# In quotes, so that quotes that belong to the password are kept.
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
@@ -495,7 +530,7 @@ case "$1" in
 	json) shift; json "$@" ;;
 	check)
 		settings_or_exit
-		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP"
+		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP, DVB-T audio $DVBT_AUDIO"
 		;;
 	start) start ;;
 	stop) stop ;;

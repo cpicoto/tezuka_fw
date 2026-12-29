@@ -83,6 +83,14 @@ done
 
 # the node package: runner, init script, templates, sounds, its own user
 for f in usr/sbin/asl_node etc/init.d/S98allstar; do ok "$f is in the image" test -x "$T/$f"; done
+f="$T/usr/sbin/asl_dvbt_bridge"
+if file -b "$f" | grep -q 'ELF 32-bit LSB.*ARM, EABI5'; then pass "the DVB-T audio bridge is a 32-bit ARM program"
+else fail "the DVB-T audio bridge is a 32-bit ARM program"; fi
+missing=""
+for l in $(readelf -d "$f" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+	[ -e "$T/usr/lib/$l" ] || [ -e "$T/lib/$l" ] || missing="$missing $l"
+done
+if [ -f "$f" ] && [ -z "$missing" ]; then pass "its libraries are in the image"; else fail "its libraries are in the image:$missing"; fi
 ok "the dashboard shows the AllStar page" grep -Eq 'TEZUKA_FEATURES = \["dvbt", "asl"\]' "$T/root/index.html"
 ok "the dashboard asks for the node's state" grep -q '/api/asl/' "$T/root/index.html"
 ok "the transmit daemon answers /api/asl" grep -q '/api/asl/' "$T/usr/bin/dvbt_tx_daemon"

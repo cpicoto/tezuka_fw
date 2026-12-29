@@ -10,9 +10,16 @@ ASL3_NODE_VERSION = 22.10.1+asl3-3.10.9-1
 ASL3_NODE_SITE = $(call github,AllStarLink,asl3-asterisk,$(ASL3_NODE_VERSION))
 ASL3_NODE_LICENSE = GPL-2.0
 ASL3_NODE_LICENSE_FILES = LICENSE
-ASL3_NODE_DEPENDENCIES = asl3-app-rpt
+ASL3_NODE_DEPENDENCIES = asl3-app-rpt ffmpeg
+
+# The bridge that takes the node's audio to the DVB-T transmitter
+define ASL3_NODE_BUILD_CMDS
+	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -Wextra $(TARGET_LDFLAGS) \
+		-o $(@D)/asl_dvbt_bridge $(ASL3_NODE_PKGDIR)/src/asl_dvbt_bridge.c -lavcodec -lavutil -lm
+endef
 
 define ASL3_NODE_INSTALL_TARGET_CMDS
+	$(INSTALL) -D -m 0755 $(@D)/asl_dvbt_bridge $(TARGET_DIR)/usr/sbin/asl_dvbt_bridge
 	$(INSTALL) -D -m 0755 $(ASL3_NODE_PKGDIR)/asl_node $(TARGET_DIR)/usr/sbin/asl_node
 	$(INSTALL) -D -m 0755 $(ASL3_NODE_PKGDIR)/S98allstar $(TARGET_DIR)/etc/init.d/S98allstar
 	$(INSTALL) -d -m 0755 $(TARGET_DIR)/usr/share/asl3-node

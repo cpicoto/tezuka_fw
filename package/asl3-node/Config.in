@@ -1,10 +1,12 @@
 config BR2_PACKAGE_ASL3_NODE
 	bool "asl3-node"
 	depends on BR2_PACKAGE_ASL3_APP_RPT
+	depends on BR2_PACKAGE_FFMPEG # asl_dvbt_bridge
 	help
 	  Runs an AllStarLink (ASL3) hub node on the board: init script,
 	  configuration templates, a settings reader for
-	  /boot/asl/node.conf and the rpt announcement sounds.
+	  /boot/asl/node.conf, the rpt announcement sounds and the
+	  program that takes the node's audio to the DVB-T transmitter.
 
 	  The node does not start on a board without /boot/asl/node.conf.
 

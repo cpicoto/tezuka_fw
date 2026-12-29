@@ -73,7 +73,7 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_mux_link tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
@@ -92,6 +92,10 @@ tb_t2_search: test/tb_t2_search.c src/dvbt2_search.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_mux_feeds: test/tb_mux_feeds.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+# The audio of the board's AllStarLink node in the multiplexer
+tb_mux_link: test/tb_mux_link.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_feed: test/tb_feed.c src/dvbt_feed.h src/dvbt_auth.h
@@ -122,6 +126,7 @@ test: $(TESTS)
 	./tb_t2_search
 	./tb_t2_l1
 	./tb_mux_feeds
+	./tb_mux_link
 	./tb_feed
 	./tb_codec
 	./tb_mux_hevc

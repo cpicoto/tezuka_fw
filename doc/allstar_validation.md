@@ -13,7 +13,7 @@ Each is its board's `*_dvbt` image plus the node, and is a development image:
 its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
 released `libre_dvbt` updates, which would remove the node.
 
-There are six steps. The first five need no board; the sixth is the only
+There are seven steps. The first six need no board; the last is the only
 one that proves anything about real hardware, and it has not been run yet.
 
 | Step | Script | Needs | What it proves |
@@ -23,9 +23,10 @@ one that proves anything about real hardware, and it has not been run yet.
 | 3. Emulated nodes | `tools/asl3/test_emulated.sh` | a finished build, `qemu-arm-static`, `python3` | The image's own Asterisk starts two nodes, links them over IAX2, carries a tone from one node's audio input to the other's audio output, unlinks and stops cleanly. |
 | 4. Node package | `tools/asl3/test_node_package.sh` | as step 3, run as root | `asl_node` and its settings file: wrong settings are refused, nothing starts without `node.conf`, the node runs as its own user, opens only the link port, links both ways, refuses a caller whose address is not the listed one, speaks the time, comes back after a crash, and keeps its allow list over a reboot. |
 | 5. Dashboard API | `tools/asl3/test_api.sh` | as step 4, `gcc`, `g++`, `curl` | The requests behind the AllStar page, over HTTP through the transmit daemon (compiled for the PC) to the emulated node: an unpaired browser gets 401, links are made, listed and ended, wrong input is refused and changes nothing, the password is in no reply and no log, the transmitter's requests do not wait for the node, and the node outlives the daemon. |
-| 6. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
+| 6. DVB-T audio | `tools/asl3/test_bridge.sh` | as step 4, `gcc` | The node's sound on DVB-T: a tone into one emulated node goes over the link, out of the other, through the image's `asl_dvbt_bridge` and the transmitter's multiplexer (compiled for the PC), and the image's own ffmpeg must find it, clean, on PID 0x645. No packet may go into the node that feeds the transmitter; the ports listen on 127.0.0.1 only; the bridge comes back after a crash, ends with the node, and is not there without the setting. |
+| 7. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
 
-## Steps 1 to 5 (build machine)
+## Steps 1 to 6 (build machine)
 
 ```bash
 ./build.sh libre_dvbt_asl
@@ -47,7 +48,7 @@ KEEP=1 PORT=8089 PAGE=/tmp/page.html tools/asl3/test_api.sh output/libre_dvbt_as
 It prints the address and a pairing token, to be stored in the browser as the
 cookie `dvbt_auth` and in local storage as `dvbt_auth_token`.
 
-Steps 3 to 5 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
+Steps 3 to 6 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
 `QEMU=/path/to/qemu-arm-static`.
 
 After a change to `configs/libre_dvbt_defconfig` or
@@ -60,7 +61,7 @@ follow: `tools/asl3/test_defconfig.sh --fix` rewrites them.
 board. It takes the ASL3 stock configuration that ships with `app_rpt`,
 rewrites it for a test, and starts two private nodes, 1999 and 1998. Each
 node's radio channel is `chan_usrp` (audio as UDP packets on localhost), the
-driver the DVB-T audio bridge will use:
+driver the DVB-T audio bridge uses:
 
 - modules: `app_rpt`, `res_rpt_http_registrations`, `chan_usrp`, `chan_iax2`,
   `bridge_softmix` and `res_timing_timerfd` are running;
@@ -91,17 +92,23 @@ It is written to be safe on a station that is on the air:
 - no registration and no node lookup, so nothing is sent to AllStarLink;
 - IAX2 and the manager port listen on 127.0.0.1 only;
 - no radio channel driver is loaded, so nothing can key a transmitter;
-- `chan_usrp` sends to 127.0.0.1 only. It cannot be told to listen on
-  localhost alone, so for the minute the test runs, UDP ports 32001 and 32002
-  accept audio from the network into the two test nodes, and that audio goes
-  nowhere but the other test node;
+- `chan_usrp` sends to 127.0.0.1 and, with that address as its peer, also
+  listens there only;
 - it writes under `/tmp/asl3-test` only;
 - it refuses to run if an Asterisk is already running on the board.
 
 It stops before starting anything if its rewritten configuration still has a
 registration line or a listener that is not on localhost.
 
-## Step 6 (on a board)
+## The multiplexer's own test
+
+`make -C app/dvbt test` includes `tb_mux_link`: the node's sound next to a
+received signal, an aux stream, both, or alone. It checks that every sound frame
+comes out whole and in order, that the time stamps stay ahead of the clock also
+while the transmitter's buffer grows by 900 ms, and that a full channel drops the
+sound and not the received signal.
+
+## Step 7 (on a board)
 
 The board must run an image built from its own `*_dvbt_asl` variant. An image
 is for one board only: never load the LibreSDR image on a PlutoSky or the
@@ -143,5 +150,7 @@ packaging, sound-file locations and codecs this image does not build.
   registration is set up, with a server name that does not exist.
 - The init script at a real boot and shutdown, and settings on a real card.
 - A long run (memory growth, timer drift over hours).
-- EchoLink, autopatch, the DVB-T audio bridge: not written or not configured
-  yet (phases 3 to 6 of the plan).
+- The sound on DVB-T on a real receiver (a HiDes box, HiDesReceiver, VLC), and
+  the processor time the bridge takes: only a board shows these. The dashboard's
+  performance list names `asl_dvbt_bridge`.
+- EchoLink and autopatch: not configured yet (phase 6 of the plan).

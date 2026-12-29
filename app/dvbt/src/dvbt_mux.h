@@ -33,6 +33,12 @@
 //            has one PCR. A clock-owner change sets discontinuity_indicator on the next PCR.
 //   - with the aux input on, the input's own audio PIDs are 0x642, 0x646, 0x647, 0x648 (0x644 / 0x645 are
 //     reserved for the aux streams).
+//
+// Link audio (images with an AllStarLink node, package/asl3-node): the board's own node sends its audio as
+// MPEG-1 layer II frames (mux_link_push()). While they arrive they are the audio on 0x645, in the place of
+// the aux input's audio; the aux video stays. Audio only, so it follows whichever input owns the clock, and
+// owns it itself (PCR on 0x64E, the board's clock) only when nothing else is there. It never makes the
+// transmitter transmit: like every input it is only read by mux_next() while something else keyed it.
 // Every layout change re-sends PAT / PMT before any media of the new layout; the PMT version is bumped
 // by the content signature like any other table change.
 #ifndef DVBT_MUX_H
@@ -68,6 +74,13 @@
 #define MUX_AUX_APID    0x0645       // aux audio (AllStar)
 #define MUX_AUX_PCRPID  0x064E       // aux PCR-only PID (aux owns the clock and its PCR is not on an ES)
 #define MUX_PTS_WRAP    8589934592.0 // 2^33
+#define MUX_LINK_FRAME_NS 24000000LL // link audio: 1152 samples at 48 kHz
+#define MUX_LINK_PES    3            // ... frames in one PES packet
+#define MUX_LINK_LEAD_NS 300000000LL // ... PTS this long after the packet's output slot (set again when it is
+                                     // below MIN or above MAX: the slot clock runs up to 1 s ahead of arrivals)
+#define MUX_LINK_LEAD_MIN 100000000LL
+#define MUX_LINK_LEAD_MAX 600000000LL
+#define MUX_LINK_Q      64           // ... queued packets (about 1 s)
 #define MUX_OVF_GAP_NS  2000000000LL // an overload episode ends this long after its last capacity drop
 #define MUX_OVF_MIN_NS  3000000000LL // ... and is flagged (status, access log) once it has lasted this long
 
@@ -146,7 +159,8 @@ typedef struct {
     double   pcr_err_max_ns;                  // |restamped - model| seen at lock time (diagnostic)
     // aux input support
     int      is_aux;                          // this is Mux.aux.s (merged into service 1)
-    int      reserve_aux;                     // source 0 with the aux input on: audio avoids 0x644 / 0x645
+    int      no_audio;                        // aux: the link audio has taken its audio PID
+    int      reserve_aux;                     // source 0 with the aux input or link audio on: audio avoids 0x644 / 0x645
     uint16_t aux_vpid;                        // aux: output PID of its video (0x641 or 0x644, by layout)
 } MuxSource;
 
@@ -170,6 +184,22 @@ typedef struct {
     uint64_t  ep_datagrams, ep_rtp;           // endpoint datagrams received, of which RTP
 } MuxAux;
 
+// Audio of the board's AllStarLink node (all under its lock)
+typedef struct {
+    pthread_mutex_t lock;
+    int64_t   last_rx_ns;                     // arrival of the last frame
+    int64_t   next_ns;                        // board time of the next frame
+    int64_t   pes_ns;                         // board time of the first frame in pes[]
+    uint8_t   pes[14 + MUX_LINK_PES * 1152];
+    int       pes_len, pes_frames;
+    struct { uint8_t pkt[188]; int64_t t_ns, pes_ns; } q[MUX_LINK_Q];   // pes_ns: board time of the PES packet that starts here, or 0
+    int       q_head, q_count;
+    uint64_t  frames, bad_frames, out_pkts, drop_pkts;
+    int64_t   shift_ns;                       // PTS - pes_ns
+    int64_t   last_pcr_slot_ns;               // while it owns the clock
+    int       disc_pending;
+} MuxLink;
+
 typedef struct {
     pthread_mutex_t lock;
     int        enabled;
@@ -182,8 +212,9 @@ typedef struct {
     uint16_t   default_audio_pid;    // 0 = by default_audio; else this output PID is the default audio of
                                      // service 1 (listed first in its PMT, default in the WW7T directory)
     MuxAux     aux;                  // auxiliary input merged into service 1
+    MuxLink    link;                 // audio of the board's AllStarLink node
     // service 1 layout with the aux input (mux thread, under lock); see the header comment
-    int        lay_main, lay_main_video, lay_aux, lay_owner_aux;
+    int        lay_main, lay_main_video, lay_aux, lay_owner_aux, lay_link, lay_owner_link;
     int        aux_map_gen_sent;
     SiDelivery dv;
     int        muxrate_bps;
@@ -235,6 +266,7 @@ static inline void mux_init(Mux* m) {
         s->priority = (i == 0);
         snprintf(s->provider, sizeof(s->provider), "TEZUKA");
     }
+    rt_mutex_init(&m->link.lock);
     {
         MuxSource* a = &m->aux.s;
         rt_mutex_init(&a->lock);
@@ -290,7 +322,7 @@ static inline void mux_map_aux_es(MuxSource* s) {
         e->is_audio = (uint8_t)(!e->is_video && !have_audio && mux_is_audio(e->type, e->desc, e->desc_len));
         e->is_data = 0;
         e->audio_index = 0;
-        e->out_pid = e->is_video ? s->aux_vpid : e->is_audio ? MUX_AUX_APID : 0;
+        e->out_pid = e->is_video ? s->aux_vpid : e->is_audio && !s->no_audio ? MUX_AUX_APID : 0;
         if (e->is_video) have_video = 1;
         if (e->is_audio) have_audio = 1;
     }
@@ -638,6 +670,76 @@ static inline void mux_aux_restart(Mux* m, const char* origin) {
     pthread_mutex_unlock(&a->lock);
 }
 
+// Link audio ingest: one MPEG-1 layer II frame, 48 kHz, that arrived at t_ns. Three make a PES packet.
+// Returns 0, or -1 when it is not such a frame.
+static inline int mux_link_push(Mux* m, const uint8_t* f, int n, int64_t t_ns) {
+    static const uint16_t kbps[16] = {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0};
+    MuxLink* l = &m->link;
+    pthread_mutex_lock(&l->lock);
+    // sync word, MPEG-1, layer II, 48 kHz; 144 * bit rate / 48000 bytes
+    if (n < 4 || f[0] != 0xFF || (f[1] & 0xFE) != 0xFC || (f[2] & 0x0C) != 0x04 || !kbps[f[2] >> 4] ||
+        n != 3 * kbps[f[2] >> 4] + ((f[2] >> 1) & 1)) {
+        l->bad_frames++;
+        pthread_mutex_unlock(&l->lock);
+        return -1;
+    }
+    int64_t off = l->next_ns - t_ns;
+    if (!l->last_rx_ns || off > 150000000LL || off < -150000000LL) {   // first frame, or a gap: start over
+        l->next_ns = t_ns;
+        l->pes_frames = 0;
+    }
+    l->last_rx_ns = t_ns;
+    l->frames++;
+    if (!l->pes_frames) { l->pes_ns = l->next_ns; l->pes_len = 14; }
+    memcpy(l->pes + l->pes_len, f, (size_t)n);
+    l->pes_len += n;
+    l->next_ns += MUX_LINK_FRAME_NS;
+    if (++l->pes_frames == MUX_LINK_PES) {
+        static const uint8_t hdr[14] = {0, 0, 1, 0xC0, 0, 0, 0x84, 0x80, 5, 0x21, 0, 1, 0, 1};
+        memcpy(l->pes, hdr, sizeof(hdr));
+        l->pes[4] = (uint8_t)((l->pes_len - 6) >> 8);
+        l->pes[5] = (uint8_t)(l->pes_len - 6);
+        l->pes_frames = 0;
+        for (int pos = 0; pos < l->pes_len;) {
+            if (l->q_count == MUX_LINK_Q) { l->q_head = (l->q_head + 1) % MUX_LINK_Q; l->q_count--; l->drop_pkts++; }
+            int k = (l->q_head + l->q_count++) % MUX_LINK_Q, left = l->pes_len - pos;
+            uint8_t* p = l->q[k].pkt;
+            int stuff = left < 184 ? 184 - left : 0;             // adaptation field that fills the last packet
+            p[0] = 0x47;
+            p[1] = (uint8_t)((pos ? 0 : 0x40) | (MUX_AUX_APID >> 8));
+            p[2] = (uint8_t)(MUX_AUX_APID & 0xFF);
+            p[3] = stuff ? 0x30 : 0x10;
+            if (stuff) { memset(p + 4, 0xFF, (size_t)stuff); p[4] = (uint8_t)(stuff - 1); if (stuff > 1) p[5] = 0; }
+            memcpy(p + 4 + stuff, l->pes + pos, (size_t)(184 - stuff));
+            l->q[k].t_ns = t_ns;
+            l->q[k].pes_ns = pos ? 0 : l->pes_ns;
+            pos += 184 - stuff;
+        }
+    }
+    pthread_mutex_unlock(&l->lock);
+    return 0;
+}
+
+static inline int mux_link_running(MuxLink* l, int64_t now) {
+    pthread_mutex_lock(&l->lock);
+    int r = l->last_rx_ns && now - l->last_rx_ns < MUX_RUN_NS;
+    pthread_mutex_unlock(&l->lock);
+    return r;
+}
+
+// The input's audio PIDs step around 0x644 / 0x645 while the aux input is on or link audio is carried.
+// Caller holds m->lock.
+static inline void mux_reserve_aux(Mux* m) {
+    MuxSource* s0 = &m->src[0];
+    int want = m->aux.enabled || m->lay_link;
+    pthread_mutex_lock(&s0->lock);
+    if (s0->reserve_aux != want) {
+        s0->reserve_aux = want;
+        if (s0->n_es > 0) mux_map_es(s0, 1);
+    }
+    pthread_mutex_unlock(&s0->lock);
+}
+
 // caller holds s->lock (last_rx_ns is written by the ingest threads under it)
 static inline int mux_src_running(const MuxSource* s, int64_t now) {
     return s->enabled && s->last_rx_ns && (now - s->last_rx_ns) < MUX_RUN_NS;
@@ -764,7 +866,8 @@ static inline int mux_collect_es(Mux* m, int i, MuxOutEs* out, int cap, uint16_t
     int ne = 0;
     uint16_t pcr = 0x1FFF;
     int aux_on = (i == 0 && m->lay_aux);
-    int with_main = !(aux_on && !m->lay_main);       // no input while the aux input is on: aux streams only
+    int link_on = (i == 0 && m->lay_link);
+    int with_main = !((aux_on || link_on) && !m->lay_main);   // no input: only the aux streams and link audio
     if (with_main) {
         pthread_mutex_lock(&s->lock);
         pcr = s->out_pcr_pid ? s->out_pcr_pid : 0x1FFF;
@@ -796,6 +899,17 @@ static inline int mux_collect_es(Mux* m, int i, MuxOutEs* out, int cap, uint16_t
             if (e->is_audio) snprintf(o->label, sizeof(o->label), "%s", m->aux.label);
         }
         pthread_mutex_unlock(&a->lock);
+    }
+    if (link_on && ne < cap) {
+        MuxEs e;
+        memset(&e, 0, sizeof(e));
+        e.type = 0x03;                                // MPEG-1 audio
+        MuxOutEs* o = &out[ne++];
+        mux_out_es_fill(o, &e, MUX_AUX_APID, m->aux.lang);
+        o->kind = 2;
+        o->audio_index = 100;
+        snprintf(o->label, sizeof(o->label), "%s", m->aux.label);
+        if (m->lay_owner_link) pcr = MUX_AUX_PCRPID;
     }
     if (reorder && i == m->default_src) mux_out_default_audio(m, out, ne);
     if (pcr_out) *pcr_out = pcr;
@@ -839,7 +953,7 @@ static inline void mux_services(Mux* m, SiService* sv, int* n, int64_t now_ns, i
         memset(o, 0, sizeof(*o));
         o->sid = s->sid; o->lcn = s->lcn;
         o->running = (uint8_t)mux_src_running_lk(s, now_ns);
-        if (i == 0 && m->lay_aux) o->running = 1;      // the aux input (or test card) is on air in service 1
+        if (i == 0 && (m->lay_aux || m->lay_link)) o->running = 1;   // the aux input, test card or link audio is on air in service 1
         o->eit_pf = (uint8_t)eit_ok;
         // "TEZUKA" is the default that configuration files from before the device name hold
         int own = s->provider[0] && strcmp(s->provider, "TEZUKA") != 0;
@@ -907,7 +1021,7 @@ static inline void mux_emit_directory(Mux* m, int64_t now_ns) {
         d->sid = s->sid; d->lcn = s->lcn;
         mux_service_name(m, s, i, d->name, sizeof(d->name));
         d->running = (uint8_t)mux_src_running_lk(s, now_ns);
-        if (i == 0 && m->lay_aux) d->running = 1;
+        if (i == 0 && (m->lay_aux || m->lay_link)) d->running = 1;
         // streams in PMT order without the default-audio move (the list keeps the source order); the
         // default audio is the first audio of the reordered list, the one receivers play
         MuxOutEs oes[MUX_MAX_ES + 2];
@@ -1038,26 +1152,35 @@ static inline int mux_aux_map_pes(uint8_t* p, const MuxClk* aux, const MuxClk* m
 // Service 1 layout with the aux input (caller holds m->lock). Returns 1 when it changed: the PMT must go
 // out again before any media of the new layout. See the header comment for the policy.
 static inline int mux_aux_layout(Mux* m, int64_t now) {
+    int ll = m->enabled && m->n_src > 0 && mux_link_running(&m->link, now);
     int on = m->enabled && m->aux.enabled && m->n_src > 0;
     int lm = 0, lv = 0, la = 0;
     MuxSource* s0 = &m->src[0];
     MuxSource* a = &m->aux.s;
-    if (on) {
+    if (on || ll) {
         pthread_mutex_lock(&s0->lock);
         lm = mux_src_running(s0, now) && s0->n_es > 0;
         for (int k = 0; lm && k < s0->n_es; ++k) if (s0->es[k].is_video && s0->es[k].out_pid) lv = 1;
         pthread_mutex_unlock(&s0->lock);
+    }
+    if (on) {
         pthread_mutex_lock(&a->lock);
         a->enabled = 1;
-        la = mux_src_running(a, now) && a->n_es > 0;
+        if (a->no_audio != ll) {                         // the link audio takes 0x645, or gives it back
+            a->no_audio = ll;
+            if (a->n_es > 0) mux_map_aux_es(a);
+        }
+        int av = 0;
+        for (int k = 0; k < a->n_es; ++k) if (a->es[k].is_video) av = 1;
+        la = mux_src_running(a, now) && a->n_es > 0 && (av || !ll);
         pthread_mutex_unlock(&a->lock);
     } else {
         pthread_mutex_lock(&a->lock);
         a->enabled = m->aux.enabled;
         pthread_mutex_unlock(&a->lock);
     }
-    int owner = !lm && la;
-    if (lm == m->lay_main && lv == m->lay_main_video && la == m->lay_aux && owner == m->lay_owner_aux) return 0;
+    int owner = !lm && la, owner_l = !lm && !la && ll;
+    if (lm == m->lay_main && lv == m->lay_main_video && la == m->lay_aux && owner == m->lay_owner_aux && ll == m->lay_link) return 0;
     uint16_t vpid = lv ? MUX_AUX_VPID : MUX_MAIN_VPID;
     pthread_mutex_lock(&a->lock);
     if (a->aux_vpid != vpid) {                           // move the aux video (and a PCR carried on it)
@@ -1070,13 +1193,61 @@ static inline int mux_aux_layout(Mux* m, int64_t now) {
     }
     if (owner && !m->lay_owner_aux) a->disc_pending = 1; // the program clock jumps to the aux input's
     pthread_mutex_unlock(&a->lock);
-    if (!owner && m->lay_owner_aux) {                    // ... and back to the input's
+    if (owner_l && !m->lay_owner_link) {                 // ... or to the board's own
+        pthread_mutex_lock(&m->link.lock);
+        m->link.disc_pending = 1;
+        m->link.last_pcr_slot_ns = 0;
+        pthread_mutex_unlock(&m->link.lock);
+    }
+    if (!owner && !owner_l && (m->lay_owner_aux || m->lay_owner_link)) {   // ... and back to the input's
         pthread_mutex_lock(&s0->lock);
         s0->disc_pending = 1;
         pthread_mutex_unlock(&s0->lock);
     }
     m->lay_main = lm; m->lay_main_video = lv; m->lay_aux = la; m->lay_owner_aux = owner;
+    m->lay_owner_link = owner_l;
+    if (m->lay_link != ll) { m->lay_link = ll; mux_reserve_aux(m); }
     return 1;
+}
+
+// Next packet of the link audio, its PTS on the clock of service 1. Returns 0 when there is none to send.
+// Caller holds m->lock.
+static inline int mux_link_next(Mux* m, uint8_t out[188], int64_t t_slot_ns) {
+    MuxLink* l = &m->link;
+    MuxClk clk = {0, 1.0, 0, 0, 1};                      // the board's clock, while the link audio owns it
+    if (!m->lay_link || m->pend_remap) return 0;
+    if (!m->lay_owner_link) {
+        MuxSource* s = m->lay_owner_aux ? &m->aux.s : &m->src[0];
+        pthread_mutex_lock(&s->lock);
+        clk = mux_clk_of(s);
+        pthread_mutex_unlock(&s->lock);
+    }
+    int got = 0;
+    pthread_mutex_lock(&l->lock);
+    // no clock yet, or too late: drop, and go on with the start of a PES packet
+    while (l->q_count > 0 && (!clk.locked || t_slot_ns - l->q[l->q_head].t_ns > MUX_Q_EXPIRE_NS)) {
+        do { l->q_head = (l->q_head + 1) % MUX_LINK_Q; l->q_count--; l->drop_pkts++; }
+        while (l->q_count > 0 && !l->q[l->q_head].pes_ns);
+    }
+    if (l->q_count > 0) {
+        int64_t pes_ns = l->q[l->q_head].pes_ns;
+        memcpy(out, l->q[l->q_head].pkt, 188);
+        l->q_head = (l->q_head + 1) % MUX_LINK_Q; l->q_count--;
+        if (pes_ns) {
+            int64_t lead = pes_ns + l->shift_ns - t_slot_ns;
+            if (lead < MUX_LINK_LEAD_MIN || lead > MUX_LINK_LEAD_MAX) l->shift_ns += MUX_LINK_LEAD_NS - lead;
+            int dts_off, off = mux_pes_ts_offsets(out, &dts_off);
+            double p = fmod(((double)(pes_ns + l->shift_ns) - clk.off) / clk.k * 0.00009, MUX_PTS_WRAP);
+            if (p < 0) p += MUX_PTS_WRAP;
+            if (off) mux_pes_ts_set(&out[off], (uint64_t)llround(p) % (uint64_t)MUX_PTS_WRAP);
+        }
+        out[3] = (uint8_t)((out[3] & 0xF0) | (m->cc[MUX_AUX_APID] & 0x0F));
+        m->cc[MUX_AUX_APID] = (uint8_t)((m->cc[MUX_AUX_APID] + 1) & 0x0F);
+        l->out_pkts++;
+        got = 1;
+    }
+    pthread_mutex_unlock(&l->lock);
+    return got;
 }
 
 // ---- main entry: next output packet ---------------------------------------------------------------
@@ -1116,7 +1287,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             int is_aux = (i == m->n_src);                // last: the aux input, while it owns the clock
             MuxSource* s = is_aux ? &m->aux.s : &m->src[i];
             if (is_aux ? !(m->lay_aux && m->lay_owner_aux) : !s->enabled) continue;
-            if (i == 0 && m->lay_aux && !m->lay_main) continue;
+            if (i == 0 && (m->lay_aux || m->lay_link) && !m->lay_main) continue;
             pthread_mutex_lock(&s->lock);
             int gen_ok = is_aux ? (s->map_gen == m->aux_map_gen_sent) : (s->map_gen == m->map_gen_sent[i]);
             int due = s->cs_locked && s->out_pcr_pid && gen_ok &&
@@ -1140,6 +1311,23 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
                 return;
             }
             pthread_mutex_unlock(&s->lock);
+        }
+        MuxLink* l = &m->link;
+        if (m->lay_owner_link) {
+            pthread_mutex_lock(&l->lock);
+            int due = t_slot_ns - l->last_pcr_slot_ns > MUX_PCR_GAP_NS;
+            if (due) {
+                memset(out, 0xFF, 188);
+                out[0] = 0x47; out[1] = MUX_AUX_PCRPID >> 8; out[2] = MUX_AUX_PCRPID & 0xFF;
+                out[3] = (uint8_t)(0x20 | ((m->cc[MUX_AUX_PCRPID] - 1) & 0x0F));
+                out[4] = 183; out[5] = l->disc_pending ? 0x90 : 0x10;
+                mux_pcr_set(out, (uint64_t)t_slot_ns * 27 / 1000);
+                l->disc_pending = 0;
+                l->last_pcr_slot_ns = t_slot_ns;
+                m->out_pkts++;
+            }
+            pthread_mutex_unlock(&l->lock);
+            if (due) { pthread_mutex_unlock(&m->lock); return; }
         }
     }
     if (m->pend_count > 0) {
@@ -1185,11 +1373,17 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
     int best = -1;
     int64_t best_t = 0;
     for (int pass = 0; pass < 2 && best < 0; ++pass) {
+        // the link audio is small and goes ahead of everything but the priority sources
+        if (pass == 1 && mux_link_next(m, out, t_slot_ns)) {
+            m->out_pkts++;
+            pthread_mutex_unlock(&m->lock);
+            return;
+        }
         for (int i = 0; i <= m->n_src; ++i) {
             int is_aux = (i == m->n_src);
             MuxSource* s = is_aux ? &m->aux.s : &m->src[i];
             if (is_aux ? (pass == 0 || !m->lay_aux) : (!s->enabled || (pass == 0) != (s->priority != 0))) continue;
-            if (i == 0 && m->lay_aux && !m->lay_main) continue;   // the aux input stands in for it on 0x641
+            if (i == 0 && (m->lay_aux || m->lay_link) && !m->lay_main) continue;   // the aux input stands in for it on 0x641
             pthread_mutex_lock(&s->lock);
             while (s->q_count > 0 && t_slot_ns - s->q[s->q_head].t_ns > MUX_Q_EXPIRE_NS) {
                 mux_drop_ovf(s, s->q[s->q_head].pkt, t_slot_ns);
@@ -1233,6 +1427,10 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
         for (int k = 0; k < s->n_es; ++k) if (s->es[k].in_pid == pid) { e = &s->es[k]; opid = e->out_pid; break; }
         if (!e && pid == s->in_pcr_pid) opid = s->out_pcr_pid;
         if (best_aux && !m->lay_owner_aux && !e) opid = 0;        // its PCR-only PID is not in the PMT then
+        // PCR on aux audio that the link audio replaces: only the PCR goes out
+        uint64_t pcr_e;
+        int pcr_only = best_aux && m->lay_owner_aux && e && !opid && pid == s->in_pcr_pid && mux_pcr_get(q->pkt, &pcr_e);
+        if (pcr_only) opid = s->out_pcr_pid;
         if (!opid) { s->drop_pkts++; if (e) e->drop_pkts++; pthread_mutex_unlock(&s->lock); continue; }   // not in the PMT (yet)
         if (e && (q->pkt[3] & 0x10)) {          // input continuity (losses upstream of the mux, e.g. UDP)
             int cc = q->pkt[3] & 0x0F;
@@ -1240,6 +1438,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             e->in_cc = cc;
         }
         memcpy(out, q->pkt, 188);
+        if (pcr_only) { memset(out + 5 + out[4], 0xFF, (size_t)(183 - out[4])); out[4] = 183; out[3] &= 0xEF; }
         if (best_aux && !m->lay_owner_aux) {
             // merged into the input's program: one clock. Its PTS / DTS are mapped into the input's time base
             // (dropped until both clocks are known), a PCR it carries is re-stamped on the input's clock.
@@ -1401,8 +1600,16 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
                  a->es[k].type, codec_stream_type_name(a->es[k].type), a->es[k].in_pid, a->es[k].out_pid,
                  a->es[k].is_video ? "video" : a->es[k].is_audio ? "audio" : "dropped", (unsigned long long)a->es[k].out_pkts,
                  (unsigned long long)a->es[k].drop_pkts);
-        MUXJ("]}}");
+        MUXJ("]}");
         pthread_mutex_unlock(&a->lock);
+        MuxLink* l = &m->link;
+        int run = mux_link_running(l, now);
+        pthread_mutex_lock(&l->lock);
+        MUXJ(",\"link_audio\":{\"running\":%s,\"on_air\":%s,\"clock_owner\":%s,\"frames\":%llu,\"bad_frames\":%llu,"
+             "\"out_pkts\":%llu,\"drop_pkts\":%llu}}", run ? "true" : "false", m->lay_link ? "true" : "false",
+             m->lay_owner_link ? "true" : "false", (unsigned long long)l->frames, (unsigned long long)l->bad_frames,
+             (unsigned long long)l->out_pkts, (unsigned long long)l->drop_pkts);
+        pthread_mutex_unlock(&l->lock);
     }
     pthread_mutex_unlock(&m->lock);
 #undef MUXJ

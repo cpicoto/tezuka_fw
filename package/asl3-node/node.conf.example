@@ -20,6 +20,12 @@ CALLSIGN=N0CALL
 # yes: report the node's activity to stats.allstarlink.org
 #STATS=no
 
+# yes: what the node transmits (linked nodes, its own announcements and
+# identification) is the AllStar sound of this board's DVB-T transmitter, PID
+# 0x645. It never switches the transmitter on, and received DVB-T sound never
+# goes to the node.
+#DVBT_AUDIO=no
+
 # Address the link port listens on: 127.0.0.1 keeps the node off the network.
 #IAX_BIND=0.0.0.0
 

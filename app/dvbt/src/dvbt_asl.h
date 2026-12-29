@@ -2,7 +2,7 @@
 //
 //   GET  /api/asl/status                        what the node is doing, its links (any paired device)
 //   GET  /api/asl/config                        its settings, without the password (administrators)
-//   POST /api/asl/config      {"node","callsign","password","iax_port","stats"}   only the keys to change;
+//   POST /api/asl/config      {"node","callsign","password","iax_port","stats","dvbt_audio"}   only the keys to change;
 //                                               saves node.conf and restarts the node (administrators)
 //   POST /api/asl/connect     {"node":"2000","mode":"transceive|monitor"}         (administrators)
 //   POST /api/asl/disconnect  {"node":"2000"}                                     (administrators)
@@ -11,6 +11,10 @@
 // /usr/sbin/asl_node does the work and answers with one line of JSON (see "for the dashboard" there).
 // It asks Asterisk's console, which takes a moment, and a restart takes seconds, so every request runs
 // in a thread of its own: the web server's loop, which also unkeys the transmitter, never waits for it.
+//
+// The node's audio comes here too: asl_dvbt_bridge sends it as MPEG audio frames to a UDP port on
+// 127.0.0.1, and asl_audio_thread hands them to the multiplexer (link audio in dvbt_mux.h). One way only:
+// nothing here sends audio to the node.
 #ifndef DVBT_ASL_H
 #define DVBT_ASL_H
 
@@ -18,6 +22,7 @@
 #include <sys/resource.h>
 
 #define ASL_BIN_DEFAULT  "/usr/sbin/asl_node"
+#define ASL_AUDIO_PORT   15645                   // asl_dvbt_bridge sends the node's audio here
 #define ASL_MAX_REQ      4                       // requests at the same time
 #define ASL_OUT_MAX      65536
 #define ASL_TIMEOUT_S    75                      // longer than any request takes (a stop: 30 s)
@@ -30,6 +35,32 @@ typedef struct {
     int   change;                                // holds g_asl_busy
     char  ip[48], user[32], role[16], event[24], detail[64];
 } AslReq;
+
+// One MPEG audio frame per datagram, from this board only
+static void* asl_audio_thread(void* arg) {
+    (void)arg;
+    const char* e = getenv("DVBT_ASL_AUDIO_PORT");   // the tests
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)(e && e[0] ? atoi(e) : ASL_AUDIO_PORT));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        fprintf(stderr, "[asl] no port for the node's audio (errno %d)\n", errno);
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
+    uint8_t f[2048];
+    while (!g_stop) {
+        struct pollfd pf = {.fd = fd, .events = POLLIN};
+        if (poll(&pf, 1, 500) <= 0) continue;
+        ssize_t n = recv(fd, f, sizeof(f), 0);
+        if (n > 0) mux_link_push(&g_mux, f, (int)n, mux_now_ns());
+    }
+    close(fd);
+    return NULL;
+}
 
 static pthread_mutex_t g_asl_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_asl_active, g_asl_busy;
@@ -109,6 +140,14 @@ static void* asl_thread(void* arg) {
     if (out) {
         rc = asl_run(a->a1, a->a2, a->a3[0] ? a->a3 : NULL, a->input, out, ASL_OUT_MAX);
         memset(a->input, 0, sizeof(a->input));
+        size_t n = strlen(out);
+        if (rc == 0 && strcmp(a->a1, "status") == 0 && n + 64 < ASL_OUT_MAX) {   // does its audio arrive here
+            pthread_mutex_lock(&g_mux.lock);
+            int mux_on = g_mux.enabled;
+            pthread_mutex_unlock(&g_mux.lock);
+            snprintf(out + n - 1, ASL_OUT_MAX - n + 1, ",\"audio_arrives\":%s,\"mux_enabled\":%s}",
+                     mux_link_running(&g_mux.link, mux_now_ns()) ? "true" : "false", mux_on ? "true" : "false");
+        }
         if (rc == 0 && a->restart_after) rc = asl_run("restart", "", NULL, "", out, ASL_OUT_MAX);
     }
     if (a->event[0] && rc == 0) dvbt_access_log(a->ip, a->user, a->role, a->event, a->detail);
@@ -189,6 +228,7 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         asl_put(a, body, "password", "PASSWORD");
         asl_put(a, body, "iax_port", "IAX_PORT");
         if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
+        if (json_get_bool(body, "dvbt_audio", &on) == 0) strcat(a->input, on ? "DVBT_AUDIO=yes\n" : "DVBT_AUDIO=no\n");
         if (!a->input[0]) bad = "Nothing to change";
         a->restart_after = 1;
         strcpy(a->event, "ASL_CONFIG");

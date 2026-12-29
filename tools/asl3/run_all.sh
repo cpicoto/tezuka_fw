@@ -18,6 +18,7 @@ step "defconfig"        bash "$HERE/test_defconfig.sh"
 step "built image"      bash "$HERE/test_image.sh" "$@"
 step "emulated nodes"   bash "$HERE/test_emulated.sh" "$@"
 step "node package"     bash "$HERE/test_node_package.sh" "$@"
+step "DVB-T audio"      bash "$HERE/test_bridge.sh" "$@"
 step "dashboard API"    bash "$HERE/test_api.sh" "$@"
 rc=0
 for i in "${!names[@]}"; do

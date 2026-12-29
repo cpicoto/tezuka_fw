@@ -27,7 +27,7 @@ done
 cat > "$W/asl_node" <<EOF
 #!/bin/sh
 [ -e "$W/off" ] && exit 9
-PATH="$W/bb:\$PATH" ASL_RUN="$W/a" exec "$W/qemu" "$O/target/bin/busybox" ash "$W/root/usr/sbin/asl_node" "\$@"
+PATH="$W/bb:\$PATH" ASL_RUN="$W/a" ASL_AUDIO_PORT=15765 exec "$W/qemu" "$O/target/bin/busybox" ash "$W/root/usr/sbin/asl_node" "\$@"
 EOF
 chmod +x "$W"/bb/* "$W/asl_node"
 b() { ASL_CONF="$W/bconf" ASL_RUN="$W/b" "$W/root/usr/sbin/asl_node" "$@" 2>&1; }
@@ -47,7 +47,7 @@ fi
 if grep -q 'dvbt_asl\.h.*warning' "$W/make.log"; then fail "dvbt_asl.h compiles without a warning"; else pass "dvbt_asl.h compiles without a warning"; fi
 truncate -s 2G "$W/mem"          # sparse: stands in for /dev/mem
 export DEVMEM_FILE="$W/mem" DVBT_CLAIM_FILE="$W/claim.json" DVBT_DEVNAME_OWN_FILE="$W/devname" \
-	DVBT_ACCESS_LOG_FILE="$W/access.log" DVBT_ASL_BIN="$W/asl_node"
+	DVBT_ACCESS_LOG_FILE="$W/access.log" DVBT_ASL_BIN="$W/asl_node" DVBT_ASL_AUDIO_PORT=15765
 python3 - "$W/mem" <<'P'
 import struct, sys
 with open(sys.argv[1], "r+b") as f:
@@ -140,6 +140,21 @@ else fail "the transmitter answers while the node is busy ($ms ms)"; fi
 t "a second change meanwhile is refused" 409 "'busy' in j['error']" POST /api/asl/disconnect '{"node":"1998"}'
 wait $SLOW
 expect "an unknown node is reported" "$(cat "$W/slow")" '^502 .*not found'
+
+# ------------------------------------------------------------ sound on DVB-T
+t "sound on DVB-T is off unless it is asked for" 200 "not j['dvbt_audio'] and not j['audio_arrives']" GET $S
+t "it can be switched on" 200 "j['ok']" POST $C '{"dvbt_audio":true}'
+grep -qx 'DVBT_AUDIO=yes' /boot/asl/node.conf; check "it is saved in node.conf" $?
+until_ok 60 is "j['ready'] and j['audio_arrives']"; check "the node's sound arrives at the transmit daemon" $?
+req POST /api/mux/config '{"enabled":true}' > /dev/null
+t "the status says so, and that the multiplexer is on" 200 "j['dvbt_audio'] and j['audio_arrives'] and j['mux_enabled']" GET $S
+t "the multiplexer counts whole frames" 200 "j['mux']['link_audio']['running'] and j['mux']['link_audio']['frames']>40 and j['mux']['link_audio']['bad_frames']==0" GET /api/mux/status
+t "it does not switch the transmitter on" 200 "j['on_air'] is False" GET /api/repeater/status
+req POST /api/mux/config '{"enabled":false}' > /dev/null
+t "it can be switched off" 200 "j['ok']" POST $C '{"dvbt_audio":false}'
+quiet() { is "not j['dvbt_audio'] and not j['audio_arrives']"; }
+until_ok 30 quiet; check "then no sound arrives any more" $?
+until_ok 90 is "j['ready']"; check "the node is ready after the changes" $?
 
 # --------------------------------------------------------- start, stop, daemon
 t "stop" 200 "j['ok']" POST /api/asl/power '{"action":"stop"}'
