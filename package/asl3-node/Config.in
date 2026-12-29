@@ -1,0 +1,11 @@
+config BR2_PACKAGE_ASL3_NODE
+	bool "asl3-node"
+	depends on BR2_PACKAGE_ASL3_APP_RPT
+	help
+	  Runs an AllStarLink (ASL3) hub node on the board: init script,
+	  configuration templates, a settings reader for
+	  /boot/asl/node.conf and the rpt announcement sounds.
+
+	  The node does not start on a board without /boot/asl/node.conf.
+
+	  See doc/allstar_node.md.

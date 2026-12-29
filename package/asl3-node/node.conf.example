@@ -1,0 +1,31 @@
+# AllStarLink node settings. Copy to /boot/asl/node.conf on the board and edit;
+# the node does not run without that file. It holds the node password, so never
+# put a filled-in copy in the repository. Then: /etc/init.d/S98allstar restart
+
+# Node number. 1000 to 1999 are private numbers: such a node is never
+# registered and other nodes cannot find it.
+NODE=1999
+
+# Callsign, sent as the node's Morse identification.
+CALLSIGN=N0CALL
+
+# Node password from the AllStarLink portal. Without it the node runs but is
+# not registered, so nobody can connect to it by number.
+#PASSWORD=
+
+# UDP port for links (IAX2). For incoming links forward it on the router, and
+# enter the same port for the node's server on the AllStarLink portal.
+#IAX_PORT=4569
+
+# yes: report the node's activity to stats.allstarlink.org
+#STATS=no
+
+# Address the link port listens on: 127.0.0.1 keeps the node off the network.
+#IAX_BIND=0.0.0.0
+
+# dns: find other nodes through AllStarLink. file: only those listed in
+# /boot/asl/rpt.local.conf, no lookup on the network.
+#LOOKUP=dns
+
+# Registration server.
+#REGISTRAR=register.allstarlink.org

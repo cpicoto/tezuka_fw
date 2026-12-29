@@ -1,0 +1,25 @@
+#!/bin/sh
+#
+# AllStarLink node (package/asl3-node). Does nothing on a board without
+# /boot/asl/node.conf. Settings: doc/allstar_node.md.
+
+case "$1" in
+	start)
+		[ -f /boot/asl/node.conf ] || exit 0
+		printf "Starting AllStar node: "
+		/usr/sbin/asl_node start && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		[ -d /run/asl3 ] || exit 0
+		printf "Stopping AllStar node: "
+		/usr/sbin/asl_node stop && echo "OK" || echo "FAIL"
+		;;
+	restart|reload)
+		"$0" stop
+		"$0" start
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac

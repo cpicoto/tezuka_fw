@@ -58,15 +58,24 @@ all 75 checks.
 | Missing DVB-T2 decoder file | **Found while adding the variant, fixed.** `package/dvbt/dvbt.mk` picks the board's DVB-T2 hardware decoder file from the defconfig name and did not know names ending in `_dvbt_asl`, so node images built before this lack `dvbt2_rx_top.bin.xz`. `test_image.sh` now compares the file. |
 | Sizes with that file | Ramdisk 29.1 MB (LibreSDR) and 29.0 MB (PlutoSky R2), boot files 45.7 and 45.6 MB. These replace the figures in the table above; two copies still fit a 118 MB `/boot`, three do not. |
 
+Phase 3, the part that needs no board and no node number, was written on
+29 Dec 2026: `package/asl3-node`, described in `doc/allstar_node.md`. What
+differs from section 3 below: Asterisk runs as its own user, not root; its
+files are in `/run/asl3`, which other users cannot plant files in, not `/tmp`;
+the manager port is off until the dashboard page needs it, so `node.conf` has
+no AMI secret; `chan_usrp` is not loaded until phase 4; and the shared public
+logins of ASL3's stock `iax.conf` are left out. The announcement sounds come
+from the `asl3-asterisk` repository, because the archive ASL3's own installer
+points at no longer exists. Still open in phase 3: registration with a real
+number, a link to a real node, a real boot, and a firmware update. With the
+sounds the ramdisk is 29.6 MB (LibreSDR) and 29.5 MB (PlutoSky R2), boot files
+46.1 and 46.0 MB; two copies still fit a 118 MB `/boot`. 129 checks pass on
+each image.
+
 Not covered by emulation, so still to do on a board (needs your OK): real
 memory and CPU figures, audio quality on a real link, registration with a
 real node number, a 24 h soak. The resident size seen under emulation
 (52 MB) is the emulator's, not Asterisk's.
-
-Not installed yet (phase 3): the `rpt` telemetry sound files (the time
-announcement in the link test found none), the node's own `modules.conf`
-(ASL3's stock one names 8 modules this build leaves out), the init script and
-`/boot/asl` handling.
 
 What is in the tree: `package/asl3-app-rpt/` (package, hash file, the patch,
 `Makefile.modules`, `modules.keep`), `configs/plutoskyr2_dvbt_asl_defconfig`
@@ -202,7 +211,7 @@ House style follows `package/dvbt/` (`Config.in`, `.mk`, init script).
 |---|---|
 | Buildroot `asterisk` (unchanged package) | Asterisk 22.x. Selects jansson, libcurl, libedit, libilbc, libpjsip, libxml2, openssl, sqlite, libuuid (upstream `Config.in`). Requires glibc or uClibc: fine here. |
 | `package/asl3-app-rpt/` (new, in this tree, **built in phase 1**) | Fetches `app_rpt` at a pinned tag with a hash and builds the modules out of tree against the Asterisk build directory's headers (`Makefile.modules`). Installs `app_rpt.so`, `chan_usrp.so`, `chan_echolink.so`, `res_rpt_http_registrations.so`. The `rpt` sounds come in phase 3, `chan_simpleusb.so` only if a USB radio is ever wanted. Licence GPL-2.0. |
-| `package/asl3-node/` (new, phase 3, not written yet) | No upstream code: `S98allstar` init script, config templates, the status/control helper (section 7), the DVB-T audio bridge (section 5). |
+| `package/asl3-node/` (new, phase 3) | `S98allstar` init script, `asl_node` runner, config templates, ASL3's announcement sounds. Later: the status/control helper (section 7) and the DVB-T audio bridge (section 5). |
 
 Two Buildroot details, as settled in phase 1:
 

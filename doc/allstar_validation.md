@@ -1,7 +1,8 @@
 # AllStarLink node: validation tests
 
 How to check that the AllStarLink (ASL3) node in the `*_dvbt_asl` images
-works. The plan and the design are in `doc/allstar_port_plan.md`.
+works. Setting a node up: `doc/allstar_node.md`. The plan and the design:
+`doc/allstar_port_plan.md`.
 
 | Image | Board |
 |---|---|
@@ -12,7 +13,7 @@ Each is its board's `*_dvbt` image plus the node, and is a development image:
 its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
 released `libre_dvbt` updates, which would remove the node.
 
-There are four steps. The first three need no board; the fourth is the only
+There are five steps. The first four need no board; the fifth is the only
 one that proves anything about real hardware, and it has not been run yet.
 
 | Step | Script | Needs | What it proves |
@@ -20,9 +21,10 @@ one that proves anything about real hardware, and it has not been run yet.
 | 1. Defconfig | `tools/asl3/test_defconfig.sh` | this repository only | Each asl defconfig is its board's DVB-T defconfig plus the node and nothing else; no other image turns the node on. |
 | 2. Built image | `tools/asl3/test_image.sh` | a finished build | The node's files are in the image, are 32-bit ARM hard-float, link against what the image carries, follow the image's hardening options; the board's DVB-T2 hardware decoder file is there too; and the image still fits `/boot`. |
 | 3. Emulated nodes | `tools/asl3/test_emulated.sh` | a finished build, `qemu-arm-static`, `python3` | The image's own Asterisk starts two nodes, links them over IAX2, carries a tone from one node's audio input to the other's audio output, unlinks and stops cleanly. |
-| 4. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
+| 4. Node package | `tools/asl3/test_node_package.sh` | as step 3, run as root | `asl_node` and its settings file: wrong settings are refused, nothing starts without `node.conf`, the node runs as its own user, opens only the link port, links both ways, refuses a caller whose address is not the listed one, speaks the time, comes back after a crash, and keeps its allow list over a reboot. |
+| 5. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
 
-## Steps 1 to 3 (build machine)
+## Steps 1 to 4 (build machine)
 
 ```bash
 ./build.sh libre_dvbt_asl
@@ -30,9 +32,10 @@ tools/asl3/run_all.sh output/libre_dvbt_asl    # default: output/plutoskyr2_dvbt
 ```
 
 `run_all.sh` prints one `PASS` or `FAIL` line per check and ends with
-`ALL PASSED` or `SOME CHECKS FAILED` (exit status 0 or 1).
+`ALL PASSED` or `SOME CHECKS FAILED` (exit status 0 or 1). The steps run at the
+same time, in about 45 seconds on the build PC.
 
-Step 3 needs user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
+Steps 3 and 4 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
 `QEMU=/path/to/qemu-arm-static`.
 
 After a change to `configs/libre_dvbt_defconfig` or
@@ -86,7 +89,7 @@ It is written to be safe on a station that is on the air:
 It stops before starting anything if its rewritten configuration still has a
 registration line or a listener that is not on localhost.
 
-## Step 4 (on a board)
+## Step 5 (on a board)
 
 The board must run an image built from its own `*_dvbt_asl` variant. An image
 is for one board only: never load the LibreSDR image on a PlutoSky or the
@@ -123,9 +126,10 @@ packaging, sound-file locations and codecs this image does not build.
 
 - Audio on a board: the tone check needs `python3`, which the image does not
   have, so on a board the audio path is not tested.
-- Announcements and telemetry tones: the image has no `rpt` sound files yet.
 - Registration with AllStarLink and links to real nodes: needs a node number
-  and is deliberately left out of an automatic test.
+  and is deliberately left out of an automatic test. Step 4 only shows that a
+  registration is set up, with a server name that does not exist.
+- The init script at a real boot and shutdown, and settings on a real card.
 - A long run (memory growth, timer drift over hours).
 - EchoLink, autopatch, the DVB-T audio bridge: not written or not configured
   yet (phases 3 to 6 of the plan).

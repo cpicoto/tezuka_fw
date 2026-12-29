@@ -1,0 +1,286 @@
+#!/bin/sh
+#
+# asl_node: runs the board's AllStarLink node (Asterisk with app_rpt).
+#
+#   asl_node check          read the settings and say what is wrong with them
+#   asl_node start|stop|restart|status
+#   asl_node cli <command>  one Asterisk console command, e.g. rpt localnodes
+#
+# Settings: /boot/asl/node.conf (see /usr/share/asl3-node/node.conf.example) and,
+# all optional, rpt.local.conf, iax.local.conf and ext.local.conf next to it,
+# which are added to the end of rpt.conf, iax.conf and extensions.conf.
+#
+# Asterisk's configuration is written at every start under /run/asl3, which is
+# RAM, as are the logs. The SD card is written once, on a clean stop, and only
+# if Asterisk's database (allow and deny lists) changed.
+#
+# Exit status: 0 done, 1 failed or wrong settings, 3 no node.conf / not running.
+#
+# ASL_ROOT, ASL_CONF, ASL_RUN and ASL_AST are for the tests (tools/asl3).
+
+ROOT="${ASL_ROOT:-}"
+CONF="${ASL_CONF:-/boot/asl}"
+RUN="${ASL_RUN:-/run/asl3}"
+AST="${ASL_AST:-/usr/sbin/asterisk}"
+SHARE="$ROOT/usr/share/asl3-node"
+VARLIB="$ROOT/usr/lib/asterisk"
+ETC="$RUN/etc"
+PIDFILE="$RUN/asl_node.pid"
+LOG_MAX_KB=512
+CR=$(printf '\r')
+BOM=$(printf '\357\273\277')
+
+err() { echo "asl_node: $1" >&2; NERR=$((NERR + 1)); }
+
+# ------------------------------------------------------------------ settings
+
+# The file is read as text, never run as a shell script: it sits on a FAT card.
+# Windows line ends, a byte order mark and quotes around a value are accepted.
+read_settings() {
+	NERR=0
+	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
+	STATS=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line#"$BOM"}; line=${line%"$CR"}
+		line=${line#"${line%%[! 	]*}"}
+		case "$line" in ''|'#'*) continue ;; esac
+		key=${line%%=*}; val=${line#*=}
+		[ "$key" != "$line" ] || { err "a line of node.conf has no ="; continue; }
+		key=${key%"${key##*[! 	]}"}
+		val=${val#"${val%%[! 	]*}"}; val=${val%"${val##*[! 	]}"}
+		case "$val" in \"*\") val=${val#\"}; val=${val%\"} ;; esac
+		case "$key" in
+		NODE) NODE=$val ;;
+		CALLSIGN) CALLSIGN=$val ;;
+		PASSWORD) PASSWORD=$val ;;
+		IAX_PORT) IAX_PORT=$val ;;
+		IAX_BIND) IAX_BIND=$val ;;
+		STATS) STATS=$val ;;
+		LOOKUP) LOOKUP=$val ;;
+		REGISTRAR) REGISTRAR=$val ;;
+		*) err "unknown setting in node.conf: $key" ;;
+		esac
+	done < "$CONF/node.conf"
+
+	# Every value ends up in an Asterisk file, so only harmless characters pass.
+	case "$NODE" in
+	''|0*|*[!0-9]*) err "NODE must be a node number" ;;
+	*) if [ ${#NODE} -lt 4 ] || [ ${#NODE} -gt 7 ]; then err "NODE must have 4 to 7 digits"; fi ;;
+	esac
+	case "$CALLSIGN" in
+	''|*[!A-Za-z0-9/-]*) err "CALLSIGN must be letters, digits, / or -" ;;
+	*) [ ${#CALLSIGN} -le 15 ] || err "CALLSIGN is too long" ;;
+	esac
+	# : and @ separate the parts of a registration line, ; starts a comment.
+	case "$PASSWORD" in
+	*[!!-~]*|*[:@\;\\]*) err "PASSWORD has a character that cannot be used (space : @ ; \\)" ;;
+	*) [ ${#PASSWORD} -le 79 ] || err "PASSWORD is too long" ;;
+	esac
+	case "$IAX_PORT" in
+	''|0*|*[!0-9]*|??????*) err "IAX_PORT must be a port number" ;;
+	*) if [ "$IAX_PORT" -lt 1024 ] || [ "$IAX_PORT" -gt 65535 ]; then err "IAX_PORT must be 1024 to 65535"; fi ;;
+	esac
+	case "$IAX_BIND" in ''|*[!0-9.]*) err "IAX_BIND must be an IPv4 address" ;; esac
+	case "$STATS" in yes|no) ;; *) err "STATS must be yes or no" ;; esac
+	case "$LOOKUP" in dns|file) ;; *) err "LOOKUP must be dns or file" ;; esac
+	case "$REGISTRAR" in ''|*[!A-Za-z0-9.-]*) err "REGISTRAR must be a host name" ;; esac
+	[ "$NERR" -eq 0 ] || return 1
+
+	REGISTER=no
+	[ -z "$PASSWORD" ] || REGISTER=yes
+	# Private numbers do not exist on AllStarLink.
+	if [ ${#NODE} -eq 4 ] && [ "${NODE%???}" = 1 ]; then REGISTER=no; STATS=no; fi
+}
+
+settings_or_exit() {
+	[ -f "$CONF/node.conf" ] || { echo "asl_node: no $CONF/node.conf, the node is off" >&2; exit 3; }
+	read_settings || exit 1
+}
+
+# local_part <file>: the user's own additions, with Unix line ends
+local_part() {
+	[ -f "$CONF/$1" ] || return 0
+	echo
+	echo "; from $1"
+	tr -d '\r' < "$CONF/$1"
+	echo
+}
+
+write_config() {
+	umask 027
+	mkdir -p "$ETC" "$RUN/db/keys" "$RUN/spool" "$RUN/run" "$RUN/log" || return 1
+
+	cat > "$ETC/asterisk.conf" <<EOF
+[directories]
+astetcdir => $ETC
+astmoddir => $VARLIB/modules
+astvarlibdir => $VARLIB
+astdatadir => $VARLIB
+astdbdir => $RUN/db
+astkeydir => $RUN/db
+astspooldir => $RUN/spool
+astrundir => $RUN/run
+astlogdir => $RUN/log
+EOF
+
+	cp "$SHARE/modules.conf" "$SHARE/logger.conf" "$SHARE/dnsmgr.conf" \
+		"$SHARE/manager.conf" "$ETC/" || return 1
+
+	# Parts of Asterisk a node does not use: off, or empty so that they do not
+	# log an error about a missing file at every start.
+	for f in cdr cel; do printf '[general]\nenable = no\n' > "$ETC/$f.conf"; done
+	for f in acl ccss features udptl; do : > "$ETC/$f.conf"; done
+
+	{
+		echo "[general]"
+		echo "node_lookup_method = $LOOKUP"
+		echo "[nodes]"
+		echo "$NODE = radio@127.0.0.1:$IAX_PORT/$NODE,127.0.0.1"
+		cat "$SHARE/rpt.conf"
+		echo "[$NODE](node-main)"
+		echo "rxchannel = Local/pseudo"
+		echo "idrecording = |i$CALLSIGN"
+		[ "$STATS" = no ] || echo "statpost_url = http://stats.allstarlink.org/uhandler"
+		local_part rpt.local.conf
+	} > "$ETC/rpt.conf" || return 1
+
+	{
+		echo "[general]"
+		echo "bindport = $IAX_PORT"
+		echo "bindaddr = $IAX_BIND"
+		cat "$SHARE/iax.conf"
+		local_part iax.local.conf
+	} > "$ETC/iax.conf" || return 1
+
+	{ cat "$SHARE/extensions.conf"; local_part ext.local.conf; } > "$ETC/extensions.conf" || return 1
+
+	{
+		echo "[general]"
+		echo "register_interval = 180"
+		echo "[registrations]"
+		[ "$REGISTER" = no ] || echo "register => $NODE:$PASSWORD@$REGISTRAR"
+	} > "$ETC/rpt_http_registrations.conf" || return 1
+
+	if [ ! -f "$RUN/db/astdb.sqlite3" ] && [ -s "$CONF/astdb.sqlite3" ]; then
+		cp "$CONF/astdb.sqlite3" "$RUN/db/astdb.sqlite3"
+	fi
+
+	# Asterisk reads its configuration and writes only to the other directories.
+	IDS=$(awk -F: '$1 == "asterisk" { print $3 ":" $4 }' "$ROOT/etc/passwd")
+	[ -n "$IDS" ] || { err "no asterisk user"; return 1; }
+	chown "0:${IDS#*:}" "$RUN" && chown -R "0:${IDS#*:}" "$ETC" &&
+		chown -R "$IDS" "$RUN/db" "$RUN/spool" "$RUN/run" "$RUN/log"
+}
+
+# ------------------------------------------------------------------- running
+
+save_db() {
+	[ -s "$RUN/db/astdb.sqlite3" ] || return 0
+	cmp -s "$RUN/db/astdb.sqlite3" "$CONF/astdb.sqlite3" && return 0
+	cp "$RUN/db/astdb.sqlite3" "$CONF/astdb.new" && sync &&
+		mv "$CONF/astdb.new" "$CONF/astdb.sqlite3" && sync
+}
+
+# The log files live in RAM: keep one old copy and start over when one is big.
+trim_logs() {
+	for f in "$RUN/log/messages.log" "$RUN/log/console.log"; do
+		[ -f "$f" ] || continue
+		[ "$(($(wc -c < "$f") / 1024))" -ge "$LOG_MAX_KB" ] || continue
+		cp "$f" "$f.1" && : > "$f"
+	done
+}
+
+# Starts Asterisk again when it dies, more slowly each time it dies early.
+supervise() {
+	CHILD=; STOPPING=0
+	trap 'STOPPING=1; [ -z "$CHILD" ] || kill "$CHILD" 2> /dev/null' TERM INT
+	trap '' HUP
+	# Registration is HTTPS and needs the right date; chrony sets it. Go on
+	# after two minutes: links between known nodes work without it.
+	i=0
+	while [ "$(date +%Y)" -lt 2025 ] && [ $i -lt 120 ] && [ $STOPPING = 0 ]; do
+		sleep 1; i=$((i + 1))
+	done
+	while sleep 60; do trim_logs; done &
+	TRIMMER=$!
+	delay=5
+	while [ $STOPPING = 0 ]; do
+		t0=$(date +%s)
+		# shellcheck disable=SC2086 # ASL_AST may be a command with arguments
+		$AST -f -U asterisk -G asterisk -C "$ETC/asterisk.conf" >> "$RUN/log/console.log" 2>&1 &
+		CHILD=$!
+		[ $STOPPING = 0 ] || kill "$CHILD" 2> /dev/null
+		# A signal ends wait early: wait again until Asterisk is really gone.
+		rc=0
+		while :; do
+			wait "$CHILD"; rc=$?
+			kill -0 "$CHILD" 2> /dev/null || break
+		done
+		CHILD=
+		[ $STOPPING = 0 ] || break
+		[ $(($(date +%s) - t0)) -lt 600 ] || delay=5
+		echo "$(date '+%F %T') asterisk ended with status $rc, starting it again in $delay s" >> "$RUN/log/restarts.log"
+		i=0
+		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
+		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
+	done
+	kill "$TRIMMER" 2> /dev/null
+	save_db
+	rm -f "$PIDFILE"
+}
+
+running() {
+	pid=$(cat "$PIDFILE" 2> /dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null &&
+		tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q asl_node
+}
+
+start() {
+	settings_or_exit
+	if running; then echo "asl_node: already running" >&2; return 0; fi
+	write_config || { echo "asl_node: cannot write $RUN" >&2; return 1; }
+	"$0" supervise > /dev/null 2>&1 < /dev/null &
+	echo $! > "$PIDFILE"
+}
+
+stop() {
+	running || { rm -f "$PIDFILE"; return 0; }
+	kill "$pid"
+	i=0
+	while running; do
+		if [ $i -ge 30 ]; then
+			# It hangs: end the supervisor first, or it would start another.
+			kill -9 "$pid"
+			killall -9 -q asterisk
+			rm -f "$PIDFILE"
+			return 1
+		fi
+		sleep 1; i=$((i + 1))
+	done
+}
+
+# shellcheck disable=SC2086
+cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
+
+case "$1" in
+	check)
+		settings_or_exit
+		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP"
+		;;
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	supervise) supervise ;;
+	status)
+		running || { echo "not running"; exit 3; }
+		cli "core show uptime"
+		cli "rpt localnodes"
+		cli "rpt show registrations"
+		[ ! -s "$RUN/log/restarts.log" ] || tail -3 "$RUN/log/restarts.log"
+		;;
+	cli)
+		shift
+		running || { echo "not running" >&2; exit 3; }
+		cli "$@"
+		;;
+	*) echo "Usage: $0 {check|start|stop|restart|status|cli <command>}"; exit 1 ;;
+esac

@@ -16,6 +16,7 @@ expected() {
 	tr -d '\r' < "$TOP/configs/$1_dvbt_defconfig"
 	echo "# AllStarLink (ASL3) node next to DVB-T: development variant, see doc/allstar_port_plan.md"
 	echo "BR2_PACKAGE_ASL3_APP_RPT=y"
+	echo "BR2_PACKAGE_ASL3_NODE=y"
 }
 
 if [ "${1:-}" = "--fix" ]; then
@@ -45,12 +46,19 @@ for b in $BOARDS; do
 	fi
 done
 
-if grep -q 'package/asl3-app-rpt/Config.in' "$TOP/Config.in"; then pass "Config.in sources the asl3-app-rpt package"
-else fail "Config.in sources the asl3-app-rpt package"; fi
+for p in asl3-app-rpt asl3-node; do
+	if grep -q "package/$p/Config.in" "$TOP/Config.in"; then pass "Config.in sources the $p package"
+	else fail "Config.in sources the $p package"; fi
+done
+
+# The node password belongs in /boot/asl/node.conf on the board only.
+secrets=$(git -C "$TOP" ls-files | grep -E '(^|/)(node\.conf|[a-z]*\.local\.conf)$' | tr '\n' ' ')
+if [ -z "$secrets" ]; then pass "no node settings file is tracked by git"
+else fail "node settings files are tracked by git: $secrets"; fi
 
 # The node must stay out of every image that did not ask for it.
 skip=$(for b in $BOARDS; do printf '%s' "|${b}_dvbt_asl"; done)
-others=$(grep -l '^BR2_PACKAGE_ASL3_APP_RPT=y' "$TOP"/configs/*_defconfig | grep -Ev "/(${skip#|})_defconfig\$" | xargs -r -n1 basename | tr '\n' ' ')
+others=$(grep -lE '^BR2_PACKAGE_ASL3_(APP_RPT|NODE)=y' "$TOP"/configs/*_defconfig | grep -Ev "/(${skip#|})_defconfig\$" | xargs -r -n1 basename | tr '\n' ' ')
 if [ -z "$others" ]; then pass "no other defconfig turns the node on"
 else fail "the node is also on in: $others"; fi
 

@@ -5,15 +5,25 @@
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-rc=0
+OUT=$(mktemp -d /tmp/asl3-run.XXXXXX) || exit 2
+# The steps share nothing (each has its own files and UDP ports), so they run
+# at the same time; their output is shown in order.
+names=(); pids=()
 step() {
-	echo "===== $1"
-	shift
-	"$@" || rc=1
-	echo
+	names+=("$1"); shift
+	"$@" > "$OUT/${#names[@]}" 2>&1 &
+	pids+=($!)
 }
 step "defconfig"        bash "$HERE/test_defconfig.sh"
 step "built image"      bash "$HERE/test_image.sh" "$@"
 step "emulated nodes"   bash "$HERE/test_emulated.sh" "$@"
+step "node package"     bash "$HERE/test_node_package.sh" "$@"
+rc=0
+for i in "${!names[@]}"; do
+	wait "${pids[$i]}" || rc=1
+	echo "===== ${names[$i]}"
+	cat "$OUT/$((i + 1))"
+	echo
+done
 if [ $rc -eq 0 ]; then echo "ALL PASSED"; else echo "SOME CHECKS FAILED"; fi
 exit $rc

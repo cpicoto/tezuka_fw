@@ -81,6 +81,29 @@ for m in $ASL_MODULES; do
 	fi
 done
 
+# the node package: runner, init script, templates, sounds, its own user
+for f in usr/sbin/asl_node etc/init.d/S98allstar; do ok "$f is in the image" test -x "$T/$f"; done
+# Buildroot adds users while it packs the image, so target/etc/passwd lacks them.
+if cpio -i --quiet --to-stdout etc/passwd < "$O/images/rootfs.cpio" 2> /dev/null |
+	awk -F: '$1 == "asterisk" && $3 > 0 {f = 1} END {exit !f}'; then pass "the image has an unprivileged asterisk user"
+else fail "the image has an unprivileged asterisk user"; fi
+missing=""
+for m in $(sed -n 's/^\(load\|require\) = //p' "$T/usr/share/asl3-node/modules.conf" 2> /dev/null); do
+	[ -f "$MODDIR/$m" ] || missing="$missing $m"
+done
+if [ -z "$missing" ] && [ -s "$T/usr/share/asl3-node/modules.conf" ]; then pass "every module the node loads is in the image"
+else fail "every module the node loads is in the image:$missing"; fi
+missing=""
+src=$(ls -d "$O"/build/asl3-app-rpt-*/apps 2> /dev/null | head -1)
+for s in $(grep -rhoE --include='*.c' '"rpt/[a-z0-9_-]+"' "$src" | tr -d '"' | sort -u); do
+	[ "$s" = rpt/nodenames ] && continue        # a directory for spoken node names, optional
+	ls "$T/usr/lib/asterisk/sounds/en/$s".* > /dev/null 2>&1 || missing="$missing $s"
+done
+if [ -n "$src" ] && [ -z "$missing" ]; then pass "every announcement app_rpt plays is in the image"
+else fail "every announcement app_rpt plays is in the image:$missing"; fi
+if [ -e "$T/boot/asl" ] || grep -rqs '^PASSWORD=..*' "$T/usr/share/asl3-node"; then fail "the image carries no node settings"
+else pass "the image carries no node settings"; fi
+
 missing=""
 while read -r m; do
 	[ -f "$MODDIR/$m.so" ] || missing="$missing $m"

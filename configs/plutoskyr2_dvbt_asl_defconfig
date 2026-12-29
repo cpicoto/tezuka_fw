@@ -188,3 +188,4 @@ BR2_PACKAGE_FFMPEG_PROTOCOLS="rtmp tcp udp pipe file fd"
 BR2_PACKAGE_FFMPEG_FILTERS="scale fps format aformat aresample null anull copy acopy"
 # AllStarLink (ASL3) node next to DVB-T: development variant, see doc/allstar_port_plan.md
 BR2_PACKAGE_ASL3_APP_RPT=y
+BR2_PACKAGE_ASL3_NODE=y
