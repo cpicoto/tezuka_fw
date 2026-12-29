@@ -909,8 +909,25 @@ spectro_input () {
 #  COMMAND PARSER
 # ============================================================
 
+# lines "x<payload in hex> <topic>", from mosquitto_sub. No ${var%%...} on the payload: with some 100 kB
+# (classifier templates) bash takes minutes for it.
+cmd_loop () {
+  local incoming_topic incoming_payload hex
+  while read -r hex incoming_topic; do
+    case "$incoming_topic" in cmd/*) ;; *) continue ;; esac
+    hex="${hex#x}"
+    case "$hex" in *[!0-9a-fA-F]*) continue ;; esac
+    # read takes the spaces and line breaks off the ends; one inside stays part of the value
+    IFS=$' \t\n' read -r -d '' incoming_payload < <(printf '%b' "$(printf '%s' "$hex" | sed -e 's/../\\x&/g' -e 's/\\x00//g')")
+    # an empty payload is (null), as mosquitto_sub -v names it; for the operator fields it means: clear
+    case "$incoming_topic" in cmd/operator/*) ;; *) incoming_payload="${incoming_payload:-(null)}" ;; esac
+    parse_cmd "$incoming_topic" "$incoming_payload"
+    echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
+  done
+}
+
 parse_cmd () {
-  local cmd="${1//cmd\//}"
+  local cmd="${1#cmd/}"   # one prefix only: the broker's rules (dvbt.acl) are for the topic as it was sent
   local val="$2"
 
   if [ "${rVMAP[$cmd]}" ]; then
@@ -1404,13 +1421,8 @@ CYCLE=0
 (
   PUB_ALL=1
   while true; do
-    /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
-      | while read -r incoming_topic incoming_payload; do
-          # mosquitto_sub -v prints an empty payload as (null); for the operator fields it means: clear
-          case "$incoming_topic" in cmd/operator/*) [ "$incoming_payload" = "(null)" ] && incoming_payload="" ;; esac
-          parse_cmd "$incoming_topic" "$incoming_payload"
-          echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
-        done
+    # the payload in hex: as text, a line break in it would start a command of its own, past the broker's rules
+    /usr/bin/mosquitto_sub -F "x%x %t" -i "tezuka_sub" -t "cmd/#" 2>/dev/null | cmd_loop
     sleep 2
   done
 ) &

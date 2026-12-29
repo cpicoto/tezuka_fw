@@ -171,12 +171,11 @@ def run_mode(a, name, out):
         body.update(t2_modulation=t2mod, t2_rate=t2rate)
     c, d = b.http(8089, "/api/tx/standard", body)
     log("tx_standard_set", code=c, standard=d.get("standard"), muxrate=d.get("muxrate_bps"), err=d.get("error"))
-    bps = min(CARD_BPS, int(d.get("muxrate_bps") or 0) - 100000)
-    if c != 200 or d.get("standard") != std or (bw >= 1 and bps < CARD_MIN):
+    if c != 200 or d.get("standard") != std:
         if c == 200:
             b.http(8089, "/api/tx/standard", std_saved)
         unpair()
-        return finish("the board did not take the standard, or the mode is too slow for the test card: %s" % (d.get("error") or d.get("muxrate_bps")))
+        return finish("the board did not take the standard: %s" % d.get("error"))
 
     hb_run, ff, cap, polls, key_s = [True], None, None, [], None
 
@@ -195,6 +194,13 @@ def run_mode(a, name, out):
         log("tx_armed", code=c, freq=d.get("freq_mhz"), port=d.get("rf_port"), atten=d.get("atten_db"), on_air=d.get("on_air"), err=d.get("error"))
         if c != 200 or abs(float(d.get("freq_mhz", 0)) - a.freq) > 0.001 or d.get("rf_port") != a.port or abs(float(d.get("atten_db", 0)) - a.atten) > 0.01:
             raise RuntimeError("the board did not take the bench settings: nothing keyed")
+        # the rate of the channel as it is now: before the start the board still had its own width and code rate
+        c, d = b.http(8089, "/api/tx/standard")
+        net = int(d.get("muxrate_bps") or 0)
+        bps = min(CARD_BPS, net - 100000)
+        log("rate", code=c, muxrate=net, card=bps)
+        if c != 200 or net <= 0 or (bw >= 1 and bps < CARD_MIN):
+            raise RuntimeError("the mode is too slow for the test card (%d bit/s): nothing keyed" % net)
         threading.Thread(target=heartbeat, daemon=True).start()
         c, d = b.http(8088, "/api/config", {"standard": std, "rf_port": a.port, "freq_mhz": a.freq, "bw_mhz": bw, "fec_rate": fec,
                                             "gi_sel": 0, "gain_mode": "slow_attack"})
@@ -302,7 +308,7 @@ def verdict(r, settle, content=True):
           and not end.get("tx_diff") and end.get("rx_back") and r.get("unpaired"))
     ct = r.get("content") or {"ok": False, "text": "nothing recorded"}
     if content:
-        ok = ok and ct["ok"] and not r.get("mux_drops")
+        ok = ok and ct["ok"] and r.get("mux_drops") == 0      # None: the counters could not be read
     last = locked[-1] if locked else {}
     return bool(ok), ("locked %d of %d polls, bad packets %s, MER %s dB, T2 frames bad %s skipped %s, key-up %s s%s%s"
                       % (len(locked), len(p), bad, "%.1f to %.1f" % (min(mer), max(mer)) if mer else "-",

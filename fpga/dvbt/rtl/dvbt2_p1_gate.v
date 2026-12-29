@@ -38,7 +38,8 @@ module dvbt2_p1_gate (
     localparam [21:0] MINLEN = 22'd16384;
 
     reg [21:0] since;                // samples since the last detection that counted, or since where it should have been
-    reg [21:0] raw;                  // samples since the last detection of any kind, while not armed
+    reg [21:0] raw;                  // samples since the last detection of any kind, while not armed;
+                                     // MAXLEN: none yet, so that the time since a reset is no distance
     reg [21:0] len1;                 // distance of the last two detections, 0 = none
     reg [21:0] period;
     reg [1:0]  missed;
@@ -53,7 +54,7 @@ module dvbt2_p1_gate (
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            since <= 22'd0; raw <= 22'd0; len1 <= 22'd0; period <= 22'd0; missed <= 2'd0;
+            since <= 22'd0; raw <= MAXLEN; len1 <= 22'd0; period <= 22'd0; missed <= 2'd0;
             armed <= 1'b0; refused <= 16'd0;
         end else begin
             if (strobe_in && !pass)
@@ -63,7 +64,7 @@ module dvbt2_p1_gate (
                 if (raw != MAXLEN) raw <= raw + 22'd1;
             end
             if (!enable) begin
-                armed <= 1'b0; len1 <= 22'd0; missed <= 2'd0;
+                armed <= 1'b0; len1 <= 22'd0; missed <= 2'd0; raw <= MAXLEN;
             end else if (!armed) begin
                 if (strobe_in) begin
                     raw <= 22'd0;
