@@ -574,9 +574,16 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
         return 1;
     }
     int wrong_constel = g_fec_qam && g_constel != t.constellation;
-    if (!tps_supported(&t) || (ts_locked && !wrong_constel)) return 0;
     int want23   = (t.rate_hp == 1) ? 1 : 0;
     int want_hw  = (t.rate_hp >= 2) ? t.rate_hp : -1;   // 3/4 .. 7/8: CTRL[13:11] (CAP_VER[5])
+    if (!tps_supported(&t)) return 0;
+    if (!applied && !f->fec_auto && !wrong_constel && g_fec_rate_23 == want23 && g_fec_code_tps == want_hw) {
+        pthread_mutex_lock(&g_tps.mtx);   // on that rate already, without a search: the TPS confirms it
+        g_tps.applied = 1;
+        pthread_mutex_unlock(&g_tps.mtx);
+        return 0;
+    }
+    if (ts_locked && !wrong_constel) return 0;
     if (f->fec_auto || g_fec_rate_23 != want23 || g_fec_code_tps != want_hw || g_constel != t.constellation) {
         fprintf(stderr, "[tps] transmitter uses %s %s: setting the decoder to %s rate %s\n",
                 dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp),
@@ -1143,12 +1150,6 @@ static void rx_last_rate_hint(const RxLastLock* l) {
 
 // On loss of signal: if the receiver is on the saved channel, point the FEC rate
 // search at the saved code rate (the search stays on, so another rate still locks)
-// On a channel received before, a narrow one stays on the saved code rate. The search gives each rate 32768 soft
-// pairs: 0.64 s at 62.5 kHz, and 8 s until the right one has its turn again if that was too soon after the lock.
-// If the transmitter has another rate now, the TPS says so before that.
-static int rx_last_fec_auto(const FpgaCtrl* f, double bw_mhz) {
-    return (bw_mhz < 0.95 && f->tps_ok) ? 0 : f->fec_auto_default;
-}
 static void rx_last_hint_current(FpgaCtrl* f) {
     long long cf;
     double cbw;
@@ -1156,9 +1157,7 @@ static void rx_last_hint_current(FpgaCtrl* f) {
     RxLastLock last = {0};
     if (!rx_last_for(cf, cbw, &last)) return;
     int code_now = (g_fec_code_tps >= 2) ? g_fec_code_tps : g_fec_rate_23;
-    const int fec_auto = f ? rx_last_fec_auto(f, cbw) : 0;
-    if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0) && (!f || f->fec_auto == fec_auto)) return;
-    if (f) f->fec_auto = fec_auto;
+    if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0)) return;
     rx_last_rate_hint(&last);
     if (f && f->regs) fpga_apply_ctrl(f, f->gi_sel, f->decim3);
 }
@@ -2918,7 +2917,7 @@ static void* http_worker_fn(void* arg) {
                                     last.gi, last.code, dvbt_tps_const_str(g_constel));
                         }
                         if (w->fpga && w->fpga->regs) {
-                            w->fpga->fec_auto = use_last ? rx_last_fec_auto(w->fpga, bw_i) : w->fpga->fec_auto_default;   // new channel: TPS starts over
+                            w->fpga->fec_auto = w->fpga->fec_auto_default;   // new channel: TPS starts over
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
                         }
                         g_gi_search_restart = 1;
@@ -6025,6 +6024,22 @@ int main(int argc, char** argv) {
                 uint32_t st = fpga.regs[REG_STATUS];
                 int hw_ts_l = (int)((st >> 16) & 1U);
                 int hw_eq_l = (int)((st >> 1) & 1U);
+
+                // A narrow channel just retuned: start the core again. Its symbols are up to 30 ms long, so the
+                // lock from before can outlast the retune, and a false one was then never checked (dvbt_afc.h)
+                if (g_gi_search_restart && g_rx_stretch > 1.0 && web_port > 0 && (st & 1U)) {
+                    fpga_restart_core(&fpga);
+                    st = 0;
+                    hw_ts_l = hw_eq_l = 0;
+                }
+                // Narrow channels stay on the code rate they start with (the saved or the configured one). The
+                // search gives each rate 32768 soft pairs: 0.64 s at 62.5 kHz, and about 8 s until the right one
+                // has its turn again if that was too soon after the lock. The TPS names another rate before that.
+                const int fec_auto = (g_rx_stretch > 1.0 && fpga.tps_ok && web_port > 0) ? 0 : fpga.fec_auto_default;
+                if (fpga.fec_auto != fec_auto && !tps_rate_applied()) {
+                    fpga.fec_auto = fec_auto;
+                    fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
+                }
 
                 // TPS: read the transmitter's parameters and use its code rate and guard interval
                 tps_poll(&fpga, hw_eq_l, now);
