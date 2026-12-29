@@ -5327,11 +5327,21 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     // frames reach this place late: only when the core was not restarted for a while
                     if (fs > 0.0 && (fpga->regs[REG_STATUS] & 1U) && !g_gi_search_restart && now / align_t - align.t0 >= 1.0 &&
                         t2_search_total(&srch, t2_offset_frac(fpga))) {
-                        g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + srch.total * fs / 2048.0;
-                        rx_afc_note(g_t2_cfo_hz, rx_freq_now());
-                        pthread_mutex_lock(&g_rx_last_mtx);
-                        (void)t2_gi_mem_note(&g_t2_gi_mem, rx_freq_now(), rx_bw_from_filter(g_cached_bw_hz), fpga->gi_sel);
-                        pthread_mutex_unlock(&g_rx_last_mtx);
+                        // a request may tune the receiver at this moment: what was found belongs to the channel
+                        // before that, so take channel and guard interval together, or nothing
+                        pthread_mutex_lock(&g_rx_lo_mtx);
+                        const int same = !g_gi_search_restart;
+                        const long long f_now = rx_freq_now();
+                        const double bw_now = rx_bw_from_filter(g_cached_bw_hz);
+                        const int gi_now = fpga->gi_sel;
+                        if (same) g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + srch.total * fs / 2048.0;
+                        pthread_mutex_unlock(&g_rx_lo_mtx);
+                        if (same) {
+                            rx_afc_note(g_t2_cfo_hz, f_now);
+                            pthread_mutex_lock(&g_rx_last_mtx);
+                            (void)t2_gi_mem_note(&g_t2_gi_mem, f_now, bw_now, gi_now);
+                            pthread_mutex_unlock(&g_rx_last_mtx);
+                        }
                     }
                 }
             }
@@ -6058,6 +6068,13 @@ int main(int argc, char** argv) {
                 if (fpga.fec_auto != fec_auto && !tps_rate_applied()) {
                     fpga.fec_auto = fec_auto;
                     fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
+                    // The search stops at the rate it is trying, which may be another one: only a restart of
+                    // the core loads the configured rate. Not with a lock, then the rate is the right one.
+                    if (!fec_auto && !hw_ts_l) {
+                        fpga_restart_core(&fpga);
+                        st = 0;
+                        hw_eq_l = 0;
+                    }
                 }
 
                 // TPS: read the transmitter's parameters and use its code rate and guard interval
