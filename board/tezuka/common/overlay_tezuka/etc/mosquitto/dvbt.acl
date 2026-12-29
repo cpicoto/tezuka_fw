@@ -1,14 +1,16 @@
 # What a client on the network may do without logging in (dvbt.conf): read all values and send
-# commands, but none that tunes, keys or feeds the transceiver: that needs pairing (8089).
+# commands, but none that tunes, keys, calibrates or feeds the transceiver: that needs pairing (8089).
+# api_controller.sh takes one cmd/ off the topic and one command from a message, no more.
 topic read #
 topic write cmd/#
 topic deny cmd/tx/#
 topic deny cmd/rx/#
-topic deny cmd/main/ensm_mode
+topic deny cmd/main/#
 topic deny cmd/siggen/#
 topic deny cmd/system/siggen
 topic deny cmd/system/iqtape
 topic deny cmd/system/kalibrate/#
+topic deny cmd/system/clkref/#
 topic deny cmd/gpio/#
 topic deny cmd/pluto/#
 topic deny cmd/encoder/#
