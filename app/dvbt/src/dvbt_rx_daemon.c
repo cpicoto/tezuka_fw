@@ -239,7 +239,7 @@ static const char* fec_rate_text(void) {
 #define REG_TPS_LO      (0x40 / 4)
 #define REG_TPS_MID     (0x44 / 4)
 #define REG_TPS_STAT    (0x48 / 4)
-#define REG_T2_CFG      (0x4C / 4)   // [7:0] whole carriers of offset (signed), [17:8] P1 threshold
+#define REG_T2_CFG      (0x4C / 4)   // [7:0] whole carriers of offset (signed), [17:8] P1 threshold, [19:18] dvbt_narrow_cfo_avg
 #define REG_T2_STAT     (0x50 / 4)   // [0] frame_sync, [31:16] P1 symbols found
 #define REG_T2_P1_PEAK  (0x54 / 4)
 #define REG_T2_REC      (0x58 / 4)   // symbol records sent
@@ -285,6 +285,12 @@ static const char* fec_rate_text(void) {
 
 #include "dvbt_rxfm.h"
 
+// T2_CFG[19:18]: how long the FPGA averages its frequency estimate, in DVB-T too. An older bitstream ignores it.
+static long g_cached_bw_hz_fwd(void);
+static double rx_bw_from_filter(long hz);
+static uint32_t cfo_avg_bits(void) { return (uint32_t)dvbt_narrow_cfo_avg(rx_bw_from_filter(g_cached_bw_hz_fwd())) << 18; }
+static uint32_t t2_cfg_word(int icfo) { return cfo_avg_bits() | (256U << 8) | ((uint32_t)icfo & 0xffU); }
+
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
     f->decim3 = decim3 ? 1 : 0;
@@ -317,6 +323,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // lock with MER near 0 dB). Seen on a PlutoSky R2 with the blind GI search. So for
     // those changes the core is disabled for 2 ms first: enable = 0 holds the core and
     // the xfft (fft_aresetn) in reset together, and both restart cleanly.
+    if (f->t2_ok) f->regs[REG_T2_CFG] = (f->regs[REG_T2_CFG] & 0x3ffffU) | cfo_avg_bits();
     uint32_t cur = f->regs[REG_CTRL];
     if ((cur & 1U) && ((cur ^ ctrl) & 0x0FFF0016U)) {   // [2:1] gi_sel, [4] decim3, [16] DVB-T2, [27:17] CIC
         f->regs[REG_CTRL] = ctrl & ~1U;
@@ -5156,7 +5163,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
         srch.good = srch.icfo = narrow ? 0 : t2_offset_carriers(fpga, g_rx_ppm);   // narrow: the LO is there already
         t2_search_expect(&srch, !narrow && g_rx_ppm != 0.0, t2_offset_total(fpga, g_rx_ppm));
         offs_start = (double)g_rx_afc_hz;
-        fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+        fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
         fpga_apply_ctrl(fpga, fpga->gi_sel, fpga->decim3);
     }
     fprintf(stderr, "[t2] DVB-T2 reception on (%s%s)\n", in->use_dma ? "FPGA front end" : "recorded words",
@@ -5291,11 +5298,11 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     s->cfg.fec_blocks, srch.icfo);
         } else if (s->locked && have_fpga && t2_search_confirm(&srch, s->l1_ok, s->l1_fail)) {
             fprintf(stderr, "[t2] that L1 was received before the last step of the search: back to %d carriers\n", srch.icfo);
-            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+            fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
         }
         if (was_locked && !s->locked && !be_on && have_fpga) {  // dropped by dvbt2_demod.h after frames without L1
             t2_search_start(&srch, s->l1_fail, now);
-            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+            fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
         }
         was_locked = s->locked;
         if (!s->locked) g_t2_cfo_hz = 0.0;
@@ -5312,7 +5319,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
             dvbt2_demod_unlock(d);
             was_locked = 0;
             t2_search_start(&srch, s->l1_fail, now);
-            fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+            fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
         }
         // search, every 50 ms
         if (have_fpga && now - t_acq >= 0.05) {
@@ -5337,7 +5344,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 if (sysfs_read_str(ga, gb, sizeof(gb)) == 0) rx_level_fine(fpga, strtod(gb, NULL));
             }
             if (gi_l && !g_gi_search_restart && now / align_t - align.t0 >= 0.04 && t2_search_side(&srch, t2_offset_frac(fpga))) {
-                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
                 t2_search_try(&srch, s->l1_fail, now);
             }
             double off_sure = 0.0;
@@ -5350,7 +5357,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                     srch.good = 0;
                     srch.doubt = 0;
                     t2_search_start(&srch, s->l1_fail, now);
-                    fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                    fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
                     rx_afc_tune(fpga, llround(to));
                     t2_search_expect(&srch, 0, 0.0);
                     srch.old_blocks = srch.ring + 1;    // the LO moved, whatever became of icfo
@@ -5382,7 +5389,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 t2_offs_reset(&offs);
                 srch.doubt = 0;
                 t2_search_start(&srch, 0, now);
-                fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
                 t2_restart_core(fpga);      // what it had of the other channel must not stay in the FFT
                 t2_align_restarted(&align, now / align_t);
             } else if (t2_align_poll(&align, gi_l, s->locked, s->frames_broken, s->mer_db, now / align_t)) {
@@ -5397,7 +5404,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                                           narrow ? T2_NARROW_MAX : t2_search_max(&srch, g_t2_icfo_max, t2_offset_carriers(fpga, RX_AFC_PPM)),
                                           slow, now);
                 if (todo != T2_SEARCH_STAY) {
-                    fpga->regs[REG_T2_CFG] = (256U << 8) | ((uint32_t)srch.icfo & 0xffU);
+                    fpga->regs[REG_T2_CFG] = t2_cfg_word(srch.icfo);
                     t2_offs_reset(&offs);
                 }
                 // no guard interval with a signal: the LO may be too far off to see one, in the narrowest channels
