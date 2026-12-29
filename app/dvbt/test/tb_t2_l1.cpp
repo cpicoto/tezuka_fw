@@ -95,6 +95,35 @@ int main() {
     dvbt2_demod_push(d, good.data(), good.size(), ts, sizeof ts);
     check(d->st.l1_ok == 2, "with a mode there is no hold");
     dvbt2_demod_close(d);
+    // a frame larger than any real one is refused before its tables are built; the largest real one opens
+    {
+        dvbt2_cfg_t big = c;
+        int err = 0, found = 0;
+        for (int pp : {7, 5, 4, 3, 2, 1}) {
+            static dvbt2_frame_t bf;
+            big.pp = pp;
+            big.data_symbols = DVBT2_PN_CHIPS - DVBT2_N_P2;
+            if (dvbt2_frame_init(&bf, &big) != 0 || bf.frame_cells <= 2000000) continue;
+            found = 1;
+            err = 0;
+            dvbt2_rx_t* rx = dvbt2_rx_open(&big, &err);
+            check(rx == nullptr && err == -2, "a frame of more than 2 million cells is refused");
+            if (rx) dvbt2_rx_close(rx);
+            rx = dvbt2_rx_open_blocks(&big, &err);
+            check(rx == nullptr && err == -2, "and so is it for the hardware back end");
+            if (rx) dvbt2_rx_close(rx);
+            break;
+        }
+        check(found, "a mode with more than 2 million cells exists to test with");
+        big = c;
+        big.data_symbols = 1000;                 // about 250 ms at 8 MHz, the longest frame of the standard
+        static dvbt2_frame_t rf;
+        if (dvbt2_frame_init(&rf, &big) == 0) {
+            dvbt2_rx_t* rx = dvbt2_rx_open(&big, &err);
+            check(rx != nullptr && rf.frame_cells < 2000000, "a frame of the longest real length opens");
+            if (rx) dvbt2_rx_close(rx);
+        }
+    }
     printf(fails ? "%d FAILED\n" : "ALL PASS\n", fails);
     return fails != 0;
 }
