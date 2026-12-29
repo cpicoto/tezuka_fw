@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Static checks on a built image that carries the AllStarLink (ASL3) node.
+# Nothing is executed from the image; see test_emulated.sh for that.
+#
+# Usage: tools/asl3/test_image.sh [output/<board>]     (default: output/plutoskyr2_dvbt_asl)
+#
+# Environment:
+#   RAMDISK_MAX_MB  largest uramdisk.image.xz accepted            (default: 36)
+#   BOOT_PART_MB    size of the smallest /boot partition in use   (default: 118)
+
+set -u
+TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+O="${1:-$TOP/output/plutoskyr2_dvbt_asl}"
+O="$(cd "$O" 2> /dev/null && pwd)" || { echo "ERROR no such output directory: ${1:-}" >&2; exit 2; }
+RAMDISK_MAX_MB="${RAMDISK_MAX_MB:-36}"
+BOOT_PART_MB="${BOOT_PART_MB:-118}"
+
+T="$O/target"
+MODDIR="$T/usr/lib/asterisk/modules"
+KEEP="$TOP/package/asl3-app-rpt/modules.keep"
+ASL_MODULES="app_rpt chan_usrp chan_echolink res_rpt_http_registrations"
+
+for tool in file readelf; do
+	command -v $tool > /dev/null || { echo "ERROR $tool is needed" >&2; exit 2; }
+done
+
+NPASS=0; NFAIL=0
+pass() { echo "PASS  $1"; NPASS=$((NPASS + 1)); }
+fail() { echo "FAIL  $1"; NFAIL=$((NFAIL + 1)); }
+info() { echo "INFO  $1"; }
+ok()   { if "${@:2}" > /dev/null 2>&1; then pass "$1"; else fail "$1"; fi; }
+
+cfg() { grep -q "^$1=y" "$O/.config"; }
+
+# ------------------------------------------------------------- configuration
+ok "the image is configured with the node (BR2_PACKAGE_ASL3_APP_RPT)" cfg BR2_PACKAGE_ASL3_APP_RPT
+ok "Asterisk is selected" cfg BR2_PACKAGE_ASTERISK
+ok "the DVB-T package is still selected" cfg BR2_PACKAGE_DVBT
+
+autoconf=$(ls "$O"/build/asterisk-*/include/asterisk/autoconfig.h 2> /dev/null | head -1)
+ok "Asterisk was configured with timerfd" grep -q '^#define HAVE_TIMERFD 1' "${autoconf:-/nonexistent}"
+
+astsrc=$(dirname "$(dirname "$(dirname "${autoconf:-/x/x/x/x}")")")
+n=0
+for p in "$TOP"/package/asl3-app-rpt/asterisk-patches/*.patch; do
+	grep -q "$(basename "$p")" "$astsrc/.applied_patches_list" 2> /dev/null || n=$((n + 1))
+done
+if [ "$n" -eq 0 ]; then pass "the ASL3 patches to Asterisk's configuration reader were applied"
+else fail "the ASL3 patches to Asterisk's configuration reader were applied ($n missing)"; fi
+
+# --------------------------------------------------------------------- files
+ok "asterisk binary is in the image" test -x "$T/usr/sbin/asterisk"
+for m in $ASL_MODULES; do
+	f="$MODDIR/$m.so"
+	if [ ! -f "$f" ]; then fail "$m.so is in the image"; continue; fi
+	pass "$m.so is in the image"
+	if file -b "$f" | grep -q 'ELF 32-bit LSB shared object, ARM, EABI5'; then
+		pass "$m.so is a 32-bit ARM EABI5 module"
+	else
+		fail "$m.so is a 32-bit ARM EABI5 module ($(file -b "$f" | cut -c1-60))"
+	fi
+	if readelf -A "$f" | grep -q 'Tag_ABI_VFP_args: VFP registers'; then
+		pass "$m.so is hard-float"
+	else
+		fail "$m.so is hard-float"
+	fi
+done
+
+missing=""
+while read -r m; do
+	[ -f "$MODDIR/$m.so" ] || missing="$missing $m"
+done < <(grep -v '^#' "$KEEP" | grep -v '^[[:space:]]*$')
+if [ -z "$missing" ]; then pass "every module in modules.keep was built"
+else fail "modules in modules.keep that were not built:$missing"; fi
+
+n=$(ls "$MODDIR"/*.so 2> /dev/null | wc -l)
+info "$n Asterisk modules in the image"
+if [ "$n" -le 80 ]; then pass "the module list is trimmed (<= 80 modules)"
+else fail "the module list is trimmed (<= 80 modules, found $n)"; fi
+if [ -d "$T/usr/lib/asterisk/moh" ] && [ -n "$(ls -A "$T/usr/lib/asterisk/moh" 2> /dev/null)" ]; then
+	fail "no music-on-hold files in the image"
+else
+	pass "no music-on-hold files in the image"
+fi
+
+# -------------------------------------------------------------------- linking
+# Every symbol a node module imports must come from the asterisk binary or
+# from a library the module names. An unresolved one only shows at load time.
+dynsyms() { readelf --dyn-syms -W "$1" 2> /dev/null; }
+findlib() { for d in "$T/lib" "$T/usr/lib"; do [ -e "$d/$1" ] && { echo "$d/$1"; return; }; done; }
+for m in $ASL_MODULES; do
+	f="$MODDIR/$m.so"; [ -f "$f" ] || continue
+	providers="$T/usr/sbin/asterisk"
+	for l in $(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+		p=$(findlib "$l")
+		if [ -n "$p" ]; then providers="$providers $p"; else fail "$m.so needs $l, which is not in the image"; fi
+	done
+	defined=$(for p in $providers; do dynsyms "$p"; done | awk '$7 != "UND" && $8 != "" {sub(/@.*/, "", $8); print $8}' | sort -u)
+	wanted=$(dynsyms "$f" | awk '$7 == "UND" && $5 == "GLOBAL" && $8 != "" {sub(/@.*/, "", $8); print $8}' | sort -u)
+	unresolved=$(comm -23 <(echo "$wanted") <(echo "$defined") | tr '\n' ' ')
+	if [ -z "${unresolved// /}" ]; then pass "$m.so: all imported symbols resolve"
+	else fail "$m.so: unresolved symbols: $unresolved"; fi
+done
+
+# ------------------------------------------------------------------ hardening
+# The node modules are built by our own makefile, so check that they follow
+# the image's hardening options like every Buildroot-built package does.
+f="$MODDIR/app_rpt.so"
+if [ -f "$f" ]; then
+	if cfg BR2_RELRO_FULL; then
+		if readelf -d "$f" | grep -Eq 'BIND_NOW|FLAGS.*NOW'; then pass "app_rpt.so is linked with full RELRO"
+		else fail "app_rpt.so is linked with full RELRO"; fi
+	fi
+	if cfg BR2_SSP_STRONG || cfg BR2_SSP_REGULAR || cfg BR2_SSP_ALL; then
+		if dynsyms "$f" | grep -q '__stack_chk_fail'; then pass "app_rpt.so has stack protection"
+		else fail "app_rpt.so has stack protection"; fi
+	fi
+	if cfg BR2_FORTIFY_SOURCE_1 || cfg BR2_FORTIFY_SOURCE_2 || cfg BR2_FORTIFY_SOURCE_3; then
+		if dynsyms "$f" | grep -q '_chk'; then pass "app_rpt.so uses the fortified libc functions"
+		else fail "app_rpt.so uses the fortified libc functions"; fi
+	fi
+fi
+
+# ----------------------------------------------------------------- image size
+S="$O/images/sdimg"
+for i in BOOT.bin uImage uramdisk.image.xz devicetree.dtb uEnv.txt; do
+	ok "boot file $i exists and is not empty" test -s "$S/$i"
+done
+if [ -s "$S/uramdisk.image.xz" ]; then
+	rd=$(stat -c %s "$S/uramdisk.image.xz")
+	sd=$(du -sb "$S" | cut -f1)
+	info "ramdisk $((rd / 1024)) kB, boot files $((sd / 1024)) kB, root filesystem $(du -sm "$T" | cut -f1) MB unpacked"
+	if [ "$rd" -le $((RAMDISK_MAX_MB * 1024 * 1024)) ]; then pass "ramdisk <= ${RAMDISK_MAX_MB} MB"
+	else fail "ramdisk <= ${RAMDISK_MAX_MB} MB"; fi
+	# A firmware update holds the running boot files and the staged new ones.
+	if [ $((2 * sd)) -le $((BOOT_PART_MB * 1024 * 1024)) ]; then
+		pass "two copies of the boot files fit a ${BOOT_PART_MB} MB /boot (update without backup)"
+	else
+		fail "two copies of the boot files fit a ${BOOT_PART_MB} MB /boot (update without backup)"
+	fi
+	if [ $((3 * sd)) -le $((BOOT_PART_MB * 1024 * 1024)) ]; then
+		info "three copies fit too (update with a backup kept on the card)"
+	else
+		info "three copies do not fit: an update cannot also keep a backup on a ${BOOT_PART_MB} MB card"
+	fi
+fi
+if [ -s "$O/images/rootfs.cpio" ]; then
+	list=$(cpio -it < "$O/images/rootfs.cpio" 2> /dev/null)
+	if echo "$list" | grep -q '^usr/sbin/asterisk$' && echo "$list" | grep -q 'usr/lib/asterisk/modules/app_rpt.so$'; then
+		pass "the root filesystem archive carries asterisk and app_rpt.so"
+	else
+		fail "the root filesystem archive carries asterisk and app_rpt.so"
+	fi
+fi
+
+echo
+echo "$NPASS passed, $NFAIL failed."
+[ "$NFAIL" -eq 0 ]

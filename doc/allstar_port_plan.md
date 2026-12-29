@@ -35,6 +35,20 @@ nothing pushed.
 | Starts as a node (emulated) | Under `qemu-arm` user mode with ASL3's stock configs: `app_rpt` loads, node 1999 runs as a hub on `Local/pseudo`, clean stop |
 | Linking (emulated) | Two emulated nodes on localhost: `ilink 3` gives `ESTABLISHED` on both sides (OUT on one, IN on the other), unlink works |
 
+### Update, 28-29 Dec 2026
+
+The branch was merged up with `feat/plutoskyr2-dvbt` (hardening flags, trimmed
+ffmpeg) and rebuilt, and validation tests were added: `tools/asl3/`, described
+in `doc/allstar_validation.md`. 71 checks, all passing on the build machine.
+
+| Check | Result |
+|---|---|
+| Ramdisk now | **27.8 MB** with the node; boot files 43.3 MB; root filesystem 79 MB unpacked. Two copies of the boot files fit the 118 MB `/boot`, three do not, so an update on that card cannot also keep a backup on it. The sizes in the table above are from 12 Dec. |
+| Hardening | The node modules follow the image's options: full RELRO, stack protection, fortified libc calls. Still zero compiler warnings. |
+| ASL3's patches to Asterisk | **Found by the tests.** On Buildroot's stock Asterisk a node ignored the `rxchannel` in its own stanza and kept the template's. ASL3's Asterisk package patches the configuration reader; its four `config_c_*` patches for 22.8 and later are now applied (`package/asl3-app-rpt/asterisk-patches/`). The 12 Dec emulation runs did not show it because the test node used the template's channel anyway. |
+| `chan_usrp` | The stock `modules.conf` has `noload = chan_usrp.so`; the node's own module list (phase 3) must load it. It listens on all interfaces and has no setting for that: phase 4 must firewall its port or patch it. |
+| Audio through a link (emulated) | A keyed 1 kHz tone sent into node 1999 over `chan_usrp` comes out of node 1998 over `chan_usrp`, across an IAX2 link: 200 frames sent, about 205 frames with the tone received. This is the path the DVB-T audio bridge will use. |
+
 Not covered by emulation, so still to do on a board (needs your OK): real
 memory and CPU figures, audio quality on a real link, registration with a
 real node number, a 24 h soak. The resident size seen under emulation

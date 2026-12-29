@@ -49,6 +49,17 @@ endef
 ifeq ($(BR2_PACKAGE_ASL3_APP_RPT),y)
 ASTERISK_CONF_OPTS += --with-timerfd
 
+# ASL3 ships Asterisk with fixes to its configuration reader, and its stock
+# configuration relies on them: without the first one a setting in a node
+# stanza does not override the same setting in the template it inherits, so
+# every node keeps the template's rxchannel. Taken unchanged from
+# AllStarLink/asl3-asterisk, tag 22.10.1+asl3-3.10.9-1, debian/patches
+# (the config_c_* entries of series.v22.8).
+define ASL3_APP_RPT_PATCH_ASTERISK
+	$(APPLY_PATCHES) $(@D) $(ASL3_APP_RPT_PKGDIR)/asterisk-patches \*.patch
+endef
+ASTERISK_POST_PATCH_HOOKS += ASL3_APP_RPT_PATCH_ASTERISK
+
 # The root filesystem lives in RAM and /boot is small: build only the Asterisk
 # modules a node loads (modules.keep). Every module category is switched off
 # with Asterisk's menuselect, then the kept modules are switched back on.
