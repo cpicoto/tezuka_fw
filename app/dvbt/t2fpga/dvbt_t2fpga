@@ -76,6 +76,15 @@ start() {
 	bind_drv dma-axi-dmac 7c420000.dma bind
 	bind_drv cf_axi_dds 79024000.cf-ad9361-dds-core-lpc bind
 	bind_drv cf_axi_adc 79020000.cf-ad9361-lpc bind
+	# The transmit driver needs a clock that the receive driver sets up, and does
+	# not always come back before it. Without it the board cannot transmit.
+	n=0
+	while [ ! -e "$DRV/cf_axi_dds/79024000.cf-ad9361-dds-core-lpc" ]; do
+		[ "$n" -lt 5 ] || { printf "no transmit driver, "; ok=0; break; }
+		n=$((n + 1))
+		sleep 1
+		bind_drv cf_axi_dds 79024000.cf-ad9361-dds-core-lpc bind 2> /dev/null
+	done
 	# bit 8 of the receiver's capability register: the hardware decoder is there
 	cap=$(devmem "$RX_CAP" 2> /dev/null)
 	[ "$ok" = 1 ] && [ $((cap & 0x100)) -ne 0 ] || ok=0
