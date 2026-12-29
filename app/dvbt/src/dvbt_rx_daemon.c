@@ -68,9 +68,16 @@ static volatile int g_rx_fine = 1;   // narrow channels: the decimator keeps mor
 // Narrow channels: the receive LO stands this far from the tuned frequency, where the transmitter was found
 // (dvbt_afc.h). Everything that reads the LO back takes it off again (rx_lo_nominal).
 static volatile long long g_rx_afc_hz = 0;
-static long long rx_lo_nominal(long long lo) { return lo - g_rx_afc_hz; }
+// Widths up to 2 MHz: the LO also stands beside the channel, and the FPGA turns the samples back (dvbt_slide.h).
+// Set with the LO; fpga_apply_ctrl gives the step to the FPGA.
+static int                g_rx_slide_ok   = 0;    // CAP_VER bit 10
+static volatile int       g_rx_slide_step = 0;
+static volatile long long g_rx_slide_hz   = 0;
+static long long rx_lo_nominal(long long lo) { return lo - g_rx_afc_hz - g_rx_slide_hz; }
+static long long rx_lo_for(long long freq_hz) { return freq_hz + g_rx_afc_hz + g_rx_slide_hz; }
 static pthread_mutex_t g_rx_lo_mtx = PTHREAD_MUTEX_INITIALIZER;   // held while the LO and g_rx_afc_hz change
 static uint32_t rx_cic_bits_now(void);
+#include "dvbt_slide.h"
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
@@ -243,6 +250,7 @@ static const char* fec_rate_text(void) {
 #define REG_T2_STAT     (0x50 / 4)   // [0] frame_sync, [31:16] P1 symbols found
 #define REG_T2_P1_PEAK  (0x54 / 4)
 #define REG_T2_REC      (0x58 / 4)   // symbol records sent
+#define REG_SLIDE       (0x7C / 4)   // [9:0] signed: 1/1024 of the sample rate (rx_slide.v)
 #define REG_T2_DROP     (0x5C / 4)   // [15:0] FFT frames not turned into a record, [31:16] P1 detections the gate refused
 #define DVBT_MAGIC      0x44564254U
 #define CAP_HW_FEC_BIT  (1U << 2)
@@ -288,6 +296,16 @@ static const char* fec_rate_text(void) {
 // T2_CFG[19:18]: how long the FPGA averages its frequency estimate, in DVB-T too. An older bitstream ignores it.
 static long g_cached_bw_hz_fwd(void);
 static double rx_bw_from_filter(long hz);
+// Read at every tuning, so that a change needs no restart. DVBT_RX_SLIDE_FILE: for the tests
+static int rx_slide_side(void) {
+    const char* e = getenv("DVBT_RX_SLIDE_FILE");
+    char b[16] = "";
+    FILE* f = fopen(e && *e ? e : DVBT_SLIDE_FILE, "r");
+    if (f) { if (!fgets(b, sizeof(b), f)) b[0] = '\0'; fclose(f); }
+    return strncmp(b, "off", 3) == 0 ? 0 : strncmp(b, "down", 4) == 0 ? -1 : 1;
+}
+static int sysfs_read_str(const char* attr, char* out, size_t len);
+static int sysfs_write_str(const char* attr, const char* val);
 static uint32_t cfo_avg_bits(void) { return (uint32_t)dvbt_narrow_cfo_avg(rx_bw_from_filter(g_cached_bw_hz_fwd())) << 18; }
 // [20]: P1 detections at the wrong time (radar pulses) do not move the symbol grid. An older bitstream ignores it too.
 static uint32_t t2_cfg_word(int icfo) { return (1U << 20) | cfo_avg_bits() | (256U << 8) | ((uint32_t)icfo & 0xffU); }
@@ -326,11 +344,14 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // the xfft (fft_aresetn) in reset together, and both restart cleanly.
     if (f->t2_ok) f->regs[REG_T2_CFG] = (f->regs[REG_T2_CFG] & 0x13ffffU) | cfo_avg_bits();
     uint32_t cur = f->regs[REG_CTRL];
-    if ((cur & 1U) && ((cur ^ ctrl) & 0x0FFF0016U)) {   // [2:1] gi_sel, [4] decim3, [16] DVB-T2, [27:17] CIC
+    const uint32_t slide = (uint32_t)g_rx_slide_step & 0x3FFU;
+    const int slide_new = g_rx_slide_ok && f->regs[REG_SLIDE] != slide;
+    if ((cur & 1U) && (((cur ^ ctrl) & 0x0FFF0016U) || slide_new)) {   // [2:1] gi_sel, [4] decim3, [16] DVB-T2, [27:17] CIC
         f->regs[REG_CTRL] = ctrl & ~1U;
         struct timespec ts_off = {0, 2000000L};
         nanosleep(&ts_off, NULL);
     }
+    if (slide_new) f->regs[REG_SLIDE] = slide;
     f->regs[REG_CTRL] = ctrl;
 }
 
@@ -670,6 +691,23 @@ static void tps_status_json(const FpgaCtrl* f, char* out, size_t out_sz, char* n
                  : g_fec_all_rates ? "QPSK 2K (code rates 1/2 to 7/8)" : "QPSK 1/2 and 2/3");
 }
 
+// The LO back on the channel: at the end, for whatever uses the radio next, and at the start, after a daemon that could not
+// do it any more (the FPGA still has its step, and the RF filter tells that nothing else has tuned the radio since)
+static void rx_slide_undo(FpgaCtrl* f) {
+    char lo[32], fs[32], bw[32];
+    g_rx_slide_step = 0;
+    g_rx_slide_hz = 0;
+    if (!g_rx_slide_ok || !f->regs) return;
+    int step = (int)(f->regs[REG_SLIDE] & 0x3FFU);
+    if (step & 0x200) step -= 0x400;
+    if (step == 0) return;
+    if (sysfs_read_str("in_voltage_rf_bandwidth", bw, sizeof(bw)) == 0 && dvbt_slide_bw(strtol(bw, NULL, 10)) > 0.0 &&
+        sysfs_read_str("in_voltage_sampling_frequency", fs, sizeof(fs)) == 0 && sysfs_read_str("out_altvoltage0_RX_LO_frequency", lo, sizeof(lo)) == 0) {
+        snprintf(bw, sizeof(bw), "%lld", strtoll(lo, NULL, 10) - dvbt_slide_hz(step, strtol(fs, NULL, 10)));
+        (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", bw);
+    }
+    f->regs[REG_SLIDE] = 0;
+}
 static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, int fec_auto) {
     memset(f, 0, sizeof(*f));
     f->fd = open("/dev/mem", O_RDWR | O_SYNC);
@@ -707,7 +745,9 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     f->t2_ok     = (cap & CAP_T2_BIT) ? 1 : 0;
     g_rx_narrow  = (cap & 0x200U) ? 1 : 0;   // CAP_VER[9]: CIC decimator for the narrow channels, CTRL[27:17]
     g_rx_cic_low = (g_rx_narrow && (cap & 0x800U)) ? 1 : 0;   // CAP_VER[11]: its shifts for the ratios 2 and 3
+    g_rx_slide_ok = (cap & 0x400U) ? 1 : 0;  // CAP_VER[10]: RX_SLIDE
     f->t2be_ok   = (f->t2_ok && (cap & CAP_T2BE_BIT)) ? 1 : 0;
+    rx_slide_undo(f);
     f->hw_fec_en = (f->hw_fec_ok && want_hw_fec) ? 1 : 0;
     g_fec_all_rates = (f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
     g_fec_qam = (f->qam_ok && f->all_rates_ok && f->hw_fec_en) ? 1 : 0;
@@ -741,6 +781,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
 static void fpga_close(FpgaCtrl* f) {
     if (f->regs) {
         f->regs[REG_CTRL] = 0U; // restore raw IQ bypass
+        rx_slide_undo(f);
         munmap((void*)f->regs, 0x1000);
         f->regs = NULL;
     }
@@ -883,13 +924,15 @@ static long rx_bw_clock_hz(double bw, int std) {   // of the AD9363
 }
 // The RF filter setting also tells which width is tuned (it is read back after a restart). The narrow
 // channels have theirs in DVBT_NARROW: about 400 kHz up to 333 kHz, more for the wider ones.
-static long rx_bw_filter_hz(double bw) {
+static long rx_bw_filter_hz(double bw, int slide) {
+    if (slide && dvbt_slide_find(bw)) return dvbt_slide_find(bw)->filter_hz;
     const dvbt_narrow_t* n = dvbt_narrow_find(bw);
     if (n) return n->filter_hz;
     if (rx_bw_is_fm(bw) || bw == RXAM_BW) return (long)(bw * 1e6);
     return (long)(bw * 1e6 + 500000.5);
 }
 static double rx_bw_from_filter(long hz) {
+    if (dvbt_slide_bw(hz) > 0.0) return dvbt_slide_bw(hz);
     for (size_t i = 0; i < DVBT_NARROW_N; ++i)
         if (labs(hz - DVBT_NARROW[i].filter_hz) < 500L) return DVBT_NARROW[i].bw_mhz;
     if (hz > 9000000L) return hz > 13500000L ? 17.0 : 10.0;     // FM ATV
@@ -1329,8 +1372,9 @@ static void rx_am_fir_back(void) {
 // the sample rate. After -2 and -3 the settings are as before.
 static int ad9361_configure(double freq_mhz, double bw_mhz, int std, const char* gain_mode, int gain_db) {
     long fs_hz = rx_bw_clock_hz(bw_mhz, std);
-    long bw_hz = rx_bw_filter_hz(bw_mhz);
     const int am = std == 3;
+    const int slide = (g_rx_slide_ok && std < 2) ? dvbt_slide_step(bw_mhz, fs_hz, rx_slide_side(), freq_mhz >= 70.0 ? (long long)(freq_mhz * 1e6) : g_cached_freq_hz) : 0;
+    long bw_hz = rx_bw_filter_hz(bw_mhz, slide);
 
     rx_gain_free();     // before another mode is noted below
     const long long was_freq = g_cached_freq_hz;
@@ -1413,17 +1457,23 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, int std, const char*
         (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
 
         // A narrow channel starts at the offset of the last lock; the others need none (the FPGA finds it). AM ATV has a fixed one
-        const long long was_afc = g_rx_afc_hz;
+        const long long was_afc = g_rx_afc_hz, was_slide = g_rx_slide_hz;
+        const int was_step = g_rx_slide_step;
         long long nom = freq_hz;
-        if (nom <= 0 && (was_afc != 0 || dvbt_narrow_find(bw_mhz) || am) &&
+        if (nom <= 0 && (was_afc != 0 || was_slide != 0 || slide != 0 || dvbt_narrow_find(bw_mhz) || am) &&
             sysfs_read_str("out_altvoltage0_RX_LO_frequency", buf, sizeof(buf)) == 0) {
             nom = rx_lo_nominal(strtoll(buf, NULL, 10));
-            if ((am || was_afc == RXAM_LO_HZ) && llabs(nom - g_cached_freq_hz) < 1000) nom = g_cached_freq_hz;    // the LO reads back some Hz off
+            if ((am || was_afc == RXAM_LO_HZ || was_slide != 0) && llabs(nom - g_cached_freq_hz) < 1000) nom = g_cached_freq_hz;    // the LO reads back some Hz off
         }
         g_rx_afc_hz = (nom > 0 && am) ? RXAM_LO_HZ : (nom > 0 && dvbt_narrow_find(bw_mhz)) ? llround(g_rx_ppm * 1e-6 * (double)nom) : 0;
+        g_rx_slide_step = nom > 0 ? slide : 0;
+        g_rx_slide_hz = dvbt_slide_hz(g_rx_slide_step, target_fs);
         if (nom > 0) {
-            snprintf(buf, sizeof(buf), "%lld", nom + g_rx_afc_hz);
-            if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) { g_rx_afc_hz = was_afc; return -1; }
+            snprintf(buf, sizeof(buf), "%lld", rx_lo_for(nom));
+            if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) {
+                g_rx_afc_hz = was_afc; g_rx_slide_hz = was_slide; g_rx_slide_step = was_step;
+                return -1;
+            }
         }
 
         if (gain_mode && gain_mode[0]) {
@@ -2175,7 +2225,7 @@ static void rx_afc_tune(FpgaCtrl* fpga, long long offset_hz) {
         // from the frequency asked for: the LO reads back some Hz off, which would add up over the steps
         long long nom = rx_lo_nominal(strtoll(b, NULL, 10));
         if (llabs(nom - g_cached_freq_hz) < 1000) nom = g_cached_freq_hz;
-        snprintf(b, sizeof(b), "%lld", nom + offset_hz);
+        snprintf(b, sizeof(b), "%lld", nom + g_rx_slide_hz + offset_hz);
         if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", b) == 0) g_rx_afc_hz = offset_hz;
     }
     pthread_mutex_unlock(&g_rx_lo_mtx);
@@ -2909,7 +2959,7 @@ static void* http_worker_fn(void* arg) {
                             }
                             if (g_cached_freq_hz > 0) {
                                 char lo[32];
-                                snprintf(lo, sizeof(lo), "%lld", g_cached_freq_hz + g_rx_afc_hz);
+                                snprintf(lo, sizeof(lo), "%lld", rx_lo_for(g_cached_freq_hz));
                                 (void)sysfs_write_str("out_altvoltage0_RX_LO_frequency", lo);
                             }
                             pthread_mutex_unlock(&g_rx_lo_mtx);
@@ -5658,7 +5708,7 @@ int main(int argc, char** argv) {
             case 'B': {
                 double bm = rx_bw_nearest(atof(optarg));
                 g_cached_fs_hz = rx_bw_clock_hz(bm, 0);
-                g_cached_bw_hz = rx_bw_filter_hz(bm);
+                g_cached_bw_hz = rx_bw_filter_hz(bm, 0);
                 break;
             }
             case 'b': bench_iters = atoi(optarg); break;
