@@ -383,7 +383,7 @@
       </div>
     </div>
 
-    <div class="form-row">
+    <div class="form-row" id="row-bw">
       <label for="f-bw"><span>Channel Bandwidth</span><span id="lbl-cur-fs">--</span></label>
       <select id="f-bw">
         <option value="auto" disabled>Automatic: find bandwidth and standard</option>
@@ -421,6 +421,59 @@
         <option value="dvbt" selected>DVB-T</option>
         <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
       </select>
+    </div>
+
+    <div class="form-row" id="row-fm" style="display:none;">
+      <label for="f-fm-bw"><span>FM ATV</span></label>
+      <div style="display:grid;gap:8px;">
+        <select id="f-fm-bw" title="Receive filter">
+          <option value="17" selected>Filter 17 MHz (normal)</option>
+          <option value="10">Filter 10 MHz (weak signals, no 6.5 MHz sound)</option>
+        </select>
+        <select id="f-fm-line" title="Line standard">
+          <option value="auto" selected>NTSC or PAL: automatic</option>
+          <option value="ntsc">NTSC</option>
+          <option value="pal">PAL</option>
+        </select>
+        <select id="f-fm-sound" title="Sound carrier">
+          <option value="0">No sound</option>
+          <option value="4.5">Sound 4.5 MHz</option>
+          <option value="5.5">Sound 5.5 MHz</option>
+          <option value="6">Sound 6.0 MHz</option>
+          <option value="6.5" selected>Sound 6.5 MHz</option>
+          <option value="7.02">Sound 7.02 MHz</option>
+          <option value="7.2">Sound 7.2 MHz</option>
+        </select>
+        <select id="f-fm-pol" title="Polarity">
+          <option value="normal" selected>Normal polarity</option>
+          <option value="inverted">Inverted polarity</option>
+        </select>
+        <select id="f-fm-width" title="Points per line of the picture">
+          <option value="0" selected>Picture 480 points wide (normal)</option>
+          <option value="352">Picture 352 points wide</option>
+          <option value="720">Picture 720 points wide (too much for this board: it leaves pictures out)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="form-row" id="row-am" style="display:none;">
+      <label for="f-am-line"><span>AM ATV</span></label>
+      <div style="display:grid;gap:8px;">
+        <select id="f-am-line" title="Line standard">
+          <option value="ntsc" selected>NTSC, sound 4.5 MHz</option>
+          <option value="pal">PAL, sound 5.5 MHz</option>
+        </select>
+        <select id="f-am-sound" title="Sound">
+          <option value="true" selected>With sound</option>
+          <option value="false">No sound</option>
+        </select>
+        <select id="f-am-width" title="Points per line of the picture">
+          <option value="0" selected>Picture 480 points wide (normal)</option>
+          <option value="352">Picture 352 points wide</option>
+          <option value="720">Picture 720 points wide (too much for this board: it leaves pictures out)</option>
+        </select>
+        <div style="font-size:12px;color:var(--muted)">The frequency is that of the picture carrier.</div>
+      </div>
     </div>
 
     <div class="form-row">
@@ -958,7 +1011,8 @@ function updateCodec(s) {
     badge.textContent = CODEC_LABEL[codec] || '';
     badge.className = 'badge' + ((codec === 'hevc' && !HEVC_MSE_OK) ? ' warn' : '');
   }
-  const blocked = (codec === 'hevc' && !HEVC_MSE_OK);
+  const fmPic = isAtv(s) && codec === 'mpeg2';     // no browser decodes MPEG-2
+  const blocked = (codec === 'hevc' && !HEVC_MSE_OK) || fmPic;
   if (blocked !== hevcBlocked) {
     hevcBlocked = blocked;
     if (blocked) {
@@ -974,14 +1028,16 @@ function updateCodec(s) {
   const pid = s.video_pid ? ('0x' + Number(s.video_pid).toString(16)) : '--';
   const line = (k, v) => `<div><span style="color:#888">${k}</span> ${v}</div>`;
   note.style.display = 'flex';
-  note.innerHTML =
-    '<div style="font-weight:600;color:#fff">H.265 (HEVC) program</div>' +
+  note.innerHTML = (fmPic
+    ? '<div style="font-weight:600;color:#fff">' + atvName(s) + ' picture (MPEG-2)</div>' +
+      '<div>Browsers cannot decode MPEG-2, so there is no picture here. The signal is received and can be watched in a player such as VLC (the stream is at /stream.ts).</div>'
+    : '<div style="font-weight:600;color:#fff">H.265 (HEVC) program</div>' +
     '<div>This browser cannot decode H.265' + (HEVC_FILE_OK ? ' in a live stream' : '') +
-    ', so there is no picture here. The signal is received and can be watched in a player that has an H.265 decoder (the stream is at /stream.ts).</div>' +
+    ', so there is no picture here. The signal is received and can be watched in a player that has an H.265 decoder (the stream is at /stream.ts).</div>') +
     '<div class="mono" style="font-size:0.8rem;color:#bbb">' +
     line('video PID', pid) + line('TS rate', (s.ts_mbps || 0).toFixed(2) + ' Mbps') +
     line('packets', (s.ok_pkts || 0) + ' ok / ' + (s.bad_pkts || 0) + ' bad') + '</div>';
-  playerInfo.textContent = 'H.265: no decoder in this browser (stream statistics only)';
+  playerInfo.textContent = fmPic ? 'MPEG-2: no decoder in this browser (stream statistics only)' : 'H.265: no decoder in this browser (stream statistics only)';
 }
 
 function destroyPlayerOnly() {
@@ -1101,7 +1157,7 @@ async function applyConfig() {
   msg.textContent = 'Applying configuration...';
   const payload = {
     freq_mhz: freqVal,
-    ...(autoChosen() ? { auto: true } : { bw_mhz: parseFloat(document.getElementById('f-bw').value), standard: document.getElementById('f-std').value, auto: false }),
+    ...(isFm() || isAm() ? { ...(isAm() ? amFields() : fmFields()), auto: false } : autoChosen() ? { auto: true } : { bw_mhz: parseFloat(document.getElementById('f-bw').value), standard: document.getElementById('f-std').value, auto: false }),
     rf_port: parseInt(document.getElementById('f-rx-port')?.value, 10) || 1,
     gain_mode: document.getElementById('f-gmode').value,
     gain_db: parseInt(document.getElementById('f-gain').value, 10)
@@ -1261,7 +1317,45 @@ function limitBwForT2(sel, t2) {
 }
 let autoOk = false;
 function autoChosen() { return document.getElementById('f-bw').value === 'auto'; }
+function isFm() { return document.getElementById('f-std').value === 'fmatv'; }
+function isAm() { return document.getElementById('f-std').value === 'amatv'; }
+// the board's status: analog television, and what it reports about it
+function isAtv(s) { return s.standard === 'fmatv' || s.standard === 'amatv'; }
+function atvName(s) { return s.standard === 'amatv' ? 'AM ATV' : 'FM ATV'; }
+function atvOf(s) { return (s.standard === 'amatv' ? s.am : s.fm) || {}; }
+const AM_IDS = { 'f-am-line': 'line_standard', 'f-am-sound': 'sound', 'f-am-width': 'picture_width' };
+function amFields() {
+  const v = (id) => document.getElementById(id).value;
+  return { standard: 'amatv', am_line_standard: v('f-am-line'), am_sound: v('f-am-sound') === 'true', am_picture_width: Number(v('f-am-width')) };
+}
+const FM_IDS = { 'f-fm-line': 'line_standard', 'f-fm-sound': 'sound_mhz', 'f-fm-pol': 'polarity', 'f-fm-width': 'picture_width' };
+function fmFields() {
+  const v = (id) => document.getElementById(id).value;
+  return { standard: 'fmatv', bw_mhz: Number(v('f-fm-bw')), fm_line_standard: v('f-fm-line'), fm_sound_mhz: Number(v('f-fm-sound')), fm_polarity: v('f-fm-pol'), fm_picture_width: Number(v('f-fm-width')) };
+}
+// each choice is there only when the board has that receiver
+function updateAtvForm(o, std, name, ids) {
+  const sel = document.getElementById('f-std'), sup = !!(o && o.supported), opt = sel.querySelector(`option[value="${std}"]`);
+  if (sup && !opt) sel.add(new Option(name, std));
+  if (!sup && opt) { opt.remove(); syncStdForm(); }
+  if (!sup || stdInit) return;                       // the board's settings once, then the form is the user's
+  for (const [id, k] of Object.entries(ids)) {
+    const el = document.getElementById(id), v = String(o[k]);
+    if ([...el.options].some((x) => x.value === v)) el.value = v;
+  }
+}
+function updateFmForm(s) {
+  updateAtvForm(s.fm, 'fmatv', 'FM ATV (analog)', FM_IDS);
+  updateAtvForm(s.am, 'amatv', 'AM ATV (analog)', AM_IDS);
+  if (stdInit) return;
+  if (s.standard === 'fmatv' && Number(s.bw_mhz) === 10) document.getElementById('f-fm-bw').value = '10';
+}
 function syncStdForm() {
+  const fm = isFm(), am = isAm();
+  document.getElementById('row-bw').style.display = fm || am ? 'none' : '';
+  document.getElementById('row-fm').style.display = fm ? '' : 'none';
+  document.getElementById('row-am').style.display = am ? '' : 'none';
+  if (fm || am) { document.getElementById('f-std').disabled = false; return; }
   limitBwForT2(document.getElementById('f-bw'), document.getElementById('f-std').value === 'dvbt2');
   document.querySelector('#f-bw option[value="auto"]').disabled = !autoOk;
   document.getElementById('f-std').disabled = autoChosen();   // the receiver finds it
@@ -1284,8 +1378,9 @@ function updateStandard(s) {
   const opt = sel.querySelector('option[value="dvbt2"]');
   opt.disabled = !t2.supported;
   opt.textContent = t2.supported ? 'DVB-T2' : 'DVB-T2 (not in this bitstream)';
+  updateFmForm(s);
   // the daemon's standard once, then the form is the user's
-  if (!stdInit && s.standard) { sel.value = (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; syncStdForm(); }
+  if (!stdInit && s.standard) { sel.value = isAtv(s) && atvOf(s).supported ? s.standard : (s.standard === 'dvbt2' && t2.supported) ? 'dvbt2' : 'dvbt'; stdInit = true; syncStdForm(); }
 }
 
 function updateDetected(s) {
@@ -1294,6 +1389,16 @@ function updateDetected(s) {
   const note = document.getElementById('d-note');
   updateStandard(s);
   updateAuto(s);
+  if (isAtv(s)) {
+    const f = atvOf(s), name = atvName(s);
+    set('d-mod', s.standard === 'amatv' ? 'AM' : f.locked ? `FM, ${Number(f.deviation_mhz).toFixed(1)} MHz` : 'FM'); set('d-rate', '--'); set('d-gi', '--');
+    set('d-mode', f.locked ? `${String(f.received_standard).toUpperCase()}${f.colour ? '' : ', no colour'}` : '--');
+    set('tps-src', f.locked ? 'from the picture' : 'searching');
+    note.textContent = f.note || (f.locked
+      ? `${name}: ${f.width}x${f.height}, ${f.pictures} pictures` + (f.pictures_left_out ? `, ${f.pictures_left_out} left out` : '') + '.'
+      : f.line_locked ? `${name}: lines found, looking for the picture.` : `${name}: looking for a picture.`);
+    return;
+  }
   if (s.standard === 'dvbt2') {
     // DVB-T2: everything comes from the L1 signalling of the signal
     const t2 = s.t2 || {};
@@ -1344,8 +1449,9 @@ function updateDetected(s) {
 // they only ever count up (and start from an arbitrary value), so only their change over a window means anything.
 const qualHist = [];
 function updateQuality(s) {
-  const mer = (s.standard === 'dvbt2' && s.t2) ? Number(s.t2.mer_db) : Number(s.mer_db), snr = Number(s.snr_est_db);
+  const mer = isAtv(s) ? Number(atvOf(s).snr_db) : (s.standard === 'dvbt2' && s.t2) ? Number(s.t2.mer_db) : Number(s.mer_db), snr = Number(s.snr_est_db);
   const merEl = document.getElementById('s-mer');
+  merEl.previousElementSibling.textContent = isAtv(s) ? 'Picture S/N' : 'MER';
   if (isFinite(mer) && mer > 0) merEl.textContent = `${mer.toFixed(1)} dB`;
   else if (isFinite(snr) && snr > 0) merEl.textContent = `~${snr.toFixed(1)} dB`;
   else merEl.textContent = '--';
@@ -1568,10 +1674,16 @@ async function pollStatus() {
     document.getElementById('b-arch').textContent = s.arch || 'FEC';
 
     if (s.fpga && s.fpga.present) {
-      setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
-      setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
+      const fm = isAtv(s) ? atvOf(s) : null;
+      if (fm) {
+        setBadge('b-gi', fm.line_locked ? 'LINES LOCKED' : 'LINE SEARCH', fm.line_locked ? 'ok' : 'warn');
+        setBadge('b-eq', fm.locked ? 'PICTURE LOCKED' : 'PICTURE SEARCH', fm.locked ? 'ok' : 'warn');
+      } else {
+        setBadge('b-gi', s.fpga.gi_locked ? 'GI LOCKED' : 'GI SEARCH', s.fpga.gi_locked ? 'ok' : 'warn');
+        setBadge('b-eq', s.fpga.eq_locked ? 'EQ LOCKED' : 'EQ SEARCH', s.fpga.eq_locked ? 'ok' : 'warn');
+      }
       const effFs = s.fpga.decim3 ? (s.fs_hz / 3.0) : s.fs_hz;
-      const totalCfo = s.standard === 'dvbt2' ? (s.cfo_hz || 0) : s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
+      const totalCfo = fm ? Number(fm.cfo_hz) || 0 : s.standard === 'dvbt2' ? (s.cfo_hz || 0) : s.fpga.icfo_bins * (effFs / 2048.0) + s.fpga.fcfo_hz;
       document.getElementById('s-cfo').textContent = `${totalCfo >= 0 ? '+' : ''}${(totalCfo/1000).toFixed(2)} kHz`;
       document.getElementById('s-fpga').textContent = `sh=${s.fpga.agc_shift} / ${s.fpga.icfo_bins >= 0 ? '+' : ''}${s.fpga.icfo_bins}b${s.fpga.decim3 ? ' / 3x' : ''}`;
     } else {
@@ -1597,7 +1709,7 @@ async function pollStatus() {
       }
     }
 
-    if (Number(s.bw_mhz) > 0) lastBwMhz = Number(s.bw_mhz);
+    if (Number(s.bw_mhz) > 0 && !isAtv(s)) lastBwMhz = Number(s.bw_mhz);
     if (s.freq_hz > 0) {
       document.getElementById('lbl-cur-freq').textContent = `${(s.freq_hz/1e6).toFixed(3)} MHz`;
       const d3Tag = (s.fpga && s.fpga.decim3) ? ' (3x FIR)' : '';
@@ -1618,6 +1730,7 @@ async function pollStatus() {
         if (initializedForm) { stdInit = false; updateStandard(s); }   // changed by another program: take its standard with the bandwidth
         const bwSel = document.getElementById('f-bw');
         if (s.auto && s.auto.enabled) bwSel.value = 'auto';
+        else if (isAtv(s)) { /* the DVB width stays for later */ }
         else if ([...bwSel.options].some(o => o.value === String(s.bw_mhz))) bwSel.value = String(s.bw_mhz);
         else if ((s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000) document.getElementById('f-bw').value = '2';
         else if (s.fs_hz < 5500000) document.getElementById('f-bw').value = '4';

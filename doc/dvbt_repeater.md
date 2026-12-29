@@ -18,6 +18,12 @@ Developer and API details: [dvbt_repeater_dev.md](dvbt_repeater_dev.md).
    code rate take the place of modulation and FEC. The received signal can be
    DVB-T or DVB-T2 as well, chosen in the Receive card; DVB-T2 up to 6 MHz wide
    (16-QAM up to 4 MHz, QPSK at 5 and 6 MHz).
+   **Automatic** as the receive bandwidth lets the receiver find the width and the
+   standard by itself. The narrow channels (62.5 to 667 kHz) are in both lists when
+   the FPGA file has them. The narrow channels, 2 and 6 MHz, and with a newer FPGA
+   file 1 MHz, work together in any combination; other widths only with the same width
+   on both sides, because both directions share one sample clock. The program is not
+   coded again: it must fit in the transmitted channel.
    The two channels must not overlap. The RF ports default to RX1 and TX1;
    a port you change is remembered in that browser.
 2. Press **Start Repeater**. The page turns the multiplexer on, arms the

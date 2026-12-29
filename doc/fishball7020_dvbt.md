@@ -18,5 +18,8 @@ web pages and the updates.
 | FPGA | `board/tezuka/fishball7020/bitstream/dvbt.xsa`, built from `fpga/dvbt` with `BOARD=fishball7020`. The DVB-S2 modulator and the DVB-S2 symbol front end of the stock design are left out to make room |
 | SD card | all files of `sdimg/` on a FAT32 card; the board has no other boot source for this image |
 
+FM and AM ATV work as on the LibreSDR, with an FPGA file built with `DVBT_FM=1`: see [libre_dvbt.md](libre_dvbt.md#fm-atv).
+For AM ATV the amplifier must stay linear.
+
 **Boards with a power amplifier:** on some versions of this board the amplifier is always on. Start with a high
 attenuation, and never connect TX to a receive input without attenuators.
