@@ -58,6 +58,9 @@ rx_device() {
 			drv $C "${chip##*/}" unbind
 			drv $C "${chip##*/}" bind
 			tx_mute
+			# its output pins (PTT, LNB supply) were set earlier in the boot and are lost with the chip driver
+			echo 0x26 0x10 > /sys/kernel/debug/iio/iio:device0/direct_reg_access 2>/dev/null
+			[ -x /root/lnb_config.sh ] && /root/lnb_config.sh > /dev/null 2>&1
 			# the kernel may have done this already when the chip came back
 			[ -e "$P/drivers/cf_axi_dds/${tx##*/}" ] || drv $P/drivers/cf_axi_dds "${tx##*/}" bind
 		fi
