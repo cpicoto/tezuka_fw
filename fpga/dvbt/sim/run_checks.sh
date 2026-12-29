@@ -374,6 +374,24 @@ if [ $t2rx_ready = 1 ]; then
   t2rx_check q256  "input 12 dB lower (100 LSB RMS)" --level 100
   t2rx_check q64   "input 5 dB higher (700 LSB RMS, clipping at 2047)" --level 700
 
+  # P1 found 3 to 11 samples earlier than on a clean signal, as filters and echoes do: at GI 1/16 one of these places
+  # is the one where an FFT window would start, and no window may start inside a P1
+  mkdir -p "$T/p1at"
+  "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2rx_p1at.cf32" --mod 0 --rate 0 --gi 1 --pp 4 --symbols 24 --frames 7 >"$T/t2rx_sig_p1at.log" 2>&1 || bad "t2_tx_model p1at"
+  p1at() {   # <samples after the peak>
+    local w="$T/p1at/$1"; mkdir -p "$w"
+    sed "s/age == 11'd127/age == 11'd$1/" rtl/dvbt2_p1_detect.v >"$w/dvbt2_p1_detect.v"
+    grep -q "age == 11'd$1" "$w/dvbt2_p1_detect.v" || return 1
+    vb --Mdir "$w/o" --top-module dvbt2_rx_core -CFLAGS "-std=c++20 -I$Z/include -I$Z/src" -LDFLAGS -lpthread \
+      ${T2RX/rtl\/dvbt2_p1_detect.v/$w\/dvbt2_p1_detect.v} "$D/sim/tb_t2_rx_core.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$w/build.log" 2>&1 || return 1
+    "$w/o/tb" "$T/t2rx_p1at.cf32" --ref "$T/t2rx_in.ts" --gi 1 --frames 5 --snr 25 >"$w/run.log" 2>&1
+  }
+  p1bad=""
+  for a in 116 118 119 120 121 122 124; do p1at $a || p1bad="$p1bad $a"; done
+  [ -z "$p1bad" ] && ok "T2 RX, QPSK 1/2 GI 1/16: every frame decodes with the P1 found up to 11 samples early" \
+    || bad "T2 RX, GI 1/16, P1 found early: frames lost at$p1bad ($T/p1at)"
+  rm -f "$T/t2rx_p1at.cf32"
+
   # no signal: noise alone must give no P1 and no record
   python3 -c "import sys, numpy as np; r = np.random.default_rng(7); (r.standard_normal(600000) * 0.7).astype(np.float32).tofile(sys.argv[1])" "$T/t2rx_noise.cf32"
   for g in 0 3; do

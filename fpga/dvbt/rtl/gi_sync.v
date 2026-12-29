@@ -451,7 +451,10 @@ module gi_sync #(
     wire [11:0] w_idx       = t2_mode ? e_cnt : s5_idx;
     wire        w_at_begin  = (w_idx == win_begin);
     wire        w_in_win    = (w_idx >= win_begin) && (w_idx <= win_end);
-    wire        t2_start_ok = e_valid && t2_fsync && !fs_pre && !p1_hold && !e_jump_pend && !jump_d1 && !jump_req;
+    // p1_jump itself too: p1_hold is off in that clock and jump_req not on yet. At GI 1/16 the window position
+    // inside the P1 is a few samples before the jump. A window started there delays the new grid by its length,
+    // and the symbols of the whole frame are counted one too late.
+    wire        t2_start_ok = e_valid && t2_fsync && !fs_pre && !p1_hold && !p1_jump && !e_jump_pend && !jump_d1 && !jump_req;
     wire        w_start     = s5_locked && w_at_begin && (!t2_mode || t2_start_ok);
     wire        w_en        = t2_mode ? (s5_locked && (win_active || w_start) && w_in_win)
                                       : (s5_locked && (emit_en || w_at_begin) && w_in_win);

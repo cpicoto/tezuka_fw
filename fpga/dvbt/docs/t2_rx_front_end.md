@@ -69,6 +69,10 @@ see Checks). Three additions:
   the symbols are numbered from 0 from there (`sym_tag`, given with each FFT window). The grid
   itself comes from the guard interval correlation of the frames before and is exact; the P1
   position only has to be right to within half a symbol. No FFT window is sent for the P1.
+  The clock of `p1_jump` itself blocks a window start too: at GI 1/16 the window position inside
+  the P1 is 7 samples before the jump on a clean signal, and FPGA files built before this was
+  added lose frames at GI 1/16 when filters move the P1 peak there (1.7 to 6 MHz, up to 2 of 3 frames
+  on the air).
 - While `p1_hold` is high the tracker does not update (the P1 has no guard interval), and a
   timing slip the tracker asks for is applied at the next P1, not inside a frame.
 
