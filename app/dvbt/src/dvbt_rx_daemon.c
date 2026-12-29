@@ -1143,6 +1143,12 @@ static void rx_last_rate_hint(const RxLastLock* l) {
 
 // On loss of signal: if the receiver is on the saved channel, point the FEC rate
 // search at the saved code rate (the search stays on, so another rate still locks)
+// On a channel received before, a narrow one stays on the saved code rate. The search gives each rate 32768 soft
+// pairs: 0.64 s at 62.5 kHz, and 8 s until the right one has its turn again if that was too soon after the lock.
+// If the transmitter has another rate now, the TPS says so before that.
+static int rx_last_fec_auto(const FpgaCtrl* f, double bw_mhz) {
+    return (bw_mhz < 0.95 && f->tps_ok) ? 0 : f->fec_auto_default;
+}
 static void rx_last_hint_current(FpgaCtrl* f) {
     long long cf;
     double cbw;
@@ -1150,7 +1156,9 @@ static void rx_last_hint_current(FpgaCtrl* f) {
     RxLastLock last = {0};
     if (!rx_last_for(cf, cbw, &last)) return;
     int code_now = (g_fec_code_tps >= 2) ? g_fec_code_tps : g_fec_rate_23;
-    if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0)) return;
+    const int fec_auto = f ? rx_last_fec_auto(f, cbw) : 0;
+    if (code_now == last.code && g_constel == (g_fec_qam ? last.constel : 0) && (!f || f->fec_auto == fec_auto)) return;
+    if (f) f->fec_auto = fec_auto;
     rx_last_rate_hint(&last);
     if (f && f->regs) fpga_apply_ctrl(f, f->gi_sel, f->decim3);
 }
@@ -2910,7 +2918,7 @@ static void* http_worker_fn(void* arg) {
                                     last.gi, last.code, dvbt_tps_const_str(g_constel));
                         }
                         if (w->fpga && w->fpga->regs) {
-                            w->fpga->fec_auto = w->fpga->fec_auto_default;   // new channel: TPS starts over
+                            w->fpga->fec_auto = use_last ? rx_last_fec_auto(w->fpga, bw_i) : w->fpga->fec_auto_default;   // new channel: TPS starts over
                             fpga_apply_ctrl(w->fpga, gi_sel, decim3);
                         }
                         g_gi_search_restart = 1;
