@@ -43,7 +43,7 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 vb() { $V "$@" || $V "$@"; }
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
-    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
+    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_p1_gate.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
 TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/cic_interp.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
@@ -64,6 +64,9 @@ for g in 1 0; do
 done
 verilator --lint-only -Wall -Irtl -GENABLE_T2=0 -GFFT_IN_BITREV=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_bitrev_not2.log" 2>&1 \
   && ok "lint RX (without the T2 front end, FFT_IN_BITREV=1)" || { bad "lint RX (without the T2 front end, FFT_IN_BITREV=1)"; head -20 "$T/lint_rx_bitrev_not2.log"; }
+
+# 1b. DVB-T2: P1 detections at the wrong time are refused (docs/t2_rx_front_end.md, dvbt2_p1_gate.v)
+bash "$D/sim/run_p1_gate.sh" >"$T/p1_gate.log" 2>&1 && ok "dvbt2_p1_gate: $(grep -c '^PASS' "$T/p1_gate.log") cases" || { bad "dvbt2_p1_gate"; tail -20 "$T/p1_gate.log"; }
 
 # 2. FEC benches
 vb --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \

@@ -55,6 +55,7 @@ module dvbt_rx_core #(
     input  wire [1:0]  cfo_avg,      // averaging of the frequency estimate, see gi_sync.v
     input  wire signed [7:0] t2_icfo,   // T2: whole carriers of frequency offset to take out
     input  wire [9:0]  t2_p1_thr,    // T2: P1 detection threshold (256)
+    input  wire        t2_p1_gate,   // T2: refuse P1 detections at the wrong time (dvbt2_p1_gate.v)
     // T2 hardware back end: what software asks for (the cfg_* inputs of dvbt2_rx_be). They may
     // change at any time: the sequencer below takes the back end down, applies them and arms it again.
     input  wire        be_enable,
@@ -122,6 +123,7 @@ module dvbt_rx_core #(
     output wire [15:0] t2_p1_count,     // P1 symbols detected
     output wire [31:0] t2_p1_peak,      // P1 correlation at the last one, in units of mean power / 256
     output wire [31:0] t2_rec_count,    // records sent
+    output wire [15:0] t2_p1_refused,   // P1 detections not used (t2_p1_gate)
     output wire [15:0] t2_drop_count,   // FFT frames not turned into a record
 
     // DVB-T2 hardware back end status (all 0 without ENABLE_T2_BE)
@@ -190,6 +192,7 @@ module dvbt_rx_core #(
 
     generate
         if (ENABLE_T2 != 0) begin : gen_t2
+            wire p1_hold_raw, p1_strobe_raw;
             dvbt2_p1_detect u_p1 (
                 .clk       (clk),
                 .rst_n     (t2_rst_n),
@@ -197,11 +200,25 @@ module dvbt_rx_core #(
                 .in_i      (gi_in_i),
                 .in_q      (gi_in_q),
                 .thr       (t2_p1_thr),
-                .p1_hold   (p1_hold),
-                .p1_strobe (p1_strobe),
+                .p1_hold   (p1_hold_raw),
+                .p1_strobe (p1_strobe_raw),
                 .p1_peak   (t2_p1_peak),
                 .p1_count  (t2_p1_count)
             );
+            /* verilator lint_off PINCONNECTEMPTY */
+            dvbt2_p1_gate u_p1_gate (
+                .clk        (clk),
+                .rst_n      (t2_rst_n),
+                .in_valid   (gi_in_valid),
+                .enable     (t2_p1_gate),
+                .hold_in    (p1_hold_raw),
+                .strobe_in  (p1_strobe_raw),
+                .hold_out   (p1_hold),
+                .strobe_out (p1_strobe),
+                .armed      (),
+                .refused    (t2_p1_refused)
+            );
+            /* verilator lint_on PINCONNECTEMPTY */
 
             // Channel estimate from the P2 pilots, division by it, symbol records
             dvbt2_eq #(
@@ -223,7 +240,7 @@ module dvbt_rx_core #(
             assign t2_frame_sync = gi_t2_fsync & t2_on;
         end else begin : gen_no_t2
             /* verilator lint_off UNUSEDSIGNAL */
-            wire unused_t2 = t2_mode ^ (^t2_icfo) ^ (^t2_p1_thr) ^ gi_sym_start ^ (^gi_sym_tag) ^
+            wire unused_t2 = t2_mode ^ (^t2_icfo) ^ (^t2_p1_thr) ^ t2_p1_gate ^ gi_sym_start ^ (^gi_sym_tag) ^
                              gi_t2_fsync ^ t2_rst_n;
             /* verilator lint_on UNUSEDSIGNAL */
             assign p1_hold       = 1'b0;
@@ -234,6 +251,7 @@ module dvbt_rx_core #(
             assign t2_p1_count   = 16'd0;
             assign t2_p1_peak    = 32'd0;
             assign t2_rec_count  = 32'd0;
+            assign t2_p1_refused = 16'd0;
             assign t2_drop_count = 16'd0;
         end
     endgenerate

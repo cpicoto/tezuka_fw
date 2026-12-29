@@ -205,7 +205,7 @@ typedef struct {
     int active;                 // rx_t2_run is running
     dvbt2_demod_status_t st;
     int icfo, frame_sync;
-    uint32_t p1_count, fpga_records, fpga_dropped;
+    uint32_t p1_count, p1_refused, fpga_records, fpga_dropped;
     int be_file;                // the input is a recording of the back end's stream (-H)
     int be_on;                  // the stream in use is the hardware back end's
     uint32_t be_hw_broken, be_hw_p2_dropped, be_hw_flags;   // the back end's own status (t2be_read_status)
@@ -239,11 +239,11 @@ static const char* fec_rate_text(void) {
 #define REG_TPS_LO      (0x40 / 4)
 #define REG_TPS_MID     (0x44 / 4)
 #define REG_TPS_STAT    (0x48 / 4)
-#define REG_T2_CFG      (0x4C / 4)   // [7:0] whole carriers of offset (signed), [17:8] P1 threshold, [19:18] dvbt_narrow_cfo_avg
+#define REG_T2_CFG      (0x4C / 4)   // [7:0] whole carriers of offset (signed), [17:8] P1 threshold, [19:18] dvbt_narrow_cfo_avg, [20] P1 gate
 #define REG_T2_STAT     (0x50 / 4)   // [0] frame_sync, [31:16] P1 symbols found
 #define REG_T2_P1_PEAK  (0x54 / 4)
 #define REG_T2_REC      (0x58 / 4)   // symbol records sent
-#define REG_T2_DROP     (0x5C / 4)   // [15:0] FFT frames not turned into a record
+#define REG_T2_DROP     (0x5C / 4)   // [15:0] FFT frames not turned into a record, [31:16] P1 detections the gate refused
 #define DVBT_MAGIC      0x44564254U
 #define CAP_HW_FEC_BIT  (1U << 2)
 #define CAP_MER_BIT     (1U << 3)
@@ -289,7 +289,8 @@ static const char* fec_rate_text(void) {
 static long g_cached_bw_hz_fwd(void);
 static double rx_bw_from_filter(long hz);
 static uint32_t cfo_avg_bits(void) { return (uint32_t)dvbt_narrow_cfo_avg(rx_bw_from_filter(g_cached_bw_hz_fwd())) << 18; }
-static uint32_t t2_cfg_word(int icfo) { return cfo_avg_bits() | (256U << 8) | ((uint32_t)icfo & 0xffU); }
+// [20]: P1 detections at the wrong time (radar pulses) do not move the symbol grid. An older bitstream ignores it too.
+static uint32_t t2_cfg_word(int icfo) { return (1U << 20) | cfo_avg_bits() | (256U << 8) | ((uint32_t)icfo & 0xffU); }
 
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
@@ -323,7 +324,7 @@ static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     // lock with MER near 0 dB). Seen on a PlutoSky R2 with the blind GI search. So for
     // those changes the core is disabled for 2 ms first: enable = 0 holds the core and
     // the xfft (fft_aresetn) in reset together, and both restart cleanly.
-    if (f->t2_ok) f->regs[REG_T2_CFG] = (f->regs[REG_T2_CFG] & 0x3ffffU) | cfo_avg_bits();
+    if (f->t2_ok) f->regs[REG_T2_CFG] = (f->regs[REG_T2_CFG] & 0x13ffffU) | cfo_avg_bits();
     uint32_t cur = f->regs[REG_CTRL];
     if ((cur & 1U) && ((cur ^ ctrl) & 0x0FFF0016U)) {   // [2:1] gi_sel, [4] decim3, [16] DVB-T2, [27:17] CIC
         f->regs[REG_CTRL] = ctrl & ~1U;
@@ -1728,7 +1729,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              ",\"auto\":%s,\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"active\":%s,\"locked\":%s,"
              "\"modulation\":\"%s\",\"rate\":\"%s\",\"lite\":%s,\"gi\":\"1/%d\",\"pp\":%d,\"rotated\":%s,"
              "\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d,\"frame_idx\":%d,\"cell_id\":%d,\"network_id\":%d,"
-             "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,"
+             "\"t2_system_id\":%d,\"mer_db\":%.1f,\"icfo\":%d,\"frame_sync\":%s,\"p1_count\":%u,\"p1_refused\":%u,"
              "\"fpga_records\":%u,\"fpga_dropped\":%u,\"frames\":%u,\"frames_bad\":%u,\"frames_broken\":%u,"
              "\"frames_skipped\":%u,\"records\":%llu,\"resyncs\":%u,\"l1_decodes\":%u,"
              "\"l1_ok\":%u,\"l1_fail\":%u,\"mode_changes\":%u,\"blocks\":%llu,\"bad_blocks\":%llu,"
@@ -1741,7 +1742,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
              lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->cfg.ti_blocks : 0, lk ? d->l1.frame_idx : 0,
              lk ? d->cfg.cell_id : 0, lk ? d->cfg.network_id : 0, lk ? d->cfg.t2_system_id : 0,
-             (lk && d->frames) ? (double)d->mer_db : -99.0, s.icfo, s.frame_sync ? "true" : "false", s.p1_count,
+             (lk && d->frames) ? (double)d->mer_db : -99.0, s.icfo, s.frame_sync ? "true" : "false", s.p1_count, s.p1_refused,
              s.fpga_records, s.fpga_dropped, d->frames, d->frames_bad, d->frames_broken,
              d->frames_skipped, (unsigned long long)d->records, d->resyncs, d->l1_decodes, d->l1_ok, d->l1_fail,
              d->mode_changes, (unsigned long long)d->blocks, (unsigned long long)d->bad_blocks,
@@ -5497,6 +5498,7 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                 g_t2_snap.p1_count = t2s >> 16;
                 g_t2_snap.fpga_records = fpga->regs[REG_T2_REC];
                 g_t2_snap.fpga_dropped = fpga->regs[REG_T2_DROP] & 0xffffU;
+                g_t2_snap.p1_refused = fpga->regs[REG_T2_DROP] >> 16;
             }
             pthread_mutex_unlock(&g_t2_mtx);
         }
