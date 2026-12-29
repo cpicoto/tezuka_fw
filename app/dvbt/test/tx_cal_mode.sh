@@ -1,8 +1,13 @@
 #!/bin/bash
 # The driver of the radio chip must not calibrate the transmitter by itself while that is off: it switches the TX LO on
 # for it (a burst on the air). Checks the mode the transmit daemon and the start script leave, against a directory in
-# place of the driver's settings. Needs root (unshare), python3 and curl. Use: make all && sudo test/tx_cal_mode.sh
-[ -n "$TX_CAL_NS" ] || exec env TX_CAL_NS=1 unshare -mnpf --mount-proc bash "$0" "$@"
+# place of the driver's settings, and that no source sets another one. See doc/tx_calibration_bursts.md.
+# Needs python3, curl and unshare (root, or a system that lets users make namespaces). Use: make all && test/tx_cal_mode.sh
+if [ -z "$TX_CAL_NS" ]; then
+    [ "$(id -u)" = 0 ] && U= || U=-r
+    unshare $U -mnpf --mount-proc true || { echo "FAIL tx_cal_mode.sh: no namespace here, run it as root"; exit 1; }
+    exec env TX_CAL_NS=1 unshare $U -mnpf --mount-proc bash "$0" "$@"
+fi
 cd "$(dirname "$0")/.." || exit 1
 mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /tmp && mount -t tmpfs none /sys/bus || exit 1
 python3 - <<'P' || exit 1
@@ -25,5 +30,10 @@ echo auto > $D/calib_mode                       # as another radio program may l
 [ "$(req /api/admin/sdr_mode '{"armed":true}')" = 200 ] || { echo "FAIL arm request"; fail=1; }
 is "armed again"
 kill $TX; wait $TX 2>/dev/null
+
+# every line of code that writes the mode, in the program sources and in what goes into the image
+W=$(grep -rnE '(write|>).*calib_mode|calib_mode.*(auto|manual)' src ../../package/dvbt ../../board/tezuka/common --include='*.c' --include='*.h' \
+    --include='*.sh' --include='S[0-9]*' | grep -vE 'manual_tx_quad|"?tx_quad')
+[ -z "$W" ]; if [ $? = 0 ]; then echo "PASS no source sets another mode"; else echo "FAIL another mode is set: $W"; fail=1; fi
 [ $fail = 0 ] && echo "ALL PASS" || echo "FAILED"
 exit $fail

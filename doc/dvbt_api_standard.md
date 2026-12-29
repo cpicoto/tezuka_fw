@@ -409,6 +409,9 @@ picture breaks up.
 `app/dvbt/test/tx_keying.sh` runs the transmit daemon on a PC, with a pipe in place of the radio: a stop while the input
 goes on, and RTMP publishers that change between H.264 and H.265.
 
+`app/dvbt/test/tx_cal_mode.sh` (in `make test`) and `app/dvbt/test/tx_off_bursts.py` (two boards) check that a board that is off
+the air sends nothing while its receiver searches, see [tx_calibration_bursts.md](tx_calibration_bursts.md).
+
 `app/dvbt/test/fm_tx.sh` does the same for FM and AM ATV, and `app/dvbt/test/fm_src.sh` checks its picture decoder with ffmpeg.
 `app/dvbt/test/fm_rx.sh` checks FM and AM ATV reception: the decoder with noise and other faults, and the receive daemon.
 
