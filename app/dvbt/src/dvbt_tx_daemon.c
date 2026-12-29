@@ -4862,6 +4862,8 @@ static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
 
+#include "dvbt_asl.h"
+
 // The automatic control claim of whoever started the transmitter lives as long as the transmission.
 // Armed in standby (waiting for a stream, the resting state of a station) is not a transmission:
 // the claim is not renewed there and runs out by itself, so nobody holds an idle board.
@@ -6299,6 +6301,8 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
                 send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
+            } else if (strncmp(path, "/api/asl/", 9) == 0) {
+                if (asl_handle(cfd, method, path, body, client_ip, req_user, req_role)) continue;   // its thread owns cfd now
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/devices") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");

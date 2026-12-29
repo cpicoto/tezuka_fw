@@ -79,6 +79,7 @@ SOURCES = [
     ('jsx', 'tsanalyzer.jsx'),
     ('jsx', 'rftest.jsx'),
     ('jsx', 'dvbt.jsx'),
+    ('jsx', 'allstar.jsx'),
     ('jsx', 'app.jsx'),
 ]
 

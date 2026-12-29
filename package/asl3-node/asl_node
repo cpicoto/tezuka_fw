@@ -5,6 +5,7 @@
 #   asl_node check          read the settings and say what is wrong with them
 #   asl_node start|stop|restart|status
 #   asl_node cli <command>  one Asterisk console command, e.g. rpt localnodes
+#   asl_node json ...       the same for the dashboard, see "for the dashboard" below
 #
 # Settings: /boot/asl/node.conf (see /usr/share/asl3-node/node.conf.example) and,
 # all optional, rpt.local.conf, iax.local.conf and ext.local.conf next to it,
@@ -36,6 +37,7 @@ err() { echo "asl_node: $1" >&2; NERR=$((NERR + 1)); }
 
 # The file is read as text, never run as a shell script: it sits on a FAT card.
 # Windows line ends, a byte order mark and quotes around a value are accepted.
+# read_settings <file>
 read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
@@ -60,7 +62,7 @@ read_settings() {
 		REGISTRAR) REGISTRAR=$val ;;
 		*) err "unknown setting in node.conf: $key" ;;
 		esac
-	done < "$CONF/node.conf"
+	done < "$1"
 
 	# Every value ends up in an Asterisk file, so only harmless characters pass.
 	case "$NODE" in
@@ -94,7 +96,7 @@ read_settings() {
 
 settings_or_exit() {
 	[ -f "$CONF/node.conf" ] || { echo "asl_node: no $CONF/node.conf, the node is off" >&2; exit 3; }
-	read_settings || exit 1
+	read_settings "$CONF/node.conf" || exit 1
 }
 
 # local_part <file>: the user's own additions, with Unix line ends
@@ -261,7 +263,236 @@ stop() {
 # shellcheck disable=SC2086
 cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
 
+# ------------------------------------------------------------ for the dashboard
+
+# dvbt_tx_daemon (/api/asl/..., app/dvbt/src/dvbt_asl.h) runs these. Each writes
+# one line of JSON to standard output:
+#
+#   json status              what the node is doing and its links
+#   json config              the settings; of the password only whether there is one
+#   json connect <node> <transceive|monitor>
+#   json disconnect <node>
+#   json start|stop|restart
+#   json set                 KEY=value lines on standard input, written to node.conf
+#
+# Exit status: 0 done, 1 refused (wrong value), 3 the node is off, 4 it did not work.
+
+# Only characters that need no escaping: names of links come from other nodes.
+clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9 .,:;/@()_=+*<>-' ' '; }
+json_fail() { printf '{"ok":false,"error":"%s"}\n' "$(clean "$2")"; exit "$1"; }
+yesno() { if [ "$1" = yes ]; then printf true; else printf false; fi; }
+
+# The console waits for ever when Asterisk hangs.
+# shellcheck disable=SC2086
+quick() { timeout 5 $AST -C "$ETC/asterisk.conf" -rx "$*" 2> /dev/null; }
+
+# load_settings: 0 usable, 1 wrong (PROBLEM says why), 3 no node.conf
+load_settings() {
+	PROBLEM=
+	[ -f "$CONF/node.conf" ] || return 3
+	read_settings "$CONF/node.conf" 2> /dev/null && return 0
+	PROBLEM=$(clean "$(read_settings "$CONF/node.conf" 2>&1 | sed 's/^asl_node: //; s/$/;/' | tr '\n' ' ')")
+	PROBLEM=${PROBLEM%"${PROBLEM##*[! ;]}"}
+	return 1
+}
+
+json_status() {
+	load_settings; have=$?
+	up=false; ! running || up=true
+	configured=true; [ $have != 3 ] || configured=false
+	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,' \
+		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")"
+	{
+		if [ $up = true ] && [ $have = 0 ]; then
+			quick "rpt xnode $NODE"
+			quick "core show uptime seconds"
+			quick "rpt show registrations"
+		fi
+	} | awk '
+		function clean(s) { gsub(/[^A-Za-z0-9.:_()-]/, "", s); return s }
+		$NF == "ESTABLISHED" || $NF == "CONNECTING" {
+			# name, peer (may be missing, or run into a long name), reconnects, direction, time, state
+			if (NF < 5) next
+			n++; name[n] = $1; peer[n] = (NF > 5 ? $(NF - 4) : "")
+			dir[n] = tolower($(NF - 2)); up[n] = $(NF - 1); state[n] = $NF
+			next
+		}
+		/^RPT_ALINKS=/ {
+			# count,NAMEmk,...: m = T, R, L or C (connecting), k = K while it is talking
+			m = split(substr($0, 12), a, ",")
+			for (i = 2; i <= m; i++) {
+				k = substr(a[i], 1, length(a[i]) - 2)
+				mode[k] = substr(a[i], length(a[i]) - 1, 1); talk[k] = substr(a[i], length(a[i]))
+			}
+			next
+		}
+		/^RPT_RXKEYED=/ { rx = substr($0, 13); next }
+		/^RPT_TXKEYED=/ { tx = substr($0, 13); next }
+		/^tel_mode=/ { ready = 1; next }
+		/^(<NONE>|[TRCL][A-Za-z0-9-]+(, [TRCL][A-Za-z0-9-]+)*)$/ && !ready {
+			if ($0 != "<NONE>") total = split($0, net, /, /)
+			next
+		}
+		/^System uptime: / { secs = $3 + 0; next }
+		/ Not Registered$/ { reg = "waiting"; next }
+		/ Registered$/ { reg = "registered"; next }
+		END {
+			printf "\"ready\":%s,\"uptime_s\":%d,\"registration\":\"%s\",", ready ? "true" : "false", secs, reg == "" ? "none" : reg
+			printf "\"receiving\":%s,\"sending\":%s,\"links\":[", rx == 1 ? "true" : "false", tx == 1 ? "true" : "false"
+			for (i = 1; i <= n; i++) {
+				k = name[i]
+				if (!(k in mode)) for (j in mode) if (index(k, j) == 1) k = j
+				w = mode[k] == "R" ? "monitor" : mode[k] == "L" ? "local_monitor" : "transceive"
+				printf "%s{\"node\":\"%s\",\"peer\":\"%s\",\"direction\":\"%s\",\"time\":\"%s\",\"connected\":%s,\"mode\":\"%s\",\"talking\":%s}",
+					(i > 1 ? "," : ""), clean(k), clean(peer[i]), dir[i] == "out" ? "out" : "in", clean(up[i]),
+					state[i] == "ESTABLISHED" ? "true" : "false", w, talk[k] == "K" ? "true" : "false"
+			}
+			printf "],\"network_total\":%d,\"network\":[", total
+			for (i = 1; i <= total && i <= 200; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), clean(substr(net[i], 2))
+			print "]}"
+		}'
+}
+
+json_config() {
+	load_settings; have=$?
+	configured=true
+	if [ $have = 3 ]; then
+		configured=false
+		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; IAX_BIND=0.0.0.0; LOOKUP=dns
+	fi
+	set=no; [ -z "$PASSWORD" ] || set=yes
+	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"lookup":"%s"}\n' \
+		$configured "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno $set)" \
+		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(clean "$LOOKUP")"
+}
+
+need_node() {
+	load_settings || json_fail 3 "The node has no valid settings yet."
+	running || json_fail 3 "The node is not running."
+	quick "rpt localnodes" | grep -qw "$NODE" ||
+		json_fail 3 "The node is still starting. Try again in a moment."
+}
+
+# link_state <name>: ESTABLISHED, CONNECTING or nothing. A name of 10 or more
+# characters runs into the address that follows it.
+link_state() {
+	quick "rpt lstats $NODE" |
+		awk -v n="$1" '$1 == n || (length(n) >= 10 && index($1, n) == 1) { print $NF; exit }'
+}
+
+json_connect() {
+	case "$1" in ''|0*|*[!0-9]*) json_fail 1 "The number to connect to must be a node number." ;; esac
+	if [ ${#1} -lt 4 ] || [ ${#1} -gt 7 ]; then json_fail 1 "A node number has 4 to 7 digits."; fi
+	case "$2" in transceive) f=3 ;; monitor) f=2 ;; *) json_fail 1 "The mode must be transceive or monitor." ;; esac
+	need_node
+	[ "$1" != "$NODE" ] || json_fail 1 "That is this node's own number."
+	[ "$(link_state "$1")" != ESTABLISHED ] || json_fail 1 "Node $1 is already connected. Disconnect it first to change its mode."
+	quick "rpt cmd $NODE ilink $f $1" > /dev/null
+	# The node looks the number up first, then calls.
+	i=0; st=
+	while [ $i -lt 10 ]; do
+		sleep 1; i=$((i + 1)); st=$(link_state "$1")
+		[ "$st" != ESTABLISHED ] || break
+	done
+	case "$st" in
+	ESTABLISHED) printf '{"ok":true,"connected":true}\n' ;;
+	CONNECTING) printf '{"ok":true,"connected":false}\n' ;;
+	*) json_fail 4 "Node $1 was not found, or it refused the call." ;;
+	esac
+}
+
+json_disconnect() {
+	# Not only numbers: a phone or web client is listed by name.
+	case "$1" in ''|0*|-*|*[!A-Za-z0-9_-]*) json_fail 1 "That is not the name of a link." ;; esac
+	[ ${#1} -le 32 ] || json_fail 1 "That is not the name of a link."
+	need_node
+	[ -n "$(link_state "$1")" ] || json_fail 1 "$1 is not connected."
+	# 11 also ends a permanent link; 1 would leave it up and say nothing.
+	quick "rpt cmd $NODE ilink 11 $1" > /dev/null
+	i=0
+	while [ $i -lt 10 ]; do
+		sleep 1; i=$((i + 1))
+		[ -n "$(link_state "$1")" ] || { printf '{"ok":true}\n'; return; }
+	done
+	json_fail 4 "$1 is still connected."
+}
+
+json_power() {
+	if [ "$1" != stop ]; then
+		load_settings
+		case $? in
+		1) json_fail 1 "The settings are wrong: $PROBLEM" ;;
+		3) json_fail 3 "The node has no settings yet." ;;
+		esac
+	fi
+	# A node that hangs is ended by force: it is off all the same.
+	[ "$1" = start ] || stop 2> /dev/null
+	[ "$1" = stop ] || start 2> /dev/null || json_fail 4 "The node could not be started."
+	printf '{"ok":true}\n'
+}
+
+# Changes only the settings it is given and keeps every other line of node.conf.
+# The new file replaces the old one only when all of it is valid.
+json_set() {
+	if [ -z "${ASL_CONF:-}" ] && ! mountpoint -q /boot; then
+		json_fail 4 "The memory card is not mounted, so the settings cannot be saved."
+	fi
+	KEYS=
+	while IFS= read -r line; do
+		key=${line%%=*}; val=${line#*=}
+		case "$key" in
+		NODE|CALLSIGN|IAX_PORT|STATS) ;;
+		# In quotes, so that quotes that belong to the password are kept.
+		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
+		*) json_fail 1 "Unknown setting." ;;
+		esac
+		KEYS="$KEYS $key"
+		export "NEW_$key=$val"
+	done
+	[ -n "$KEYS" ] || json_fail 1 "Nothing to change."
+	umask 077
+	mkdir -p "$CONF" || json_fail 4 "The settings could not be saved."
+	old="$CONF/node.conf"; [ -f "$old" ] || old="$SHARE/node.conf.example"
+	# The values travel in the environment: awk would read escapes in a -v value.
+	awk -v keys="$KEYS" '
+		function put(k) {
+			if (done[k]++) return
+			v = ENVIRON["NEW_" k]
+			print v == "" ? "#" k "=" : k "=" v
+		}
+		BEGIN { n = split(keys, want, " "); for (i = 1; i <= n; i++) is[want[i]] = 1 }
+		{
+			sub(/\r$/, "")
+			if (NR == 1) sub(/^\357\273\277/, "")
+			k = $0; sub(/^[ \t]*#?/, "", k)
+			if (k ~ /^[A-Z_]+[ \t]*=/) { sub(/[ \t]*=.*/, "", k); if (k in is) { put(k); next } }
+			print
+		}
+		END { for (i = 1; i <= n; i++) put(want[i]) }' "$old" > "$CONF/node.new" ||
+		{ rm -f "$CONF/node.new"; json_fail 4 "The settings could not be saved."; }
+	if ! read_settings "$CONF/node.new" 2> /dev/null; then
+		PROBLEM=$(read_settings "$CONF/node.new" 2>&1 | sed 's/^asl_node: //; s/$/;/' | tr '\n' ' ')
+		rm -f "$CONF/node.new"
+		json_fail 1 "Not saved: ${PROBLEM%; }"
+	fi
+	sync && mv "$CONF/node.new" "$CONF/node.conf" && sync || json_fail 4 "The settings could not be saved."
+	printf '{"ok":true}\n'
+}
+
+json() {
+	case "$1" in
+	status) json_status ;;
+	config) json_config ;;
+	connect) json_connect "$2" "$3" ;;
+	disconnect) json_disconnect "$2" ;;
+	start|stop|restart) json_power "$1" ;;
+	set) json_set ;;
+	*) json_fail 1 "Unknown request." ;;
+	esac
+}
+
 case "$1" in
+	json) shift; json "$@" ;;
 	check)
 		settings_or_exit
 		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP"
@@ -282,5 +513,5 @@ case "$1" in
 		running || { echo "not running" >&2; exit 3; }
 		cli "$@"
 		;;
-	*) echo "Usage: $0 {check|start|stop|restart|status|cli <command>}"; exit 1 ;;
+	*) echo "Usage: $0 {check|start|stop|restart|status|cli <command>|json <request>}"; exit 1 ;;
 esac

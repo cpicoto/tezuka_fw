@@ -13,7 +13,7 @@ Each is its board's `*_dvbt` image plus the node, and is a development image:
 its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
 released `libre_dvbt` updates, which would remove the node.
 
-There are five steps. The first four need no board; the fifth is the only
+There are six steps. The first five need no board; the sixth is the only
 one that proves anything about real hardware, and it has not been run yet.
 
 | Step | Script | Needs | What it proves |
@@ -22,9 +22,10 @@ one that proves anything about real hardware, and it has not been run yet.
 | 2. Built image | `tools/asl3/test_image.sh` | a finished build | The node's files are in the image, are 32-bit ARM hard-float, link against what the image carries, follow the image's hardening options; the board's DVB-T2 hardware decoder file is there too; and the image still fits `/boot`. |
 | 3. Emulated nodes | `tools/asl3/test_emulated.sh` | a finished build, `qemu-arm-static`, `python3` | The image's own Asterisk starts two nodes, links them over IAX2, carries a tone from one node's audio input to the other's audio output, unlinks and stops cleanly. |
 | 4. Node package | `tools/asl3/test_node_package.sh` | as step 3, run as root | `asl_node` and its settings file: wrong settings are refused, nothing starts without `node.conf`, the node runs as its own user, opens only the link port, links both ways, refuses a caller whose address is not the listed one, speaks the time, comes back after a crash, and keeps its allow list over a reboot. |
-| 5. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
+| 5. Dashboard API | `tools/asl3/test_api.sh` | as step 4, `gcc`, `g++`, `curl` | The requests behind the AllStar page, over HTTP through the transmit daemon (compiled for the PC) to the emulated node: an unpaired browser gets 401, links are made, listed and ended, wrong input is refused and changes nothing, the password is in no reply and no log, the transmitter's requests do not wait for the node, and the node outlives the daemon. |
+| 6. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
 
-## Steps 1 to 4 (build machine)
+## Steps 1 to 5 (build machine)
 
 ```bash
 ./build.sh libre_dvbt_asl
@@ -33,9 +34,20 @@ tools/asl3/run_all.sh output/libre_dvbt_asl    # default: output/plutoskyr2_dvbt
 
 `run_all.sh` prints one `PASS` or `FAIL` line per check and ends with
 `ALL PASSED` or `SOME CHECKS FAILED` (exit status 0 or 1). The steps run at the
-same time, in about 45 seconds on the build PC.
+same time, in about a minute on the build PC.
 
-Steps 3 and 4 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
+The page itself has no automatic test. To look at it with the emulated node
+behind it, bundle the dashboard and keep step 5 running:
+
+```bash
+TEZUKA_DASHBOARD_FEATURES=dvbt,asl python3 Dashboard/bundle.py /tmp/page.html
+KEEP=1 PORT=8089 PAGE=/tmp/page.html tools/asl3/test_api.sh output/libre_dvbt_asl
+```
+
+It prints the address and a pairing token, to be stored in the browser as the
+cookie `dvbt_auth` and in local storage as `dvbt_auth_token`.
+
+Steps 3 to 5 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
 `QEMU=/path/to/qemu-arm-static`.
 
 After a change to `configs/libre_dvbt_defconfig` or
@@ -89,7 +101,7 @@ It is written to be safe on a station that is on the air:
 It stops before starting anything if its rewritten configuration still has a
 registration line or a listener that is not on localhost.
 
-## Step 5 (on a board)
+## Step 6 (on a board)
 
 The board must run an image built from its own `*_dvbt_asl` variant. An image
 is for one board only: never load the LibreSDR image on a PlutoSky or the

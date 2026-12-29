@@ -62,7 +62,7 @@ Phase 3, the part that needs no board and no node number, was written on
 29 Dec 2026: `package/asl3-node`, described in `doc/allstar_node.md`. What
 differs from section 3 below: Asterisk runs as its own user, not root; its
 files are in `/run/asl3`, which other users cannot plant files in, not `/tmp`;
-the manager port is off until the dashboard page needs it, so `node.conf` has
+the manager port is off (the dashboard page does without it), so `node.conf` has
 no AMI secret; `chan_usrp` is not loaded until phase 4; and the shared public
 logins of ASL3's stock `iax.conf` are left out. The announcement sounds come
 from the `asl3-asterisk` repository, because the archive ASL3's own installer
@@ -429,15 +429,16 @@ direction, time, linked nodes, variables such as RX keyed), `SawStat` (last
 keyed per link) or `NodeStat` (counters). Control is the ordinary AMI
 `Command` action with `rpt cmd <node> ilink <fn> <remote>`.
 
-Plan: a small AMI client inside the TX daemon (or a helper it talks to; AMI
-stays on 127.0.0.1) exposing:
+Built on 29 Dec 2026, without AMI: `asl_node json ...` asks Asterisk's console and
+answers in JSON, and `app/dvbt/src/dvbt_asl.h` runs it for these requests:
 
 ```
 GET  /api/asl/status          node, registered, links, keyed state, counters
 POST /api/asl/connect         {node, mode}     admin only
 POST /api/asl/disconnect      {node}           admin only
-GET  /api/asl/config          settings without secrets
+GET  /api/asl/config          settings without secrets; admin only
 POST /api/asl/config          writes /boot/asl/node.conf, restarts the node; admin only
+POST /api/asl/power           {action}         start, stop, restart; admin only
 ```
 
 `dvbt_tx_daemon.c` is being changed by other sessions on
@@ -454,7 +455,7 @@ small proxy route, made last and rebased on whatever that branch is then.
 | 2. Runs, no network identity (emulation: **done**; board: waiting) | Start Asterisk under `qemu-arm` user mode in WSL with the board's sysroot, then (your OK) on a board from `/tmp`, nothing installed, with a private node number (1999-style, not registered). | `rpt localnodes` lists the node; `core show version`; no crash in 24 h; RSS and CPU recorded; DVB-T figures unchanged. |
 | 3. Hub node on the network | `asl3-node`: init script, templates, `/boot/asl/node.conf`. Real node number. | HTTP registration succeeds; an outbound link to a test node (for example a parrot node) passes audio both ways; an inbound link works after the port forward; survives reboot and a firmware update; node stays off when `node.conf` is absent. |
 | 4. DVB-T audio bridge | `asl_dvbt_bridge` and `chan_usrp`; AllStar audio to aux 0x645; receive direction behind the gate. | AllStar audio plays on a HiDes receiver from PID 0x645; with the gate off, a packet capture on `lo` shows zero USRP audio packets from the bridge; with it on, a linked node hears the received audio; AllStar activity never changes TX keying; DVB-T figures unchanged. |
-| 5. Dashboard | `/api/asl/*`, AllStar page, `g_perf_procs`. | Links can be listed, connected and disconnected from a paired device; an unpaired device gets 401; passwords are never returned. |
+| 5. Dashboard (**written 29 Dec**, tested in emulation) | `/api/asl/*`, AllStar page, `g_perf_procs`. | Links can be listed, connected and disconnected from a paired device; an unpaired device gets 401; passwords are never returned. |
 | 6. Extras | EchoLink (`chan_echolink`), autopatch trunk, announcement files; upstreaming the 32-bit fixes. | EchoLink test server (node 9999) echoes audio; an autopatch call completes; an uploaded announcement plays on a link. |
 
 Phases 2 to 4 each need a board and your explicit OK; .158 is your on-air

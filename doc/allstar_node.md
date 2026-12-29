@@ -11,8 +11,13 @@ a board, and never yet registered with AllStarLink.
 
 ## Turning it on
 
-The node does nothing until `/boot/asl/node.conf` exists on the SD card. On the
-board:
+The node does nothing until `/boot/asl/node.conf` exists on the SD card.
+
+From the dashboard: open **AllStar node** in a browser that is paired with the
+board, enter the node number and callsign (and the password, if the node is to
+register), and save. The node starts then and every time the board does.
+
+Or by hand, on the board:
 
 ```sh
 mkdir -p /boot/asl
@@ -47,13 +52,41 @@ neither.
 The password is stored in clear text on the card, which has no file
 permissions: whoever has the card or root on the board can read it.
 
+## The dashboard page
+
+**AllStar node** shows whether the node runs and is registered, and its links,
+with who is talking. It connects to a node (talk and listen, or listen only),
+disconnects a link, starts, stops and restarts the node, and changes the number,
+callsign, password, port and statistics. The other settings, and the three files
+below, are for a text editor; saving on the page keeps them and any comments.
+
+It only works in a browser paired with the board. **Stop** lasts until the board
+starts again. The page never shows the password, only whether one is saved.
+Over plain `http://` the password crosses your network unencrypted when you
+save it: set it on a network you trust, or over the board's `https://` address.
+
+The page uses these requests of `dvbt_tx_daemon` (port 8089, pairing token):
+
+```
+GET  /api/asl/status       running, registered, links (node, direction, mode, talking, time)
+GET  /api/asl/config       settings; of the password only password_set
+POST /api/asl/config       any of {node, callsign, password, iax_port, stats}; restarts the node
+POST /api/asl/connect      {node, mode}   mode: transceive or monitor
+POST /api/asl/disconnect   {node}
+POST /api/asl/power        {action}       start, stop or restart
+```
+
+A refused request answers 4xx with `{"ok":false,"error":"..."}`. Every change is
+in the board's access log. The daemon runs `asl_node json ...` for each request,
+in a thread of its own, so the transmitter's controls never wait for the node.
+
 ## Everyday commands
 
 ```sh
 asl_node status                              # uptime, registration, restarts
 asl_node cli rpt lstats 63999                # links
 asl_node cli rpt cmd 63999 ilink 3 2000      # connect to node 2000
-asl_node cli rpt cmd 63999 ilink 1 2000      # disconnect it
+asl_node cli rpt cmd 63999 ilink 11 2000     # disconnect it
 asl_node cli database put allowlist/63999 2000 ok    # only listed nodes may connect
 asl_node cli database put denylist/63999 2001 no     # or: all but these
 ```

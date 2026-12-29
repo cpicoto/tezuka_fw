@@ -1,0 +1,230 @@
+// AllStarLink node bridge (/api/asl/...), for images with package/asl3-node.
+//
+//   GET  /api/asl/status                        what the node is doing, its links (any paired device)
+//   GET  /api/asl/config                        its settings, without the password (administrators)
+//   POST /api/asl/config      {"node","callsign","password","iax_port","stats"}   only the keys to change;
+//                                               saves node.conf and restarts the node (administrators)
+//   POST /api/asl/connect     {"node":"2000","mode":"transceive|monitor"}         (administrators)
+//   POST /api/asl/disconnect  {"node":"2000"}                                     (administrators)
+//   POST /api/asl/power       {"action":"start|stop|restart"}                     (administrators)
+//
+// /usr/sbin/asl_node does the work and answers with one line of JSON (see "for the dashboard" there).
+// It asks Asterisk's console, which takes a moment, and a restart takes seconds, so every request runs
+// in a thread of its own: the web server's loop, which also unkeys the transmitter, never waits for it.
+#ifndef DVBT_ASL_H
+#define DVBT_ASL_H
+
+#include <sched.h>
+#include <sys/resource.h>
+
+#define ASL_BIN_DEFAULT  "/usr/sbin/asl_node"
+#define ASL_MAX_REQ      4                       // requests at the same time
+#define ASL_OUT_MAX      65536
+#define ASL_TIMEOUT_S    75                      // longer than any request takes (a stop: 30 s)
+
+typedef struct {
+    int   cfd;
+    char  a1[16], a2[40], a3[16];                // asl_node json a1 a2 a3
+    char  input[640];                            // its standard input
+    int   restart_after;                         // settings saved: restart the node with them
+    int   change;                                // holds g_asl_busy
+    char  ip[48], user[32], role[16], event[24], detail[64];
+} AslReq;
+
+static pthread_mutex_t g_asl_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_asl_active, g_asl_busy;
+
+static const char* asl_bin(void) {
+    const char* e = getenv("DVBT_ASL_BIN");      // the API tests run without a board
+    return (e && e[0]) ? e : ASL_BIN_DEFAULT;
+}
+
+// Runs asl_node. Returns its exit status, -1 when it could not be run or took too long.
+static int asl_run(const char* a1, const char* a2, const char* a3, const char* input, char* out, size_t out_sz) {
+    int in_p[2], out_p[2];
+    out[0] = '\0';
+    if (pipe2(in_p, O_CLOEXEC) != 0) return -1;
+    if (pipe2(out_p, O_CLOEXEC) != 0) { close(in_p[0]); close(in_p[1]); return -1; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        // The node may be started from here and then outlives this daemon: it gets a session of its own
+        // and none of the daemon's scheduling, signal settings or descriptors.
+        setsid();
+        struct sched_param sp = {0};
+        cpu_set_t all;
+        sigset_t none;
+        CPU_ZERO(&all);
+        for (int i = 0; i < CPU_SETSIZE; i++) CPU_SET(i, &all);
+        (void)sched_setscheduler(0, SCHED_OTHER, &sp);
+        (void)sched_setaffinity(0, sizeof(all), &all);
+        (void)setpriority(PRIO_PROCESS, 0, 0);
+        signal(SIGPIPE, SIG_DFL);
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, STDERR_FILENO);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execl(asl_bin(), "asl_node", "json", a1, a2[0] ? a2 : (char*)NULL, a3, (char*)NULL);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    if (pid < 0) { close(in_p[1]); close(out_p[0]); return -1; }
+    size_t len = strlen(input), off = 0, got = 0;   // shorter than a pipe holds: does not block
+    while (off < len) {
+        ssize_t w = write(in_p[1], input + off, len - off);
+        if (w < 0) { if (errno == EINTR) continue; break; }
+        off += (size_t)w;
+    }
+    close(in_p[1]);
+    double end = now_sec() + ASL_TIMEOUT_S;
+    int late = 0;
+    while (got < out_sz - 1) {
+        double left = end - now_sec();
+        struct pollfd pf = {.fd = out_p[0], .events = POLLIN};
+        int pr = left > 0 ? poll(&pf, 1, (int)(left * 1000) + 1) : 0;
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { late = 1; break; }
+        ssize_t r = read(out_p[0], out + got, out_sz - 1 - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    out[got] = '\0';
+    close(out_p[0]);
+    if (late) kill(pid, SIGKILL);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    while (got && (out[got - 1] == '\n' || out[got - 1] == '\r')) out[--got] = '\0';
+    if (late || !WIFEXITED(st) || got < 2 || out[0] != '{' || out[got - 1] != '}') return -1;
+    return WEXITSTATUS(st);
+}
+
+static void* asl_thread(void* arg) {
+    AslReq* a = (AslReq*)arg;
+    char* out = (char*)malloc(ASL_OUT_MAX);
+    int rc = -1;
+    if (out) {
+        rc = asl_run(a->a1, a->a2, a->a3[0] ? a->a3 : NULL, a->input, out, ASL_OUT_MAX);
+        memset(a->input, 0, sizeof(a->input));
+        if (rc == 0 && a->restart_after) rc = asl_run("restart", "", NULL, "", out, ASL_OUT_MAX);
+    }
+    if (a->event[0] && rc == 0) dvbt_access_log(a->ip, a->user, a->role, a->event, a->detail);
+    if (rc == 0) send_json(a->cfd, out);
+    else if (rc == 1) send_json_ex(a->cfd, 400, "Bad Request", NULL, out);
+    else if (rc == 3) send_json_ex(a->cfd, 409, "Conflict", NULL, out);
+    else if (rc == 4) send_json_ex(a->cfd, 502, "Bad Gateway", NULL, out);
+    else send_json_ex(a->cfd, 500, "Internal Server Error", NULL, "{\"ok\":false,\"error\":\"The node program did not answer\"}");
+    close(a->cfd);
+    free(out);
+    pthread_mutex_lock(&g_asl_lock);
+    g_asl_active--;
+    if (a->change) g_asl_busy = 0;
+    pthread_mutex_unlock(&g_asl_lock);
+    free(a);
+    return NULL;
+}
+
+// Appends "KEY=value\n" when the body has the key. The decoder drops control characters, so a value
+// cannot bring a line of its own; one that is too long for asl_node still arrives too long.
+static void asl_put(AslReq* a, const char* body, const char* key, const char* name) {
+    char v[130];
+    if (json_get_str_dec(body, key, v, sizeof(v)) != 0) return;
+    size_t n = strlen(a->input);
+    snprintf(a->input + n, sizeof(a->input) - n, "%s=%s\n", name, v);
+    memset(v, 0, sizeof(v));
+}
+
+// Serves /api/asl/... for a request that passed the pairing check. Returns 1 when a thread now owns cfd,
+// 0 when the reply is sent and the caller closes it.
+static int asl_handle(int cfd, const char* method, const char* path, const char* body,
+                      const char* ip, const char* user, int role) {
+    const char* what = path + 9;                 // after "/api/asl/"
+    int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0, on = 0;
+    if (!(get && strcmp(what, "status") == 0) && !dvbt_role_is_admin(role)) {
+        dvbt_access_log(ip, user, dvbt_role_to_str(role), "FORBIDDEN", "Unauthorized /api/asl request");
+        send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+        return 0;
+    }
+    if (access(asl_bin(), X_OK) != 0) {
+        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no AllStarLink node\"}");
+        return 0;
+    }
+    AslReq* a = (AslReq*)calloc(1, sizeof(*a));
+    if (!a) {
+        send_json_ex(cfd, 503, "Service Unavailable", NULL, "{\"ok\":false,\"error\":\"Out of memory\"}");
+        return 0;
+    }
+    a->cfd = cfd;
+    a->change = post;
+    snprintf(a->ip, sizeof(a->ip), "%s", ip);
+    snprintf(a->user, sizeof(a->user), "%s", user);
+    snprintf(a->role, sizeof(a->role), "%s", dvbt_role_to_str(role));
+    const char* bad = NULL;
+    if (get && (strcmp(what, "status") == 0 || strcmp(what, "config") == 0)) {
+        snprintf(a->a1, sizeof(a->a1), "%s", what);
+    } else if (post && strcmp(what, "connect") == 0) {
+        strcpy(a->a1, "connect");
+        if (json_get_str_dec(body, "node", a->a2, sizeof(a->a2)) != 0 || !a->a2[0] ||
+            json_get_str_dec(body, "mode", a->a3, sizeof(a->a3)) != 0 || !a->a3[0]) bad = "Specify node and mode";
+        strcpy(a->event, "ASL_CONNECT");
+        snprintf(a->detail, sizeof(a->detail), "Node %s, %s", a->a2, a->a3);
+    } else if (post && strcmp(what, "disconnect") == 0) {
+        strcpy(a->a1, "disconnect");
+        if (json_get_str_dec(body, "node", a->a2, sizeof(a->a2)) != 0 || !a->a2[0]) bad = "Specify node";
+        strcpy(a->event, "ASL_DISCONNECT");
+        snprintf(a->detail, sizeof(a->detail), "Node %s", a->a2);
+    } else if (post && strcmp(what, "power") == 0) {
+        if (json_get_str_dec(body, "action", a->a1, sizeof(a->a1)) != 0 ||
+            (strcmp(a->a1, "start") != 0 && strcmp(a->a1, "stop") != 0 && strcmp(a->a1, "restart") != 0))
+            bad = "Specify action: start, stop or restart";
+        strcpy(a->event, "ASL_POWER");
+        snprintf(a->detail, sizeof(a->detail), "AllStarLink node: %s", a->a1);
+    } else if (post && strcmp(what, "config") == 0) {
+        strcpy(a->a1, "set");
+        asl_put(a, body, "node", "NODE");
+        asl_put(a, body, "callsign", "CALLSIGN");
+        asl_put(a, body, "password", "PASSWORD");
+        asl_put(a, body, "iax_port", "IAX_PORT");
+        if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
+        if (!a->input[0]) bad = "Nothing to change";
+        a->restart_after = 1;
+        strcpy(a->event, "ASL_CONFIG");
+        strcpy(a->detail, "AllStarLink node settings saved");
+    } else {
+        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such AllStarLink request\"}");
+        free(a);
+        return 0;
+    }
+    if (bad) {
+        char j[128];
+        snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"%s\"}", bad);
+        send_json_ex(cfd, 400, "Bad Request", NULL, j);
+        memset(a, 0, sizeof(*a));
+        free(a);
+        return 0;
+    }
+    pthread_mutex_lock(&g_asl_lock);
+    int full = g_asl_active >= ASL_MAX_REQ, busy = a->change && g_asl_busy;
+    if (!full && !busy) { g_asl_active++; if (a->change) g_asl_busy = 1; }
+    pthread_mutex_unlock(&g_asl_lock);
+    pthread_t tid;
+    if (!full && !busy) {
+        struct timeval tvs = {5, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tvs, sizeof(tvs));
+        if (pthread_create(&tid, NULL, asl_thread, a) == 0) { pthread_detach(tid); return 1; }
+        pthread_mutex_lock(&g_asl_lock);
+        g_asl_active--;
+        if (a->change) g_asl_busy = 0;
+        pthread_mutex_unlock(&g_asl_lock);
+    }
+    if (busy) send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"The node is busy with another change. Try again in a moment.\"}");
+    else send_json_ex(cfd, 503, "Service Unavailable", NULL, "{\"ok\":false,\"error\":\"Too many requests to the node\"}");
+    memset(a, 0, sizeof(*a));
+    free(a);
+    return 0;
+}
+
+#endif

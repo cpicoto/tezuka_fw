@@ -65,7 +65,7 @@ dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dm
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_asl.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 

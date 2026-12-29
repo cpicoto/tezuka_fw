@@ -83,6 +83,9 @@ done
 
 # the node package: runner, init script, templates, sounds, its own user
 for f in usr/sbin/asl_node etc/init.d/S98allstar; do ok "$f is in the image" test -x "$T/$f"; done
+ok "the dashboard shows the AllStar page" grep -Eq 'TEZUKA_FEATURES = \["dvbt", "asl"\]' "$T/root/index.html"
+ok "the dashboard asks for the node's state" grep -q '/api/asl/' "$T/root/index.html"
+ok "the transmit daemon answers /api/asl" grep -q '/api/asl/' "$T/usr/bin/dvbt_tx_daemon"
 # Buildroot adds users while it packs the image, so target/etc/passwd lacks them.
 if cpio -i --quiet --to-stdout etc/passwd < "$O/images/rootfs.cpio" 2> /dev/null |
 	awk -F: '$1 == "asterisk" && $3 > 0 {f = 1} END {exit !f}'; then pass "the image has an unprivileged asterisk user"

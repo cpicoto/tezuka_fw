@@ -13,39 +13,8 @@
 # gives up root for its own user.
 
 set -u
-TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-O="${1:-$TOP/output/plutoskyr2_dvbt_asl}"
-O="$(cd "$O" 2> /dev/null && pwd)" || { echo "ERROR no such output directory: ${1:-}" >&2; exit 2; }
-QEMU="${QEMU:-$(command -v qemu-arm-static || command -v qemu-arm || true)}"
-[ -x "$QEMU" ] || { echo "ERROR qemu-arm-static not found (set QEMU=...)" >&2; exit 2; }
-[ "$(id -u)" = 0 ] || { echo "ERROR run this as root" >&2; exit 2; }
-[ -x "$O/target/usr/sbin/asl_node" ] || { echo "ERROR no asl_node in $O/target (is asl3-node built?)" >&2; exit 2; }
-
-NPASS=0; NFAIL=0
-pass() { echo "PASS  $1"; NPASS=$((NPASS + 1)); }
-fail() { echo "FAIL  $1"; NFAIL=$((NFAIL + 1)); }
-check() { if [ "$2" = 0 ]; then pass "$1"; else fail "$1"; fi; }
-expect() { # "<what>" "<text>" "<pattern>"
-	if grep -Eq "$3" <<< "$2"; then pass "$1"
-	else fail "$1"; head -8 <<< "$2" | sed 's/^/      | /'; fi
-}
-until_ok() { local t=$1; shift; for ((i = 0; i < t; i++)); do "$@" && return 0; sleep 1; done; return 1; }
-
-# A copy the unprivileged user can read, wherever the output directory is.
-W=$(mktemp -d /tmp/asl3-node.XXXXXX) || exit 2
-chmod 755 "$W"
-mkdir -p "$W/root/usr/share" "$W/root/usr/sbin" "$W/root/etc"
-cp "$QEMU" "$W/qemu"
-cp -a "$O/target/lib" "$W/root/"
-cp -a "$O/target/usr/lib" "$W/root/usr/"
-cp -a "$O/target/usr/share/asl3-node" "$W/root/usr/share/"
-cp -a "$O/target/usr/sbin/asterisk" "$O/target/usr/sbin/asl_node" "$W/root/usr/sbin/"
-# Users are added while the image is packed: take them from the packed image.
-for f in passwd group; do
-	cpio -i --quiet --to-stdout "etc/$f" < "$O/images/rootfs.cpio" > "$W/root/etc/$f" 2> /dev/null
-done
-export QEMU_LD_PREFIX="$W/root" ASL_ROOT="$W/root"
-export ASL_AST="$W/qemu $W/root/usr/sbin/asterisk"
+# shellcheck source=tools/asl3/lib_node.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib_node.sh"
 
 # node <a|b> <asl_node arguments>
 node() { local n=$1; shift; ASL_CONF="$W/$n/conf" ASL_RUN="$W/$n/run" "$W/root/usr/sbin/asl_node" "$@" 2>&1; }
@@ -83,6 +52,24 @@ if [ -e "$W/ran" ]; then fail "commands in node.conf are not run"; else pass "co
 printf 'NODE=1999\nCALLSIGN=N0CALL\n' > "$A"
 expect "the image's own shell reads the settings the same way" \
 	"$(ASL_CONF="$W/a/conf" "$W/qemu" "$O/target/bin/busybox" ash "$W/root/usr/sbin/asl_node" check 2>&1)" 'node 1999, N0CALL, port 4569'
+
+# ------------------------------------------- settings written for the dashboard
+save() { printf "$1" | node a json set; }     # KEY=value lines
+rm "$A"
+expect "first settings are saved" "$(save 'NODE=63999\nCALLSIGN=N0CALL\nPASSWORD="q$x`y\nSTATS=yes\n')" '^\{"ok":true\}$'
+expect "and read back" "$(node a check)" 'node 63999, N0CALL, port 4569, registration yes, statistics yes'
+if grep -qxF 'PASSWORD=""q$x`y"' "$A" && [ "$(grep -c '^# ' "$A")" -gt 10 ]; then pass "the file keeps the explanations of the example, and the password as typed"
+else fail "the file keeps the explanations of the example, and the password as typed"; fi
+before=$(cat "$A")
+expect "a wrong value is refused" "$(save 'CALLSIGN=N0 CALL\n')" '"ok":false.*CALLSIGN must'
+expect "a setting the dashboard may not change is refused" "$(save 'REGISTRAR=example.com\n')" '"ok":false'
+if [ "$(cat "$A")" = "$before" ] && [ "$(ls "$W/a/conf")" = node.conf ]; then pass "a refused change leaves the file alone"
+else fail "a refused change leaves the file alone"; fi
+printf '\357\273\277# mine\r\nNODE=63999\r\nCALLSIGN=N0CALL\r\nPASSWORD=x\r\nLOOKUP=file\r\n' > "$A"
+save 'PASSWORD=\nIAX_PORT=4570\n' > /dev/null
+if [ "$(cat "$A")" = "$(printf '# mine\nNODE=63999\nCALLSIGN=N0CALL\n#PASSWORD=\nLOOKUP=file\nIAX_PORT=4570')" ]; then pass "only the given settings change; an empty password removes it"
+else fail "only the given settings change; an empty password removes it"; fi
+if node a json config | grep -q '"password_set":false'; then pass "the settings say there is no password"; else fail "the settings say there is no password"; fi
 
 # -------------------------------------------------------------- two nodes
 # Node a has a public-style number so that it registers, with a server that

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Tests the dashboard's way to the node, on the build machine: requests go over
+# HTTP to dvbt_tx_daemon (app/dvbt/src/dvbt_asl.h, compiled for this machine),
+# which runs asl_node with the image's own shell tools, which asks the image's
+# own Asterisk under user-mode emulation. No board is needed or touched, and
+# nothing is sent to AllStarLink (see test_node_package.sh).
+#
+# Usage: tools/asl3/test_api.sh [output/<board>]
+#        (default: output/plutoskyr2_dvbt_asl)
+# Needs root, qemu-arm-static, gcc, g++, curl and python3. The daemon keeps its files
+# in /boot, so an empty one is put over it, for this script only (unshare).
+#
+# KEEP=1 leaves the daemon running for a look at the page, until Enter is pressed.
+
+[ -n "${ASL_API_NS:-}" ] || exec env ASL_API_NS=1 unshare -m bash "$0" "$@"
+set -u
+# shellcheck source=tools/asl3/lib_node.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib_node.sh"
+PORT="${PORT:-18189}"
+mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt /boot/asl || exit 2
+
+# asl_node as on the board: the image's shell, awk, sed and so on.
+mkdir "$W/bb"
+for t in awk sed tr grep mountpoint; do
+	printf '#!/bin/sh\nexec "%s" "%s" %s "$@"\n' "$W/qemu" "$O/target/bin/busybox" $t > "$W/bb/$t"
+done
+cat > "$W/asl_node" <<EOF
+#!/bin/sh
+[ -e "$W/off" ] && exit 9
+PATH="$W/bb:\$PATH" ASL_RUN="$W/a" exec "$W/qemu" "$O/target/bin/busybox" ash "$W/root/usr/sbin/asl_node" "\$@"
+EOF
+chmod +x "$W"/bb/* "$W/asl_node"
+b() { ASL_CONF="$W/bconf" ASL_RUN="$W/b" "$W/root/usr/sbin/asl_node" "$@" 2>&1; }
+a() { "$W/asl_node" "$@" 2>&1; }
+DP=
+cleanup() { [ -z "$DP" ] || kill "$DP" 2> /dev/null; a stop > /dev/null; b stop > /dev/null; }
+trap cleanup EXIT
+
+# ------------------------------------------------------------------- daemon
+mkdir -p "$W/src"
+cp -r "$TOP/app/dvbt" "$TOP/app/zynqrx" "$W/src/"
+rm -f "$W"/src/dvbt/*.o "$W/src/dvbt/dvbt_tx_daemon"
+if ! make -C "$W/src/dvbt" -j4 CFLAGS=-O1 CXXFLAGS=-O0 dvbt_tx_daemon > "$W/make.log" 2>&1 ||
+	! gcc -shared -fPIC -O1 -o "$W/shim.so" "$TOP/app/dvbt/test/devmem_shim.c" -ldl; then
+	echo "ERROR the daemon does not compile, see $W/make.log" >&2; tail -5 "$W/make.log" >&2; exit 2
+fi
+if grep -q 'dvbt_asl\.h.*warning' "$W/make.log"; then fail "dvbt_asl.h compiles without a warning"; else pass "dvbt_asl.h compiles without a warning"; fi
+truncate -s 2G "$W/mem"          # sparse: stands in for /dev/mem
+export DEVMEM_FILE="$W/mem" DVBT_CLAIM_FILE="$W/claim.json" DVBT_DEVNAME_OWN_FILE="$W/devname" \
+	DVBT_ACCESS_LOG_FILE="$W/access.log" DVBT_ASL_BIN="$W/asl_node"
+python3 - "$W/mem" <<'P'
+import struct, sys
+with open(sys.argv[1], "r+b") as f:
+    for a, v in ((0x43C40004, 0x44565458), (0x43C40024, 0x0006007F)): f.seek(a); f.write(struct.pack("<I", v))
+P
+daemon() {
+	(cd "$W/src/dvbt" && LD_PRELOAD="$W/shim.so" exec ./dvbt_tx_daemon -p "$PORT" -f 0x43C40000 -H "${PAGE:-web/tx_standalone.html}") >> "$W/tx.log" 2>&1 &
+	DP=$!
+	for ((i = 0; i < 100; i++)); do curl -s -m 1 "localhost:$PORT/api/pair/status" > /dev/null && return; sleep 0.1; done
+	echo "ERROR the daemon does not start, see $W/tx.log" >&2; exit 2
+}
+
+TOKEN=
+# req GET|POST <path> [body]: prints "<HTTP status> <reply>"
+req() {
+	local r
+	r=$(curl -s -m 90 -w ' %{http_code}' -X "$1" ${3:+-d "$3"} ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "localhost:$PORT$2")
+	echo "$r" >> "$W/replies"
+	echo "${r##* } ${r% *}"
+}
+# t "<what>" <HTTP status> <python expression on j> GET|POST <path> [body]
+t() {
+	local out; out=$(req "$4" "$5" "${6:-}")
+	if [ "${out%% *}" = "$2" ] && python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(0 if eval(sys.argv[2]) else 1)' "${out#* }" "$3" 2> /dev/null
+	then pass "$1"; else fail "$1"; cut -c1-300 <<< "$out" | sed 's/^/      | /'; fi
+}
+is() { python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(0 if eval(sys.argv[2]) else 1)' "$(req GET /api/asl/status | cut -d' ' -f2-)" "$1" 2> /dev/null; }
+
+# --------------------------------------------------------------- permissions
+daemon
+for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power"; do
+	t "not paired: $r is refused" 401 "j['auth_required']" "${r% *}" "/api/asl/${r#* }" '{"node":"1998","mode":"transceive","action":"start"}'
+done
+TOKEN=$(req POST /api/pair '{"name":"test"}' | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
+[ -n "$TOKEN" ]; check "a browser pairs" $?
+
+# ------------------------------------------------------------------ settings
+S=/api/asl/status; C=/api/asl/config
+t "no settings: the node is off" 200 "not j['configured'] and not j['running'] and j['links']==[]" GET $S
+t "no settings: the form has the defaults" 200 "not j['configured'] and j['iax_port']=='4569' and not j['password_set'] and not j['stats']" GET $C
+t "no settings: connecting is refused" 409 "not j['ok']" POST /api/asl/connect '{"node":"1998","mode":"transceive"}'
+t "no settings: starting is refused" 409 "not j['ok']" POST /api/asl/power '{"action":"start"}'
+# What only a hand edit can set keeps this node off the network.
+printf '# my note\r\nNODE=1997\r\nCALLSIGN=N0CALL\r\nIAX_BIND=127.0.0.1\r\nLOOKUP=file\r\nREGISTRAR=registrar.invalid\r\n' > /boot/asl/node.conf
+printf '[nodes](+)\n1998 = radio@127.0.0.1:14582/1998,127.0.0.1\n' > /boot/asl/rpt.local.conf
+before=$(cat /boot/asl/node.conf)
+t "a wrong callsign is refused, with the reason" 400 "'CALLSIGN' in j['error']" POST $C '{"callsign":"N0 CALL"}'
+t "a line break cannot smuggle in another setting" 400 "not j['ok']" POST $C '{"callsign":"N0CALL\nLOOKUP=dns"}'
+t "a wrong port is refused" 400 "'IAX_PORT' in j['error']" POST $C '{"iax_port":"99999"}'
+t "an empty change is refused" 400 "not j['ok']" POST $C '{"lookup":"dns"}'
+[ "$(cat /boot/asl/node.conf)" = "$before" ]; check "refused changes leave node.conf alone" $?
+t "settings are saved and the node started" 200 "j['ok']" POST $C '{"node":"63998","password":"s3cret\"$HOME`x","iax_port":"14581"}'
+t "they read back, without the password" 200 "j['node']=='63998' and j['iax_port']=='14581' and j['password_set'] and 'password' not in j and j['iax_bind']=='127.0.0.1' and j['lookup']=='file'" GET $C
+if grep -qx '# my note' /boot/asl/node.conf && grep -qxF 'PASSWORD="s3cret"$HOME`x"' /boot/asl/node.conf; then pass "the rest of node.conf is kept, the password is stored as typed"
+else fail "the rest of node.conf is kept, the password is stored as typed"; fi
+
+# -------------------------------------------------------------------- links
+mkdir "$W/bconf"
+printf 'NODE=1998\nCALLSIGN=N0CALL\nIAX_PORT=14582\nIAX_BIND=127.0.0.1\nLOOKUP=file\n' > "$W/bconf/node.conf"
+printf '[nodes](+)\n63998 = radio@127.0.0.1:14581/63998,127.0.0.1\n' > "$W/bconf/rpt.local.conf"
+b start
+b_up() { b cli "core waitfullybooted" | grep -q 'fully booted'; }
+until_ok 90 is "j['ready']"; check "the node is ready" $?
+until_ok 90 b_up; check "a second node runs" $?
+t "status: number, callsign, registration tried" 200 "j['running'] and j['node']=='63998' and j['callsign']=='N0CALL' and j['register'] and j['registration']=='waiting' and j['uptime_s']>0 and j['links']==[]" GET $S
+t "connect, monitor only" 200 "j['connected']" POST /api/asl/connect '{"node":"1998","mode":"monitor"}'
+t "the link is listed as monitor" 200 "len(j['links'])==1 and [j['links'][0][k] for k in ('node','direction','mode','connected','peer')]==['1998','out','monitor',True,'127.0.0.1'] and j['network']==['1998']" GET $S
+t "connecting twice is refused" 400 "'already' in j['error']" POST /api/asl/connect '{"node":"1998","mode":"transceive"}'
+t "disconnect" 200 "j['ok']" POST /api/asl/disconnect '{"node":"1998"}'
+t "no link is left" 200 "j['links']==[] and j['network_total']==0" GET $S
+t "connect, transceive" 200 "j['connected']" POST /api/asl/connect '{"node":"1998","mode":"transceive"}'
+t "the link is listed as transceive" 200 "j['links'][0]['mode']=='transceive'" GET $S
+expect "the other node sees the call come in" "$(b json status)" '"node":"63998".*"direction":"in"'
+t "disconnect again" 200 "j['ok']" POST /api/asl/disconnect '{"node":"1998"}'
+a cli rpt cmd 63998 ilink 13 1998 > /dev/null
+until_ok 20 is "j['links'] and j['links'][0]['connected']"; check "a permanent link comes up" $?
+t "a permanent link can be ended too" 200 "j['ok']" POST /api/asl/disconnect '{"node":"1998"}'
+t "disconnecting what is not connected is refused" 400 "'not connected' in j['error']" POST /api/asl/disconnect '{"node":"1998"}'
+t "its own number is refused" 400 "'own' in j['error']" POST /api/asl/connect '{"node":"63998","mode":"transceive"}'
+t "a console command in place of a number is refused" 400 "not j['ok']" POST /api/asl/connect '{"node":"1998;core stop now","mode":"transceive"}'
+t "a wrong mode is refused" 400 "not j['ok']" POST /api/asl/connect '{"node":"1998","mode":"3"}'
+
+# An unknown node keeps the request waiting; the transmitter's requests must not wait with it.
+req POST /api/asl/connect '{"node":"2999","mode":"transceive"}' > "$W/slow" &
+SLOW=$!
+sleep 1
+ms=$(curl -s -m 20 -o /dev/null -w '%{time_total}' -H "Authorization: Bearer $TOKEN" "localhost:$PORT/api/tx/status" | awk '{print int($1 * 1000)}')
+if kill -0 $SLOW 2> /dev/null && [ "$ms" -lt 500 ]; then pass "the transmitter answers while the node is busy ($ms ms)"
+else fail "the transmitter answers while the node is busy ($ms ms)"; fi
+t "a second change meanwhile is refused" 409 "'busy' in j['error']" POST /api/asl/disconnect '{"node":"1998"}'
+wait $SLOW
+expect "an unknown node is reported" "$(cat "$W/slow")" '^502 .*not found'
+
+# --------------------------------------------------------- start, stop, daemon
+t "stop" 200 "j['ok']" POST /api/asl/power '{"action":"stop"}'
+t "it is stopped" 200 "j['configured'] and not j['running'] and not j['ready']" GET $S
+t "start" 200 "j['ok']" POST /api/asl/power '{"action":"start"}'
+until_ok 90 is "j['ready']"; check "it is ready again" $?
+pid=$(cat "$W/a/asl_node.pid")
+kill -9 "$DP"; wait "$DP" 2> /dev/null; daemon
+kill -0 "$pid" && is "j['ready']"; check "the node outlives the transmit daemon" $?
+[ "$(ps -o cls= -p "$pid" | tr -d ' ')" = TS ] && [ "$(ps -o ni= -p "$pid" | tr -d ' ')" = 0 ]; check "the node runs at normal priority" $?
+printf 'NODE=1997\nCALLSIGN=N0CALL\nPASWORD=s3cret\n' > "$W/broken"; cp /boot/asl/node.conf "$W/keep"; cp "$W/broken" /boot/asl/node.conf
+t "a node.conf broken by hand is reported" 200 "'unknown setting' in j['problem']" GET $S
+cp "$W/keep" /boot/asl/node.conf
+
+if [ -n "${KEEP:-}" ]; then echo "http://localhost:$PORT/ token $TOKEN"; read -r _; fi
+
+# ----------------------------------------------------- status of a busy node
+# Canned console output: more links than two nodes can show, and names chosen to break JSON.
+cat > "$W/console" <<'EOF'
+#!/bin/sh
+for x; do case "$x" in
+-f) exec sleep 60 ;;
+"rpt xnode"*) cat << 'X'
+2000      192.0.2.7           0           OUT        01:02:03            ESTABLISHED
+W1ABC-LONGNAME198.51.100.20       0           IN         00:00:09            ESTABLISHED
+2"2\      (none)              3           OUT        00:00:00            CONNECTING
+
+
+C2, R2001, T2000, T2002, TW1ABC-LONGNAME
+
+RPT_ALINKS=3,2000RK,W1ABC-LONGNAMETU,2"2\CU
+RPT_RXKEYED=1
+RPT_TXKEYED=0
+
+parrot_ena=0
+tel_mode=2
+X
+;;
+"core show uptime"*) echo "System uptime: 93784" ;;
+"rpt show reg"*) echo "192.0.2.1:443    63998    203.0.113.9:4569     180  Registered" ;;
+esac; done
+EOF
+chmod +x "$W/console"
+a stop > /dev/null
+export ASL_AST="$W/console"
+a start; sleep 1
+expect "a busy node: valid JSON with every link" "$(a json status | python3 -c '
+import json, sys
+j = json.load(sys.stdin); l = j["links"]
+print([(x["node"], x["mode"], x["talking"], x["connected"], x["time"]) for x in l], j["network_total"], j["registration"], j["uptime_s"], j["receiving"], j["sending"])')" \
+	"^\[\('2000', 'monitor', True, True, '01:02:03'\), \('W1ABC-LONGNAME', 'transceive', False, True, '00:00:09'\), \('22', 'transceive', False, False, '00:00:00'\)\] 5 registered 93784 True False$"
+a stop > /dev/null
+touch "$W/off"
+t "a node program that fails gives an error, not a hang" 500 "not j['ok']" GET $S
+rm "$W/asl_node"
+t "an image without the node says so" 404 "'no AllStarLink' in j['error']" GET $S
+
+# ------------------------------------------------------------------- secrets
+if grep -q 's3cret' "$W/replies" "$W/access.log" "$W/tx.log"; then fail "the password is in no reply and no log"
+else pass "the password is in no reply and no log"; fi
+expect "changes are in the access log" "$(cat "$W/access.log")" 'ASL_CONNECT.*Node 1998, monitor'
+kill "$DP"; DP=
+b stop > /dev/null
+trap - EXIT
+
+echo
+echo "$NPASS passed, $NFAIL failed. Logs: $W"
+rm -r "${W:?}/root" "${W:?}/qemu" "${W:?}/src" "${W:?}/mem"
+[ "$NFAIL" -eq 0 ]
