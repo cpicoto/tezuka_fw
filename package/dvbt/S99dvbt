@@ -19,6 +19,8 @@ tx_mute() {
 	echo 1   > "$IIO/out_altvoltage1_TX_LO_powerdown" 2>/dev/null
 	echo -89 > "$IIO/out_voltage0_hardwaregain" 2>/dev/null
 	echo -89 > "$IIO/out_voltage1_hardwaregain" 2>/dev/null
+	# no calibration at a clock change: it would switch the TX LO on for a moment
+	echo manual_tx_quad > "$IIO/calib_mode" 2>/dev/null
 }
 
 rf_defaults() {
