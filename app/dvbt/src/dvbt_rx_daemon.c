@@ -671,7 +671,6 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     }
     f->regs = (volatile uint32_t*)p;
     f->base = base;
-    rxfm_open(f->fd);
 
     uint32_t magic = f->regs[REG_MAGIC];
     if (magic != DVBT_MAGIC) {
@@ -684,6 +683,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
         return -1;
     }
     uint32_t cap = f->regs[REG_CAP_VER];
+    rxfm_open(f->fd, cap);
     f->hw_fec_ok = (cap & CAP_HW_FEC_BIT) ? 1 : 0;
     f->mer_ok    = (cap & CAP_MER_BIT) ? 1 : 0;
     f->tps_ok    = (cap & CAP_TPS_BIT) ? 1 : 0;

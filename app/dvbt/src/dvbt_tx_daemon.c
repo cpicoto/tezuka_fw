@@ -1982,7 +1982,7 @@ static void* tx_mod_thread(void* arg) {
             }
             pthread_mutex_unlock(&d->ring.mtx);
             should_key = has_data || prekey;
-            if (!should_key && g_tx_standard != 2 && feed_key_recent(idle_s)) {
+            if (!should_key && g_tx_standard < 2 && feed_key_recent(idle_s)) {
                 // A remote receiver that is allowed to key has a signal (doc/dvbt_repeater.md, "Remote
                 // receivers"): its program is a service of the multiplex, so this needs mux mode.
                 pthread_mutex_lock(&g_mux.lock);

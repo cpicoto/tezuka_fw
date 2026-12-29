@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 int open(const char* path, int flags, ...) {
     static int (*real_open)(const char*, int, ...);
@@ -22,6 +23,15 @@ int open(const char* path, int flags, ...) {
     const char* f = getenv("DEVMEM_FILE");
     if (f && strcmp(path, "/dev/mem") == 0) { path = f; flags &= ~O_SYNC; }
     return real_open(path, flags, mode);
+}
+
+// NO_SLAVE: the address of a page where the bitstream has nothing. Reading there ends the program, as on the board
+void* mmap(void* a, size_t n, int prot, int flags, int fd, off_t off) {
+    static void* (*real_mmap)(void*, size_t, int, int, int, off_t);
+    if (!real_mmap) real_mmap = (void* (*)(void*, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+    const char* s = getenv("NO_SLAVE");
+    if (s && off && off == (off_t)strtoull(s, NULL, 16)) prot = PROT_NONE;
+    return real_mmap(a, n, prot, flags, fd, off);
 }
 
 FILE* fopen(const char* path, const char* mode) {
