@@ -2724,7 +2724,7 @@ static void* http_worker_fn(void* arg) {
             } else if ((ctl_code = dvbt_claim_http(method, path, hdr_end ? hdr_end + 4 : "", req_key, req_user, client_ip,
                                                    dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
                 // control claim: /api/control/status, /claim, /release (dvbt_auth.h; shared with the TX daemon)
-                send_rc = send_json_resp(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error",
+                send_rc = send_json_resp(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : ctl_code == 403 ? "Forbidden" : "Internal Server Error",
                                          ctl_j, keep_alive, 1);
             } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/config") == 0 || strcmp(path, "/api/standard") == 0 || strcmp(path, "/api/repeat") == 0) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {

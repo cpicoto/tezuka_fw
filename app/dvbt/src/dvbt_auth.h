@@ -1048,7 +1048,8 @@ DVBT_AUTH_FN int dvbt_claim_check(const char* req_key, const char* ip, const cha
 }
 
 // /api/control/status (GET), /api/control/claim and /api/control/release (POST). Returns the HTTP code
-// with the body in out, or 0 when the request is not one of these.
+// with the body in out, or 0 when the request is not one of these. Claim and release need a role that
+// can transmit (operator, operator_maia, admin): 403 otherwise. The status is for every paired device.
 //   claim body:   {"purpose":"bench matrix","ttl_s":600,"override":false}   (all optional)
 //   release body: {"override":false}
 static int dvbt_claim_http_locked(const char* method, const char* path, const char* body, const char* req_key,
@@ -1080,6 +1081,13 @@ static int dvbt_claim_http_locked(const char* method, const char* path, const ch
         return 200;
     }
     if (!is_post || (strcmp(sub, "claim") != 0 && strcmp(sub, "release") != 0)) return 0;
+    // The claim is between those who can change the board: a role that only watches cannot take or drop it.
+    if (!role || (strcmp(role, "admin") != 0 && strcmp(role, "operator") != 0 && strcmp(role, "operator_maia") != 0)) {
+        snprintf(out, sz, "{\"ok\":false,\"error\":\"Operator or admin role required\"}");
+        snprintf(dt, sizeof(dt), "POST %.30s refused: role %.20s", path, role ? role : "none");
+        dvbt_access_log(ip, user, role ? role : "none", "CONTROL_DENIED", dt);
+        return 403;
+    }
     int override = 0;
     (void)dvbt_auth_jbool(body ? body : "", "override", &override);
     if (active && !mine && !override) {

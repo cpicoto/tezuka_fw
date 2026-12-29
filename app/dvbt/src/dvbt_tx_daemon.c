@@ -6639,7 +6639,7 @@ int main(int argc, char** argv) {
             } else if ((ctl_code = dvbt_claim_http(method, path, body, req_key, req_user, client_ip,
                                                    dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
                 // control claim: /api/control/status, /claim, /release (dvbt_auth.h)
-                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error", NULL, ctl_j);
+                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : ctl_code == 403 ? "Forbidden" : "Internal Server Error", NULL, ctl_j);
             } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
                 send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
