@@ -226,6 +226,7 @@ To smoke-test a PR's changes, dispatch `main.yml` on the PR's branch (`gh workfl
 - Never read, grep, or glob inside the `buildroot/` directory — it is a downloaded third-party tree.
 - `boards.json` must stay in sync with `configs/` — adding a new board requires both a `*_defconfig` in `configs/` and an entry in `boards.json`.
 - The Buildroot version is pinned in `buildroot.version`; bump `BR_VERSION`, `BR_SHA256`, and `BR_SHA256_GITHUB` together (the latter pins `getbuildroot.sh`'s GitHub-mirror fallback, used when buildroot.org itself is unreachable — a stale `BR_SHA256_GITHUB` means the fallback only breaks during an actual outage, so don't forget it on a version bump).
+- AD9361 `calib_mode` must be `manual_tx_quad` while the transmitter is off; never write `auto` or `manual`. In those modes every clock or bandwidth change sends a burst on the TX frequency, although the board reports the TX LO off. Set it again after anything that restarts the chip driver. Read `doc/tx_calibration_bursts.md` before changing the mute, clock, receiver search or start code.
 
 ## Verification (always do this before marking a task done)
 
