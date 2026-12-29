@@ -139,14 +139,17 @@ P
 done
 
 echo "== a bitstream without the front end"
-rm -f "$T/mem"; truncate -s 2G "$T/mem"; poke 43C30004=44564254 43C30020=000700FF; radio; start
+rm -f "$T/mem"; truncate -s 2G "$T/mem"; poke 43C30004=44564254 43C30020=000700FF; radio
+export NO_SLAVE=43C40000; start; sleep 0.5
+t "an old one: the transmit core is not looked for" 200 "not j['fm_supported']" /api/standard; stop
+export NO_SLAVE=43C50000; poke 43C30020=00070AFF 43C40004=44565458 43C40024=000601FF; start; sleep 0.5      # NO_SLAVE: reading there ends the daemon
 t "not offered" 200 "j['standards']==['dvbt','dvbt2'] and not j['fm_supported'] and j['fm_bandwidths_mhz']==[]" /api/standard
 t "refused" 409 "j['code']=='fm_unsupported'" /api/standard '{"standard":"fmatv"}'
 t "refused with a frequency" 409 "j['code']=='fm_unsupported'" /api/config '{"freq_mhz":1280,"standard":"fmatv"}'
-stop
+stop; unset NO_SLAVE
 
 echo "== with it"
-poke $MAG=464D5456 $VER=00010001 $CTL=0000001F 43C30000=0; radio; echo n > "$T/sig"; start
+poke 43C40024=000603FF $MAG=464D5456 $VER=00010001 $CTL=0000001F 43C30000=0; radio; echo n > "$T/sig"; start
 [ "$(word 0x$CTL)" = 00000000 ]; ok $? "the front end is off at the start"
 [ $((0x$(word 0x43C30000) & 1)) = 1 ]; ok $? "the DVB core is on"
 t "offered" 200 "j['standards'][-1]=='fmatv' and j['fm_supported'] and j['fm_bandwidths_mhz']==[17,10] and j['standard']=='dvbt'" /api/standard
@@ -238,6 +241,7 @@ t "to AM ATV with a frequency" 200 "j['standard']=='amatv' and j['freq_hz']==129
 echo a > "$T/sig"; until_st "j['am']['locked'] and j['ts_locked']" 10; ok $? "received"
 t "back to DVB-T, with the width of before" 200 "j['standard']=='dvbt' and j['bw_mhz']==6" /api/standard '{"standard":"dvbt"}'
 sleep 1; [ "$(cat "$Y/in_voltage_sampling_frequency") $(cat "$Y/out_altvoltage0_RX_LO_frequency") $(cat "$Y/in_voltage_filter_fir_en") $(word 0x$CTL)" = "6857143 1290000000 0 00000000" ]; ok $? "the radio and the front end as before"
+t "a tab or a new line after the colon" 200 "j['am']['line_standard']=='pal' and not j['am']['sound']" /api/standard $'{"standard":"amatv","am_line_standard":\t"pal","am_sound":\n false}'
 stop
 if [ $fail = 0 ]; then echo "ALL PASS"; else tail -n 30 "$T/rx.log"; fi
 exit $fail

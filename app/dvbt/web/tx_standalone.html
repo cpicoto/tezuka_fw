@@ -652,6 +652,8 @@ function syncAtv(s, o, std, name, ids) {
   atvApplied[std] = true;
   for (const [id, k] of Object.entries(ids)) {
     const el = document.getElementById(id), v = String(o[k]);
+    // a deviation that was set with the API and is not in the list: without it the next start would change it
+    if (id === 'f-fm-dev' && Number(o[k]) >= 3 && Number(o[k]) <= 8 && ![...el.options].some(x => x.value === v)) el.add(new Option(v + ' MHz deviation', v));
     if ([...el.options].some(x => x.value === v)) el.value = v;
   }
   if (((savedTxPrefs && savedTxPrefs.standard) || s.standard) === std) sel.value = std;

@@ -119,7 +119,8 @@ A bitstream built with `DVBT_FM=1` has it (LibreSDR, Fishball 7020). `standards`
 
 The input is the same as for the digital standards: a transport stream over UDP or TCP, RTMP, or a test card. The
 board decodes it and the FPGA makes the composite signal, so the picture must fit: H.264 or MPEG-2 up to 720x480 in
-NTSC and 720x576 in PAL, at most 5 Mbit/s. A picture that is larger is not transmitted.
+NTSC and 720x576 in PAL, at most 5 Mbit/s. Another size is scaled to that, up to 414720 points (720 times 576) in both
+line standards. A picture with more points is not transmitted.
 
 These fields are optional in `POST /api/tx/standard` and `POST /api/tx/start`. They are saved, and one that is left out
 stays as it is. `bw_mhz`, `gi_sel`, the modulation and the code rate have no effect in FM ATV and are kept.

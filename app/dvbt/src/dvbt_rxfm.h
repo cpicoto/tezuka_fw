@@ -50,7 +50,21 @@ static volatile unsigned  g_rxfm_seq = 0;       // another setting
 static RxFmSnap           g_rxfm_snap;          // with g_rxfm_mtx
 static pthread_mutex_t    g_rxfm_mtx = PTHREAD_MUTEX_INITIALIZER;
 
-static void rxfm_open(int mem_fd) {
+// Nothing answers at FMRX_BASE in a bitstream without the front end, and reading there would end this program. The receive
+// core does not tell, the transmit core does: its CAP_VER bit 9 is set in the bitstreams with both ATV cores. Bit 11 of
+// the receive core (rx_cap) comes first: bitstreams that have it have the transmit core too.
+#define FMRX_TX_BASE 0x43C40000U
+static int rxfm_present(int mem_fd, uint32_t rx_cap) {
+    if (!(rx_cap & 0x800U)) return 0;
+    void* p = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, mem_fd, FMRX_TX_BASE);
+    if (p == MAP_FAILED) return 0;
+    const volatile uint32_t* t = (const volatile uint32_t*)p;
+    const int fm = t[0x04 / 4] == 0x44565458U && (t[0x24 / 4] & 0x200U);     // "DVTX"
+    munmap(p, 0x1000);
+    return fm;
+}
+static void rxfm_open(int mem_fd, uint32_t rx_cap) {
+    if (!rxfm_present(mem_fd, rx_cap)) return;
     void* p = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, FMRX_BASE);
     if (p == MAP_FAILED) return;
     volatile uint32_t* r = (volatile uint32_t*)p;
@@ -86,7 +100,7 @@ static int rxfm_str(const char* b, const char* key, char* out, size_t n) {
     const char* p = strstr(b, k);
     if (!p || !(p = strchr(p + strlen(k), ':'))) return -1;
     p++;
-    while (*p == ' ') p++;
+    p += strspn(p, " \t\r\n");
     if (*p++ != '"') return -1;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < n) out[i++] = *p++;
@@ -138,7 +152,7 @@ static const char* rxam_parse(const char* b, RxFmSet* s) {
     const char* p = strstr(b, "\"am_sound\"");
     if (p && (p = strchr(p + 10, ':'))) {
         p++;
-        while (*p == ' ') p++;
+        p += strspn(p, " \t\r\n");
         if (!strncmp(p, "true", 4)) sound = 1;
         else if (!strncmp(p, "false", 5)) sound = 0;
         else return "am_sound must be true or false.";
