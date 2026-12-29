@@ -1122,6 +1122,18 @@ static double rx_offset_now(const FpgaCtrl* f) {
     return (double)icfo * fs / 2048.0 + (double)(int32_t)f->regs[REG_CFO_INC] / 4294967296.0 * fs;
 }
 
+// The watchdog is about to restart the receiver core: what the core had at that moment
+static void rx_wd_log(const FpgaCtrl* f, const char* what, uint64_t bad) {
+    char ga[48], g[32] = "";
+    const unsigned st = f->regs[REG_STATUS];
+    snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
+    if (sysfs_read_str(ga, g, sizeof(g)) != 0) snprintf(g, sizeof(g), "0");
+    fprintf(stderr, "[rx_wd] GI 1/%d locked %.0f s with 0 %s pkts - forcing clean FPGA re-acquisition "
+                    "(EQ lock %u, MER %.1f dB, offset %+.0f Hz, gain %.0f dB, bad pkts %llu)\n",
+            32 >> (f->gi_sel & 3), 3.0 * g_rx_stretch, what, (st >> 1) & 1U, fpga_read_mer(f),
+            rx_offset_now(f), strtod(g, NULL), (unsigned long long)bad);
+}
+
 // Start the FEC rate search at the saved code rate (the search itself stays on)
 static void rx_last_rate_hint(const RxLastLock* l) {
     g_fec_rate_23  = (l->code == 1) ? 1 : 0;
@@ -4703,7 +4715,7 @@ static void* stage2_thread_fn(void* arg) {
                     if (gi_l && ok_delta == 0 && !tps_unsupported_now(t1)) {
                         if (t_gi_stall_start == 0.0) t_gi_stall_start = t1;
                         if ((t1 - t_gi_stall_start) >= 3.0 * g_rx_stretch && (t1 - t_last_reacq) >= 4.0 * g_rx_stretch) {
-                            fprintf(stderr, "[rx_wd] GI locked 3s with 0 TS pkts — forcing clean FPGA re-acquisition\n");
+                            rx_wd_log(fp, "TS", ts->bad_pkts);
                             rx_wd_park(fp);
                             fpga_restart_core(fp);
                             t_last_reacq = t1;
@@ -6293,7 +6305,7 @@ int main(int argc, char** argv) {
                     if (gi_l && pkts_delta == 0 && !tps_unsupported_now(now)) {
                         if (t_gi_stall == 0.0) t_gi_stall = now;
                         if ((now - t_gi_stall) >= 3.0 * g_rx_stretch && (now - t_last_reacq) >= 4.0 * g_rx_stretch) {
-                            fprintf(stderr, "[rx_wd] GI locked 3s with 0 HW-FEC TS pkts — forcing clean FPGA re-acquisition\n");
+                            rx_wd_log(&fpga, "HW-FEC TS", tot_hw_bad);
                             rx_wd_park(&fpga);
                             fpga_restart_core(&fpga);
                             t_last_reacq = now;
