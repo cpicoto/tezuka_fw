@@ -14,7 +14,7 @@ ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fails=$((fails + 1)); }
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
-    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
+    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_p1_gate.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 vb --Mdir "$T/cic" --top-module tb_cic sim/tb_cic.v rtl/cic_interp.v rtl/cic_decim.v "$D/sim/tb_cic.cpp" -o tb >"$T/cic_build.log" 2>&1 || bad "build tb_cic"
 for a in "4 6 8" "8 9 12" "16 12 16" "32 15 20" "6 8 11" "3 5 7" "2 3 4"; do
   for f in "0.02 0" "0.139 0" "0.1 1" "0.1 2" "0.1 3"; do

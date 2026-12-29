@@ -60,6 +60,15 @@ times. A P1 is declared above `p1_thr` (256) times the mean power; the block fol
 and strobes 128 samples after the last one. `p1_hold` is high meanwhile. The mean power is a
 short average with a peak hold, so that the end of a transmission is not taken for a P1.
 
+**`dvbt2_p1_gate.v`**, between the detector and `gi_sync`, on with `p1_gate` = 1. Strong pulses on
+the channel (radar) give detections as strong as real ones, and each of them moves the symbol grid
+and costs a frame or more. All frames of a signal have the same length, so when three detections in
+a row are equally far apart (to 64 samples), only detections within 64 samples of a multiple of that
+distance are passed on, and `p1_hold` only from 2500 samples before. When three frames in a row have
+no P1 at their time, the length is forgotten and everything passes until it is found again. A
+distance under 16384 samples, shorter than any frame, is not taken for one. Frames that alternate
+with FEF parts are not equally far apart: there the gate stays open.
+
 **`gi_sync.v`, T2 frame mode** (`t2_mode` = 1; with 0 the block is the DVB-T one, bit for bit:
 see Checks). Three additions:
 
@@ -110,11 +119,13 @@ bit 16 and the registers `0x4C`..`0x5C` read 0 and writes to them do nothing.
 | `0x4C` `T2_CFG` (R/W) | 7:0 `icfo` | whole carriers of frequency offset to remove, signed, -128..127. Reset 0 |
 | | 17:8 `p1_thr` | P1 threshold in units of mean power. Reset 256 |
 | | 19:18 `cfo_avg` | averaging of the frequency estimate, in DVB-T too: over about 8, 4, 2 symbols or none (0..3). Reset 0. Software sets it by the channel width (`dvbt_narrow_cfo_avg`): at 62.5 kHz a symbol lasts 30 ms and the carriers are 35 Hz apart, so 8 symbols are too slow for an oscillator that drifts by a few Hz. Reads 0 in older bitstreams |
+| | 20 `p1_gate` | 1 = refuse P1 detections at the wrong time (`dvbt2_p1_gate.v`). Reset 0, set by software. Reads 0 in older bitstreams |
 | `0x50` `T2_STAT` (RO) | 0 `frame_sync` | a P1 was found while `gi_locked`: the symbols are numbered |
 | | 31:16 `p1_count` | P1 symbols found (wraps) |
 | `0x54` `T2_P1_PEAK` (RO) | 31:0 | P1 correlation at the last P1, in units of mean power / 256 (as a multiple of the mean power: about 1000 on a clean signal) |
 | `0x58` `T2_REC_COUNT` (RO) | 31:0 | records sent |
 | `0x5C` `T2_DROP` (RO) | 15:0 | FFT frames not turned into a record |
+| | 31:16 | P1 detections the gate refused (wraps), `p1_refused` in the status |
 | `0x08` `STATUS` | 0 `gi_locked` | as in DVB-T. `eq_locked` and `ts_locked` are 0 in T2 mode |
 | `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`): within half a carrier when it locks, then it follows the offset on past that, so that an offset near half a carrier does not make it jump by a whole one; `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
 | `0x1C` `FFT_CFG` | | as in DVB-T. The reset value (FFT output divided by 64) is what the checks of section 9 use; divided by 32 (`0x0AA9`) is checked too |

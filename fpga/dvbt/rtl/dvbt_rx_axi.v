@@ -94,12 +94,15 @@
 //                             [19:18] averaging of the frequency estimate, in DVB-T too:
 //                             about 8, 4, 2 symbols or none (0..3), reset 0. Reads 0 after a
 //                             write of 3 when the bitstream does not have it.
+//                             [20] p1_gate: refuse P1 detections at the wrong time
+//                             (dvbt2_p1_gate.v), reset 0. Reads 0 without it.
 //                             Takes effect at once, without a reset.
 //   0x50 T2_STAT     (RO) : [0] frame_sync (a P1 was found while gi_locked: the symbols are
 //                             numbered), [31:16] p1_count (P1 symbols found, wraps)
 //   0x54 T2_P1_PEAK  (RO) : P1 correlation at the last P1, in units of mean power / 256
 //   0x58 T2_REC_COUNT(RO) : symbol records sent to the DMA
-//   0x5C T2_DROP     (RO) : [15:0] FFT frames not turned into a record
+//   0x5C T2_DROP     (RO) : [15:0] FFT frames not turned into a record, [31:16] P1
+//                             detections refused by p1_gate (wraps)
 //                           The four are 0 in DVB-T mode and are cleared by enable = 0, by
 //                           soft_reset and by a change of t2_mode.
 //   DVB-T2 hardware back end (CAP_VER bit 8, docs/t2_rx_back_end.md section 8; all read 0
@@ -279,6 +282,7 @@ module dvbt_rx_axi #(
     reg [7:0]  reg_t2_icfo;
     reg [9:0]  reg_t2_p1_thr;
     reg [1:0]  reg_cfo_avg;         // T2_CFG[19:18]
+    reg        reg_p1_gate;         // T2_CFG[20]
     // T2 back end (0x60..0x68)
     reg        reg_be_enable;
     reg        reg_be_p2_fwd;
@@ -294,7 +298,7 @@ module dvbt_rx_axi #(
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
     reg [27:0] cdc_ctrl_shadow;
-    reg [19:0] cdc_t2_shadow;
+    reg [20:0] cdc_t2_shadow;
     reg [61:0] cdc_be_shadow;
     reg [15:0] cdc_fft_shadow;
     reg        cdc_fft_pulse_shadow;
@@ -327,7 +331,7 @@ module dvbt_rx_axi #(
     reg [15:0] axi_t2_p1cnt_snap;
     reg [31:0] axi_t2_peak_snap;
     reg [31:0] axi_t2_rec_snap;
-    reg [15:0] axi_t2_drop_snap;
+    reg [31:0] axi_t2_drop_snap;
     reg [19:0] axi_be_stat_snap;
     reg [19:0] axi_be_theta_snap;
     reg [31:0] axi_be_gain_snap;
@@ -355,7 +359,7 @@ module dvbt_rx_axi #(
     reg [15:0] cdc_snap_t2_p1cnt_iq;
     reg [31:0] cdc_snap_t2_peak_iq;
     reg [31:0] cdc_snap_t2_rec_iq;
-    reg [15:0] cdc_snap_t2_drop_iq;
+    reg [31:0] cdc_snap_t2_drop_iq;
     reg [19:0] cdc_snap_be_stat_iq;
     reg [19:0] cdc_snap_be_theta_iq;
     reg [31:0] cdc_snap_be_gain_iq;
@@ -407,6 +411,7 @@ module dvbt_rx_axi #(
             reg_cic_shift        <= 5'd0;
             reg_t2_icfo          <= 8'd0;
             reg_cfo_avg          <= 2'd0;
+            reg_p1_gate          <= 1'b0;
             reg_t2_p1_thr        <= (ENABLE_T2 != 0) ? 10'd256 : 10'd0;
             reg_be_enable        <= 1'b0;       // Back end off: symbol records
             reg_be_p2_fwd        <= (HAS_BE != 0) ? 1'b1 : 1'b0;
@@ -421,7 +426,7 @@ module dvbt_rx_axi #(
             reg_be_l1post        <= 11'd0;
 
             cdc_ctrl_shadow      <= 28'd0;
-            cdc_t2_shadow        <= (ENABLE_T2 != 0) ? {2'd0, 10'd256, 8'd0} : 20'd0;
+            cdc_t2_shadow        <= (ENABLE_T2 != 0) ? {3'd0, 10'd256, 8'd0} : 21'd0;
             cdc_be_shadow        <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             cdc_fft_shadow       <= 16'h0AAB;
             cdc_fft_pulse_shadow <= 1'b0;
@@ -453,7 +458,7 @@ module dvbt_rx_axi #(
             axi_t2_p1cnt_snap    <= 16'd0;
             axi_t2_peak_snap     <= 32'd0;
             axi_t2_rec_snap      <= 32'd0;
-            axi_t2_drop_snap     <= 16'd0;
+            axi_t2_drop_snap     <= 32'd0;
             axi_be_stat_snap     <= 20'd0;
             axi_be_theta_snap    <= 20'd0;
             axi_be_gain_snap     <= 32'd0;
@@ -469,7 +474,7 @@ module dvbt_rx_axi #(
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
                 cdc_ctrl_shadow      <= {reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
-                cdc_t2_shadow        <= {reg_cfo_avg, reg_t2_p1_thr, reg_t2_icfo};
+                cdc_t2_shadow        <= {reg_p1_gate, reg_cfo_avg, reg_t2_p1_thr, reg_t2_icfo};
                 cdc_be_shadow        <= {reg_be_l1post, reg_be_plp_cells, reg_be_data_symbols, reg_be_ti, reg_be_cod,
                                          reg_be_mod, reg_be_fc, reg_be_ppi, reg_be_max_iter, reg_be_p2_fwd, reg_be_enable};
                 cdc_fft_shadow       <= reg_fft_cfg;
@@ -611,6 +616,7 @@ module dvbt_rx_axi #(
                             if (wr_strb_eff[1]) reg_t2_p1_thr[7:0] <= wr_data_eff[15:8];
                             if (wr_strb_eff[2]) reg_t2_p1_thr[9:8] <= wr_data_eff[17:16];
                             if (wr_strb_eff[2]) reg_cfo_avg        <= wr_data_eff[19:18];
+                            if (wr_strb_eff[2]) reg_p1_gate        <= wr_data_eff[20];
                             if (wr_strb_eff[0] || wr_strb_eff[1] || wr_strb_eff[2])
                                 cdc_ctrl_dirty <= 1'b1;
                         end
@@ -659,11 +665,11 @@ module dvbt_rx_axi #(
                     5'h10: s_axi_rdata <= axi_tps_bits_snap[31:0];
                     5'h11: s_axi_rdata <= axi_tps_bits_snap[63:32];
                     5'h12: s_axi_rdata <= {axi_tps_cnt_snap, 5'd0, axi_tps_weak_snap, axi_tps_bits_snap[67:64]};
-                    5'h13: s_axi_rdata <= {12'd0, reg_cfo_avg, reg_t2_p1_thr, reg_t2_icfo};
+                    5'h13: s_axi_rdata <= {11'd0, reg_p1_gate, reg_cfo_avg, reg_t2_p1_thr, reg_t2_icfo};
                     5'h14: s_axi_rdata <= {axi_t2_p1cnt_snap, 15'd0, axi_t2_fsync_snap};
                     5'h15: s_axi_rdata <= axi_t2_peak_snap;
                     5'h16: s_axi_rdata <= axi_t2_rec_snap;
-                    5'h17: s_axi_rdata <= {16'd0, axi_t2_drop_snap};
+                    5'h17: s_axi_rdata <= axi_t2_drop_snap;
                     5'h18: s_axi_rdata <= {18'd0, reg_be_max_iter, 6'd0, reg_be_p2_fwd, reg_be_enable};
                     5'h19: s_axi_rdata <= {4'd0, reg_be_data_symbols, 6'd0, reg_be_ti, reg_be_cod, reg_be_mod, reg_be_fc, reg_be_ppi};
                     5'h1A: s_axi_rdata <= {reg_be_l1post, reg_be_plp_cells};
@@ -689,7 +695,7 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
     reg [27:0] iq_ctrl;
-    reg [19:0] iq_t2_cfg;
+    reg [20:0] iq_t2_cfg;
     reg [61:0] iq_be_cfg;
     reg [15:0] iq_fft_cfg;
 
@@ -768,6 +774,7 @@ module dvbt_rx_axi #(
     wire [31:0] w_t2_p1_peak;
     wire [31:0] w_t2_rec_count;
     wire [15:0] w_t2_drop_count;
+    wire [15:0] w_t2_p1_refused;
     wire        w_be_active;
     wire        w_be_armed;
     wire        w_be_map_overflow;
@@ -810,6 +817,7 @@ module dvbt_rx_axi #(
         .t2_icfo           (iq_t2_icfo),
         .cfo_avg           (iq_t2_cfg[19:18]),
         .t2_p1_thr         (iq_t2_p1_thr),
+        .t2_p1_gate        (iq_t2_cfg[20]),
         .be_enable         (iq_be_cfg[0]),
         .be_p2_fwd         (iq_be_cfg[1]),
         .be_max_iter       (iq_be_cfg[7:2]),
@@ -859,6 +867,7 @@ module dvbt_rx_axi #(
         .t2_p1_count       (w_t2_p1_count),
         .t2_p1_peak        (w_t2_p1_peak),
         .t2_rec_count      (w_t2_rec_count),
+        .t2_p1_refused     (w_t2_p1_refused),
         .t2_drop_count     (w_t2_drop_count),
         .be_active         (w_be_active),
         .be_armed          (w_be_armed),
@@ -891,7 +900,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
             iq_ctrl               <= 28'd0;
-            iq_t2_cfg             <= (ENABLE_T2 != 0) ? {2'd0, 10'd256, 8'd0} : 20'd0;
+            iq_t2_cfg             <= (ENABLE_T2 != 0) ? {3'd0, 10'd256, 8'd0} : 21'd0;
             iq_be_cfg             <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             iq_fft_cfg            <= 16'h0AAB;
             m_axis_fft_cfg_tvalid <= 1'b1; // send initial config on reset release
@@ -919,7 +928,7 @@ module dvbt_rx_axi #(
             cdc_snap_t2_p1cnt_iq  <= 16'd0;
             cdc_snap_t2_peak_iq   <= 32'd0;
             cdc_snap_t2_rec_iq    <= 32'd0;
-            cdc_snap_t2_drop_iq   <= 16'd0;
+            cdc_snap_t2_drop_iq   <= 32'd0;
             cdc_snap_be_stat_iq   <= 20'd0;
             cdc_snap_be_theta_iq  <= 20'd0;
             cdc_snap_be_gain_iq   <= 32'd0;
@@ -973,7 +982,7 @@ module dvbt_rx_axi #(
                 cdc_snap_t2_p1cnt_iq <= w_t2_p1_count;
                 cdc_snap_t2_peak_iq  <= w_t2_p1_peak;
                 cdc_snap_t2_rec_iq   <= w_t2_rec_count;
-                cdc_snap_t2_drop_iq  <= w_t2_drop_count;
+                cdc_snap_t2_drop_iq  <= {w_t2_p1_refused, w_t2_drop_count};
                 cdc_snap_be_stat_iq  <= {w_be_aborts, w_be_overrun, w_be_map_overflow, w_be_armed, w_be_active};
                 cdc_snap_be_theta_iq <= w_be_theta;
                 cdc_snap_be_gain_iq  <= {w_be_p2_dropped, w_be_gain};

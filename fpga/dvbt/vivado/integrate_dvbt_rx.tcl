@@ -10,7 +10,7 @@
 #   1. Adds rtl/{dvbt_rx_axi.v, dvbt_rx_core.v, gi_sync.v, pilot_eq.v,
 #      sym_deinterleaver.v, dvbt_qam_demap.v, dvbt_2k_prbs_init.vh,
 #      dvbt_2k_perm_init.vh, dvbt_2k_slot_init.vh} and the DVB-T2 front end
-#      rtl/{dvbt2_p1_detect.v, dvbt2_delay.v, dvbt2_eq.v, dvbt2_pilot_init.vh,
+#      rtl/{dvbt2_p1_detect.v, dvbt2_p1_gate.v, dvbt2_delay.v, dvbt2_eq.v, dvbt2_pilot_init.vh,
 #      dvbt2_recip_init.vh, dvbt2_p1rot_init.vh} (CTRL[16], docs/t2_rx_front_end.md)
 #      to the Vivado project sources. DVBT_RX_ENABLE_T2=0 in the environment
 #      builds the receiver without the DVB-T2 front end (ENABLE_T2 = 0).
@@ -41,6 +41,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt2_recip_init.vh" \
         "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh" \
         "${dvbt_rtl_dir}/dvbt2_p1_detect.v" \
+        "${dvbt_rtl_dir}/dvbt2_p1_gate.v" \
         "${dvbt_rtl_dir}/dvbt2_delay.v" \
         "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
