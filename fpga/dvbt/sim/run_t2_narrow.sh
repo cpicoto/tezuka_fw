@@ -2,6 +2,7 @@
 # DVB-T2 in the narrow channels: dvbt2_mod.h -> transmit core -> 3x FIR -> CIC, then CIC -> 3x FIR -> receive core ->
 # dvbt2_demod.h. The transport stream must come out as it went in.
 #   sim/run_t2_narrow.sh ["bw:mod:cod:gi:frames:snr:cfo:icfo ..."]
+#     WANDER=file: a drifting oscillator, CFOAVG=0..3: averaging of the frequency estimate (tb_t2_rx_axi.cpp)
 #     mod 0..3 = QPSK to 256-QAM, cod 0..7 = 1/2 3/5 2/3 3/4 4/5 5/6 1/3 2/5, snr in the channel
 # The signals run side by side. One frame of 62.5 kHz is 6.7 million clocks.
 set -u
@@ -28,7 +29,7 @@ one() {
   if ! "$T/tx/tb" "$T/$n.cs16" "$T/$n.ts" "$bw" "$mod" "$cod" "$gi" "$frames" >"$T/tx_$n.log" 2>&1; then
     echo "FAIL  $1 transmit: $(tail -1 "$T/tx_$n.log")"; return; fi
   "$T/rx/tb" "$T/$n.cs16" --ref "$T/$n.ts" --gi "$gi" --snr "$snr" --cfo "$cfo" --icfo "$icfo" --frames $((frames - 2)) --cic $cic --bitrev \
-    --words "$T/$n.words" >"$T/rx_$n.log" 2>&1
+    --words "$T/$n.words" ${WANDER:+--wander "$WANDER"} --cfoavg "${CFOAVG:-0}" >"$T/rx_$n.log" 2>&1
   if grep -q 'VERDICT: PASS' "$T/rx_$n.log"; then
     echo "PASS  $1: $(sed -n 's/^\[tx\] [0-9.]* MHz: //p' "$T/tx_$n.log"); $(sed -n 's/.*VERDICT: PASS  //p' "$T/rx_$n.log" | sed 's/ (from its byte [0-9]*)//; s/; registers.*//')"
   else echo "FAIL  $1"; grep -E 'FAIL|status|dvbt2_demod' "$T/rx_$n.log" | head -8; fi

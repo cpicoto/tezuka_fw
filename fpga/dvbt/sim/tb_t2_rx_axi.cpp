@@ -19,6 +19,8 @@
 //   --snr     white noise, dB below the signal
 //   --cfo     carrier frequency offset in carrier spacings; the whole carriers go to T2_CFG with
 //             --icfo (software's job), the core finds the fraction (checked on CFO_INC)
+//   --wander  FILE: a drifting oscillator, text with one offset in carrier spacings per useful symbol (2048 samples)
+//   --cfoavg  0..3: averaging of the frequency estimate, T2_CFG[19:18]
 //   --level   RMS of the samples in LSB (default 400)
 //   --decim3  the 2 MHz path: samples interpolated by 3, CTRL[4]
 //   --cic     a narrow channel: T2.cf32 is instead the DAC output of tb_t2_narrow_tx (complex int16), 3 R
@@ -144,6 +146,7 @@ int main(int argc, char** argv) {
     int gi = 0, icfo = 0, needFrames = 4, lat = 0, thr = -1, dvbtGi = 0, fftCfgArg = -1;
     size_t dvbtSamples = 400000;
     double snr = 1e9, cfo = 0, level = 400;
+    std::string wanderPath; int cfoAvg = 0;
     bool decim3 = false, rx2 = false, noT2 = false, bitrev = false;
     int cicR = 0, cicShift = 0;
     std::string wordsPath;
@@ -155,6 +158,8 @@ int main(int argc, char** argv) {
         else if (a == "--snr") snr = atof(val().c_str());
         else if (a == "--cfo") cfo = atof(val().c_str());
         else if (a == "--icfo") icfo = atoi(val().c_str());
+        else if (a == "--wander") wanderPath = val();
+        else if (a == "--cfoavg") cfoAvg = atoi(val().c_str()) & 3;
         else if (a == "--level") level = atof(val().c_str());
         else if (a == "--frames") needFrames = atoi(val().c_str());
         else if (a == "--thr") thr = atoi(val().c_str());
@@ -199,6 +204,16 @@ int main(int argc, char** argv) {
         double p = 0;
         for (auto& v : x) p += std::norm(v);
         p /= (double)x.size();
+        if (!wanderPath.empty()) {
+            FILE* wf = fopen(wanderPath.c_str(), "r"); if (!wf) { perror("wander"); return 2; }
+            std::vector<double> w; double v; while (fscanf(wf, "%lf", &v) == 1) w.push_back(v);
+            fclose(wf); if (w.size() < 2) return 2;
+            double ph = 0;
+            for (size_t n = 0; n < x.size(); n++) {
+                double u = std::min((double)n / (DVBT2_FFT * os), (double)w.size() - 1.001); size_t k = (size_t)u;
+                x[n] *= std::polar(1.0, 2.0 * M_PI * ph); ph += (w[k] + (w[k + 1] - w[k]) * (u - k)) / (DVBT2_FFT * os); ph -= std::floor(ph);
+            }
+        }
         if (cfo != 0)
             for (size_t n = 0; n < x.size(); n++) x[n] *= std::polar(1.0, 2.0 * M_PI * cfo * (double)n / (DVBT2_FFT * os));
         if (snr < 1e8) {
@@ -362,7 +377,7 @@ int main(int argc, char** argv) {
         check(cfg0 == (noT2 ? 0u : 256u << 8), "T2_CFG after reset reads 0x%08X", cfg0);
         axi_write(R_T2_CFG, 0xFFFFFFFFu);
         uint32_t cfg1 = axi_read(R_T2_CFG);
-        check(cfg1 == (noT2 ? 0u : 0x0003FFFFu), "T2_CFG written with all ones reads 0x%08X", cfg1);
+        check(cfg1 == (noT2 ? 0u : 0x000FFFFFu), "T2_CFG written with all ones reads 0x%08X", cfg1);
         axi_write(R_T2_CFG, cfg0);
         // CTRL: bit 16 is stored (with the T2 front end), bits 27:17 are (the CIC decimator of the narrow
         // channels, CAP_VER bit 9), bits 31:28 are not, the low bits are untouched by it
@@ -431,8 +446,8 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> ts, buf((size_t)188 * 4096);
         long resets0 = fftResets;
         int cfgCount0 = fftCfgCount;
-        uint32_t t2cfg = ((uint32_t)(thr < 0 ? 256 : thr) << 8) | (uint32_t)(uint8_t)(int8_t)icfo;
-        if (thr >= 0 || icfo != 0) axi_write(R_T2_CFG, t2cfg);
+        uint32_t t2cfg = ((uint32_t)cfoAvg << 18) | ((uint32_t)(thr < 0 ? 256 : thr) << 8) | (uint32_t)(uint8_t)(int8_t)icfo;
+        if (thr >= 0 || icfo != 0 || cfoAvg) axi_write(R_T2_CFG, t2cfg);
         uint32_t ctrl = 0x10001u | ((uint32_t)gi << 1) | (decim3 ? 0x10u : 0u) | (rx2 ? 0x20u : 0u) |
                         (cicR ? ((uint32_t)(cicR - 1) << 17) | ((uint32_t)cicShift << 23) : 0u);
         axi_write(R_CTRL, ctrl);   // from DVB-T (when --dvbt) straight to T2: no soft reset
@@ -449,7 +464,9 @@ int main(int argc, char** argv) {
         size_t words = 0;
         FILE* fw = wordsPath.empty() ? nullptr : fopen(wordsPath.c_str(), "wb");
         int polls = 0, pollBad = 0;
-        bool endRead = false;
+        bool endRead = false, cfoRead = false;
+        // with less averaging CFO_INC follows the last symbols, which are not whole: read it 6 symbols earlier
+        const size_t cfoEarly = 3000 + (cfoAvg ? (size_t)(6 * 2560 * (cicR ? 3 * cicR : 1)) : 0);
         auto drain = [&]() {
             size_t got = dvbt2_demod_push(dm, dma.data(), dma.size(), buf.data(), buf.size());
             words += dma.size();
@@ -461,9 +478,10 @@ int main(int argc, char** argv) {
         long nextPoll = iqClocks + 30000;
         while (srcPos < srcN) {
             step();
+            if (!cfoRead && srcPos + cfoEarly >= t2Signal) { cfoRead = true; cfoEnd = axi_read(R_CFO); }
             if (!endRead && srcPos >= t2Signal - 3000) {   // near the end of the signal, before the zeros
                 endRead = true;
-                stEnd = axi_read(R_STATUS); t2sEnd = axi_read(R_T2_STAT); cfoEnd = axi_read(R_CFO); peakEnd = axi_read(R_PEAK);
+                stEnd = axi_read(R_STATUS); t2sEnd = axi_read(R_T2_STAT); peakEnd = axi_read(R_PEAK);
             }
             if (iqClocks >= nextPoll) {
                 nextPoll += 30000;
@@ -508,7 +526,7 @@ int main(int argc, char** argv) {
         check(s->records == rec, "dvbt2_demod found %llu records, T2_REC_COUNT is %u", (unsigned long long)s->records, rec);
         check(drop == 0, "T2_DROP %u", drop);
         check(syms >= rec && syms <= rec + 2, "SYM_COUNT %u with %u records", syms, rec);
-        check(std::fabs(cfoEst - (cfo - icfo)) < 0.05, "CFO_INC says %+.3f carriers, the offset left after ICFO is %+.3f", cfoEst, cfo - icfo);
+        if (wanderPath.empty()) check(std::fabs(cfoEst - (cfo - icfo)) < (cfoAvg == 3 ? 0.10 : 0.05), "CFO_INC says %+.3f carriers, the offset left after ICFO is %+.3f", cfoEst, cfo - icfo);
         check(peakEnd > 0, "CORR_PEAK is 0");
         check(polls > 3 && pollBad == 0, "%d polls, %d with a counter that went back", polls, pollBad);
         check((st & 0x00010002u) == 0, "STATUS at the end: eq_locked or ts_locked set (0x%08X)", st);

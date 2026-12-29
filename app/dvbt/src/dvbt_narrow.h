@@ -56,6 +56,13 @@ static inline const dvbt_narrow_t* dvbt_narrow_find(double bw_mhz) {
     return NULL;
 }
 
+// Averaging of the receiver's frequency estimate (gi_sync.v, T2_CFG[19:18]): over about 8, 4, 2 symbols or none (0..3).
+// An OFDM symbol of 62.5 kHz lasts 30 ms and its carriers are 35 Hz apart. A board whose oscillator drifts by a few Hz
+// within 8 symbols then loses 256-QAM. Wide channels keep the long average, which is the better one in noise.
+static inline int dvbt_narrow_cfo_avg(double bw_mhz) {
+    return bw_mhz < 0.1 ? 3 : bw_mhz < 0.2 ? 2 : bw_mhz < 0.4 ? 1 : 0;
+}
+
 // For settings and presets saved by an older firmware: the narrow width that took the place of theirs
 static inline double dvbt_narrow_saved(double bw_mhz) {
     static const double was[4] = { 0.032, 0.064, 0.128, 0.256 }, now[4] = { 0.0625, 0.0625, 0.125, 0.25 };

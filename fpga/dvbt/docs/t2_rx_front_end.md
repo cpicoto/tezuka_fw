@@ -109,6 +109,7 @@ bit 16 and the registers `0x4C`..`0x5C` read 0 and writes to them do nothing.
 | | 0 `enable`, 2:1 `gi_sel`, 3 `soft_reset`, 4 `decim3_en`, 5 `rx_chan2` | as in DVB-T. `gi_sel` is the guard interval the core locks to; software tries the four. Bits 15:6 (FEC, pilot smoothing, constellation) are not used in T2 mode |
 | `0x4C` `T2_CFG` (R/W) | 7:0 `icfo` | whole carriers of frequency offset to remove, signed, -128..127. Reset 0 |
 | | 17:8 `p1_thr` | P1 threshold in units of mean power. Reset 256 |
+| | 19:18 `cfo_avg` | averaging of the frequency estimate, in DVB-T too: over about 8, 4, 2 symbols or none (0..3). Reset 0. Software sets it by the channel width (`dvbt_narrow_cfo_avg`): at 62.5 kHz a symbol lasts 30 ms and the carriers are 35 Hz apart, so 8 symbols are too slow for an oscillator that drifts by a few Hz. Reads 0 in older bitstreams |
 | `0x50` `T2_STAT` (RO) | 0 `frame_sync` | a P1 was found while `gi_locked`: the symbols are numbered |
 | | 31:16 `p1_count` | P1 symbols found (wraps) |
 | `0x54` `T2_P1_PEAK` (RO) | 31:0 | P1 correlation at the last P1, in units of mean power / 256 (as a multiple of the mean power: about 1000 on a clean signal) |

@@ -298,6 +298,7 @@ int main(int argc, char** argv) {
         const uint32_t ctrl_hw = 0x00000041U | (rx_gi << 1) | (rx_decim3 ? 0x10U : 0U) |
                                  (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11)) |
                                  (rx_const << 14) | (((cic_ratio - 1U) & 63U) << 17) | ((cic_shift & 31U) << 23);
+        if (std::getenv("CFO_AVG")) axi_write(0x4C, (256U << 8) | ((uint32_t)(std::atoi(std::getenv("CFO_AVG")) & 3) << 18));   // averaging of the frequency estimate
         axi_write(0x00, ctrl_hw);
         uint32_t ctrl_rb = axi_read(0x00);
         std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x%08X), fec_clk = %d x iq_clk\n",

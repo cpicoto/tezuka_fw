@@ -46,6 +46,9 @@ module gi_sync #(
     //  - t2_icfo whole carriers of frequency offset are taken out together with the fraction.
     input  wire        t2_mode,
     input  wire signed [7:0] t2_icfo,
+    // Averaging of the frequency estimate: over about 8, 4, 2 symbols or none (0..3). A symbol of a 62.5 kHz
+    // channel lasts 30 ms and its carriers are 35 Hz apart: there 8 symbols are too slow for a drifting oscillator.
+    input  wire [1:0]  cfo_avg,
     input  wire        p1_hold,
     input  wire        p1_jump,
     output reg  [11:0] sym_tag,
@@ -370,8 +373,10 @@ module gi_sync #(
     // Explicitly signed extensions so Verilog NEVER degrades >>> to logical shift!
     wire signed [37:0] s5_pre_ext = $signed({{2{s5_pre[35]}}, s5_pre});
     wire signed [37:0] s5_pim_ext = $signed({{2{s5_pim[35]}}, s5_pim});
-    wire signed [37:0] peak_iir_re_next = peak_iir_re - (peak_iir_re >>> 3) + s5_pre_ext;
-    wire signed [37:0] peak_iir_im_next = peak_iir_im - (peak_iir_im >>> 3) + s5_pim_ext;
+    // The sum settles at 2^sh times the input, so its size follows a change of cfo_avg by itself; the angle is all that is used.
+    wire [1:0]         peak_iir_sh = 2'd3 - cfo_avg;
+    wire signed [37:0] peak_iir_re_next = peak_iir_re - (peak_iir_re >>> peak_iir_sh) + s5_pre_ext;
+    wire signed [37:0] peak_iir_im_next = peak_iir_im - (peak_iir_im >>> peak_iir_sh) + s5_pim_ext;
 
     // Output gating signals into NCO/CORDIC rotator
     reg               rot_in_valid;

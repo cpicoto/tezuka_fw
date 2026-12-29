@@ -108,6 +108,7 @@ module dvbt2_rx_core #(
         .in_q          (s_q),
         .t2_mode       (1'b1),
         .t2_icfo       (icfo),
+        .cfo_avg       (2'd0),
         .p1_hold       (p1_hold),
         .p1_jump       (p1_strobe),
         .sym_tag       (sym_tag),

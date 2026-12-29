@@ -52,6 +52,7 @@ module dvbt_rx_core #(
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
     input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK); HW FEC only for QAM
     input  wire        t2_mode,      // 1 = DVB-T2 front end (symbol records to the DMA)
+    input  wire [1:0]  cfo_avg,      // averaging of the frequency estimate, see gi_sync.v
     input  wire signed [7:0] t2_icfo,   // T2: whole carriers of frequency offset to take out
     input  wire [9:0]  t2_p1_thr,    // T2: P1 detection threshold (256)
     // T2 hardware back end: what software asks for (the cfg_* inputs of dvbt2_rx_be). They may
@@ -250,6 +251,7 @@ module dvbt_rx_core #(
         // DVB-T2 frame mode: off in DVB-T, where the block is the DVB-T one bit for bit
         .t2_mode       (t2_on),
         .t2_icfo       (t2_icfo),
+        .cfo_avg       (cfo_avg),
         .p1_hold       (p1_hold),
         .p1_jump       (p1_strobe),
         .sym_tag       (gi_sym_tag),
