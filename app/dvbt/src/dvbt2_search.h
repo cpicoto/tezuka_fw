@@ -259,4 +259,34 @@ static inline int t2_align_poll(t2_align_t* a, int gi_locked, int decoding, uint
     return 1;
 }
 
+// The guard intervals of the channels received last. The search tries one guard interval after the other, 0.2 s
+// each (0.6 s with the 3x decimator), so on a channel received before it begins with the one that worked there.
+#define T2_GI_MEM_N 8
+typedef struct { struct { long long hz; double bw; int gi; } e[T2_GI_MEM_N]; int n; } t2_gi_mem_t;   // the newest first
+
+static inline int t2_gi_mem_find_(const t2_gi_mem_t* m, long long hz, double bw) {
+    for (int i = 0; i < m->n; ++i) {
+        const double tol = m->e[i].bw * 0.25e6 < 1e5 ? m->e[i].bw * 0.25e6 : 1e5, d = (double)(hz - m->e[i].hz);
+        if (d <= tol && d >= -tol && bw < m->e[i].bw * 1.01 && bw > m->e[i].bw * 0.99) return i;
+    }
+    return -1;
+}
+
+// Frames are received on this channel. 1 = that is new
+static inline int t2_gi_mem_note(t2_gi_mem_t* m, long long hz, double bw, int gi) {
+    int i = t2_gi_mem_find_(m, hz, bw);
+    if (hz <= 0 || bw <= 0) return 0;
+    if (i == 0 && m->e[0].gi == gi) return 0;
+    if (i < 0) i = m->n < T2_GI_MEM_N ? m->n++ : T2_GI_MEM_N - 1;
+    for (; i > 0; --i) m->e[i] = m->e[i - 1];
+    m->e[0].hz = hz; m->e[0].bw = bw; m->e[0].gi = gi & 3;
+    return 1;
+}
+
+// The guard interval to begin with, -1 = channel not known
+static inline int t2_gi_mem_get(const t2_gi_mem_t* m, long long hz, double bw) {
+    const int i = t2_gi_mem_find_(m, hz, bw);
+    return i < 0 ? -1 : m->e[i].gi;
+}
+
 #endif // DVBT2_SEARCH_H

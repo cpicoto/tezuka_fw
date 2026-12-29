@@ -466,6 +466,10 @@ static void rf_tx_mute(void) {
     (void)sysfs_write_str("out_voltage0_hardwaregain", "-89.00");
     (void)sysfs_write_str("out_voltage1_hardwaregain", "-89.00");
     (void)sysfs_write_str("out_altvoltage1_TX_LO_powerdown", "1");
+    // In its other modes the driver calibrates the transmitter at every change of the sample clock or the filter width,
+    // and switches the LO on for that: a burst on the transmit frequency each time a receiver that searches changes its
+    // clock. A start of the chip driver and other radio programs leave it so.
+    (void)sysfs_write_str("calib_mode", "manual_tx_quad");
 }
 
 static void rf_tx_set_atten(double atten_db) {
@@ -4656,7 +4660,6 @@ static void sdr_arm_dvbt(TxDaemon* d) {
     dvbt_clock_rx_set(DVBT_CLOCK_DUPLEX_HZ);
     g_tx_clock_custom = 0;
     dvbt_clock_unlock(lk);
-    (void)sysfs_write_str("calib_mode", "auto");
     (void)sysfs_write_str("out_altvoltage0_RX_LO_powerdown", "0");
     (void)sysfs_write_str("in_voltage_rf_bandwidth", "6500000");
     (void)sysfs_write_str("out_voltage_rf_bandwidth", "2500000");

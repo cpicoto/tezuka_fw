@@ -182,6 +182,7 @@ test: $(TESTS)
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --hit 20 --max-lost 8
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --ti 1
 	sh test/maia_start.sh
+	bash test/tx_cal_mode.sh
 
 clean:
 	rm -f $(BINS) $(TESTS) tb_fm_src tb_fmrx tb_m2v fmtx_gen am_front dvbt2_demod_check dvbt2_demod_be_check *.o

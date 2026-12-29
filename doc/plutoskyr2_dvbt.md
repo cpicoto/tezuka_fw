@@ -32,6 +32,12 @@ always-on PA, and the AD9361 boots with its TX LO on at -10 dB. Settings that
 must survive a reboot (callsign, users, presets, RF) live in `/boot/dvbt` on
 the SD card.
 
+## FM and AM ATV
+
+FM and AM ATV work as on the LibreSDR, with an FPGA file built with `DVBT_NO_MAIA=1 DVBT_FM=1`: see
+[libre_dvbt.md](libre_dvbt.md#fm-atv). Such a file has no Maia core, so the Maia spectrum page and recorder are missing.
+FM ATV has been tested on the air in both directions at 5.6 GHz, with sound; AM ATV has not been transmitted.
+
 ## Access control
 
 The daemons are meant for a home network, and a client has to be paired with

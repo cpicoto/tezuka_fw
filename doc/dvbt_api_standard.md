@@ -116,7 +116,7 @@ interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 ## FM ATV
 
 Analog television over FM. This section is about transmitting; see also [FM ATV reception](#fm-atv-reception).
-A bitstream built with `DVBT_FM=1` has it (LibreSDR, Fishball 7020). `standards` then contains `fmatv`, and `fm_supported` is true.
+A bitstream built with `DVBT_FM=1` has it (LibreSDR, PlutoSky R2, Fishball 7020). `standards` then contains `fmatv`, and `fm_supported` is true.
 
 The input is the same as for the digital standards: a transport stream over UDP or TCP, RTMP, or a test card. The
 board decodes it and the FPGA makes the composite signal, so the picture must fit: H.264 or MPEG-2 up to 720x480 in
@@ -207,8 +207,8 @@ firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0
 - All DVB-T modulations, code rates and guard intervals can be set. See the release notes for the ones tested.
 - **Input:** send a transport stream over UDP that fits the channel, with few PCR, PAT and SDT packets (ffmpeg:
   `-pcr_period 200 -pat_period 1 -sdt_period 5`; at 62.5 kHz `-pcr_period 500 -pat_period 2 -sdt_period 10`).
-  The multiplexer adds a PCR every 30 ms, about 50 kbit/s: switch it off at 62.5 kHz. The webcam page
-  does not offer these widths.
+  The multiplexer can stay on: in a narrow channel it spaces its own packets out, with at most one PCR in 10
+  packets and one PAT and PMT in 20. The webcam page does not offer these widths.
 - **Delay:** a symbol lasts 2.8 ms at 667 kHz and 29.6 ms at 62.5 kHz, so locking takes longer in a narrower channel.
 - **Frequency:** two boards are off from each other by some parts per million, which is more than a narrow channel
   forgives. The receiver looks up to 25 ppm to each side of the tuned frequency and remembers the last
@@ -410,6 +410,9 @@ picture breaks up.
 `app/dvbt/test/tx_keying.sh` runs the transmit daemon on a PC, with a pipe in place of the radio: a stop while the input
 goes on, and RTMP publishers that change between H.264 and H.265.
 
+`app/dvbt/test/tx_cal_mode.sh` (in `make test`) and `app/dvbt/test/tx_off_bursts.py` (two boards) check that a board that is off
+the air sends nothing while its receiver searches, see [tx_calibration_bursts.md](tx_calibration_bursts.md).
+
 `app/dvbt/test/fm_tx.sh` does the same for FM and AM ATV, and `app/dvbt/test/fm_src.sh` checks its picture decoder with ffmpeg.
 `app/dvbt/test/fm_rx.sh` checks FM and AM ATV reception: the decoder with noise and other faults, and the receive daemon.
 
@@ -417,6 +420,8 @@ goes on, and RTMP publishers that change between H.264 and H.265.
 
 
 `app/dvbt/test/air_bench.py <board> --freq <MHz>` is the test on a real board, and it transmits: the board's transmitter
-into its own receiver at low level, 30 s each in DVB-T QPSK 2/3 and DVB-T2 QPSK 2/3, 16QAM 2/3 and 64QAM 3/5. A mode
-passes when the receiver stays locked with no lost packet and the board is back on its own settings, both standards
-included. `--capture` runs a recording with a second receiver while the board is on the air.
+into its own receiver at low level, 30 s each in DVB-T QPSK 2/3 and DVB-T2 QPSK 2/3 (also at guard interval 1/16), 16QAM 2/3 and 64QAM 3/5, and with
+sound only in DVB-T at 333, 125 and 62.5 kHz and DVB-T2 at 333 kHz. A mode passes when the receiver stays locked with no
+lost packet and the board is back on its own settings, both standards included, and when the received stream has sound and
+picture without a gap, ahead of the PCR, with the tone of that mode from start to end. `app/dvbt/test/ts_check.py` is that
+last part; it also looks into a recording of your own, and `app/dvbt/test/ts_check.sh` tests it. `--capture` runs a recording with a second receiver while the board is on the air.

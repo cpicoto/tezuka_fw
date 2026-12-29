@@ -212,6 +212,24 @@ int main(void) {
         CHECK(!idle, "left alone when nothing is known, on the same side and in a search (%d times not)", idle);
     }
 
+    // the guard interval of a channel received before
+    {
+        t2_gi_mem_t m;
+        int bad = 0;
+        memset(&m, 0, sizeof(m));
+        CHECK(t2_gi_mem_get(&m, 1255000000LL, 6.0) == -1, "a channel not received yet: no guard interval");
+        CHECK(t2_gi_mem_note(&m, 1255000000LL, 6.0, 2) && !t2_gi_mem_note(&m, 1255000000LL, 6.0, 2) &&
+              t2_gi_mem_get(&m, 1255000000LL, 6.0) == 2 && t2_gi_mem_get(&m, 1255050000LL, 6.0) == 2, "it is found again, noted once");
+        CHECK(t2_gi_mem_get(&m, 1255200000LL, 6.0) == -1 && t2_gi_mem_get(&m, 1255000000LL, 2.0) == -1, "not on another frequency or width");
+        CHECK(t2_gi_mem_note(&m, 437000000LL, 0.0625, 3) && t2_gi_mem_get(&m, 437010000LL, 0.0625) == 3 &&
+              t2_gi_mem_get(&m, 437062500LL, 0.0625) == -1, "narrow: the channel beside it is another one");
+        CHECK(t2_gi_mem_note(&m, 1255000000LL, 6.0, 0) && t2_gi_mem_get(&m, 1255000000LL, 6.0) == 0 && m.n == 2, "the transmitter changed it");
+        for (k = 0; k < 20; ++k) (void)t2_gi_mem_note(&m, 1300000000LL + k * 10000000LL, 6.0, k & 3);
+        for (k = 12; k < 20; ++k) bad += t2_gi_mem_get(&m, 1300000000LL + k * 10000000LL, 6.0) != (k & 3);
+        CHECK(!bad && m.n == T2_GI_MEM_N && t2_gi_mem_get(&m, 1255000000LL, 6.0) == -1, "20 channels: the last %d are kept", T2_GI_MEM_N);
+        CHECK(!t2_gi_mem_note(&m, 0, 6.0, 1), "no frequency: not noted");
+    }
+
     printf("%s\n", g_fail ? "FAIL" : "ALL PASS");
     return g_fail;
 }

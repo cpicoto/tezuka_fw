@@ -43,7 +43,7 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 vb() { $V "$@" || $V "$@"; }
 RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
-    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
+    rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_p1_gate.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
 TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/cic_interp.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
@@ -64,6 +64,9 @@ for g in 1 0; do
 done
 verilator --lint-only -Wall -Irtl -GENABLE_T2=0 -GFFT_IN_BITREV=1 $RX --top-module dvbt_rx_axi >"$T/lint_rx_bitrev_not2.log" 2>&1 \
   && ok "lint RX (without the T2 front end, FFT_IN_BITREV=1)" || { bad "lint RX (without the T2 front end, FFT_IN_BITREV=1)"; head -20 "$T/lint_rx_bitrev_not2.log"; }
+
+# 1b. DVB-T2: P1 detections at the wrong time are refused (docs/t2_rx_front_end.md, dvbt2_p1_gate.v)
+bash "$D/sim/run_p1_gate.sh" >"$T/p1_gate.log" 2>&1 && ok "dvbt2_p1_gate: $(grep -c '^PASS' "$T/p1_gate.log") cases" || { bad "dvbt2_p1_gate"; tail -20 "$T/p1_gate.log"; }
 
 # 2. FEC benches
 vb --Mdir "$T/txfec" --top-module dvbt_tx_fec rtl/dvbt_tx_fec.v "$D/sim/tb_dvbt_tx_fec.cpp" -o tb >"$T/txfec_build.log" 2>&1 \
@@ -373,6 +376,24 @@ if [ $t2rx_ready = 1 ]; then
   t2rx_check q256  "FFT latency 3000 clocks" --lat 3000
   t2rx_check q256  "input 12 dB lower (100 LSB RMS)" --level 100
   t2rx_check q64   "input 5 dB higher (700 LSB RMS, clipping at 2047)" --level 700
+
+  # P1 found 3 to 11 samples earlier than on a clean signal, as filters and echoes do: at GI 1/16 one of these places
+  # is the one where an FFT window would start, and no window may start inside a P1
+  mkdir -p "$T/p1at"
+  "$T/t2_tx_model" "$T/t2rx_in.ts" "$T/t2rx_p1at.cf32" --mod 0 --rate 0 --gi 1 --pp 4 --symbols 24 --frames 7 >"$T/t2rx_sig_p1at.log" 2>&1 || bad "t2_tx_model p1at"
+  p1at() {   # <samples after the peak>
+    local w="$T/p1at/$1"; mkdir -p "$w"
+    sed "s/age == 11'd127/age == 11'd$1/" rtl/dvbt2_p1_detect.v >"$w/dvbt2_p1_detect.v"
+    grep -q "age == 11'd$1" "$w/dvbt2_p1_detect.v" || return 1
+    vb --Mdir "$w/o" --top-module dvbt2_rx_core -CFLAGS "-std=c++20 -I$Z/include -I$Z/src" -LDFLAGS -lpthread \
+      ${T2RX/rtl\/dvbt2_p1_detect.v/$w\/dvbt2_p1_detect.v} "$D/sim/tb_t2_rx_core.cpp" "$TOP/app/dvbt/src/dvbt2_rx.cpp" $ZS -o tb >"$w/build.log" 2>&1 || return 1
+    "$w/o/tb" "$T/t2rx_p1at.cf32" --ref "$T/t2rx_in.ts" --gi 1 --frames 5 --snr 25 >"$w/run.log" 2>&1
+  }
+  p1bad=""
+  for a in 116 118 119 120 121 122 124; do p1at $a || p1bad="$p1bad $a"; done
+  [ -z "$p1bad" ] && ok "T2 RX, QPSK 1/2 GI 1/16: every frame decodes with the P1 found up to 11 samples early" \
+    || bad "T2 RX, GI 1/16, P1 found early: frames lost at$p1bad ($T/p1at)"
+  rm -f "$T/t2rx_p1at.cf32"
 
   # no signal: noise alone must give no P1 and no record
   python3 -c "import sys, numpy as np; r = np.random.default_rng(7); (r.standard_normal(600000) * 0.7).astype(np.float32).tofile(sys.argv[1])" "$T/t2rx_noise.cf32"
