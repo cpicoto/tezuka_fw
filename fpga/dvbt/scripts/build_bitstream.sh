@@ -24,6 +24,8 @@
 #   DVBT_RX_ENABLE_T2_BE  1: DVB-T2 hardware back end in the receiver (default 0)
 #   DVBT_NO_MAIA  1: leave out maia_sdr (spectrum, recorder), the fastlock sweeper and
 #                 the DDS to make room for it (vivado/no_maia.tcl). Default 0
+#   DVBT_FM       1: FM ATV cores beside DVB-T (libre and fishball7020; needs DVBT_NO_MAIA=1 and no
+#                 DVB-T2 back end, there is no room for all of them). Default 0
 #   OUT_DIR       where system_top.bin is written (default: build/bitstream,
 #                 build/bitstream-<BOARD> for the other boards)
 set -euo pipefail
@@ -49,6 +51,10 @@ case "$BOARD" in
     *) echo "ERROR: BOARD must be libre, plutoskyr2, fishball7020 or plutoplus (got '$BOARD')" >&2; exit 1 ;;
 esac
 PROJECT_NAME="$BOARD"
+if [ "${DVBT_FM:-0}" = 1 ]; then
+    { [ "$BOARD" = libre ] || [ "$BOARD" = fishball7020 ]; } && [ "${DVBT_NO_MAIA:-0}" = 1 ] && [ "${DVBT_RX_ENABLE_T2_BE:-0}" != 1 ] || {
+        echo "ERROR: DVBT_FM=1 needs BOARD=libre or fishball7020, DVBT_NO_MAIA=1 and DVBT_RX_ENABLE_T2_BE unset" >&2; exit 1; }
+fi
 
 REQUIRED_VIVADO_VERSION="${REQUIRED_VIVADO_VERSION:-2023.2}"
 if [ -z "${VIVADO_BIN:-}" ] && ! command -v vivado >/dev/null 2>&1; then
@@ -168,6 +174,12 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
     if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "fishball7020"} {
         add_dvbt_rx_to_tezuka_bd "$dvbt_repo/rtl"
         add_dvbt_tx_to_tezuka_bd "$dvbt_repo/rtl"
+        if {[info exists ::env(DVBT_FM)] && $::env(DVBT_FM) eq "1"} {
+            source "$dvbt_repo/vivado/integrate_fmatv_rx.tcl"
+            add_fmatv_rx_to_tezuka_bd "$dvbt_repo/rtl"
+            source "$dvbt_repo/vivado/integrate_fmatv_tx.tcl"
+            add_fmatv_tx_to_tezuka_bd "$dvbt_repo/rtl"
+        }
     } elseif {$project_name eq "plutoplus"} {
         # xc7z010 has 80 DSP48: the DVB-T TX (59) + maia (18) leave no room for
         # the ADI core's FPGA IQ-correction / DC-filter multipliers (20 DSP in
@@ -199,7 +211,7 @@ grep -q 'set_dvbt_rx_synth_options' "$PRJ_TCL" || { echo "ERROR: failed to patch
 # pilot_eq.v ...) and hands back the old netlist: drop their entries, so that they are always synthesized.
 IPCACHE="$MAIA_DIR/maia-hdl/adi-hdl/ipcache"      # not there before the first build
 if [ -d "$IPCACHE" ]; then
-    find "$IPCACHE" -name 'system_dvbt_*.dcp' | while read -r f; do rm -rf "$(dirname "$f")"; done
+    find "$IPCACHE" \( -name 'system_dvbt_*.dcp' -o -name 'system_fmatv_*.dcp' \) | while read -r f; do rm -rf "$(dirname "$f")"; done
 fi
 
 # 3. Build (skip the upstream 'install' target: it copies to a hard-coded path)

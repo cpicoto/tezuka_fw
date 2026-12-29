@@ -50,6 +50,7 @@
 //                          bit6=DVB-T2 symbol mode, CTRL[14],
 //                          bit7=CIC interpolator for narrow channels, CTRL[27:17],
 //                          bit8=its shifts for the ratios 2 and 3 (1 MHz and 667 kHz): 32'h000601FF);
+//                          bit9=FM ATV transmitter at 0x43C60000 (fmatv_tx_axi.v), only with ENABLE_FM=1;
 //                          bit 4 is 0 (32'h0005....) with ENABLE_HW_FEC=0, bit 6 with ENABLE_T2=0
 // ============================================================================
 
@@ -59,6 +60,7 @@ module dvbt_tx_axi #(
     parameter integer FFT_OUT_BITREV     = 1,  // must match the xfft IP output_ordering
     parameter integer ENABLE_HW_FEC      = 1,
     parameter integer ENABLE_T2          = 1,  // DVB-T2 symbol mode (CTRL[14], CAP_VER bit 6)
+    parameter integer ENABLE_FM          = 0,  // 1 = the FM ATV transmitter fmatv_tx_0 is in front of this core (CAP_VER bit 9)
     parameter integer CIC_DSP            = 0   // 1 = the narrow channels' integrators in 8 DSP blocks, not in LUTs
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
@@ -127,7 +129,8 @@ module dvbt_tx_axi #(
     // bit5 = 1x full rate (bit-reversed IFFT + 4-symbol pipeline): 3..8 MHz channels
     // bit6 = DVB-T2 symbol mode (CTRL[14])
     localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020 |
-                                   ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0180;   // bit 7: CIC interpolator, CTRL[27:17]
+                                   ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0180 |   // bit 7: CIC interpolator, CTRL[27:17]
+                                   ((ENABLE_FM != 0) ? 32'h0000_0200 : 32'h0000_0000);
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)

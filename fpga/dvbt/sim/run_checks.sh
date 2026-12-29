@@ -27,6 +27,8 @@
 #      0x60..0x78, decoder clock dclk; docs/t2_rx_back_end.md section 8): lint with and without it,
 #      registers over AXI-Lite, L1 from the P2 records, FEC block records to the transport stream;
 #      symbol records -> back end -> symbol records -> DVB-T in one run; a core built without it
+#  13. FM ATV (DVBT_FM=1): lint, then the receive front end (rtl/fmatv_rx_*.v) and the transmitter
+#      (rtl/fmatv_tx_*.v) bit for bit against their C models: NTSC and PAL, missing and damaged records
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -614,6 +616,40 @@ if [ "${t2rx_ready:-0}" = 1 ]; then
 else
   bad "T2 back end in dvbt_rx_axi: not run (section 8 did not build its signal generator)"
 fi
+
+# 13. FM ATV. The benches read their tables from rtl/ (transmitter) and rtl/fmatv_front_sine.mem (receiver).
+FTX="fmatv_tx_axi.v fmatv_tx_core.v fmatv_afifo.v"; FRX="fmatv_rx_axi.v fmatv_rx_front.v"
+(
+  cd "$D/rtl" || exit 1; fail=0
+  for m in "fmatv_tx_axi $FTX" "fmatv_rx_axi $FRX"; do
+    set -- $m; top=$1; shift
+    verilator --lint-only -Wall "$@" --top-module $top >"$T/lint_$top.log" 2>&1 && ok "lint $top" || { bad "lint $top"; head -20 "$T/lint_$top.log"; }
+  done
+  F="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint"
+  fb() { $F "$@" || $F "$@"; }
+  fb -CFLAGS "-O2 -I$TOP/app/dvbt" --Mdir "$T/fmtx" --top-module fmatv_tx_axi $FTX "$D/sim/tb_fmatv_tx.cpp" -o tb >"$T/fmtx_build.log" 2>&1 || bad "build tb_fmatv_tx"
+  fb -CFLAGS "-O2 -I$TOP/app/fmatv" --Mdir "$T/fmrx" --top-module fmatv_rx_axi $FRX "$D/sim/tb_fmatv_front.cpp" -o tb >"$T/fmrx_build.log" 2>&1 || bad "build tb_fmatv_front"
+  n=0
+  while read -r a; do n=$((n + 1)); ( timeout 120 "$T/fmtx/tb" $a >"$T/fmtx_$n.log" 2>&1; echo "rc=$? $a" >>"$T/fmtx_$n.log" ) & done <<L
+-samples 1100000
+-pal -samples 1300000
+-emph -samples 1100000
+-pal -emph -noise -samples 1300000
+-inv -tx2 -noise -samples 1100000
+-pal -tx2 -dev 4e6 -sound 6.0e6 -samples 1300000
+-fault -samples 1900000
+-pal -fault -samples 1900000
+-am -samples 600000
+-am -pal -noise -tx2 -samples 700000
+-dsb -samples 600000
+-am -fault -samples 1000000
+L
+  ( cd "$D" && timeout 120 "$T/fmrx/tb" --synth fm:300000 --synth loud:60000 --synth flip:60000 --synth noise:60000 --rx2 1 --gaps 0.3 --pol -1 --synth fm:100000 --rx2 0 --rate 15.36e6 --sound 4.5e6 --am 1 --synth am:300000 --synth noise:60000 --gaps 0 --am 2 --sound 5.5e6 --pol 1 --synth am:300000 --synth zero:5000 ) >"$T/fmrx.log" 2>&1; r=$?
+  wait
+  for i in $(seq $n); do grep -q '^rc=0' "$T/fmtx_$i.log" && ok "tb_fmatv_tx $(sed -n 's/^rc=0 //p' "$T/fmtx_$i.log")" || { bad "tb_fmatv_tx"; tail -3 "$T/fmtx_$i.log"; }; done
+  [ $r = 0 ] && ok "tb_fmatv_front (bit-exact)" || { bad "tb_fmatv_front"; tail -3 "$T/fmrx.log"; }
+  exit $fail
+) || fail=1
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail
