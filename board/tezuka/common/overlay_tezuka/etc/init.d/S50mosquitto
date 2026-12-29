@@ -4,6 +4,11 @@ DAEMON="mosquitto"
 PIDFILE="/var/run/$DAEMON.pid"
 MOSQUITTO_CONF="/etc/mosquitto/mosquitto.conf"
 
+# DVB-T images: no radio commands from the network unless the switch file exists (doc/dvbt_net_sdr.md)
+if [ -x /usr/sbin/net_sdr_enabled ] && ! /usr/sbin/net_sdr_enabled; then
+	MOSQUITTO_CONF="/etc/mosquitto/dvbt.conf"
+fi
+
 [ -f "$MOSQUITTO_CONF" ] || exit 0
 
 start() {

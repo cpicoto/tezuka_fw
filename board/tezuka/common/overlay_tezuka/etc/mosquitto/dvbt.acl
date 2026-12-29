@@ -1,0 +1,15 @@
+# What a client on the network may do without logging in (dvbt.conf): read all values and send
+# commands, but none that tunes, keys or feeds the transceiver: that needs pairing (8089).
+topic read #
+topic write cmd/#
+topic deny cmd/tx/#
+topic deny cmd/rx/#
+topic deny cmd/main/ensm_mode
+topic deny cmd/siggen/#
+topic deny cmd/system/siggen
+topic deny cmd/system/iqtape
+topic deny cmd/system/kalibrate/#
+topic deny cmd/gpio/#
+topic deny cmd/pluto/#
+topic deny cmd/encoder/#
+topic deny cmd/zynqrx/#
