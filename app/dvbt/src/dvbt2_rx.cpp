@@ -94,7 +94,7 @@ void l1CellLlr(int l1_mod, int bits, dvbt2_cf y, float n0, float* llr) {
 
 } // namespace
 
-extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2_l1_info_t* info) {
+static int dvbt2_rx_l1_run(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2_l1_info_t* info) {
     const L1Codes& k = l1Codes();
     std::vector<dvbt2_cf> de((size_t)DVBT2_N_P2 * DVBT2_C_P2), pre(DVBT2_L1PRE_CELLS), post(DVBT2_L1POST_MAX);
     std::vector<float> llr(16200);
@@ -260,6 +260,18 @@ extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2
     return 0;
 }
 
+// The signalling comes from whoever transmits on the frequency, and this is called from C: an allocation
+// that fails must come back as "not decoded" (1), not end the program.
+extern "C" int dvbt2_rx_l1(const dvbt2_cf* p2, float n0, dvbt2_cfg_t* cfg, dvbt2_l1_info_t* info) {
+    try {
+        return dvbt2_rx_l1_run(p2, n0, cfg, info);
+    } catch (...) {
+        memset(cfg, 0, sizeof *cfg);
+        if (info) memset(info, 0, sizeof *info);
+        return 1;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The PLP cells of a frame are kept as pairs of 16-bit integers (DVBT2_RX_ONE = 1.0) in the order
 // of the FEC blocks: each cell goes there as it is received, past all three interleavers at once.
@@ -343,17 +355,23 @@ static bool axisBits(const PlpFec& fec, AxisBit* out) {
     return true;
 }
 
-static dvbt2_rx* dvbt2_rx_new(const dvbt2_cfg_t* cfg, int* err, bool blocks_only) {
-    dvbt2_rx* rx = new (std::nothrow) dvbt2_rx;
+// The longest frame EN 302 755 allows in 2K (250 ms) has under 2 million cells. The L1 fields alone allow
+// more than twice that, and the tables below take about 40 bytes a cell while they are built: a signal
+// must not be able to ask for that much.
+#define DVBT2_RX_MAX_CELLS 2000000
+
+static dvbt2_rx* dvbt2_rx_build(const dvbt2_cfg_t* cfg, int* err, bool blocks_only, dvbt2_rx*& rx) {
+    rx = new (std::nothrow) dvbt2_rx;
     if (!rx) { if (err) *err = -4; return nullptr; }
     int rc = dvbt2_frame_init(&rx->frame, cfg);
+    if (rc == 0 && rx->frame.frame_cells > DVBT2_RX_MAX_CELLS) rc = -2;
     rx->fec.shortFrame = true;
     rx->fec.rate = cfg->plp_cod;
     rx->fec.mod = cfg->plp_mod;
     rx->fec.rotation = cfg->plp_rotation != 0;
     rx->dims = fecDims(rx->fec);
     if (rc == 0 && (!rx->dims.ok || cfg->hem || cfg->ti_blocks > cfg->fec_blocks)) rc = -1;
-    if (rc) { if (err) *err = rc; delete rx; return nullptr; }
+    if (rc) { if (err) *err = rc; delete rx; rx = nullptr; return nullptr; }
     rx->dfl = rx->dims.kBch - 80;
     for (int v = 0; v < 256; v++) {
         unsigned c = (unsigned)v;
@@ -414,6 +432,18 @@ static dvbt2_rx* dvbt2_rx_new(const dvbt2_cfg_t* cfg, int* err, bool blocks_only
     rx->it.resize((size_t)cfg->fec_blocks);
     rx->fixed.resize((size_t)cfg->fec_blocks);
     return rx;
+}
+
+// No memory (or any other exception) while the tables are built: -4, as when the handle itself cannot be had.
+static dvbt2_rx* dvbt2_rx_new(const dvbt2_cfg_t* cfg, int* err, bool blocks_only) {
+    dvbt2_rx* rx = nullptr;
+    try {
+        return dvbt2_rx_build(cfg, err, blocks_only, rx);
+    } catch (...) {
+        delete rx;
+        if (err) *err = -4;
+        return nullptr;
+    }
 }
 
 extern "C" dvbt2_rx_t* dvbt2_rx_open(const dvbt2_cfg_t* cfg, int* err) { return dvbt2_rx_new(cfg, err, false); }
@@ -735,8 +765,15 @@ extern "C" int dvbt2_rx_decode(dvbt2_rx_t* rx, const uint32_t* plp, float n0, ui
 
 extern "C" int dvbt2_rx_frame(dvbt2_rx_t* rx, const dvbt2_cf* cells, float n0, uint8_t* ts, dvbt2_rx_stats_t* stats) {
     if (rx->blocks_only) return dvbt2_rx_decode(rx, nullptr, n0, ts, stats);
-    std::vector<uint32_t> w(DVBT2_K_TOTAL);
-    rx->plp.resize((size_t)dvbt2_rx_plp_cells(rx));
+    std::vector<uint32_t> w;
+    try {
+        w.resize(DVBT2_K_TOTAL);
+        rx->plp.resize((size_t)dvbt2_rx_plp_cells(rx));
+    } catch (...) { // no memory: the frame counts as lost
+        const int blocks = rx->frame.cfg.fec_blocks;
+        if (stats) { memset(stats, 0, sizeof *stats); stats->blocks = blocks; stats->bad_blocks = blocks; }
+        return blocks;
+    }
     for (int l = 0, first = 0; l < rx->frame.symbols; l++) {
         const int n = dvbt2_symbol_size(&rx->frame, l);
         for (int i = 0; i < n; i++) w[(size_t)i] = dvbt2_rx_cell(cells[first + i]);

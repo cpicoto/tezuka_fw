@@ -178,6 +178,7 @@ FEED_FN void feed_rl_ok(FeedRl* rl, const char* ip, double now) {
 #include <sys/socket.h>
 #include <poll.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 // write everything or fail (-1); honours the socket's send timeout
@@ -192,13 +193,23 @@ FEED_FN int feed_send_all(int fd, const void* buf, size_t len) {
     return 0;
 }
 
+static inline long long feed_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L;
+}
+
 // read one '\n'-terminated line (NUL-terminated, without the newline; '\r' stripped), byte by byte so
-// nothing after it is consumed. Returns its length, or -1 on timeout / close / overflow.
+// nothing after it is consumed. Returns its length, or -1 on timeout / close / overflow. timeout_ms is
+// for the whole line: a sender of one byte now and then does not get more time with each of them.
 FEED_FN int feed_recv_line(int fd, char* out, size_t cap, int timeout_ms) {
     size_t n = 0;
+    const long long end = feed_mono_ms() + timeout_ms;
     while (n + 1 < cap) {
         struct pollfd pf = {.fd = fd, .events = POLLIN, .revents = 0};
-        int pr = poll(&pf, 1, timeout_ms);
+        const long long left = end - feed_mono_ms();
+        if (left <= 0) return -1;
+        int pr = poll(&pf, 1, (int)left);
         if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) return -1;
         char c;
@@ -221,8 +232,10 @@ FEED_FN int feed_client_handshake(int fd, const char* host, int slot, const char
                      slot, host ? host : "repeater");
     if (feed_send_all(fd, line, (size_t)n) != 0) { snprintf(err, err_sz, "send failed"); return -1; }
     int status = 0, first = 1;
+    const long long hdr_end = feed_mono_ms() + FEED_HANDSHAKE_S * 1000;   // for the whole header
     for (;;) {                                           // response header, line by line
-        int ln = feed_recv_line(fd, line, sizeof(line), FEED_HANDSHAKE_S * 1000);
+        const long long left = hdr_end - feed_mono_ms();
+        int ln = left > 0 ? feed_recv_line(fd, line, sizeof(line), (int)left) : -1;
         if (ln < 0) { snprintf(err, err_sz, "no answer from the repeater"); return -1; }
         if (first) { (void)sscanf(line, "HTTP/%*s %d", &status); first = 0; continue; }
         if (ln == 0) break;

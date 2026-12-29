@@ -260,13 +260,18 @@ static inline void dvbt2_demod_jobs_free(dvbt2_demod_t* d) {
 static inline int dvbt2_demod_jobs_alloc(dvbt2_demod_t* d) {
     int want = 1 + d->async;
     if (want > 3 && d->f->frame_cells > 600000) want = 3; // long frames of wide channels: 2.5 MB a place and more
-    d->sent = d->done = d->taken = 0;
-    for (d->jobs = 0; d->jobs < want; d->jobs++) {
-        dvbt2_demod_job_t* j = &d->job[d->jobs];
+    int got = 0;
+    for (; got < want; got++) {
+        dvbt2_demod_job_t* j = &d->job[got];
         j->cells = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)dvbt2_rx_plp_cells(d->rx));
         j->ts = (uint8_t*)malloc((size_t)dvbt2_rx_frame_bytes(d->rx));
         if (!j->cells || !j->ts) break;
     }
+    // the decoder thread reads these under the lock (it may wake at any time)
+    pthread_mutex_lock(&d->mu);
+    d->sent = d->done = d->taken = 0;
+    d->jobs = got;
+    pthread_mutex_unlock(&d->mu);
     if (d->jobs == 0) { dvbt2_demod_jobs_free(d); return -1; }
     if (d->async && !d->running) {
         d->quit = 0;
