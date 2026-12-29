@@ -831,6 +831,7 @@ static void rx_afc_note(double offset_hz, long long freq_hz) {
 }
 static RxLastLock      g_rx_last;
 static pthread_mutex_t g_rx_last_mtx = PTHREAD_MUTEX_INITIALIZER;
+static t2_gi_mem_t     g_t2_gi_mem;     // DVB-T2: guard intervals of the last channels, not saved. With g_rx_last_mtx
 
 // Channel bandwidths: 1 to 2 MHz run the AD9363 at three times the rate, with the FPGA's 3x decimator.
 // 1.7 MHz has a sample rate of its own in DVB-T2 (131/71 MS/s, EN 302 755).
@@ -2848,6 +2849,12 @@ static void* http_worker_fn(void* arg) {
                         long long tune_hz = has_freq ? llround(freq_mhz * 1e6) : g_cached_freq_hz;
                         int use_last = rx_last_for(tune_hz, bw_i, &last);
                         if (use_last) gi_sel = last.gi;
+                        if (want == 1) {    // DVB-T2 has its own, the lock above is one of DVB-T
+                            pthread_mutex_lock(&g_rx_last_mtx);
+                            const int gi_t2 = t2_gi_mem_get(&g_t2_gi_mem, tune_hz, bw_i);
+                            pthread_mutex_unlock(&g_rx_last_mtx);
+                            if (gi_t2 >= 0) gi_sel = gi_t2;
+                        }
                         pthread_mutex_lock(&w->stats_lock);
                         w->gi_sel = gi_sel;
                         pthread_mutex_unlock(&w->stats_lock);
@@ -5285,6 +5292,9 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                         t2_search_total(&srch, t2_offset_frac(fpga))) {
                         g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + srch.total * fs / 2048.0;
                         rx_afc_note(g_t2_cfo_hz, rx_freq_now());
+                        pthread_mutex_lock(&g_rx_last_mtx);
+                        (void)t2_gi_mem_note(&g_t2_gi_mem, rx_freq_now(), rx_bw_from_filter(g_cached_bw_hz), fpga->gi_sel);
+                        pthread_mutex_unlock(&g_rx_last_mtx);
                     }
                 }
             }
