@@ -796,11 +796,15 @@ typedef struct {
 } RxLastLock;
 // The offset between the transmitter last received and this board's oscillator, in units of 1e-6 of the
 // frequency: the search for a narrow channel begins there. Any DVB-T lock sets it, wide ones too; saved in
-// RX_AFC_FILE when it has changed by RX_AFC_SAVE_PPM.
+// RX_AFC_FILE when it has changed by RX_AFC_SAVE_PPM, and then not again for RX_AFC_SAVE_MIN_S: the value
+// follows the received transmitter, and one that drifts (or is moved on purpose) must not make this
+// board write its card every second.
 #define RX_AFC_FILE     "/boot/dvbt/rx_offset"
 #define RX_AFC_SAVE_PPM 0.5
+#define RX_AFC_SAVE_MIN_S 300.0
 static volatile double g_rx_ppm = 0.0;
 static double          g_rx_ppm_saved = 0.0;
+static double          g_rx_ppm_saved_t = 0.0;   // CLOCK_MONOTONIC of the last save, 0 = none since the start
 static void rx_afc_load(void) {
     char b[32] = "";
     FILE* f = fopen(RX_AFC_FILE, "r");
@@ -816,6 +820,11 @@ static void rx_afc_note(double offset_hz, long long freq_hz) {
     if (fabs(v) > RX_AFC_PPM) return;
     g_rx_ppm = v;
     if (fabs(v - g_rx_ppm_saved) < RX_AFC_SAVE_PPM) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const double t = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    if (g_rx_ppm_saved_t > 0.0 && t - g_rx_ppm_saved_t < RX_AFC_SAVE_MIN_S) return;
+    g_rx_ppm_saved_t = t;
     char b[32];
     int n = snprintf(b, sizeof(b), "%.2f\n", v);
     g_rx_ppm_saved = v;   // a card that cannot be written is not tried again until the next change
@@ -965,13 +974,21 @@ static int rx_std_load(double* bw) {      // the standard
     return 1;
 }
 static void rx_std_save(int std, double bw) {
+    char b[160];
+    int n;
+    const RxFmSet* s = &g_rxfm_set;
+    if (std == 2) n = snprintf(b, sizeof(b), "fmatv %.3g %d %g %g %d %d\n", bw, s->line_std, s->sound_mhz, s->sound_dev_khz, s->inverted, s->width);
+    else if (std == 3) n = snprintf(b, sizeof(b), "amatv %d %d %d\n", g_rxam_set.line_std, g_rxam_set.sound_mhz > 0, g_rxam_set.width);
+    else if (std == 1) n = snprintf(b, sizeof(b), "dvbt2 %.3g\n", bw);
+    else n = snprintf(b, sizeof(b), "dvbt\n");
+    // through a temporary file: automatic reception calls this with nobody there, and a power cut in the
+    // middle of a write in place left a damaged file
+    if (n <= 0 || (size_t)n >= sizeof(b)) return;
+    if (dvbt_atomic_write_file(rx_std_path(), 0644, b, (size_t)n) == 0) return;
+    // no card on /boot (a board that starts from flash): in place, as before, so that it holds until the restart
     FILE* f = fopen(rx_std_path(), "w");
     if (!f) { fprintf(stderr, "[t2] cannot save the input standard to %s\n", rx_std_path()); return; }
-    const RxFmSet* s = &g_rxfm_set;
-    if (std == 2) fprintf(f, "fmatv %.3g %d %g %g %d %d\n", bw, s->line_std, s->sound_mhz, s->sound_dev_khz, s->inverted, s->width);
-    else if (std == 3) fprintf(f, "amatv %d %d %d\n", g_rxam_set.line_std, g_rxam_set.sound_mhz > 0, g_rxam_set.width);
-    else if (std == 1) fprintf(f, "dvbt2 %.3g\n", bw);
-    else fputs("dvbt\n", f);
+    fputs(b, f);
     fclose(f);
 }
 
