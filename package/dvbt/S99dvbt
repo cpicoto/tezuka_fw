@@ -36,17 +36,37 @@ core_present() {
 	[ "$(devmem $(printf '0x%X' $(($1 + 4))) 2>/dev/null)" = "$2" ]
 }
 
-# Seen in one of nine starts of a Fishball 7020: the driver fails its interface check ("Tuning TX FAILED") and the
-# board has no receiver until the next restart. Another try is enough.
+# Seen in some starts of a Fishball 7020: the interface check of the radio chip fails ("Tuning TX FAILED") and the
+# board has no receiver until the next restart. The chip's driver has then given up its link to the receive
+# driver, and another try of that one alone ends with "Failed to get converter device": start all three again.
+# The chip comes up as in a boot, so the outputs are muted right after it.
+drv() {	# driver device bind|unbind
+	echo "$2" > "$1/$3" 2>/dev/null
+}
+
 rx_device() {
-	DRV=/sys/bus/platform/drivers/cf_axi_adc
-	for n in 1 2 3; do
+	chip=
+	P=/sys/bus/platform; C=/sys/bus/spi/drivers/ad9361
+	for n in 1 2 3 4 5; do
 		grep -qs '^cf-ad9361-lpc$' /sys/bus/iio/devices/iio:device*/name && return 0
-		for d in /sys/bus/platform/devices/*.cf-ad9361-lpc; do
-			[ -d "$d" ] && [ -d "$DRV" ] || return 0
-			echo "S99dvbt: no receiver device, probing it again ($n)" > /dev/kmsg
-			echo "${d##*/}" > "$DRV/bind" 2>/dev/null
-		done
+		rx=$(ls -d $P/devices/*.cf-ad9361-lpc 2>/dev/null | head -n 1)
+		tx=$(ls -d $P/devices/*.cf-ad9361-dds-core-lpc 2>/dev/null | head -n 1)
+		c=$(ls -d $C/spi*.* 2>/dev/null | head -n 1)
+		chip=${c:-$chip}	# also after a try in which it did not come back
+		[ -n "$rx" ] && [ -d $P/drivers/cf_axi_adc ] || return 0
+		echo "S99dvbt: no receiver device, starting the radio drivers again ($n)" > /dev/kmsg
+		if [ -n "$chip" ] && [ -n "$tx" ]; then
+			drv $P/drivers/cf_axi_dds "${tx##*/}" unbind
+			drv $C "${chip##*/}" unbind
+			drv $C "${chip##*/}" bind
+			tx_mute
+			# its output pins (PTT, LNB supply) were set earlier in the boot and are lost with the chip driver
+			echo 0x26 0x10 > /sys/kernel/debug/iio/iio:device0/direct_reg_access 2>/dev/null
+			[ -x /root/lnb_config.sh ] && /root/lnb_config.sh > /dev/null 2>&1
+			# the kernel may have done this already when the chip came back
+			[ -e "$P/drivers/cf_axi_dds/${tx##*/}" ] || drv $P/drivers/cf_axi_dds "${tx##*/}" bind
+		fi
+		[ -e "$P/drivers/cf_axi_adc/${rx##*/}" ] || drv $P/drivers/cf_axi_adc "${rx##*/}" bind
 		sleep 1
 		tx_mute
 	done
