@@ -18,7 +18,7 @@ SD-only image, and installing over an older tezuka.
 | Piece | LibreSDR |
 |---|---|
 | Defconfig | `configs/libre_dvbt_defconfig`: `libre_maiasdr_defconfig` with the same four changes as `plutoskyr2_dvbt` (FPGA project `dvbt`, `package/dvbt` and FM ATV instead of DATV, no QSPI image, `postimage-dvbt.sh` for `mode=2r2t`) |
-| FPGA | `board/tezuka/libre/bitstream/dvbt.xsa`, built from `fpga/dvbt` with `BOARD=libre` (see `doc/plutoskyr2_dvbt_build.md`; only `BOARD`, the build folder and the destination change). Shipped as `system_top.bin` and `dvbt_top.bin`; the stock bitstream stays as `tezuka_top.bin` |
+| FPGA | `board/tezuka/libre/bitstream/dvbt.xsa`, built from `fpga/dvbt` with `BOARD=libre` (see `doc/plutoskyr2_dvbt_build.md`; only `BOARD`, the build folder and the destination change). Shipped as `system_top.bin` and `dvbt_top.bin`; the stock bitstream stays as `tezuka_top.bin` Contains DVB-T and DVB-T2 ([what is verified](dvbt2/verified_results.md)) |
 | Board files | `board/tezuka/libre` (device tree, U-Boot, the TX-NCO and GPSDO overlay; the TX-NCO controller stays off unless enabled in `/etc/libresdr-tx-nco.conf`) |
 | Hostname | `libresdr` |
 

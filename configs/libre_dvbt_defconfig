@@ -159,3 +159,17 @@ BR2_PACKAGE_FMATV_TS=y
 # the mosquitto.conf websocket listeners the dashboard depends on.
 # See plutoplus_maiasdr_defconfig / commit b7b03a3 for the original fix.
 BR2_PACKAGE_MOSQUITTO_WS_LIBWS=y
+
+# ffmpeg: build only what the images use (doc/security_audit_2026-12.md, V1).
+# dvbt_tx_daemon runs it as ffmpeg_remux: RTMP (FLV) or MPEG-TS in, MPEG-TS out,
+# stream copy. fmatv-ts decodes an H.264/MPEG-2 + AAC/MP2 TS to raw frames and
+# encodes raw frames to MPEG-2 + MP2. Everything else stays out of the image:
+# the RTMP listener parses what any LAN client sends, as root.
+BR2_PACKAGE_FFMPEG_ENCODERS="rawvideo pcm_s16le mpeg2video mpeg1video mpeg4 mp2 aac ac3"
+BR2_PACKAGE_FFMPEG_DECODERS="h264 hevc mpeg2video mpeg1video mpeg4 aac aac_latm mp2 mp3 ac3 eac3 opus rawvideo pcm_s16le"
+BR2_PACKAGE_FFMPEG_MUXERS="mpegts adts latm rawvideo pcm_s16le null"
+BR2_PACKAGE_FFMPEG_DEMUXERS="flv live_flv mpegts rawvideo pcm_s16le"
+BR2_PACKAGE_FFMPEG_PARSERS="h264 hevc mpegvideo mpeg4video aac aac_latm mpegaudio ac3 opus"
+BR2_PACKAGE_FFMPEG_BSFS="h264_mp4toannexb h264_metadata hevc_mp4toannexb hevc_metadata aac_adtstoasc extract_extradata dump_extradata null"
+BR2_PACKAGE_FFMPEG_PROTOCOLS="rtmp tcp udp pipe file fd"
+BR2_PACKAGE_FFMPEG_FILTERS="scale fps format aformat aresample null anull copy acopy"

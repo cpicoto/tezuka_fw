@@ -155,6 +155,8 @@ if [ "$AUDIO_MODE" = "on" ]
 	ln -s $GADGET/functions/acm.usb0 $GADGET/configs/c.1
 	if grep -q dma_test_skip /proc/cmdline; then
 		echo "Skipping ffs.iio_ffs gadget function (dma_test_skip on cmdline, no iiod to bind it)"
+	elif ! /usr/sbin/net_sdr_enabled; then
+		echo "Skipping ffs.iio_ffs gadget function (network SDR access is off, see /usr/sbin/net_sdr_enabled)"
 	else
 		ln -s $GADGET/functions/ffs.iio_ffs $GADGET/configs/c.1/ffs.iio_ffs
 	fi
@@ -170,6 +172,8 @@ if [ "$AUDIO_MODE" = "on" ]
 	mount iio_ffs -t functionfs /dev/iio_ffs 2> /dev/null
 	if grep -q dma_test_skip /proc/cmdline; then
 		echo "Skipping iiod start (dma_test_skip on cmdline)"
+	elif ! /usr/sbin/net_sdr_enabled; then
+		echo "Skipping iiod start (network SDR access is off, see /usr/sbin/net_sdr_enabled)"
 	elif [ "$NB_CORE" = "2" ]
 	then
 		# shellcheck disable=SC2086

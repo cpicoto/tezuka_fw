@@ -13,7 +13,17 @@
 # the keys dropbear was actually using) after S50dropbear has already
 # been stopped, but before S20jffs2 - so /mnt/jffs2 is still mounted.
 
+# Dropbear before 2026.95 could leak an ECDSA host key through the time a
+# signature takes (CVE-2026-146431). A saved ECDSA key that an older firmware
+# made is dropped once, so that dropbear makes a new one; the marker records
+# that this was done. A board without saved keys gets the marker right away.
+RENEWED=/mnt/jffs2/etc/dropbear/.ecdsa-renewed-2026.95
+
 start() {
+    if grep -q mtd2 /proc/mounts && [ ! -e $RENEWED ]; then
+        rm -f /mnt/jffs2/etc/dropbear/dropbear_ecdsa_host_key /mnt/jffs2/etc/dropbear/keys.md5
+        mkdir -p /mnt/jffs2/etc/dropbear && touch $RENEWED
+    fi
     if [ -d /mnt/jffs2/etc/dropbear ]; then
         mkdir -p /etc/dropbear
         cp -a /mnt/jffs2/etc/dropbear/dropbear_*_host_key /etc/dropbear/ 2>/dev/null

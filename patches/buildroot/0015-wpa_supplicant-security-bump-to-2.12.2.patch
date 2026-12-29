@@ -1,0 +1,26 @@
+Subject: package/wpa_supplicant: security bump to 2.12.2
+
+Takes the fixes of 2.12.1 and 2.12.2.
+
+Local bump until the Buildroot release in use carries it.
+---
+diff -ruN a/package/wpa_supplicant/wpa_supplicant.hash b/package/wpa_supplicant/wpa_supplicant.hash
+--- a/package/wpa_supplicant/wpa_supplicant.hash	2026-08-23 13:59:48.000000000 -0700
++++ b/package/wpa_supplicant/wpa_supplicant.hash	2026-12-21 22:37:05.893211386 -0800
+@@ -1,3 +1,3 @@
+ # Locally calculated
+-sha256  08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6  wpa_supplicant-2.12.tar.gz
++sha256  69355cba5418b1beefbb0ab1dee8516ad863b19abab942b22535b6cd113012c5  wpa_supplicant-2.12.2.tar.gz
+ sha256  83be1b142c59ccf0d6c5dde0695d8f84dfba109bea058e78ec2942389ccf327f  README
+diff -ruN a/package/wpa_supplicant/wpa_supplicant.mk b/package/wpa_supplicant/wpa_supplicant.mk
+--- a/package/wpa_supplicant/wpa_supplicant.mk	2026-08-23 13:59:48.000000000 -0700
++++ b/package/wpa_supplicant/wpa_supplicant.mk	2026-12-21 22:37:05.883211390 -0800
+@@ -4,7 +4,7 @@
+ #
+ ################################################################################
+ 
+-WPA_SUPPLICANT_VERSION = 2.12
++WPA_SUPPLICANT_VERSION = 2.12.2
+ WPA_SUPPLICANT_SITE = http://w1.fi/releases
+ WPA_SUPPLICANT_LICENSE = BSD-3-Clause
+ WPA_SUPPLICANT_LICENSE_FILES = README

@@ -9,10 +9,14 @@
 // The DVB-T pages and their Dashboard integration are by Wade, W7ITL (ne0phaze),
 // from ne0phaze/tezuka_fw dvbt-fork; see app/dvbt/CREDITS.md.
 
+// The board serves the pages without a cache instruction, so a browser may show the copy it had before a
+// firmware update. One stamp per load of the dashboard fetches them fresh, and once only.
+const DVBT_PAGE_STAMP = Date.now().toString(36);
+
 function DvbtFrame({ src, title, allow }) {
   return (
     <div className="page">
-      <iframe src={src} title={title} className="dvbt-frame" allow={allow} />
+      <iframe src={`${src}&v=${DVBT_PAGE_STAMP}`} title={title} className="dvbt-frame" allow={allow} />
     </div>
   );
 }

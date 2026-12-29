@@ -496,17 +496,18 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              "\"services\":{"
              "\"dashboard\":{\"url\":\"http://%s/\"},"
              "\"rx\":{\"present\":%s,\"port\":%d,\"status\":\"http://%s:%d/api/status\","
-             "\"config\":\"http://%s:%d/api/config\",\"stream\":\"http://%s:%d/stream.ts\",\"web\":\"http://%s/DVB-T/\"},"
+             "\"config\":\"http://%s:%d/api/config\",\"stream\":\"http://%s:%d/stream.ts\","
+             "\"capabilities\":\"http://%s:%d/api/capabilities\",\"web\":\"http://%s/DVB-T/\"},"
              "\"tx\":{\"present\":%s,\"port\":%d,\"status\":\"http://%s:%d/api/tx/status\","
-             "\"api_base\":\"http://%s:%d/api/tx/\",\"auth_header\":\"Authorization\",\"web\":\"http://%s/DVB-T/tx.html\"},"
+             "\"api_base\":\"http://%s:%d/api/tx/\",\"capabilities\":\"http://%s:%d/api/tx/capabilities\",\"auth_header\":\"Authorization\",\"web\":\"http://%s/DVB-T/tx.html\"},"
              "\"ingest\":{\"rtmp\":\"rtmp://%s:1935/live\",\"udp\":\"udp://%s:5000\"}},"
              "\"auth\":{\"type\":\"pairing\",\"enabled\":%s,\"pair\":\"http://%s:%d/api/pair\","
              "\"status\":\"http://%s:%d/api/pair/status\",\"code_page\":\"http://%s:%d/pair\","
              "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
              g_uuid, name, dev_name, cs, model, host, ip, g_bootid, DVBT_SW_VERSION, fw,
              ip,
-             rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
-             tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,
+             rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
+             tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,
              ip, ip,
              auth_enabled() ? "true" : "false", ip, O.tx_port, ip, O.tx_port, ip, O.tx_port);
 }

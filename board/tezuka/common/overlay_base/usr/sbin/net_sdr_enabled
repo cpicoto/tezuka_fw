@@ -1,0 +1,12 @@
+#!/bin/sh
+# Exit 0 when the network SDR services may be reached from the LAN: iiod
+# (port 30431, and the USB IIO function) and maia-httpd's own listeners.
+# Both let any client retune and key the transceiver without logging in.
+#
+# Images without the DVB-T daemons: always enabled (unchanged behaviour).
+# DVB-T images: enabled only when the switch file exists, on the SD card
+# (/boot/dvbt/net_sdr) or in flash (/mnt/jffs2/net_sdr). See doc/dvbt_net_sdr.md.
+[ -x /usr/bin/dvbt_tx_daemon ] || exit 0
+[ -e /boot/dvbt/net_sdr ] && exit 0
+[ -e /mnt/jffs2/net_sdr ] && exit 0
+exit 1

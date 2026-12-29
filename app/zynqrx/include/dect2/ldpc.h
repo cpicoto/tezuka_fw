@@ -40,7 +40,15 @@ public:
     // goes on to decodeFast; a damaged frame (a gap in the samples) does not, that would cost more than the frame is worth.
     bool decodeFast8(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters = nullptr, float alpha = 0.78f) const;
 
+    // The 8-bit decoder alone, on values the caller has quantised (positive = bit 0, at most +-31, mean magnitude about 16). `inf`: the k information
+    // values. `par`: the parity values layer by layer, q rows of 361: row[0] is the decoder's own, row[1 + t] = parity bit q * t + r of layer r. Both
+    // are worked on in place: the signs are the decided bits afterwards. Returns true if all parity checks are satisfied, else `unsat` has their number.
+    bool decodeQ8(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const;
+    static constexpr int kQ8Row = 361;
+
 private:
+    bool q8CoreBody(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const;
+    bool q8CoreAvx2(int8_t* inf, int8_t* par, int maxIter, int* iters, int* unsat) const;
     bool decodeQ8Body(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float alpha, int* unsat) const;
     bool decodeQ8Avx2(const std::vector<float>& llr, int maxIter, std::vector<uint8_t>& hard, int* iters, float alpha, int* unsat) const;
     // decodeFast compiled for the baseline and for AVX2 + FMA (picked at run time, dect2/simd.h)

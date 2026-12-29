@@ -1,0 +1,30 @@
+From: tezuka_fw maintainers
+Subject: [PATCH] udhcpc: check the IP total length against the header sizes
+
+d4_recv_raw_packet() checks the number of bytes read against the size of
+the IP and UDP headers, then replaces that number with the total length
+field of the IP header without checking it again. A packet with a total
+length below 28 passes the later tests when its UDP length field is set
+to match, and the payload size computed from it goes negative
+(CVE-2026-88833).
+
+Reject such a packet. Local patch: BusyBox 1.38.0 is the latest release
+and has no fix yet. Drop it when a release carries one.
+
+---
+--- a/networking/udhcp/dhcpc.c
++++ b/networking/udhcp/dhcpc.c
+@@ -913,6 +913,13 @@
+ 
+ 	/* ignore any extra garbage bytes */
+ 	bytes = ntohs(packet.ip.tot_len);
++	/* tot_len comes from the packet: it can be smaller than the headers,
++	 * and the sizes computed from it below would then go negative
++	 */
++	if (bytes < (int) (sizeof(packet.ip) + sizeof(packet.udp))) {
++		log1s("packet is too short, ignoring");
++		return -2;
++	}
+ 
+ 	/* make sure its the right packet for us, and that it passes sanity checks */
+ 	if (packet.ip.protocol != IPPROTO_UDP

@@ -6,6 +6,170 @@ const { useState: useS2, useEffect: useE2, useRef: useR2 } = React;
 // GitHub repository whose releases the Versions page checks for updates.
 const UPDATE_REPO = 'cpicoto/tezuka_fw';
 
+// On-board updater (dvbt_fwupdate, doc/dvbt_fwupdate.md), on the *_dvbt images only. It is reached
+// through dvbt_tx_daemon's /api/admin/fwupdate with the pairing token the DVB-T pages keep (same
+// endpoint and token rules as app/dvbt/web/*.html).
+const FW_HAS_UPDATER = (window.TEZUKA_FEATURES || []).includes('dvbt');
+const fwTxBase = () => {
+  const l = window.location, https = l.protocol === 'https:';
+  const priv = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(l.hostname);
+  const single = !!window.__DVBT_SINGLE_PORT__ || l.port === '8089' || l.port === '8489' || !priv;
+  return single ? '' : `${https ? 'https' : 'http'}://${l.hostname}:${https ? 8489 : 8089}`;
+};
+const fwAuthHeaders = (extra = {}) => {
+  let t = '';
+  try { t = localStorage.getItem('dvbt_auth_token') || ''; } catch (e) {}
+  if (!t) { const m = document.cookie.match(/(?:^|;\s*)dvbt_auth=([0-9a-f]{64})/); t = m ? m[1] : ''; }
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+};
+const fwApi = async (body) => {
+  const r = await fetch(fwTxBase() + '/api/admin/fwupdate', body
+    ? { method: 'POST', cache: 'no-store', headers: fwAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) }
+    : { cache: 'no-store', headers: fwAuthHeaders() });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (r.status === 401) throw new Error('This browser is not paired with the board. Pair it on the DVB-T Transmitter page, then retry.');
+  if (r.status === 404 && !j) throw new Error('This firmware has no install endpoint yet; update it once by hand.');
+  if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  return j;
+};
+const FW_BUSY_STATES = ['downloading', 'rebooting', 'waiting_reboot'];
+
+// Root password warning, on the *_dvbt images. Every board ships with the same public factory
+// password for root (SSH). Until it is changed, a banner says so on every page and offers the
+// change. It goes through dvbt_tx_daemon's /api/admin/rootpw (administrators of a paired browser
+// only); a browser that is not paired sees no banner.
+const rootPwApi = async (body) => {
+  const r = await fetch(fwTxBase() + '/api/admin/rootpw', body
+    ? { method: 'POST', cache: 'no-store', headers: fwAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) }
+    : { cache: 'no-store', headers: fwAuthHeaders() });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  return j;
+};
+
+function RootPwBanner() {
+  const [isDefault, setIsDefault] = useS2(false);
+  const [open, setOpen] = useS2(false);
+  const [cur, setCur] = useS2('');
+  const [pw1, setPw1] = useS2('');
+  const [pw2, setPw2] = useS2('');
+  const [busy, setBusy] = useS2(false);
+  const [err, setErr] = useS2('');
+  const [done, setDone] = useS2('');
+  const refresh = async () => {
+    try { const j = await rootPwApi(); setIsDefault(!!j.default); } catch (e) { /* not paired, or an older daemon */ }
+  };
+  useE2(() => {
+    if (!FW_HAS_UPDATER) return undefined;
+    refresh();
+    const t = setInterval(refresh, 60000);
+    return () => clearInterval(t);
+  }, []);
+  if (!FW_HAS_UPDATER || (!isDefault && !done)) return null;
+  const box = { margin: '12px 18px 0', padding: '12px 14px', border: '1px solid var(--warn)', borderRadius: 8, background: 'color-mix(in oklab, var(--warn) 10%, transparent)', fontSize: 13, lineHeight: 1.5 };
+  const inp = { padding: '6px 8px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--panel)', color: 'inherit', minWidth: 190 };
+  if (done) {
+    return (
+      <div style={{ ...box, borderColor: 'var(--ok)', background: 'color-mix(in oklab, var(--ok) 10%, transparent)' }}>
+        {done} <button className="btn ghost" style={{ marginLeft: 10 }} onClick={() => setDone('')}>Close</button>
+      </div>
+    );
+  }
+  const submit = async (e) => {
+    e.preventDefault();
+    setErr('');
+    if (pw1 !== pw2) { setErr('The two new passwords are not the same.'); return; }
+    if (pw1.length < 10) { setErr('The new password needs at least 10 characters.'); return; }
+    setBusy(true);
+    try {
+      const j = await rootPwApi({ current: cur, new_password: pw1 });
+      setDone(j.saved === false
+        ? 'Root password changed, but it could not be saved in flash: it lasts until the next reboot.'
+        : 'Root password changed. Use the new one for SSH from now on.');
+      setIsDefault(false); setOpen(false); setCur(''); setPw1(''); setPw2('');
+    } catch (ex) { setErr(ex.message || 'Request failed'); }
+    setBusy(false);
+  };
+  return (
+    <div style={box}>
+      <strong>This board still has the factory root password.</strong>{' '}
+      Anyone on the network who knows it can log in over SSH with full control of the board.
+      {!open && <button className="btn primary" style={{ marginLeft: 10 }} onClick={() => setOpen(true)}>Change it</button>}
+      {open && (
+        <form onSubmit={submit} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginTop: 10 }}>
+          <input style={inp} type="password" autoComplete="current-password" placeholder="Current password" value={cur} onChange={(e) => setCur(e.target.value)} />
+          <input style={inp} type="password" autoComplete="new-password" placeholder="New password (10 or more)" value={pw1} onChange={(e) => setPw1(e.target.value)} />
+          <input style={inp} type="password" autoComplete="new-password" placeholder="New password again" value={pw2} onChange={(e) => setPw2(e.target.value)} />
+          <button className="btn primary" type="submit" disabled={busy || !pw1}>{busy ? 'Changing…' : 'Change password'}</button>
+          <button className="btn ghost" type="button" onClick={() => { setOpen(false); setErr(''); }}>Cancel</button>
+          {err && <span style={{ color: 'var(--warn)', flexBasis: '100%' }}>{err}</span>}
+        </form>
+      )}
+    </div>
+  );
+}
+
+// DVB-T images: what the FPGA holds next to the transmitter and the DVB-T receiver, the Maia SDR core or
+// the hardware decoder of DVB-T2 (doc/dvbt2/hardware_decoder.md). Takes effect when the board starts.
+const t2fpgaApi = async (body) => {
+  const r = await fetch(fwTxBase() + '/api/admin/t2_decoder', body
+    ? { method: 'POST', cache: 'no-store', headers: fwAuthHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) }
+    : { cache: 'no-store', headers: fwAuthHeaders() });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  return j;
+};
+
+function T2DecoderCard() {
+  const [st, setSt] = useS2(null);
+  const [busy, setBusy] = useS2(false);
+  const [err, setErr] = useS2('');
+  useE2(() => {
+    if (!FW_HAS_UPDATER) return undefined;
+    let stop = false;
+    const refresh = async () => {
+      try { const j = await t2fpgaApi(); if (!stop) setSt(j); } catch (e) { /* not paired, or an older daemon */ }
+    };
+    refresh();
+    const t = setInterval(refresh, 30000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
+  if (!st || !st.available) return null;
+  const choose = async (enabled) => {
+    setErr('');
+    setBusy(true);
+    try { setSt(await t2fpgaApi({ enabled })); } catch (e) { setErr(e.message || 'Request failed'); }
+    setBusy(false);
+  };
+  return (
+    <Card title="DVB-T2 reception" sub="The FPGA has room for the Maia SDR spectrum or for the DVB-T2 hardware decoder, not for both" className="span-12">
+      <div className="update-row">
+        <div className="up-status">
+          <Pill tone={st.failed ? 'warn' : st.active ? 'ok' : 'neutral'} dot>
+            {st.failed ? 'Hardware decoder did not start' : st.active ? 'Hardware decoder in use' : 'Maia SDR spectrum in use'}
+          </Pill>
+          <span className="dim">
+            {err || (st.failed
+              ? 'The board went back to the Maia SDR spectrum. Choose the hardware decoder again to retry.'
+              : st.restart_needed
+                ? `Restart the board to change to ${st.enabled ? 'the hardware decoder' : 'the Maia SDR spectrum'} (Reboot page).`
+                : st.active
+                  ? 'DVB-T2 up to 256-QAM in 6 MHz. The Maia SDR, spectrum and classifier pages have no signal.'
+                  : 'The processor decodes DVB-T2: good up to about 2 MHz, or 6 MHz with QPSK. The hardware decoder takes 6 MHz up to 256-QAM.')}
+          </span>
+        </div>
+        <div className="ab-btns">
+          <button className="btn ghost" onClick={() => choose(false)} disabled={busy || !st.enabled}>Maia SDR spectrum</button>
+          <button className="btn primary" onClick={() => choose(true)} disabled={busy || (st.enabled && !st.failed)}>Hardware decoder</button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 // useState backed by localStorage: initial value comes from the last saved
 // browser value (falling back to `initial` if never saved), and every
 // subsequent change is persisted automatically — so re-opening the DATV
@@ -609,6 +773,58 @@ function Versions({ ver }) {
     }
   };
 
+  // On-board updater: status (polled faster while it works) and the two actions.
+  const [fw, setFw] = useS2(null);           // { installed, on_air, status: { state, detail, ... } }
+  const [fwError, setFwError] = useS2('');
+  const [fwAsked, setFwAsked] = useS2('');   // '' | 'check' | 'install': an action was just started
+  const fwState = (fw && fw.status && fw.status.state) || 'unknown';
+  const fwWorking = fwAsked !== '' || FW_BUSY_STATES.includes(fwState);
+  const fwCanInstall = fw && fw.installed && !fw.on_air && (fwState === 'available' || fwState === 'staged');
+  const fwRefresh = async () => {
+    try { setFw(await fwApi()); setFwError(''); return true; }
+    catch (e) { setFwError(e.message || 'Updater not reachable'); return false; }
+  };
+  useE2(() => {
+    if (!FW_HAS_UPDATER) return undefined;
+    fwRefresh();
+    const t = setInterval(fwRefresh, fwWorking ? 3000 : 20000);
+    return () => clearInterval(t);
+  }, [fwWorking]);
+  const fwAct = async (action) => {
+    if (action === 'install' && !window.confirm(
+      'Install the update now?\n\nThe board downloads the signed files, installs them and reboots. ' +
+      'It will be off the air and off the network for about a minute. If the new firmware does not ' +
+      'start correctly, the board goes back to the current one by itself.')) return;
+    setFwError('');
+    setFwAsked(action);
+    try { await fwApi({ action }); } catch (e) { setFwError(e.message || 'Request failed'); setFwAsked(''); return; }
+    // The updater writes its status as it goes; drop the "just asked" flag once it had time to start.
+    setTimeout(() => { setFwAsked(''); fwRefresh(); }, action === 'install' ? 15000 : 8000);
+  };
+  const fwText = () => {
+    if (!fw) return fwError ? '' : 'Reading the updater status…';
+    if (!fw.installed) return 'This image has no on-board updater.';
+    const st = fw.status || {}, d = st.detail ? ` · ${st.detail}` : '';
+    switch (fwState) {
+      case 'available':      return `Ready to download${d}`;
+      case 'staged':         return `Downloaded and verified${d}`;
+      case 'downloading':    return `Downloading${d}`;
+      case 'rebooting':      return `Installed, rebooting${d}. This page reconnects when the board is back.`;
+      case 'waiting_reboot': return `Installed${d}`;
+      case 'up_to_date':     return `No newer build on the update server${d}`;
+      case 'skipped':        return `Skipped${d}`;
+      case 'error':          return `Updater error${d}`;
+      default:               return `Not checked since boot${d}`;
+    }
+  };
+  const fwTone = fwError || fwState === 'error' ? 'warn'
+    : (fwState === 'available' || fwState === 'staged') ? 'warn'
+    : fwState === 'up_to_date' ? 'ok' : 'neutral';
+  const fwLabel = fwError ? 'Updater unavailable'
+    : (fwState === 'available' || fwState === 'staged') ? 'Update ready'
+    : fwState === 'up_to_date' ? 'Up to date'
+    : FW_BUSY_STATES.includes(fwState) ? 'Updating…' : 'On-board updater';
+
   const latestText = () => {
     if (!latest) return '';
     const rel = `${latest.name} (${latest.date.toLocaleDateString()})`;
@@ -672,7 +888,29 @@ function Versions({ ver }) {
               </a>
             </div>
           </div>
+          {FW_HAS_UPDATER && (
+            <div className="update-row" style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-soft)' }}>
+              <div className="up-status">
+                <Pill tone={fwTone} dot>{fwLabel}</Pill>
+                <span className="dim">
+                  {fwError || fwText()}
+                  {!fwError && fw && fw.on_air && ' · transmitter on air: stop transmitting to install'}
+                  {!fwError && fw && fw.status && fw.status.url && ` · source ${fw.status.url.replace(/^https?:\/\//, '').split('/')[0]}`}
+                </span>
+              </div>
+              <div className="ab-btns">
+                <button className="btn ghost" onClick={() => fwAct('check')} disabled={fwWorking || !fw || !fw.installed}>
+                  <Icon name="refresh" size={15} />{fwAsked === 'check' ? 'Checking…' : 'Check update server'}
+                </button>
+                <button className="btn primary" onClick={() => fwAct('install')} disabled={fwWorking || !fwCanInstall}
+                  title={fwCanInstall ? 'Download, verify, install and reboot' : 'Enabled when the update server has a newer signed build for this board'}>
+                  <Icon name="upload" size={15} />{fwAsked === 'install' || FW_BUSY_STATES.includes(fwState) ? 'Installing…' : 'Install update'}
+                </button>
+              </div>
+            </div>
+          )}
         </Card>
+        <T2DecoderCard />
       </div>
     </div>
   );
@@ -2801,4 +3039,4 @@ function ClockRef({ d }) {
   );
 }
 
-Object.assign(window, { DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });
+Object.assign(window, { RootPwBanner, DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });

@@ -10,6 +10,12 @@ case "$1" in
 		echo "Skipping maia-sdr.ko load (dma_test_skip on cmdline)"
 		exit 0
 	fi
+	# DVB-T images: the FPGA file with the DVB-T2 decoder has no Maia core, and
+	# nothing answers at its address (S49dvbt_t2fpga)
+	if [ -e /tmp/dvbt_t2fpga ]; then
+		echo "Skipping maia-sdr.ko load (FPGA file without the Maia core)"
+		exit 0
+	fi
 	printf "Loading maia-sdr.ko: "
 	# Module may be in extra/ (Buildroot <2026) or updates/ (Buildroot 2026+)
 	modprobe maia-sdr || insmod /lib/modules/"$kernel_version"/extra/maia-sdr.ko

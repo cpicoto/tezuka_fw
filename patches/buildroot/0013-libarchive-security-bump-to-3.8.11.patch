@@ -1,0 +1,29 @@
+Subject: package/libarchive: security bump to 3.8.11
+
+Takes the fixes of 3.8.10 and 3.8.11.
+
+Local bump until the Buildroot release in use carries it.
+---
+diff -ruN a/package/libarchive/libarchive.hash b/package/libarchive/libarchive.hash
+--- a/package/libarchive/libarchive.hash	2026-08-23 13:59:48.000000000 -0700
++++ b/package/libarchive/libarchive.hash	2026-12-21 22:37:04.483211533 -0800
+@@ -1,6 +1,6 @@
+ # From https://github.com/libarchive/libarchive/releases/tag/v3.8.9
+ # After verifying the pgp signature from:
+ # https://www.libarchive.de/downloads/libarchive-3.8.9.tar.xz.asc
+-sha256  888c934f9d95648ecb9163dc8e23ab80a476ecb81a8f1154704a227b5b676dde  libarchive-3.8.9.tar.xz
++sha256  a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2  libarchive-3.8.11.tar.xz
+ # Locally computed:
+ sha256  30e556b3959e3985d66efefec5eaac51d4995053caa1d3cffe6eb916f146f229  COPYING
+diff -ruN a/package/libarchive/libarchive.mk b/package/libarchive/libarchive.mk
+--- a/package/libarchive/libarchive.mk	2026-08-23 13:59:48.000000000 -0700
++++ b/package/libarchive/libarchive.mk	2026-12-21 22:37:04.473211532 -0800
+@@ -4,7 +4,7 @@
+ #
+ ################################################################################
+ 
+-LIBARCHIVE_VERSION = 3.8.9
++LIBARCHIVE_VERSION = 3.8.11
+ LIBARCHIVE_SOURCE = libarchive-$(LIBARCHIVE_VERSION).tar.xz
+ LIBARCHIVE_SITE = https://www.libarchive.de/downloads
+ LIBARCHIVE_INSTALL_STAGING = YES

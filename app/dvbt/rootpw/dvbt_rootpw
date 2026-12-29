@@ -1,0 +1,75 @@
+#!/bin/sh
+# dvbt_rootpw status          print "default" or "changed" (root's password vs the factory one)
+# dvbt_rootpw set             read two lines on stdin (current password, new password),
+#                             change root's password and keep it across reboots
+#
+# Called by dvbt_tx_daemon (/api/admin/rootpw, administrators only). Passwords
+# come in on stdin, never on a command line. The password database is kept the
+# way device_passwd keeps it: /mnt/jffs2/etc, restored at boot by S21misc.
+#
+# Exit codes for set: 0 changed and saved, 2 wrong current password,
+# 3 new password refused, 4 changed but could not be saved (lost at reboot),
+# 5 other error. One line of text on stdout says why.
+
+SHADOW=${DVBT_ROOTPW_SHADOW:-/etc/shadow}
+SAVE=${DVBT_ROOTPW_SAVE:-/mnt/jffs2/etc}
+# The factory password of every PlutoSDR-family image; it is public.
+FACTORY=analog
+MINLEN=10
+
+root_hash() { sed -n 's/^root:\([^:]*\):.*/\1/p' "$SHADOW" | head -n 1; }
+
+# matches HASH PASSWORD: 0 when PASSWORD gives HASH
+matches() {
+	case "$1" in
+		'$1$'*) m=md5 ;;
+		'$5$'*) m=sha256 ;;
+		'$6$'*) m=sha512 ;;
+		*) return 1 ;;
+	esac
+	salt=$(printf '%s' "$1" | cut -d'$' -f3)
+	case "$salt" in ''|rounds=*) return 1 ;; esac
+	[ "$(printf '%s\n' "$2" | mkpasswd -m "$m" -S "$salt" 2> /dev/null)" = "$1" ]
+}
+
+case "$1" in
+	status)
+		h=$(root_hash)
+		if [ -z "$h" ] || matches "$h" "$FACTORY"; then echo default; else echo changed; fi
+		;;
+	set)
+		IFS= read -r cur
+		IFS= read -r new
+		h=$(root_hash)
+		if [ -n "$h" ] && ! matches "$h" "$cur"; then
+			echo "The current password is not right"; exit 2
+		fi
+		if [ "${#new}" -lt "$MINLEN" ]; then
+			echo "The new password needs at least $MINLEN characters"; exit 3
+		fi
+		if [ "$new" = "$FACTORY" ] || [ "$new" = "$cur" ]; then
+			echo "The new password must differ from the current one"; exit 3
+		fi
+		case "$new" in
+			*[!\ -~]*) echo "Use printable ASCII characters only"; exit 3 ;;
+		esac
+		nh=$(printf '%s\n' "$new" | mkpasswd -m sha256 2> /dev/null)
+		case "$nh" in '$5$'*) ;; *) echo "Could not hash the new password"; exit 5 ;; esac
+		tmp="$SHADOW.new.$$"
+		umask 077
+		awk -F: -v OFS=: -v h="$nh" '$1 == "root" { $2 = h } { print }' "$SHADOW" > "$tmp" || { rm -f "$tmp"; echo "Could not write the password file"; exit 5; }
+		grep -q '^root:\$5\$' "$tmp" || { rm -f "$tmp"; echo "Could not write the password file"; exit 5; }
+		chmod 600 "$tmp" && mv "$tmp" "$SHADOW" || { rm -f "$tmp"; echo "Could not write the password file"; exit 5; }
+		d=$(dirname "$SHADOW")
+		if grep -q mtd2 /proc/mounts 2> /dev/null &&
+		   install -D "$d/passwd" "$d/shadow" "$d/group" -t "$SAVE" 2> /dev/null &&
+		   (cd "$d" && md5sum passwd shadow group > "$SAVE/password.md5") 2> /dev/null; then
+			sync
+			echo "Password changed"; exit 0
+		fi
+		echo "Password changed, but it could not be saved in flash: it lasts until the next reboot"; exit 4
+		;;
+	*)
+		echo "usage: $0 status|set" >&2; exit 5
+		;;
+esac

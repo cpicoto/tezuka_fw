@@ -19,7 +19,7 @@ branch `dvbt-fork`, with contributions from cpicoto. Full credits:
 
 | Piece | Where |
 |---|---|
-| FPGA | `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, loaded by U-Boot as `system_top.bin` (also shipped as `dvbt_top.bin`; the stock one as `tezuka_top.bin`). Built from `fpga/dvbt` (Verilog, Vivado scripts, benches; see its README) |
+| FPGA | `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, loaded by U-Boot as `system_top.bin` (also shipped as `dvbt_top.bin`; the stock one as `tezuka_top.bin`). Built from `fpga/dvbt` (Verilog, Vivado scripts, benches; see its README) Contains DVB-T and DVB-T2 ([what is verified](dvbt2/verified_results.md)) |
 | DVB-T daemons | `package/dvbt`, built from `app/dvbt`: `dvbt_rx_daemon` (:8088), `dvbt_tx_daemon` (:8089, RTMP :1935), `dvbt_ssdpd`, started by `S99dvbt` |
 | Web pages | `/root/DVB-T`, served by maia-httpd; the Dashboard shows DVB-T Transmitter, Receiver and Webcam in place of the DATV Controller |
 | DVB-T repeater | DVB-T Repeater page: receive on one channel, retransmit on another; repeater mode / netmode, service name, aux stream and test card. See [dvbt_repeater.md](dvbt_repeater.md) (user) and [dvbt_repeater_dev.md](dvbt_repeater_dev.md) (developer, API) |

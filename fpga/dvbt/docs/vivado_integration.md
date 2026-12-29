@@ -200,7 +200,7 @@ On the Vivado 2023.2 build machine with `F5OEO/maia-sdr` checked out:
    add_dvbt_tx_to_tezuka_bd /path/to/libresdr-dvbt-rx/rtl
    ```
    - `dvbt_rx_0` (`0x43C30000`, `MAGIC=0x44564254`, v4 `CAP_VER=0x00040003` at `0x20`): splices inline on RX Channel 0 with 3× FIR decimator, safe req/ack + snapshot CDC, and 4-symbol hardware scattered-pilot slip recovery.
-   - `dvbt_tx_0` (`0x43C40000`, `MAGIC=0x44565458`, v4 `CAP_VER=0x00040007` at `0x24`): splices inline on TX Channel 0 with backpressure-safe IFFT streamer, gap-safe 3× -67.6 dB polyphase FIR, 8/16-sample raised-cosine symbol-edge windowing (`CTRL[9:8]`, `-67.7 dB` 2 MHz shoulder / `-57.7 dB` 6 MHz shoulder), DMA header resync + `ERR_COUNT` (`0x20`), DAC `CLIP_COUNT` (`0x1C`), and safe req/ack + snapshot CDC.
+   - `dvbt_tx_0` (`0x43C40000`, `MAGIC=0x44565458`, `CAP_VER` at `0x24`: `0x00040007` for the v4 core this step was written for, `0x0006007F` for the RTL as it is now, see [section 4](#4-tx-core-register-map-dvbt_tx_axiv-0x43c40000)): splices inline on TX Channel 0 with backpressure-safe IFFT streamer, gap-safe 3× -67.6 dB polyphase FIR, 8/16-sample raised-cosine symbol-edge windowing (`CTRL[9:8]`, `-67.7 dB` 2 MHz shoulder / `-57.7 dB` 6 MHz shoulder), DMA header resync + `ERR_COUNT` (`0x20`), DAC `CLIP_COUNT` (`0x1C`), and safe req/ack + snapshot CDC.
    - Both Tcl scripts automatically add `vivado/dvbt_cdc.xdc` (`set_max_delay -datapath_only 8.0` on the `100 MHz ↔ 6.857 MHz` CDC shadow/snapshot crossings).
    - Both cores boot in **raw IQ bypass mode (`CTRL=0`)** so stock Tezuka SDR/Maia functionality stays intact.
 
@@ -234,7 +234,7 @@ After reboot, verify both FPGA v4 cores are live:
 devmem 0x43C30004   # -> 0x44564254 ("DVBT" RX)
 devmem 0x43C30020   # -> 0x00040003 (RX v4: safe CDC + HW SP slip recovery)
 devmem 0x43C40004   # -> 0x44565458 ("DVTX" TX)
-devmem 0x43C40024   # -> 0x00040007 (TX v4: RC windowing + clip cnt + CDC/resync)
+devmem 0x43C40024   # -> 0x00040007 (TX v4: RC windowing + clip cnt + CDC/resync); later cores report more, see section 4
 ```
 
 Tune AD9361 to 1255 MHz, 6 MHz DVB-T (`6.857143 MSPS`, FIR off, `slow_attack` AGC) and stream raw UDP MPEG-TS to your PC (e.g., `<pc-ip>:1234`):
@@ -257,3 +257,69 @@ iio_readdev -b 65536 cf-ad9361-lpc voltage0 voltage1 | \
 Play live video:
 - **In Browser (no VLC/OBS needed)**: Open **`http://<sdr-ip>:8088/`** (or VLC **`http://<sdr-ip>:8088/stream.ts`**)
 - **Raw UDP**: `ffplay -fflags nobuffer udp://@:1234` (or VLC `udp://@:1234`)
+
+---
+
+## 4. TX core register map (`dvbt_tx_axi.v`, `0x43C40000`)
+
+From the header of `rtl/dvbt_tx_axi.v`, which is the reference. 4 KB window, 32-bit registers,
+AXI4-Lite. `dvbt_tx_daemon` uses these through `/dev/mem` (`TX_REG_*` in
+`app/dvbt/src/dvbt_tx_daemon.c`).
+
+| Offset | Name | Access | Content |
+|---|---|---|---|
+| `0x00` | `CTRL` | R/W | see below |
+| `0x04` | `MAGIC` | RO | `0x44565458` ("DVTX") |
+| `0x08` | `STATUS` | RO | `[0]` tx_active, `[1]` fifo_underrun, `[8:2]` sym_idx, `[10:9]` frame_num, `[20:11]` input FIFO fill level |
+| `0x0C` | `SYM_COUNT` | RO | OFDM symbols transmitted |
+| `0x10` | `UNDERRUNS` | RO | DMA underrun count |
+| `0x14` | `TX_GAIN` | R/W | `[15:0]` Q12 digital output gain (default 4096 = 1.0) |
+| `0x18` | `FFT_CFG` | R/W | `[15:0]` xfft configuration word (default `0x0AB4`: inverse FFT, sum / 256) |
+| `0x1C` | `CLIP_COUNT` | RO | samples clipped at the gain stage / DAC |
+| `0x20` | `ERR_COUNT` | RO | `[15:0]` words dropped while looking for a header, `[31:16]` symbol sequence errors |
+| `0x24` | `CAP_VER` | RO | `[31:16]` version, `[15:0]` capability bits, see below |
+
+`CTRL`:
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0 | `enable` | 0 = raw IQ passes through (stock SDR use), 1 = the core transmits |
+| 2:1 | `gi_sel` | guard interval: 0 = 1/32, 1 = 1/16, 2 = 1/8, 3 = 1/4 |
+| 3 | `soft_reset` | resets the core and the IFFT |
+| 4 | `interp3_en` | 1 = x3 interpolator (1 and 2 MHz channels), 0 = 1x (3 to 8 MHz) |
+| 7:5 | `fec_code` | DVB-T code rate, for the TPS and the HW FEC: 0 = 1/2, 1 = 2/3, 2 = 3/4, 3 = 5/6, 4 = 7/8 |
+| 9:8 | `win_sel` | symbol edge window: 0 = off, 1 = 8 samples, 2 or 3 = 16 samples |
+| 11:10 | `mod_sel` | DVB-T constellation: 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM |
+| 12 | `tx_chan2` | 0 = TX1 (DAC channel I0/Q0), 1 = TX2 (I1/Q1); the other channel gets zeros while enabled. Reads back 0 on a core without it |
+| 13 | `hw_fec_en` | 0 = the DMA carries packed DVB-T symbol words, 1 = it carries 188-byte TS packets and the FPGA does the FEC. Stays 0 on a core built with `ENABLE_HW_FEC=0` |
+| 14 | `sym_mode` | 1 = DVB-T2 symbol mode: the DMA carries ready-made carriers and P1 records ([`t2_symbol_mode.md`](t2_symbol_mode.md)). Overrides bit 13; `fec_code` and `mod_sel` are not used. Change it only in the write that sets `enable`, or while `enable` is 0 or `soft_reset` is 1. Reads back |
+
+After reset `CTRL` is `0x0030` (`interp3_en` = 1, `fec_code` = 2/3, `enable` = 0: bypass).
+
+In symbol mode `STATUS[8:2]` is the low 7 bits of the index of the symbol record being taken,
+`STATUS[10:9]` counts P1 records modulo 4, `SYM_COUNT` counts P1 records too, and `ERR_COUNT[31:16]`
+counts headers whose index was not the expected one. `TX_GAIN`, `FFT_CFG` and `CLIP_COUNT` are
+the same in both modes.
+
+`CAP_VER` capability bits:
+
+| Bit | Meaning |
+|---|---|
+| 0 | raised-cosine symbol edge window (`CTRL[9:8]`) |
+| 1 | `CLIP_COUNT` |
+| 2 | safe clock-domain crossing of the registers (the v4 core, which also brought the DMA header resync and `ERR_COUNT`) |
+| 3 | 16-QAM and 64-QAM (`CTRL[11:10]`) |
+| 4 | HW TX FEC (`CTRL[13]`); only with version 6 |
+| 5 | 1x full rate: 3 to 8 MHz channels without the x3 interpolator |
+| 6 | DVB-T2 symbol mode (`CTRL[14]`) |
+
+Values by core:
+
+| `CAP_VER` | Core |
+|---|---|
+| `0x00040007` | v4: window, clip count, CDC and resync (the Pluto+ and timing figures above) |
+| `0x0006003F` / `0x0005002F` | the RTL before the symbol mode, with / without the HW TX FEC (`ENABLE_HW_FEC`) |
+| `0x0006007F` / `0x0005006F` | the RTL now, with / without the HW TX FEC |
+
+The symbol mode has passed simulation only: no bitstream with bit 6 has been built, so no board
+reports `0x0006007F` yet. `dvbt_tx_daemon` refuses DVB-T2 on a core without bit 6.

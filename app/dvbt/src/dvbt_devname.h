@@ -9,6 +9,7 @@
 #define DVBT_DEVNAME_H
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -20,11 +21,11 @@ static inline int dvbt_devname_char_ok(char c) {
            c == ' ' || c == '.' || c == '_' || c == '-' || c == '(' || c == ')' || c == '#' || c == '+';
 }
 
-// out: at least DVBT_DEVNAME_MAX + 1 bytes. Returns 1 when the name came from the file.
-static inline int dvbt_device_name(char* out, size_t sz) {
+// The name in a file, only the allowed characters, trimmed. Returns its length (0 = no file or empty).
+static inline size_t dvbt_devname_read(const char* path, char* out, size_t sz) {
     char buf[96] = "";
     size_t n = 0;
-    FILE* f = fopen(DVBT_DEVNAME_FILE, "r");
+    FILE* f = fopen(path, "r");
     if (f) {
         if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
         fclose(f);
@@ -33,7 +34,19 @@ static inline int dvbt_device_name(char* out, size_t sz) {
         if (dvbt_devname_char_ok(*p)) out[n++] = *p;
     while (n > 0 && out[n - 1] == ' ') --n;
     out[n] = '\0';
-    if (n > 0) return 1;
+    return n;
+}
+
+// The name the owner has set (not the default one, which nobody asked to send). Returns 1 when there is one.
+static inline int dvbt_device_name_own(char* out, size_t sz) {
+    const char* e = getenv("DVBT_DEVNAME_OWN_FILE");      // host test
+    return dvbt_devname_read(e && e[0] ? e : DVBT_DEVNAME_FILE ".own", out, sz) > 0;
+}
+
+// out: at least DVBT_DEVNAME_MAX + 1 bytes. Returns 1 when the name came from the file.
+static inline int dvbt_device_name(char* out, size_t sz) {
+    if (dvbt_devname_read(DVBT_DEVNAME_FILE, out, sz) > 0) return 1;
+    size_t n = 0;
     char host[64] = "";
     gethostname(host, sizeof(host) - 1);
     for (const char* p = host; *p && n + 1 < sz && n < DVBT_DEVNAME_MAX; ++p)

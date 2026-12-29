@@ -17,7 +17,7 @@ Since the copy, this tree adds the RX MER telemetry (see below).
 | `scripts/build_bitstream.sh` | Builds the bitstream with Vivado 2023.2 on a maia-sdr checkout |
 | `scripts/fpga_util_json.py`, `fpga_util_hier.tcl` | Utilisation report to `/boot/dvbt/fpga_util.json` (the daemon's `/api/perf`) |
 | `sim/` | Verilator benches; `run_checks.sh` runs the self-contained ones |
-| `docs/` | `vivado_integration.md` (register maps, block-design changes), `tezuka_hdl_map.md` |
+| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `t2_rx_front_end.md` (DVB-T2 mode of the RX core and its registers), `t2_ldpc_decoder.md` and `t2_rx_back_end.md` (DVB-T2 hardware LDPC decoder and receive back end, registers `0x60`..`0x78`), `tezuka_hdl_map.md` |
 
 ## Checks (no Vivado needed)
 
@@ -51,6 +51,50 @@ The script also writes `fpga/dvbt/build/bitstream-plutoskyr2/system_top.bin` (fo
 as `/boot/system_top.bin`) and `timing_impl.log`; check that timing is met before using it. The
 current dvbt.xsa (with MER and TPS, 5 Dec 2026) met it with WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %
 (187 of 220), BRAM 62 %. With MER only: WHS +0.033 ns, LUT 74.3 %; before MER: WHS +0.022 ns, DSP 82.3 %. The LibreSDR dvbt.xsa with MER and TPS: WNS +0.173 ns, WHS +0.039 ns; LUT 80.7 %, DSP 90.5 %.
+
+## TX register map and the DVB-T2 symbol mode
+
+The TX core's registers (`dvbt_tx_axi.v`, `0x43C40000`) are listed in
+`docs/vivado_integration.md`, section 4; the header of `rtl/dvbt_tx_axi.v` is the reference.
+
+The TX core has three input formats, chosen in `CTRL`: packed DVB-T symbol words (the default),
+188-byte TS packets with the FEC in the FPGA (`CTRL[13]`, `CAP_VER` bit 4), and the DVB-T2 symbol
+mode (`CTRL[14]`, announced by `CAP_VER` bit 6): software builds every OFDM symbol of a T2 frame
+and the P1, the FPGA does the IFFT, guard interval, window, gain and interpolation.
+`docs/t2_symbol_mode.md` has the record format, the levels and the bench results. With the symbol
+mode the TX `CAP_VER` is `0x0006007F` (`0x0005006F` without the HW TX FEC); before it,
+`0x0006003F` / `0x0005002F`. Simulation only so far: no bitstream has been built with it.
+
+## RX DVB-T2 front end
+
+From `CAP_VER` bit 7 (RX `CAP_VER` `0x000700FF`) the receiver has a DVB-T2 mode, `CTRL[16]`: the
+decimator, `gi_sync` and the FFT are shared with DVB-T, `dvbt2_p1_detect.v` and `dvbt2_eq.v` are
+added, and the DMA carries one record of equalized carriers per OFDM symbol
+(`app/dvbt/src/dvbt2_rxword.h`) for the software back end (`app/dvbt/src/dvbt2_demod.h`). New
+registers: `T2_CFG` `0x4C` (`[7:0]` whole carriers of frequency offset, signed; `[17:8]` P1
+threshold, reset 256), `T2_STAT` `0x50` (`[0]` frame_sync, `[31:16]` P1 count), `T2_P1_PEAK`
+`0x54`, `T2_REC_COUNT` `0x58`, `T2_DROP` `0x5C` (`[15:0]`). `STATUS[0]`, `CFO_INC`, `CORR_PEAK`,
+`SYM_COUNT` and `DMA_WORDS` work in both modes. With `CTRL[16]` = 0 the receiver is the DVB-T one,
+unchanged; a change of the bit resets the receiver and the FFT by itself. The module parameter
+`ENABLE_T2 = 0` (`DVBT_RX_ENABLE_T2=0` for `vivado/integrate_dvbt_rx.tcl`) builds without it:
+`CAP_VER` `0x0006007F`, `CTRL[16]` reads 0. `docs/t2_rx_front_end.md` has the split between FPGA
+and software, the registers, the bench results and the limits. Simulation only so far: no
+bitstream has been built with it.
+
+## RX DVB-T2 hardware back end
+
+Built only with the module parameter `ENABLE_T2_BE = 1` (default 0; `DVBT_RX_ENABLE_T2_BE=1` for
+`vivado/integrate_dvbt_rx.tcl`), announced by `CAP_VER` bit 8 (RX `CAP_VER` `0x000801FF`):
+`dvbt2_rx_be.v` behind the T2 front end does the per-symbol correction, the de-interleavers, the
+demapper and the LDPC decoding (`dvbt2_ldpc_dec.v`, on the new clock input `dclk`, 100 MHz), and
+the DMA carries the P2 records, one record per decoded FEC block and one per frame instead of the
+symbol records. Software decodes L1 from the P2 records, writes `T2_BE_FRAME` `0x64` and
+`T2_BE_CELLS` `0x68`, then sets `T2_BE_CTRL` `0x60` bit 0; status in `T2_BE_STAT` `0x6C`,
+`T2_BE_SLOPE` `0x70`, `T2_BE_GAIN` `0x74`, `T2_BE_RECS` `0x78`. With `T2_BE_CTRL[0]` = 0, or built
+without it, the receiver is the one above, with the same DMA words. `docs/t2_rx_back_end.md` has
+the design, the record formats, the registers and the driver's sequence (its section 8) and the
+bench results. Simulation only: no bitstream has been built with it, and the block design and
+constraint changes for it (`dclk`, `vivado/dvbt_cdc.xdc` rule 5) have never been run by Vivado.
 
 ## RX MER telemetry
 

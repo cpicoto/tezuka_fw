@@ -45,7 +45,9 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include "dvbt_rtmutex.h"
 #include "dvbt_si.h"
+#include "dvbt_codec.h"
 
 #define MUX_MAX_SRC     4
 #define MUX_MAX_ES      8
@@ -66,6 +68,8 @@
 #define MUX_AUX_APID    0x0645       // aux audio (AllStar)
 #define MUX_AUX_PCRPID  0x064E       // aux PCR-only PID (aux owns the clock and its PCR is not on an ES)
 #define MUX_PTS_WRAP    8589934592.0 // 2^33
+#define MUX_OVF_GAP_NS  2000000000LL // an overload episode ends this long after its last capacity drop
+#define MUX_OVF_MIN_NS  3000000000LL // ... and is flagged (status, access log) once it has lasted this long
 
 typedef struct { uint8_t pkt[188]; int64_t t_ns; } MuxQPkt;
 
@@ -77,6 +81,7 @@ typedef struct {
     uint16_t desc_len;
     int      audio_index;            // 0.. among the source's audio streams
     uint64_t out_pkts;
+    uint64_t drop_pkts;              // packets of this stream not sent (output full, or no output PID)
     int      in_cc;                  // last input continuity counter (-1 = none yet)
 } MuxEs;
 
@@ -95,7 +100,7 @@ typedef struct {
     uint16_t sid, lcn, pid_base;
     int      priority;               // 1 = never rate-capped (service 1)
     int      cap_kbps;               // > 0: token-bucket cap for non-priority sources
-    char     name[33];               // service name ("" -> derived from the callsign)
+    char     name[49];               // service name ("" -> derived from the callsign)
     char     provider[33];
     char     ev_name[48], ev_text[96];
     char     audio_lang[4][4];
@@ -120,6 +125,11 @@ typedef struct {
     // stats
     uint64_t in_pkts, out_pkts, drop_pkts, cap_skips, pcr_count, pcr_inserted, cs_resets, in_cc_err;
     int64_t  delay_max_ns, delay_sum_ns;
+    // overload: packets dropped because the output has no room for them (queue full or too old). These
+    // are the drops a too-slow output mode causes; drop_pkts also counts them, with the other causes
+    // (a PMT change flushing the queue, PIDs without an output PID, unmapped aux time stamps).
+    uint64_t ovf_pkts, ovf_other_pkts, ovf_episodes;   // ovf_other: PIDs outside the ES map (per-ES otherwise)
+    int64_t  ovf_t0_ns, ovf_last_ns;                   // current / last episode: first and latest drop
     // clock recovery (under lock): samples of (unwrapped input PCR in ns, arrival ns)
     double   cs_x[MUX_CS_N], cs_y[MUX_CS_N];
     int      cs_n, cs_head;
@@ -149,6 +159,7 @@ typedef struct {
     int       port;                           // UDP listen port of the endpoint (0 = no endpoint)
     char      group[16];                      // optional IPv4 multicast group to join ("" = unicast)
     int       testcard;                       // play the test card while the endpoint sends nothing
+    int       card_hevc;                      // the test card as H.265 (aux_testcard_hevc.ts), else H.264
     char      origin[12];                     // "endpoint", "testcard" or "" (ingest thread, under s.lock)
     MuxSource s;                              // queue, PSI parser and clock recovery of the aux TS
     uint64_t  pts_mapped, unmapped_drops, pcr_stripped;
@@ -188,6 +199,7 @@ typedef struct {
     // output stats
     uint64_t   out_pkts, null_pkts, si_pkts, data_pkts;
     char       callsign[32];
+    char       device[33];                    // the device name the owner has set ("" = none): for the default names below
     int        map_gen_sent[MUX_MAX_SRC];   // ES map generation last signalled in a PMT
     int        pend_remap;                  // the pending SI holds a changed PMT: media waits behind it
     // WW7T directory: built on its timer, sent only at a section boundary of PID 0x643
@@ -209,12 +221,12 @@ static inline int64_t mux_now_ns(void) {
 
 static inline void mux_init(Mux* m) {
     memset(m, 0, sizeof(*m));
-    pthread_mutex_init(&m->lock, NULL);
+    rt_mutex_init(&m->lock);
     m->tsid = 435; m->onid = 435; m->network_id = 435;
     snprintf(m->network_name, sizeof(m->network_name), "TEZUKA");
     for (int i = 0; i < MUX_MAX_SRC; ++i) {
         MuxSource* s = &m->src[i];
-        pthread_mutex_init(&s->lock, NULL);
+        rt_mutex_init(&s->lock);
         s->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         s->in_pmt_ver = -1;
         s->sid = (uint16_t)(435 + i);
@@ -225,7 +237,7 @@ static inline void mux_init(Mux* m) {
     }
     {
         MuxSource* a = &m->aux.s;
-        pthread_mutex_init(&a->lock, NULL);
+        rt_mutex_init(&a->lock);
         a->q = (MuxQPkt*)calloc(MUX_Q_PKTS, sizeof(MuxQPkt));
         a->in_pmt_ver = -1;
         a->is_aux = 1;
@@ -521,6 +533,42 @@ static inline uint64_t mux_cs_pcr(const MuxSource* s, int64_t t_slot_ns) {
     return (uint64_t)llround(p) % (uint64_t)MUX_PCR_WRAP;
 }
 
+// ---- overload accounting ------------------------------------------------------------------------
+// One queued packet is dropped because the output cannot carry it (caller holds s->lock; p is the packet,
+// t_ns the ingest or slot time of the drop). Counted per source and per elementary stream, and grouped
+// into episodes so a status flag and a log entry can say "the output is too slow for this input".
+static inline void mux_drop_ovf(MuxSource* s, const uint8_t* p, int64_t t_ns) {
+    uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+    MuxEs* e = NULL;
+    for (int k = 0; k < s->n_es; ++k) if (s->es[k].in_pid == pid) { e = &s->es[k]; break; }
+    if (e) e->drop_pkts++; else s->ovf_other_pkts++;
+    s->drop_pkts++;
+    s->ovf_pkts++;
+    if (!s->ovf_last_ns || t_ns - s->ovf_last_ns > MUX_OVF_GAP_NS) { s->ovf_t0_ns = t_ns; s->ovf_episodes++; }
+    if (!s->ovf_last_ns || t_ns > s->ovf_last_ns) s->ovf_last_ns = t_ns;
+}
+
+// Overload state of a source at time now (caller holds s->lock): 1 while it has been dropping for at least
+// MUX_OVF_MIN_NS and the last drop is no older than MUX_OVF_GAP_NS. *secs: length of the episode so far.
+static inline int mux_src_overload(const MuxSource* s, int64_t now, double* secs) {
+    int on = s->ovf_last_ns && now - s->ovf_last_ns <= MUX_OVF_GAP_NS &&
+             s->ovf_last_ns - s->ovf_t0_ns >= MUX_OVF_MIN_NS;
+    if (secs) *secs = on ? (double)(s->ovf_last_ns - s->ovf_t0_ns) * 1e-9 : 0.0;
+    return on;
+}
+
+// Overload of source si for callers that hold no lock (the transmitter's log and status).
+// Returns the flag; *secs the episode length, *drops the capacity drops so far (all episodes).
+static inline int mux_overload_get(Mux* m, int si, double* secs, uint64_t* drops) {
+    if (si < 0 || si >= MUX_MAX_SRC) { if (secs) *secs = 0.0; if (drops) *drops = 0; return 0; }
+    MuxSource* s = &m->src[si];
+    pthread_mutex_lock(&s->lock);
+    int on = mux_src_overload(s, mux_now_ns(), secs);
+    if (drops) *drops = s->ovf_pkts;
+    pthread_mutex_unlock(&s->lock);
+    return on;
+}
+
 // Ingest: n packets that arrived at t_ns (CLOCK_MONOTONIC) for one source (first_service: source 0)
 static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* pkts, int n, int64_t t_ns) {
     int si = first_service ? 0 : 1;
@@ -543,7 +591,8 @@ static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* 
         uint64_t pcr_in;
         if (pid == s->in_pcr_pid && mux_pcr_get(p, &pcr_in)) mux_cs_sample(s, pcr_in, t_ns);
         if (s->q_count >= MUX_Q_PKTS) {              // full: drop the oldest
-            s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--; s->drop_pkts++;
+            mux_drop_ovf(s, s->q[s->q_head].pkt, t_ns);
+            s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
         }
         MuxQPkt* q = &s->q[(s->q_head + s->q_count) % MUX_Q_PKTS];
         memcpy(q->pkt, p, 188);
@@ -551,7 +600,8 @@ static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* 
         s->q_count++;
     }
     while (s->q_count > 0 && t_ns - s->q[s->q_head].t_ns > MUX_Q_MAX_NS) {   // too old: shed
-        s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--; s->drop_pkts++;
+        mux_drop_ovf(s, s->q[s->q_head].pkt, t_ns);
+        s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
     }
     s->last_rx_ns = t_ns;
     pthread_mutex_unlock(&s->lock);
@@ -630,9 +680,14 @@ static inline size_t mux_rebuild(uint8_t* sec, size_t len, uint8_t ver) {
     return len;
 }
 
+// Without a configured name, service 1 is called "CALL device name" (the call sign alone when that is over 32 characters)
 static inline void mux_service_name(const Mux* m, const MuxSource* s, int i, char* out, size_t n) {
+    const char* call = m->callsign[0] ? m->callsign : "TEZUKA";
     if (s->name[0]) snprintf(out, n, "%s", s->name);
-    else if (i == 0) snprintf(out, n, "%s", m->callsign[0] ? m->callsign : "TEZUKA");
+    else if (i == 0) {
+        int l = m->device[0] ? snprintf(out, n, "%s %s", call, m->device) : 99;
+        if (l > 32 || (size_t)l >= n) snprintf(out, n, "%s", call);
+    }
     else snprintf(out, n, "%.20s Spectrum", m->callsign[0] ? m->callsign : "TEZUKA");
 }
 
@@ -786,7 +841,9 @@ static inline void mux_services(Mux* m, SiService* sv, int* n, int64_t now_ns, i
         o->running = (uint8_t)mux_src_running_lk(s, now_ns);
         if (i == 0 && m->lay_aux) o->running = 1;      // the aux input (or test card) is on air in service 1
         o->eit_pf = (uint8_t)eit_ok;
-        snprintf(o->provider, sizeof(o->provider), "%s", s->provider[0] ? s->provider : "TEZUKA");
+        // "TEZUKA" is the default that configuration files from before the device name hold
+        int own = s->provider[0] && strcmp(s->provider, "TEZUKA") != 0;
+        snprintf(o->provider, sizeof(o->provider), "%s", own ? s->provider : m->device[0] ? m->device : "TEZUKA");
         mux_service_name(m, s, i, o->name, sizeof(o->name));
     }
 }
@@ -799,7 +856,9 @@ static inline void mux_emit_sdt_nit_eit(Mux* m, int64_t now_ns, time_t now) {
     size_t l = si_build_sdt(sec, sizeof(sec), m->tsid, m->onid, 0, sv, n);
     mux_version(sec, l, &m->ver_sdt, &m->sig_sdt, 1);
     if (l) { mux_rebuild(sec, l, m->ver_sdt); mux_pend_section(m, sec, l, SI_PID_SDT); }
-    l = si_build_nit(sec, sizeof(sec), m->network_id, 0, m->network_name, m->tsid, m->onid, &m->dv, sv, n);
+    // DVB-T2: the T2 delivery descriptor, under the network_id the L1 signalling carries
+    l = si_build_nit(sec, sizeof(sec), m->dv.t2 ? m->dv.t2_network_id : m->network_id, 0, m->network_name,
+                     m->tsid, m->onid, &m->dv, sv, n);
     mux_version(sec, l, &m->ver_nit, &m->sig_nit, 1);
     if (l) { mux_rebuild(sec, l, m->ver_nit); mux_pend_section(m, sec, l, SI_PID_NIT); }
     if (!eit_ok) return;
@@ -1133,7 +1192,8 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
             if (i == 0 && m->lay_aux && !m->lay_main) continue;   // the aux input stands in for it on 0x641
             pthread_mutex_lock(&s->lock);
             while (s->q_count > 0 && t_slot_ns - s->q[s->q_head].t_ns > MUX_Q_EXPIRE_NS) {
-                s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--; s->drop_pkts++;
+                mux_drop_ovf(s, s->q[s->q_head].pkt, t_slot_ns);
+                s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
             }
             int gen_ok = is_aux ? (s->map_gen == m->aux_map_gen_sent) : (s->map_gen == m->map_gen_sent[i]);
             if (s->q_count > 0 && s->n_es > 0 && gen_ok && !m->pend_remap) {
@@ -1173,7 +1233,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
         for (int k = 0; k < s->n_es; ++k) if (s->es[k].in_pid == pid) { e = &s->es[k]; opid = e->out_pid; break; }
         if (!e && pid == s->in_pcr_pid) opid = s->out_pcr_pid;
         if (best_aux && !m->lay_owner_aux && !e) opid = 0;        // its PCR-only PID is not in the PMT then
-        if (!opid) { s->drop_pkts++; pthread_mutex_unlock(&s->lock); continue; }   // not in the PMT (yet)
+        if (!opid) { s->drop_pkts++; if (e) e->drop_pkts++; pthread_mutex_unlock(&s->lock); continue; }   // not in the PMT (yet)
         if (e && (q->pkt[3] & 0x10)) {          // input continuity (losses upstream of the mux, e.g. UDP)
             int cc = q->pkt[3] & 0x0F;
             if (e->in_cc >= 0 && cc != ((e->in_cc + 1) & 0x0F) && cc != e->in_cc) s->in_cc_err++;
@@ -1249,29 +1309,6 @@ static inline int mux_enabled_count(Mux* m) {
     return n;
 }
 
-// Bit rate of a CBR TS file from its first and last PCR on the first PCR PID (test card pacing in mux mode).
-// Leaves the file position at the start. Returns 2 Mbit/s if it cannot tell.
-static inline double mux_ts_file_bitrate(FILE* f) {
-    double rate = 2000000.0;
-    if (!f) return rate;
-    fseek(f, 0, SEEK_SET);
-    uint8_t p[188];
-    long k = 0, k0 = -1, k1 = -1;
-    int pid0 = -1;
-    uint64_t pcr0 = 0, pcr1 = 0, pcr;
-    while (fread(p, 1, 188, f) == 188) {
-        if (p[0] == 0x47 && mux_pcr_get(p, &pcr)) {
-            int pid = ((p[1] & 0x1F) << 8) | p[2];
-            if (pid0 < 0) { pid0 = pid; k0 = k; pcr0 = pcr; }
-            else if (pid == pid0) { k1 = k; pcr1 = pcr; }
-        }
-        k++;
-    }
-    if (k0 >= 0 && k1 > k0 && pcr1 > pcr0) rate = (double)(k1 - k0) * 1504.0 / ((double)(pcr1 - pcr0) / 27e6);
-    fseek(f, 0, SEEK_SET);
-    return rate;
-}
-
 // ---- status JSON ----------------------------------------------------------------------------------
 // JSON string escape (quotes, backslash, control characters); out always NUL-terminated
 static inline const char* mux_json_esc(const char* in, char* out, size_t n) {
@@ -1291,34 +1328,46 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
     size_t pos = 0;
 #define MUXJ(...) do { int _n = snprintf(out + pos, pos < sz ? sz - pos : 0, __VA_ARGS__); if (_n > 0) pos += (size_t)_n; } while (0)
     pthread_mutex_lock(&m->lock);
-    MUXJ("{\"enabled\":%s,\"tsid\":%u,\"muxrate_bps\":%d,\"default_service\":%u,\"out_pkts\":%llu,"
+    int any_ovl = 0;                                     // a program (not the aux input) is being cut
+    for (int i = 0; i < m->n_src; ++i) {
+        pthread_mutex_lock(&m->src[i].lock);
+        if (m->src[i].enabled && mux_src_overload(&m->src[i], now, NULL)) any_ovl = 1;
+        pthread_mutex_unlock(&m->src[i].lock);
+    }
+    MUXJ("{\"enabled\":%s,\"overload\":%s,\"tsid\":%u,\"muxrate_bps\":%d,\"default_service\":%u,\"out_pkts\":%llu,"
          "\"null_pkts\":%llu,\"si_pkts\":%llu,\"directory_pkts\":%llu,\"sources\":[",
-         m->enabled ? "true" : "false", m->tsid, m->muxrate_bps,
+         m->enabled ? "true" : "false", any_ovl ? "true" : "false", m->tsid, m->muxrate_bps,
          (m->default_src >= 0 && m->default_src < m->n_src) ? m->src[m->default_src].sid : 0,
          (unsigned long long)m->out_pkts, (unsigned long long)m->null_pkts, (unsigned long long)m->si_pkts,
          (unsigned long long)m->data_pkts);
     for (int i = 0; i < m->n_src; ++i) {
         MuxSource* s = &m->src[i];
-        char nm0[33], nm[200], kd[64];
+        char nm0[49], nm[300], kd[64];
         mux_service_name(m, s, i, nm0, sizeof(nm0));
         mux_json_esc(nm0, nm, sizeof(nm));
         mux_json_esc(s->kind, kd, sizeof(kd));
         pthread_mutex_lock(&s->lock);
+        double ovl_s = 0.0;
+        int ovl = mux_src_overload(s, now, &ovl_s);
         MUXJ("%s{\"index\":%d,\"enabled\":%s,\"kind\":\"%s\",\"port\":%d,\"service_id\":%u,\"lcn\":%u,\"name\":\"%s\","
              "\"pmt_pid\":%u,\"running\":%s,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"cap_skips\":%llu,"
              "\"cap_kbps\":%d,\"queue_pkts\":%d,\"pcr_delay_avg_ms\":%.1f,\"pcr_delay_max_ms\":%.1f,"
-             "\"clock_locked\":%s,\"clock_ppm\":%.2f,\"pcr_inserted\":%llu,\"clock_resets\":%llu,\"in_cc_errors\":%llu,\"es\":[",
+             "\"clock_locked\":%s,\"clock_ppm\":%.2f,\"pcr_inserted\":%llu,\"clock_resets\":%llu,\"in_cc_errors\":%llu,"
+             "\"overload\":%s,\"overload_s\":%.1f,\"overflow_drops\":%llu,\"overflow_other_drops\":%llu,"
+             "\"overflow_episodes\":%llu,\"es\":[",
              i ? "," : "", i, s->enabled ? "true" : "false", kd, s->port, s->sid, s->lcn, nm, s->pid_base,
              mux_src_running(s, now) ? "true" : "false", (unsigned long long)s->in_pkts, (unsigned long long)s->out_pkts,
              (unsigned long long)s->drop_pkts, (unsigned long long)s->cap_skips, s->cap_kbps, s->q_count,
              s->pcr_count ? s->delay_sum_ns / 1e6 / (double)s->pcr_count : 0.0, s->delay_max_ns / 1e6,
              s->cs_locked ? "true" : "false", s->cs_locked ? (s->cs_k - 1.0) * 1e6 : 0.0,
-             (unsigned long long)s->pcr_inserted, (unsigned long long)s->cs_resets, (unsigned long long)s->in_cc_err);
+             (unsigned long long)s->pcr_inserted, (unsigned long long)s->cs_resets, (unsigned long long)s->in_cc_err,
+             ovl ? "true" : "false", ovl_s, (unsigned long long)s->ovf_pkts, (unsigned long long)s->ovf_other_pkts,
+             (unsigned long long)s->ovf_episodes);
         for (int k = 0; k < s->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu}", k ? "," : "",
-                 s->es[k].type, s->es[k].in_pid, s->es[k].out_pid,
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 s->es[k].type, codec_stream_type_name(s->es[k].type), s->es[k].in_pid, s->es[k].out_pid,
                  s->es[k].is_video ? "video" : s->es[k].is_audio ? "audio" : s->es[k].is_data ? "data" : "other",
-                 (unsigned long long)s->es[k].out_pkts);
+                 (unsigned long long)s->es[k].out_pkts, (unsigned long long)s->es[k].drop_pkts);
         MUXJ("]}");
         pthread_mutex_unlock(&s->lock);
     }
@@ -1336,7 +1385,8 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
         MUXJ(",\"default_audio_pid\":%u,\"aux\":{\"enabled\":%s,\"origin\":\"%s\",\"running\":%s,\"on_air\":%s,"
              "\"clock_owner\":\"%s\",\"input_present\":%s,\"input_video\":%s,\"video_pid\":%u,\"audio_pid\":%u,"
              "\"pcr_pid\":%u,\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"queue_pkts\":%d,"
-             "\"clock_locked\":%s,\"in_cc_errors\":%llu,\"pts_mapped\":%llu,\"unmapped_drops\":%llu,\"cap_kbps\":%d,\"es\":[",
+             "\"clock_locked\":%s,\"in_cc_errors\":%llu,\"pts_mapped\":%llu,\"unmapped_drops\":%llu,\"cap_kbps\":%d,"
+             "\"overflow_drops\":%llu,\"es\":[",
              m->default_audio_pid, m->aux.enabled ? "true" : "false", org,
              mux_src_running(a, now) ? "true" : "false", m->lay_aux ? "true" : "false",
              m->lay_aux && m->lay_owner_aux ? "aux" : "input", m->lay_main ? "true" : "false",
@@ -1344,11 +1394,13 @@ static inline int mux_status_json(Mux* m, char* out, size_t sz) {
              (m->lay_aux && m->lay_owner_aux) ? a->out_pcr_pid : 0,
              (unsigned long long)a->in_pkts, (unsigned long long)a->out_pkts, (unsigned long long)a->drop_pkts,
              a->q_count, a->cs_locked ? "true" : "false", (unsigned long long)a->in_cc_err,
-             (unsigned long long)m->aux.pts_mapped, (unsigned long long)m->aux.unmapped_drops, a->cap_kbps);
+             (unsigned long long)m->aux.pts_mapped, (unsigned long long)m->aux.unmapped_drops, a->cap_kbps,
+             (unsigned long long)a->ovf_pkts);
         for (int k = 0; k < a->n_es; ++k)
-            MUXJ("%s{\"type\":%u,\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu}", k ? "," : "",
-                 a->es[k].type, a->es[k].in_pid, a->es[k].out_pid,
-                 a->es[k].is_video ? "video" : a->es[k].is_audio ? "audio" : "dropped", (unsigned long long)a->es[k].out_pkts);
+            MUXJ("%s{\"type\":%u,\"codec\":\"%s\",\"in_pid\":%u,\"out_pid\":%u,\"kind\":\"%s\",\"out_pkts\":%llu,\"drop_pkts\":%llu}", k ? "," : "",
+                 a->es[k].type, codec_stream_type_name(a->es[k].type), a->es[k].in_pid, a->es[k].out_pid,
+                 a->es[k].is_video ? "video" : a->es[k].is_audio ? "audio" : "dropped", (unsigned long long)a->es[k].out_pkts,
+                 (unsigned long long)a->es[k].drop_pkts);
         MUXJ("]}}");
         pthread_mutex_unlock(&a->lock);
     }

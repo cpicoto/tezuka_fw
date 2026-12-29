@@ -32,7 +32,8 @@ STATIC_FPGA=$(grep '^fpga '       /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 # Device name: a friendly name for this board (u-boot env device_name, set from the
 # Dashboard's Operator page). Default: the board model's first word and the last 4 hex
 # digits of the Ethernet MAC, e.g. LibreSDR-3A7F. The name in use is mirrored to
-# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd).
+# DEVICE_NAME_FILE for the daemons (dvbt_rx_daemon, dvbt_tx_daemon, dvbt_ssdpd), and to
+# DEVICE_NAME_FILE.own only while it is one the owner has set (it goes into the DVB service name).
 DEVICE_NAME_FILE=/tmp/device_name
 _dn_mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
 _dn_mac=${_dn_mac//:/}
@@ -47,6 +48,8 @@ device_name_v () {
   REPLY=${FWENV[device_name]:-$STATIC_DEVICE_NAME_DEFAULT}
   if [ "$REPLY" != "$DEVICE_NAME_LAST" ]; then
     printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.tmp" && mv -f "$DEVICE_NAME_FILE.tmp" "$DEVICE_NAME_FILE"
+    if [ "$REPLY" != "$STATIC_DEVICE_NAME_DEFAULT" ]; then printf '%s\n' "$REPLY" > "$DEVICE_NAME_FILE.own"
+    else rm -f "$DEVICE_NAME_FILE.own"; fi
     DEVICE_NAME_LAST=$REPLY
   fi
 }
@@ -1158,6 +1161,11 @@ parse_cmd () {
       # makes wg setconf's address parser choke on an empty token.
       sed -i -e $'s/\r$//' -e 's/[[:space:]]*,[[:space:]]*$//' "$tmp"
       grep -q '^\[Interface\]' "$tmp" || { rm -f "$tmp"; return; }
+      # wg-quick runs PreUp/PostUp/PreDown/PostDown lines as shell commands
+      # (root), and this broker takes commands from anybody on the network:
+      # drop them, and SaveConfig, which lets wg-quick rewrite the file.
+      grep -viE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' "$tmp" > "$tmp.f"
+      mv "$tmp.f" "$tmp"
       install -D -m 600 -o root -g root "$tmp" "$WG_CONF"
       rm -f "$tmp"
       if [ "$(fw_printenv -n wireguard_enabled 2>/dev/null)" = "1" ]; then
@@ -1398,6 +1406,8 @@ CYCLE=0
   while true; do
     /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
       | while read -r incoming_topic incoming_payload; do
+          # mosquitto_sub -v prints an empty payload as (null); for the operator fields it means: clear
+          case "$incoming_topic" in cmd/operator/*) [ "$incoming_payload" = "(null)" ] && incoming_payload="" ;; esac
           parse_cmd "$incoming_topic" "$incoming_payload"
           echo "$EPOCHREALTIME" > "$CMD_SEQ_FILE"
         done

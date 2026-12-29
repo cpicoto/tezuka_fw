@@ -92,6 +92,13 @@ DASH_FEATURES=""
 TEZUKA_DASHBOARD_FEATURES="${DASH_FEATURES}" \
 	python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "${TARGET_DIR}/root/index.html"
 
+# The DVB-T images do not ship a package feed: the stock one is plain http
+# with unsigned packages (doc/security_audit_2026-12.md, C6). opkg itself
+# stays; a feed can be added by hand in /etc/opkg/opkg.conf.
+if [ -n "${DASH_FEATURES}" ] && [ -f "${TARGET_DIR}/etc/opkg/opkg.conf" ]; then
+	sed -i '/^src[[:space:]].*http:\/\//d' "${TARGET_DIR}/etc/opkg/opkg.conf"
+fi
+
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-up.d/wpasupplicant"
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-down.d/wpasupplicant"
 ln -sf ../../wpa_supplicant/ifupdown.sh "${TARGET_DIR}/etc/network/if-pre-up.d/wpasupplicant"

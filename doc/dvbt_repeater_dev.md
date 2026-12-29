@@ -17,15 +17,82 @@ User guide: [dvbt_repeater.md](dvbt_repeater.md).
 
 | File | Role |
 |---|---|
-| `app/dvbt/src/dvbt_mux.h` | Multiplexer. Source 0 = the repeater input (service 1); `Mux.aux` = the aux input merged into service 1; layout policy, PSI, clock mapping. |
+| `app/dvbt/src/dvbt_mux.h` | Multiplexer. Source 0 = the repeater input (service 1); sources 1..3 = further services (UDP, or a remote receiver's feed, see "Remote receivers (feeds) and the output stream"); `Mux.aux` = the aux input merged into service 1; layout policy, PSI, clock mapping. |
 | `app/dvbt/src/dvbt_aux.h` | Aux input helpers: test card loader / looper (`AuxCard`), RTP header strip. |
 | `app/dvbt/src/dvbt_tx_daemon.c` | `mux_aux_ingest_thread`, config keys and persistence, netmode, `/api/repeater/*`. |
 | `app/dvbt/web/repeater.html` | Repeater page (Operating Mode and Service & Auxiliary Stream cards). Embedded by `Dashboard/dvbt.jsx` (DvbtRepeaterPage). |
 | `app/dvbt/assets/aux_testcard.ts` | Test card asset, installed by `package/dvbt/dvbt.mk` as `/usr/share/dvbt/aux_testcard.ts`. |
+| `app/dvbt/assets/aux_testcard_hevc.ts` | The same card as H.265, installed as `/usr/share/dvbt/aux_testcard_hevc.ts`. |
 
 Everything here needs mux mode (`/api/mux/config` `enabled`), which the
 repeater page turns on at Start. The aux input is ignored while mux mode is
 off.
+
+## Output standard: DVB-T or DVB-T2
+
+The receive side takes DVB-T or DVB-T2 (`standard` of the receiver's
+`POST /api/config`, DVB-T2 up to 6 MHz wide, decoded in software). The transmit
+side sends DVB-T or, on an FPGA image whose TX core has the symbol mode
+(`CAP_VER` bit 6, `fpga/dvbt/docs/t2_symbol_mode.md`), DVB-T2: one PLP, 2K,
+16200-bit FEC frames. All four combinations of input and output have run over the
+air ([results](dvbt2/verified_results.md)).
+
+The repeater page keys the transmitter with `POST /api/tx/start`, as the
+Transmitter page does. The DVB-T2 fields of that request:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `standard` | `"dvbt"`, `"dvbt2"` | transmission standard. Absent: unchanged (the camera page never sends it) |
+| `t2_modulation` | `"QPSK"`, `"16QAM"`, `"64QAM"`, `"256QAM"` | PLP constellation |
+| `t2_rate` | `"1/2"`, `"3/5"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"`, and `"1/3"`, `"2/5"` | LDPC code rate; the last two send a T2-Lite signal |
+| `t2_pp` | 0..5, 7 | pilot pattern; 0 = by guard interval (PP4, PP4, PP2, PP1) |
+| `t2_frame_ms` | 10..250 | T2 frame duration aimed at (default 64) |
+| `t2_ti` | 0, 1 | time interleaving over the T2 frame (default 0) |
+
+Bandwidth (`bw_mhz`) and guard interval (`gi_sel`) are shared with DVB-T;
+`modulation` and `fec_rate` are the DVB-T settings and are kept but not used
+while the standard is DVB-T2. A value that is absent or not valid leaves the
+setting as it was. The settings are saved with the RF preferences
+(`tx_rf.json`). Without the FPGA mode the settings are taken, but the key-up
+is refused with a status message.
+
+`GET /api/tx/status` has `standard` and a `t2` object (`supported`,
+`modulation`, `rate`, `pp`, `frame_ms`, `data_symbols`, `fec_blocks`);
+`muxrate_bps` is the rate of the standard in use; `session.standard` says
+which standard a transmission used, and its `modulation` / `fec_rate` are then
+the T2 constellation and LDPC rate. The access log entry `TX_START` names
+"DVB-T2" with the T2 mode. TX presets (`/api/presets`) carry `standard` and,
+for DVB-T2, `t2_modulation` and `t2_rate`; a stored preset without `standard`
+is a DVB-T preset.
+
+`GET /api/tx/modes?standard=dvbt2&bw_mhz=6&gi_sel=0` (any paired device) lists
+the modes of a standard at a bandwidth and guard interval with their
+transport stream rates; parameters left out take the current settings:
+
+```json
+{"ok":true,"standard":"dvbt2","bw_mhz":6,"gi_sel":0,"gi_str":"1/32","supported":false,
+ "pp_setting":0,"frame_ms":64,
+ "modes":[{"modulation":"QPSK","rate":"1/2","muxrate_bps":4253211,"pp":4,"data_symbols":198,"fec_blocks":39},
+          {"modulation":"64QAM","rate":"3/4","muxrate_bps":21714202,"pp":4,"data_symbols":198,"fec_blocks":119}]}
+```
+
+(24 modes in DVB-T2; in DVB-T 15 modes, each `{"modulation","rate",
+"muxrate_bps","available"}`.) `supported` is whether this FPGA image can
+transmit the standard. The DVB-T2 rate depends on the frame layout, so the
+repeater and Transmitter pages take it from here instead of computing it.
+
+Rate adaptation between a DVB-T input and a DVB-T2 output is the
+multiplexer's, unchanged: the received program is queued per source, and
+`mux_next()` fills one output packet per slot of a constant-rate slot clock
+running at `muxrate_bps`, which in DVB-T2 is exactly what one T2 frame
+carries over what it lasts. Slots the program does not use are null packets;
+the PCRs are restamped on the output clock; an input larger than the output
+is cut and counted as described under "Output overload". In DVB-T2 the NIT
+carries the T2_delivery_system_descriptor (EN 300 468 clause 6.4.6.3: SISO,
+2K, bandwidth, guard interval, plp_id, T2_system_id, one cell with the
+centre frequency) instead of the terrestrial one, with the values of the L1
+signalling, and the NIT's network_id is the L1 NETWORK_ID. Without mux mode
+the daemon makes no NIT in either standard (it only rewrites the SDT).
 
 ## PID policy and PSI
 
@@ -112,7 +179,12 @@ ffmpeg -f lavfi -i "smptebars=size=720x480:rate=30000/1001" -frames:v 120 -an \
   -metadata service_name="AUX TEST" -metadata service_provider=TEZUKA aux_testcard.ts
 ```
 
-An operator can drop another card at `/boot/dvbt/aux_testcard.ts` (SD card);
+`aux_testcard_hevc.ts` (99 452 bytes) is the same picture as H.265 Main, made by
+`tools/make_testcards.py --codec hevc --aux`. `aux_testcard_codec` picks the one
+that is played.
+
+An operator can drop another card at `/boot/dvbt/aux_testcard.ts` (SD card), or
+`aux_testcard_hevc.ts` for H.265;
 it is used instead of the installed one (max 4 MB, needs PCRs; looping is
 seamless when its video PTS span plus one frame equals its length).
 
@@ -217,7 +289,7 @@ Any paired device.
 
 ```json
 {"ok":true,"service_name":"WW7ATS RPT","provider_name":"WWATS","service_name_on_air":"WW7ATS RPT",
- "aux_enabled":true,"aux_port":5010,"aux_group":"","aux_testcard":true,"aux_lang":"eng",
+ "aux_enabled":true,"aux_port":5010,"aux_group":"","aux_testcard":true,"aux_testcard_codec":"h264","aux_lang":"eng",
  "aux_label":"AllStar","aux_cap_kbps":0,"default_audio_pid":0,"mux_enabled":true}
 ```
 
@@ -229,12 +301,13 @@ Access log `REPEATER_CONFIG`.
 
 | Key | Type | Rule |
 |---|---|---|
-| `service_name` | string | service 1 name in the SDT / directory; up to 32 chars; "" = callsign |
-| `provider_name` | string | up to 32 chars; "" = "TEZUKA" |
+| `service_name` | string | service 1 name in the SDT / directory; up to 32 chars; "" = callsign, followed by the device name when the owner has set one on the Dashboard |
+| `provider_name` | string | up to 32 chars; "" (or the old default "TEZUKA") = the device name the owner has set, else "TEZUKA" |
 | `aux_enabled` | bool | aux input on / off |
 | `aux_port` | int | 0 (no endpoint) or 1024..65535, not 5000 |
 | `aux_group` | string | "" or an IPv4 multicast address |
 | `aux_testcard` | bool | test card while the endpoint is silent |
+| `aux_testcard_codec` | string | `h264` (default) or `hevc`; receivers without an H.265 decoder show no picture for `hevc` |
 | `aux_lang` | string | ISO 639 code of the aux audio (3 letters; "" = keep the stream's) |
 | `aux_label` | string | directory label of the aux audio, up to 12 chars |
 | `aux_cap_kbps` | int | 0 (no cap) .. 20000 |
@@ -271,6 +344,9 @@ Any paired device.
 
 ```json
 {"ok":true,"mode":"net","armed":true,"on_air":true,"mux_enabled":true,
+ "input_standard":"dvbt",
+ "output":{"standard":"dvbt2","modulation":"64QAM","rate":"3/4","gi":"1/32","bw_mhz":6,
+           "muxrate_bps":21714202,"t2_supported":true},
  "netmode":{"active":true,"hold_s":4200,"remaining_s":4130,"since_s":70,"since_last_call_s":70,
             "entered_by":"Chrome on Windows","last_end":""},
  "safety":{"deadman_sec":15,"max_tx_sec":180,"eff_deadman_sec":5400,"eff_max_tx_sec":5400,
@@ -280,14 +356,20 @@ Any paired device.
  "aux":{"enabled":true,"origin":"testcard","running":true,"on_air":true,"port":5010,
         "endpoint_datagrams":0,"endpoint_rtp":0,"in_pkts":51234,"out_pkts":50110,"drop_pkts":3,
         "testcard":true,"testcard_ok":true,"testcard_path":"/usr/share/dvbt/aux_testcard.ts",
-        "testcard_kbps":139,"testcard_loop_s":4.004}}
+        "testcard_kbps":139,"testcard_loop_s":4.004},
+ "input":{"in_pkts":105673,"out_pkts":20110,"drop_pkts":84301,"overflow_drops":84290,
+          "overflow_episodes":1,"overload":true,"overload_s":19.6}}
 ```
 
 `remaining_s`, `since_s`, `since_last_call_s` are -1 outside netmode;
 `last_end` is why the last netmode ended (`expired`, `api`, `stop`,
 `inhibit`, `safety`). `tot_rem_s` is -1 when not on air. `pids` and
 `aux.on_air` describe the multiplex as last built (they update while the
-transmitter is keyed).
+transmitter is keyed). `output` is what the transmitter is set to: the
+standard, its modulation and code rate (the T2 constellation and LDPC rate
+in DVB-T2), guard interval, bandwidth, the transport stream rate, and
+whether the FPGA image has the DVB-T2 mode. `input_standard` is what the
+receiver is set to, `dvbt` or `dvbt2`.
 
 ### Changes to existing endpoints
 
@@ -303,9 +385,172 @@ transmitter is keyed).
   unmapped_drops, cap_kbps, es list).
 - `POST /api/tx/stop` ends netmode.
 
+### Output overload (input larger than the output can carry)
+
+The mux drops what the output mode has no room for: the oldest queued packets
+of the repeated program once they are 500 ms old (or the queue is full). The
+output stays a valid TS (continuity counters are restamped), so the drop is
+only visible in these counters:
+
+- `GET /api/mux/status`, per source: `overflow_drops` (packets dropped for lack
+  of output capacity; `drop_pkts` also includes the other causes: a PMT change
+  flushing the queue, PIDs without an output PID), `overflow_other_drops` (the
+  part on PIDs outside the PMT), `overflow_episodes`, `overload` and
+  `overload_s`; per elementary stream: `drop_pkts`. Top level: `overload`
+  (any program source). The aux input has `overflow_drops` too; it is shed
+  first by design and does not raise `overload`.
+- `GET /api/repeater/status`: the `input` object above (mux source 0).
+- `GET /api/tx/status`: `mux_overload`, `mux_overload_s`, `mux_overflow_drops`.
+- `overload` is true once packets have been dropped for 3 s without a 2 s
+  pause, and falls 2 s after the last drop.
+- Access log: `MUX_OVERLOAD` when the flag rises and `MUX_OVERLOAD_END` (with
+  the packet count) when it falls.
+
+The mux does not choose what to drop: all streams of the program lose packets
+in arrival order.
+
+## Remote receivers (feeds) and the output stream
+
+```
+ board B: dvbt_rx_daemon --TCP, feed link (dvbt_feed.h)--> board A: dvbt_tx_daemon :8089
+          ts_emit_packet -> fwd ring -> fwd_thread_fn          feed_handle_push -> feed_ingest_thread
+                                                                     |  mux_source_push(slot 1..3)
+                                                                     v
+                                              dvbt_mux.h mux_next() -> tap_push() -> FEC -> RF
+                                                                          |
+                                                              GET :8089/stream.ts (tap_client_thread)
+```
+
+| File | Role |
+|---|---|
+| `app/dvbt/src/dvbt_feed.h` | Feed link: protocol constants, HMAC-SHA256, key -> verifier -> proof, failed-login limiter, the receiver's handshake. |
+| `app/dvbt/src/dvbt_tx_daemon.c` | `g_feed[]` store and `feeds.json`, `feed_handle_push`, `feed_ingest_thread`, `/api/repeater/feeds`, key-up from a feed (`g_feed_key_ns`), output tap and `/stream.ts`. |
+| `app/dvbt/src/dvbt_rx_daemon.c` | `g_fwd`, `fwd_thread_fn`, `/api/forward`, `rx_forward.json`. |
+
+### Feed link
+
+One TCP connection from the receiver to the repeater's HTTP port. No pairing token is involved.
+
+```
+ receiver -> repeater   GET /api/feed/push?slot=<1..3> HTTP/1.1
+                        Upgrade: dvbt-feed
+ repeater -> receiver   HTTP/1.1 101 Switching Protocols
+                        X-Feed-Nonce: <32 hex digits, new for every connection>
+ receiver -> repeater   <64 hex digits>\n     HMAC-SHA256(verifier, "dvbt-feed-v1|<nonce>|<slot>")
+ repeater -> receiver   OK\n                  (or NO\n and close)
+ receiver -> repeater   188-byte TS packets
+```
+
+- Feed key: 32 random bytes as 64 hex digits. `verifier = SHA-256("dvbt-feed-v1:" + key)`. The
+  repeater keeps the verifier (`/boot/dvbt/feeds.json`, or `/tmp/dvbt_feeds.json` without SD); the
+  receiver keeps the key (`/boot/dvbt/rx_forward.json`, mode 0600 where the file system has modes).
+  Who reads `feeds.json` can feed that slot, nothing more.
+- Before the 101: 404 if the slot has no enabled feed, 429 while that address is held back after a
+  wrong proof (2, 4 ... 60 s, table of 16 addresses keyed on the TCP peer address), 503 with more
+  than 4 connections waiting for their proof. The proof has 5 s to arrive.
+- A newly accepted connection ends the slot's previous one (`gen`), so a receiver that restarted is
+  not locked out by its own half-open connection. Re-key, turn-off and delete end it too.
+- The receiver sends one null packet every 2 s while it has nothing to send; the repeater drops
+  null packets and closes a connection that is silent for 15 s, or whose data is not TS (0x47 lost).
+- The receiver retries after 5, 10, 20, 40, 60 s; it only fills its ring (8192 packets) while the
+  link is up and it has TS lock.
+- The link is not encrypted: the TS can be read on the network path. The key cannot.
+- The mux slot of a feed has kind `feed`; its UDP port (`s<i>_port`) is then not opened. The
+  unauthenticated UDP inputs of slots without a feed are unchanged.
+
+### Key-up and deadman from a feed
+
+Only for a feed with `can_key`. `feed_ingest_thread` stores `mux_now_ns()` in `g_feed_key_ns` for
+every batch with TS payload (null packets do not count) and, at most every 250 ms and before the
+push, refreshes `last_ctrl_hb_ts` if `ctrl_hb_required`. The TX loop's auto-key branch keys when
+`feed_key_recent(idle_s)` and mux mode is on, next to the existing "ring has data" test, and unkeys
+after `unkey_idle_ms`. It does not touch `rpt_last_rx_ts`. Netmode, inhibit, disarm and TOT are
+unchanged. A feed without `can_key` never keys and never refreshes the heartbeat.
+
+### Output stream
+
+`tap_push()` copies every packet handed to the FEC (mux mode or not) into a 16384-packet ring while
+at least one client is connected. `GET /stream.ts` (any paired device) hands the socket to
+`tap_client_thread`: its own read position, skip to live when a whole ring behind, null packets
+removed unless `?nulls=1`, 5 s send timeout, 4 clients (503 beyond). Nothing flows off the air.
+
+### API
+
+`GET /api/repeater/feeds` (paired device):
+
+```json
+{"ok":true,"mux_enabled":true,"port":8089,"feeds":[
+ {"slot":1,"configured":true,"enabled":true,"can_key":false,"name":"RX SITE B","created":1797000000,
+  "connected":true,"peer":"192.168.1.156","connected_s":120,"age_s":0.0,"kbps":1043,
+  "in_pkts":83120,"null_pkts":0,"connects":1,"rejects":0,"sync_losses":0,
+  "service_id":436,"service_name":"RX SITE B","pmt_pid":1616,"mux_source_enabled":true,"running":true,
+  "cap_kbps":0,"out_pkts":83000,"drop_pkts":0,"overflow_drops":0,"overload":false},
+ {"slot":2,"configured":false, ...}, {"slot":3, ...}]}
+```
+
+`POST /api/repeater/feeds` (operator or admin), access log `FEED_CONFIG`:
+
+| `action` | Body | Effect |
+|---|---|---|
+| `create` | `slot` (optional: first free), `name`, `can_key`, `cap_kbps` (default 0 = no cap) | New feed; the reply has `"slot"` and `"key"` (the only time the key is returned). Turns the mux slot on. 409 if the slot is used or none is free. |
+| `update` | `slot`, any of `name`, `can_key`, `enabled`, `cap_kbps` | `enabled:false` closes the connection and turns the mux slot off. |
+| `rekey` | `slot` | New key in the reply; the old connection is closed. |
+| `delete` | `slot` | Removes the feed; the mux slot goes back to kind `udp`, off. |
+
+The feed's name is the service name (`s<i>_name`). Errors: 400 (bad action or slot), 404 (no feed
+on the slot), 409, 500. Other access log events: `FEED_CONNECT`, `FEED_REJECT`, `FEED_CLOSE`.
+
+`GET /api/forward` on `dvbt_rx_daemon` (:8088, paired device); the key is never returned:
+
+```json
+{"ok":true,"enabled":true,"host":"192.168.1.158","port":8089,"slot":1,"key_set":true,
+ "connected":true,"connected_s":120,"connects":1,"error":"","sent_pkts":83120,"drop_pkts":0,"ts_locked":true}
+```
+
+`POST /api/forward` (operator or admin): merges `enabled`, `host`, `port`, `slot`, `key`; 400 with
+a message for a malformed value, or when turned on without an address and a key. Access log
+`RX_FORWARD_CONFIG`.
+
+The repeater page's Start no longer turns a feed's mux slot off, and Stop no longer restores it
+from its snapshot: a feed's slot follows the feed.
+
+### Board test plan (not run yet)
+
+Bench frequency 1265 MHz, never 1255 MHz; on the PlutoSky R2 (.158) only TX2. Check
+`devmem 0x43C40000` reads 0 before touching a board. A = repeater, B = second board.
+
+1. Install the image on A and B. Unkeyed: `/api/repeater/feeds` lists 3 free slots, `/api/forward`
+   is off, pages show the two new cards, `make test` results match the host.
+2. Feed without key-up: add a feed on A (slot 1), configure B's forward. With B locked on a test
+   signal and A not keyed: card shows "signal", A stays off the air.
+3. Start the repeater on A with a local signal: a receiver on the output sees services 435 and 436
+   with their own names, video and audio; no continuity errors over 10 minutes; PCR clock locked on
+   both services (`/api/mux/status`).
+4. Capacity: choose an output mode too slow for both: the local program has no drops
+   (`overflow_drops` 0 on source 0), the feed is cut and the card names a faster mode.
+5. May key TX: with no local signal, tick it and put a signal on B: A keys within about 1 s and
+   carries service 436; remove B's signal: A unkeys after 2 s; no deadman trip with no page open;
+   the TOT still ends a long transmission.
+6. Robustness: wrong key on B (FEED_REJECT, back-off), re-key on A, pull B's network cable for 30 s,
+   reboot A, reboot B: the link comes back each time without touching either page.
+7. Output stream: while A is on the air, `ffprobe http://A:8089/stream.ts` (with the token) lists
+   both programs; 5th client gets 503; CPU load of `dvbt_tx_daemon` with and without a client.
+8. HiDesReceiver: Repeater output source lists both programs with rates; per-program forwarding to
+   two OBS media sources plays both; the window does not show up as a receiver in the MDI host.
+9. Two feeds at once (third board on slot 2), and a feed whose station changes (new PMT).
+
 ## Host checks
 
-Done for this change (no hardware):
+`make -C app/dvbt test` builds and runs: `tb_mux_overload`, `tb_gi_search`, `tb_mux_feeds` (three
+sources with the same input PIDs on their own clocks: three services in the PAT, per-service PID
+blocks, no continuity errors; under overload the local program loses nothing and the feeds are cut;
+a feed alone is still carried) and `tb_feed` (HMAC-SHA256 against RFC 4231, key / verifier / proof,
+the limiter, the handshake over a socket pair with good key, wrong key, wrong slot, no feed),
+`tb_codec`, `tb_mux_hevc` and `tb_si_t2` (the NIT in DVB-T, byte for byte as before DVB-T2, and in
+DVB-T2 with the T2 delivery descriptor parsed against the L1 configuration; a program at a DVB-T
+rate through the multiplexer at DVB-T2 output rates above and below it).
+
+For the aux input change (no hardware):
 
 - `gcc -Wall -Wextra` (x86-64, WSL) and `arm-linux-gnueabihf-gcc -O3
   -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -Wall -Wextra` build
@@ -319,3 +564,51 @@ Done for this change (no hardware):
   the same before and after mapping (450..500 ms for this card), across loops.
   With a card that has audio and `default_audio_pid = 0x645`, the PMT lists
   0x645 before 0x642.
+
+## Control claim (several controllers on one board)
+
+Every paired device is an admin and clients only poll, so two controllers can change one board
+without knowing about each other. The control claim is a soft lock shared by both daemons
+(`/tmp/dvbt_control_claim.json`, gone at reboot). The endpoints exist on both ports.
+
+| Request | Body | Result |
+|---|---|---|
+| `GET /api/control/status` | | `{"ok":true,"control":{"claimed":true,"owner":"Bench PC","owner_ip":"..","purpose":"bench matrix","auto":false,"since_s":40,"expires_s":560,"mine":true}}` |
+| `POST /api/control/claim` | `{"purpose":"bench matrix","ttl_s":600,"override":false}` (all optional; `ttl_s` 10 to 43200, default 120) | claims or renews; 423 when another controller holds it and `override` is not true |
+| `POST /api/control/release` | `{"override":false}` | releases; 423 for another controller's claim without `override` |
+
+The owner is the paired device (its id), or the client address when pairing is off. The status JSON of
+both daemons carries the same object as `control`, without `mine`.
+
+While a claim is held and the board is in enforcing mode (see below), these requests from any other controller are refused with
+`423 {"ok":false,"code":"control_claimed","error":"control_claimed","message":"In use by ...","control":{...}}` and logged as
+`CONTROL_BLOCKED`:
+
+- receiver: `POST /api/config`, `/api/standard`, `/api/repeat`
+- transmitter: `POST /api/tx/start`, `/api/tx/standard`, `/api/tx/iq_gain`, `/api/tx/atten`, `/api/mux/config`,
+  `/api/repeater/config`, `/api/repeater/default_audio`, `/api/repeater/mode`
+
+`POST /api/tx/stop` and `/api/tx/inhibit` are never refused: anybody may take the station off the air.
+
+Taking over is a separate, deliberate step: `POST /api/control/claim` with `"override":true`, then
+the request again. The take-over is logged as `CONTROL_OVERRIDE` and shows up as `last_change`, so the
+previous owner's page says who took the board. The web pages ask the user before doing this.
+
+Automatic claim: the controller that starts the transmitter holds the board while it is on the air
+(`"auto":true`, purpose `transmitting`), unless it already holds an explicit claim. It ends at TX stop
+or inhibit, 30 s after the transmitter falls back to standby (armed, waiting for a stream), and 30 s
+after the TX daemon dies.
+
+Two modes. Warn-only is the default: claims are kept and shown (`"enforced":false`), another
+controller's request goes through and is logged as `CONTROL_WARN`, and the owner learns of it through
+`last_change`. Clients without a take-over dialog (the phone and Windows apps) keep working.
+Enforcing: with the word `enforce` in `/boot/dvbt/control_claim_mode`, the refusals described above
+apply (`"enforced":true`). Claiming a board that another controller holds needs `override` in both modes.
+
+A script that needs the board for a long run claims it first and renews before `ttl_s` runs out:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -d '{"purpose":"bench matrix","ttl_s":900}' http://$BOARD:8089/api/control/claim
+```
+
+If the renewal answers 423, somebody took the board over: stop and report instead of carrying on.

@@ -44,7 +44,8 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
     echo "${EXPECTED_SHA256}  ${TARBALL}" | shasum -a 256 -c -
 else
-    echo "WARNING: No sha256sum or shasum found, skipping verification"
+    echo "ERROR: no sha256sum or shasum found, cannot verify the Buildroot tarball" >&2
+    exit 1
 fi
 
 echo "Extracting..."

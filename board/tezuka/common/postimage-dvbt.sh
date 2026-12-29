@@ -14,6 +14,20 @@ sed -i '/^mode=/d' "$UENV"
 echo "mode=2r2t" >> "$UENV"
 echo "postimage-dvbt: uEnv.txt mode=2r2t"
 
+# Boot console on the serial port only. The shared environment puts it on USB
+# (usbacm) as well; with the USB port on a PC a PlutoSky R2 then stayed in the
+# boot menu for good (issue 69): any character received ends the countdown, and
+# the USB link to the PC was failing. These repeater boards must start
+# unattended. U-Boot imports this file before it shows the menu, so this also
+# holds with an older BOOT.bin. To have the menu on USB again, put ",usbacm"
+# back on the stdin, stdout and stderr lines of uEnv.txt.
+sed -i 's/serial@e0001000,usbacm/serial@e0001000/g' "$UENV"
+if grep -q '^std[a-z]*=.*usbacm' "$UENV"; then
+	echo "postimage-dvbt: uEnv.txt still has the USB console" >&2
+	exit 1
+fi
+echo "postimage-dvbt: uEnv.txt console on the serial port only"
+
 # Firmware update rollback (dvbt_fwupdate, doc/dvbt_fwupdate.md). uenvboot runs
 # uenvcmd after importing this file and before loading the kernel, ramdisk,
 # devicetree and bitstream. While /dvbt_update/pending exists a new image is on
