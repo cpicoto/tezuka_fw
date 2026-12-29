@@ -46,6 +46,8 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
         "${dvbt_rtl_dir}/cic_decim.v" \
+        "${dvbt_rtl_dir}/rx_slide.v" \
+        "${dvbt_rtl_dir}/rx_slide_init.vh" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
         "${dvbt_rtl_dir}/dvbt_rx_depunc.v" \
@@ -61,7 +63,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/sym_deinterleaver.v" \
     ]
     set_property file_type {Verilog Header} [get_files [list "${dvbt_rtl_dir}/dvbt_2k_prbs_init.vh" "${dvbt_rtl_dir}/dvbt_2k_perm_init.vh" "${dvbt_rtl_dir}/dvbt_2k_slot_init.vh" \
-        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" "${dvbt_rtl_dir}/dvbt2_recip_init.vh" "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh"]]
+        "${dvbt_rtl_dir}/dvbt2_pilot_init.vh" "${dvbt_rtl_dir}/dvbt2_recip_init.vh" "${dvbt_rtl_dir}/dvbt2_p1rot_init.vh" "${dvbt_rtl_dir}/rx_slide_init.vh"]]
     set_property include_dirs [concat [get_property include_dirs [current_fileset]] [list "${dvbt_rtl_dir}"]] [current_fileset]
 
     # DVB-T2 hardware back end (DVBT_RX_ENABLE_T2_BE=1; needs the T2 front end).
