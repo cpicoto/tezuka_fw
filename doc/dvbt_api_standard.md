@@ -419,6 +419,8 @@ the air sends nothing while its receiver searches, see [tx_calibration_bursts.md
 
 
 `app/dvbt/test/air_bench.py <board> --freq <MHz>` is the test on a real board, and it transmits: the board's transmitter
-into its own receiver at low level, 30 s each in DVB-T QPSK 2/3 and DVB-T2 QPSK 2/3, 16QAM 2/3 and 64QAM 3/5. A mode
-passes when the receiver stays locked with no lost packet and the board is back on its own settings, both standards
-included. `--capture` runs a recording with a second receiver while the board is on the air.
+into its own receiver at low level, 30 s each in DVB-T QPSK 2/3 and DVB-T2 QPSK 2/3 (also at guard interval 1/16), 16QAM 2/3 and 64QAM 3/5, and with
+sound only in DVB-T at 333, 125 and 62.5 kHz and DVB-T2 at 333 kHz. A mode passes when the receiver stays locked with no
+lost packet and the board is back on its own settings, both standards included, and when the received stream has sound and
+picture without a gap, ahead of the PCR, with the tone of that mode from start to end. `app/dvbt/test/ts_check.py` is that
+last part; it also looks into a recording of your own, and `app/dvbt/test/ts_check.sh` tests it. `--capture` runs a recording with a second receiver while the board is on the air.
