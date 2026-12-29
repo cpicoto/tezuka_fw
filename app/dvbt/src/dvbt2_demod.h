@@ -139,6 +139,8 @@ typedef struct {
     size_t got;
     int expect_sym, frame_ok, l1_miss;
     int hold;                   // see dvbt2_demod_hold
+    void (*tap)(void* user, const uint32_t* rec);       // see dvbt2_demod_set_tap
+    void* tap_user;
     dvbt2_demod_l1_t* l1_seen;  // DVBT2_DEMOD_L1_KEEP of them
     int l1_next;                // the one to overwrite next
     // frames: job[sent % jobs] is being filled, those from `done` to `sent` wait for the decoder or
@@ -258,13 +260,18 @@ static inline void dvbt2_demod_jobs_free(dvbt2_demod_t* d) {
 static inline int dvbt2_demod_jobs_alloc(dvbt2_demod_t* d) {
     int want = 1 + d->async;
     if (want > 3 && d->f->frame_cells > 600000) want = 3; // long frames of wide channels: 2.5 MB a place and more
-    d->sent = d->done = d->taken = 0;
-    for (d->jobs = 0; d->jobs < want; d->jobs++) {
-        dvbt2_demod_job_t* j = &d->job[d->jobs];
+    int got = 0;
+    for (; got < want; got++) {
+        dvbt2_demod_job_t* j = &d->job[got];
         j->cells = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)dvbt2_rx_plp_cells(d->rx));
         j->ts = (uint8_t*)malloc((size_t)dvbt2_rx_frame_bytes(d->rx));
         if (!j->cells || !j->ts) break;
     }
+    // the decoder thread reads these under the lock (it may wake at any time)
+    pthread_mutex_lock(&d->mu);
+    d->sent = d->done = d->taken = 0;
+    d->jobs = got;
+    pthread_mutex_unlock(&d->mu);
     if (d->jobs == 0) { dvbt2_demod_jobs_free(d); return -1; }
     if (d->async && !d->running) {
         d->quit = 0;
@@ -351,6 +358,12 @@ static inline void dvbt2_demod_set_async(dvbt2_demod_t* d, int frames, int wait)
 // 1 = without a mode, frames that begin now are passed over: they were received with settings that
 // have been changed since. An L1 that does not decode takes 90 ms and more on the Zynq, a frame 64 ms.
 static inline void dvbt2_demod_hold(dvbt2_demod_t* d, int on) { d->hold = on; }
+
+// fn sees every record that comes without a mode and without dvbt2_demod_hold: the search looks at them (dvbt2_offset.h)
+static inline void dvbt2_demod_set_tap(dvbt2_demod_t* d, void (*fn)(void* user, const uint32_t* rec), void* user) {
+    d->tap = fn;
+    d->tap_user = user;
+}
 
 // How much the decoder's thread gives way to others (nice value), before dvbt2_demod_set_async works
 static inline void dvbt2_demod_set_nice(dvbt2_demod_t* d, int add) { d->nice_ = add; }
@@ -443,6 +456,7 @@ static inline int dvbt2_demod_record(dvbt2_demod_t* d) {
     dvbt2_demod_job_t* j;
     int sym, np;
     d->st.records++;
+    if (d->tap && !d->f && !d->hold) d->tap(d->tap_user, d->rec);
     sym = (int)(d->rec[0] & 0xfffu);
     if (sym == 0) {
         if (d->frame_ok && d->f && d->expect_sym > 0 && d->expect_sym < d->f->symbols) d->st.frames_broken++;

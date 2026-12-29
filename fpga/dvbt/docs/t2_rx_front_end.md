@@ -109,13 +109,14 @@ bit 16 and the registers `0x4C`..`0x5C` read 0 and writes to them do nothing.
 | | 0 `enable`, 2:1 `gi_sel`, 3 `soft_reset`, 4 `decim3_en`, 5 `rx_chan2` | as in DVB-T. `gi_sel` is the guard interval the core locks to; software tries the four. Bits 15:6 (FEC, pilot smoothing, constellation) are not used in T2 mode |
 | `0x4C` `T2_CFG` (R/W) | 7:0 `icfo` | whole carriers of frequency offset to remove, signed, -128..127. Reset 0 |
 | | 17:8 `p1_thr` | P1 threshold in units of mean power. Reset 256 |
+| | 19:18 `cfo_avg` | averaging of the frequency estimate, in DVB-T too: over about 8, 4, 2 symbols or none (0..3). Reset 0. Software sets it by the channel width (`dvbt_narrow_cfo_avg`): at 62.5 kHz a symbol lasts 30 ms and the carriers are 35 Hz apart, so 8 symbols are too slow for an oscillator that drifts by a few Hz. Reads 0 in older bitstreams |
 | `0x50` `T2_STAT` (RO) | 0 `frame_sync` | a P1 was found while `gi_locked`: the symbols are numbered |
 | | 31:16 `p1_count` | P1 symbols found (wraps) |
 | `0x54` `T2_P1_PEAK` (RO) | 31:0 | P1 correlation at the last P1, in units of mean power / 256 (as a multiple of the mean power: about 1000 on a clean signal) |
 | `0x58` `T2_REC_COUNT` (RO) | 31:0 | records sent |
 | `0x5C` `T2_DROP` (RO) | 15:0 | FFT frames not turned into a record |
 | `0x08` `STATUS` | 0 `gi_locked` | as in DVB-T. `eq_locked` and `ts_locked` are 0 in T2 mode |
-| `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`); `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
+| `0x0C` `CFO_INC`, `0x10` `CORR_PEAK`, `0x14` `SYM_COUNT`, `0x18` `DMA_WORDS` | | as in DVB-T. `CFO_INC` is the fraction of a carrier the core found (without `icfo`): within half a carrier when it locks, then it follows the offset on past that, so that an offset near half a carrier does not make it jump by a whole one; `SYM_COUNT` counts FFT windows, which in T2 mode are sent for the symbols of a frame only; `DMA_WORDS` is 1706 times `T2_REC_COUNT` |
 | `0x1C` `FFT_CFG` | | as in DVB-T. The reset value (FFT output divided by 64) is what the checks of section 9 use; divided by 32 (`0x0AA9`) is checked too |
 
 How the wrapper handles the mode:
@@ -188,7 +189,8 @@ signal is spent on the guard interval lock.
   GI 1/32 PP4, 256-QAM 3/4 GI 1/4 PP1, 16-QAM 3/5 GI 1/16 PP2, 64-QAM 2/3 GI 1/8 PP3, QPSK 3/4
   GI 1/16 PP5. Five of them have a frame closing symbol. Noise on the pilots 48 to 54 dB below
   the cells: the floor of the fixed point arithmetic.
-- White noise; frequency offsets of 0.37, -0.45 and 3.3 carriers (3 of them through `icfo`);
+- White noise; frequency offsets of 0.37, -0.45 and 3.3 carriers (3 of them through `icfo`), and
+  0.5 and -2.5 carriers with the search software (`tb_t2_rx_lock`);
   timing offsets; an echo of -6 dB at 40 and at 120 samples and of -10 dB at 24 samples; a sample
   clock off by +20 and -20 ppm; the x3 decimator; one sample every third clock; an FFT with 3000
   clocks of latency; input levels of 100 and 700 LSB RMS (nominal 400); a combination.
@@ -251,7 +253,9 @@ front end built into the receiver as before it.
   Software has to: with a wrong `icfo` the pilots of the P2 symbols do not add up, L1 does not
   decode. The search is in `app/dvbt/src/dvbt2_search.h`: frames received before a step are passed
   over, two whose L1 does not decode after it end a try (about 0.5 s a step at 2 MHz), and the
-  offsets are tried outwards from the last good one. A lock right after a step is in doubt until three
+  offsets are tried outwards from the last good one, at the start from the offset the daemon has saved
+  for the transmitter last received (`/boot/dvbt/rx_offset`, in ppm). A round covers 8 carriers to each side,
+  every third one 25 ppm. A lock right after a step is in doubt until three
   more L1 have decoded, since its frame may have been received before the step. One carrier is 3.35 kHz at 6.857 MHz sample
   rate, 0.9 kHz in a 1.7 MHz channel.
 - **Half a carrier.** Within 0.002 carriers of an exact half (at 25 dB SNR; 0.007 at 6 dB) the

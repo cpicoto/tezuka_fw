@@ -37,7 +37,10 @@ file), `enabled` (chosen), `active` (loaded now), `failed` and `restart_needed`.
 U-Boot always loads the normal file. `S49dvbt_t2fpga` then loads the other one into the running system, before the
 Maia driver, maia-httpd and the DVB-T daemons start: it mutes the transmitter, detaches the drivers of the converter and
 DMA cores, writes the file through the kernel's FPGA manager, attaches the drivers again and checks the receiver's
-capability register.
+capability register. The transmit driver does not always attach the first time, so the script tries it up to five times
+more; a board that still has no transmit driver counts as a failed load. On the LibreSDR the load also resets the control
+of the reference clock (`gpsdo_boot.sh`), so the script stops that program before the load and starts it again after it.
+`app/dvbt/test/t2fpga.sh` checks these steps on a PC.
 
 A failure cannot lock a board out. The script writes `/boot/dvbt/t2_decoder.trying` first and removes it when all is
 well. If the load fails, or the board hangs and the watchdog resets it, the next start finds that file, stays with the
@@ -56,11 +59,11 @@ DVBT_RX_ENABLE_T2_BE=1 DVBT_NO_MAIA=1 BOARD=plutoskyr2 ... fpga/dvbt/scripts/bui
 xz -9e -k -c <build>/system_top.bin > board/tezuka/plutoskyr2/dvbt2/dvbt2_rx_top.bin.xz
 ```
 
-The current files (15 Dec 2026, Vivado 2023.2, timing met):
+The current files (24 Dec 2026, Vivado 2023.2, timing met):
 
 | Board | LUT | Block RAM tiles | DSP | WNS | WHS |
 |---|---|---|---|---|---|
-| LibreSDR | 46067 (86.6 %) | 112.5 (80.4 %) | 196 (89.1 %) | +0.160 ns | +0.035 ns |
-| PlutoSky R2 | 42832 (80.5 %) | 112.5 (80.4 %) | 184 (83.6 %) | +0.100 ns | +0.035 ns |
+| LibreSDR | 48104 (90.4 %) | 112.5 (80.4 %) | 196 (89.1 %) | +0.072 ns | +0.035 ns |
+| PlutoSky R2 | 44889 (84.4 %) | 112.5 (80.4 %) | 184 (83.6 %) | +0.100 ns | +0.036 ns |
 
 The design of the decoder: [fpga/dvbt/docs/t2_rx_back_end.md](../../fpga/dvbt/docs/t2_rx_back_end.md).

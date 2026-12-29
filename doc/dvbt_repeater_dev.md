@@ -575,7 +575,7 @@ without knowing about each other. The control claim is a soft lock shared by bot
 |---|---|---|
 | `GET /api/control/status` | | `{"ok":true,"control":{"claimed":true,"owner":"Bench PC","owner_ip":"..","purpose":"bench matrix","auto":false,"since_s":40,"expires_s":560,"mine":true}}` |
 | `POST /api/control/claim` | `{"purpose":"bench matrix","ttl_s":600,"override":false}` (all optional; `ttl_s` 10 to 43200, default 120) | claims or renews; 423 when another controller holds it and `override` is not true |
-| `POST /api/control/release` | `{"override":false}` | releases; 423 for another controller's claim without `override` |
+| `POST /api/control/release` | `{"override":false}` | releases; 423 for another controller's claim without `override`. Claim and release need a role that can transmit (operator or admin): 403 for a viewer |
 
 The owner is the paired device (its id), or the client address when pairing is off. The status JSON of
 both daemons carries the same object as `control`, without `mine`.

@@ -44,12 +44,15 @@ module dvbt_rx_core #(
     input  wire        enable,       // 0 = raw IQ bypass, 1 = DVB-T RX
     input  wire [1:0]  gi_sel,       // 00=1/32, 01=1/16, 10=1/8, 11=1/4
     input  wire        decim3_en,    // 0 = 1x (6 MHz @ 6.857M), 1 = 3x FIR (2 MHz @ 2.286M)
+    input  wire [5:0]  cic_ratio_m1, // narrow channels: CIC decimator by this + 1 in front of the 3x FIR, 0 = none
+    input  wire [4:0]  cic_shift,    // its output shift (see cic_decim.v)
     input  wire [1:0]  sp_smooth,    // pilot channel-estimate smoothing: 0=off, 1/2/3 = 3/5/7 taps
     input  wire        hw_fec_en,    // 0 = soft-bit DMA, 1 = HW FEC 188B MPEG-TS DMA
     input  wire [2:0]  fec_code,     // 0..4 = Rate 1/2, 2/3, 3/4, 5/6, 7/8
     input  wire        fec_auto,     // 1 = auto-search all code rates while unlocked
     input  wire [1:0]  constel,      // 0 = QPSK, 1 = 16-QAM, 2 = 64-QAM (3 = QPSK); HW FEC only for QAM
     input  wire        t2_mode,      // 1 = DVB-T2 front end (symbol records to the DMA)
+    input  wire [1:0]  cfo_avg,      // averaging of the frequency estimate, see gi_sync.v
     input  wire signed [7:0] t2_icfo,   // T2: whole carriers of frequency offset to take out
     input  wire [9:0]  t2_p1_thr,    // T2: P1 detection threshold (256)
     // T2 hardware back end: what software asks for (the cfg_* inputs of dvbt2_rx_be). They may
@@ -146,13 +149,31 @@ module dvbt_rx_core #(
     wire signed [15:0] gi_in_i;
     wire signed [15:0] gi_in_q;
 
+    // CIC decimator for the narrow channels (62.5 to 667 kHz), by cic_ratio_m1 + 1
+    wire        cic_valid;
+    wire signed [15:0] cic_i;
+    wire signed [15:0] cic_q;
+
+    cic_decim u_cic_decim (
+        .clk       (clk),
+        .rst_n     (core_rst_n),
+        .ratio_m1  (cic_ratio_m1),
+        .shift     (cic_shift),
+        .in_valid  (in_valid),
+        .in_i      (in_i),
+        .in_q      (in_q),
+        .out_valid (cic_valid),
+        .out_i     (cic_i),
+        .out_q     (cic_q)
+    );
+
     decim3_fir u_decim3_fir (
         .clk       (clk),
         .rst_n     (core_rst_n),
         .decim3_en (decim3_en),
-        .in_valid  (in_valid),
-        .in_i      (in_i),
-        .in_q      (in_q),
+        .in_valid  (cic_valid),
+        .in_i      (cic_i),
+        .in_q      (cic_q),
         .out_valid (gi_in_valid),
         .out_i     (gi_in_i),
         .out_q     (gi_in_q)
@@ -230,6 +251,7 @@ module dvbt_rx_core #(
         // DVB-T2 frame mode: off in DVB-T, where the block is the DVB-T one bit for bit
         .t2_mode       (t2_on),
         .t2_icfo       (t2_icfo),
+        .cfo_avg       (cfo_avg),
         .p1_hold       (p1_hold),
         .p1_jump       (p1_strobe),
         .sym_tag       (gi_sym_tag),

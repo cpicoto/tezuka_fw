@@ -60,8 +60,27 @@ int main(void) {
         tl = run_round(s, -1, 0.0, 10.0, &n, &e);
         CHECK(n == 0 && e == s, "start %d, no signal: %d changes", s, n);
     }
+    for (int s = 0; s < 4; ++s) {   // after a retune: the round runs without knowing of a signal
+        for (int x = -1; x < 4; ++x) {
+            GiFast f;
+            gi_fast_arm_blind(&f, s);
+            int cur = s, n = 0;
+            double t_set = 0.0, t_last = 0.0;
+            for (double t = TICK; t < 10.0; t += TICK) {
+                int ng = gi_fast_step(&f, cur, cur == x && (t - t_set) >= 0.01, 0, t);
+                if (ng >= 0) { cur = ng; t_set = t_last = t; n++; }
+            }
+            if (x >= 0) CHECK(cur == x && n == ((x - s) & 3), "retune, start %d sig %d: %d changes, ended on %d", s, x, n, cur);
+            else CHECK(cur == s && n == 4 && !gi_fast_active(&f), "retune, start %d, no GI fits: %d changes, ended on %d", s, n, cur);
+            CHECK(t_last <= 4 * (GI_FAST_S + 2 * TICK) + 2 * TICK, "retune, start %d sig %d: round took %.2f s", s, x, t_last);
+        }
+        GiFast f;                   // a round armed by a signal afterwards ends with that signal again
+        gi_fast_arm_blind(&f, s);
+        gi_fast_arm(&f, s);
+        CHECK(gi_fast_step(&f, s, 0, 0, 1.0) < 0 && !gi_fast_active(&f), "start %d: signal round went on without one", s);
+    }
     {   // an idle state never steps
-        GiFast f = {0, 0, 0.0};
+        GiFast f = {0, 0, 0.0, 0};
         for (double t = TICK; t < 5.0; t += TICK) CHECK(gi_fast_step(&f, 1, 0, 1, t) < 0, "idle round stepped");
     }
     {   // the log: 24 h without a signal, one step every 1.5 s

@@ -48,6 +48,7 @@
 #include "dvbt_auth.h"
 #include "dvbt_devname.h"
 #include "dvbt_clock.h"
+#include "dvbt_narrow.h"
 #include "dvbt_stream_key.h"
 #include "iio_dma.h"
 #include "dvbt_perf.h"
@@ -59,6 +60,7 @@
 #include "dvbt_codec.h"
 #include "dvbt_rtmp_front.h"
 #include "dvbt2_mod.h"
+#include "dvbt_fm.h"
 
 // Repeater multiplexer (mux mode): source 0 = the main input (RTMP / UDP :5000 / TCP :5000 / WS, via the
 // ring below), sources 1..3 = extra programs over UDP (e.g. the repeater PC's spectrum + IAX feed).
@@ -169,7 +171,14 @@ typedef struct {
     uint32_t base;
     uint32_t cap_ver; // 0 on v3, 0x00040007 on v4, 0x0005000F on v5 (16-QAM/64-QAM)
     int chan_sel_ok;  // bitstream has CTRL[12] (TX1/TX2 channel select): read-back probe
+    volatile uint32_t* fm;  // FM ATV transmitter (dvbt_fmtx.h), NULL when the bitstream has none
 } TxFpga;
+
+// FM ATV: CAP_VER bit 9 says that its registers exist. Nothing answers at that address in other
+// bitstreams, and reading there would end this program.
+#define FMTX_BASE 0x43C60000U
+static int tx_fpga_has_fm(const TxFpga* f) { return (f && f->regs && f->fm) ? 1 : 0; }
+static int tx_fpga_has_am(const TxFpga* f) { return tx_fpga_has_fm(f) && f->fm[FMTX_REG_VERSION / 4] >= FMTX_VERSION_AM; }
 
 static int tx_fpga_has_v5(const TxFpga* f) {
     return (f && f->regs && (((f->cap_ver >> 16) >= 5U) || ((f->cap_ver & 8U) != 0U))) ? 1 : 0;
@@ -177,11 +186,27 @@ static int tx_fpga_has_v5(const TxFpga* f) {
 
 // DVB-T2 symbol mode (fpga/dvbt/docs/t2_symbol_mode.md): CTRL[14], announced by CAP_VER bit 6
 static int tx_fpga_has_t2(const TxFpga* f) { return (f && f->regs && (f->cap_ver & 0x40U)) ? 1 : 0; }
+// CAP_VER bit 7: CIC interpolator for the narrow channels, 62.5 to 667 kHz (dvbt_narrow.h)
+static int g_tx_narrow = 0;
+static int g_tx_cic_low = 0;   // CAP_VER bit 8: 667 kHz, and 1 MHz on the clock of 6 MHz
+static int tx_fpga_has_narrow(const TxFpga* f) { return (f && f->regs && (f->cap_ver & 0x80U)) ? 1 : 0; }
 
 // Transmission standard and the DVB-T2 settings (POST /api/tx/start, saved in the RF prefs).
 // In T2 the bandwidth and the guard interval are the DVB-T settings; modulation and code
 // rate have their own, since the sets differ. One PLP, 2K, 16200-bit FEC frames (dvbt2_mod.h).
-static volatile int g_tx_standard = 0;    // 0 = DVB-T, 1 = DVB-T2
+static volatile int g_tx_standard = 0;    // 0 = DVB-T, 1 = DVB-T2, 2 = FM ATV, 3 = AM ATV
+static const char* tx_std_str(int s) { return s == 1 ? "dvbt2" : s == 2 ? "fmatv" : s == 3 ? "amatv" : "dvbt"; }
+static FmSet g_fm = FM_SET_DEFAULT;       // FM ATV settings (dvbt_fm.h), under g_tx.lock
+static AmSet g_am = AM_SET_DEFAULT;       // AM ATV settings, likewise
+static int g_tx_fm_live = 0;              // latched at key-up, as g_tx_port_live: 1 = FM ATV, 2 = AM ATV
+#define FM_TS_BPS 5000000                 // no modulation sets the rate: what the inputs are run at
+static struct { int w, h, too_big; unsigned long long pics, repeat, skip; } g_fm_st;   // under g_tx.lock
+// The FM signal is constant and nearly full scale, DVB-T is noise at 6000 LSB RMS with the default IQ gain (+9.42 dB).
+// The attenuator takes the difference, so a setting of attenuation and IQ gain gives the same mean power in both.
+#define FM_ABOVE_DVBT_DB 13.8
+#define FM_ABOVE_AM_DB   3.3     // the sync tip of AM ATV: that is its peak power, and the power it is given by
+static volatile double g_fm_att_off = -FM_ABOVE_DVBT_DB;
+static void fm_att_from_gain(double iq_gain_db) { g_fm_att_off = iq_gain_db - 9.4 - FM_ABOVE_DVBT_DB; }
 static volatile int g_t2_mod = 1;         // 0 QPSK, 1 16-QAM, 2 64-QAM, 3 256-QAM
 static volatile int g_t2_cod = 2;         // 0..7 = 1/2, 3/5, 2/3, 3/4, 4/5, 5/6, 1/3, 2/5; the last two make it a T2-Lite signal
 static volatile int g_t2_ti = 0;          // 1 = time interleaving over the T2 frame
@@ -287,12 +312,27 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
     const char* ver_tag = tx_fpga_has_hw_fec(f) ? " v6 (QPSK/16/64-QAM + HW TX FEC)" :
                           tx_fpga_has_v5(f) ? " v5 (QPSK/16-QAM/64-QAM)" :
                           ((f->cap_ver != 0U) ? " v4" : " v3");
-    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s)\n",
-            base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "");
+    if (f->cap_ver & 0x200U) {
+        void* q = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, f->fd, FMTX_BASE);
+        if (q != MAP_FAILED) {
+            f->fm = (volatile uint32_t*)q;
+            if (f->fm[FMTX_REG_MAGIC / 4] == FMTX_MAGIC) {
+                f->fm[FMTX_REG_CTRL / 4] = 0U;
+                fprintf(stderr, "[tx_fpga] FM ATV transmitter found, version 0x%08X\n", f->fm[FMTX_REG_VERSION / 4]);
+            } else {
+                munmap(q, 0x1000);
+                f->fm = NULL;
+            }
+        }
+    }
+    g_tx_narrow = tx_fpga_has_narrow(f);
+    g_tx_cic_low = (g_tx_narrow && (f->cap_ver & 0x100U)) ? 1 : 0;
+    fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s)\n",
+            base, f->cap_ver, ver_tag, f->chan_sel_ok ? ", TX1/TX2 select" : "", g_tx_narrow ? ", narrow channels" : "");
     return 0;
 }
 
-static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en) {
+static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, uint32_t cic_bits, int fec_code, int mod_code, uint16_t gain_q12, int hw_fec_en) {
     if (!f->regs) return;
     f->regs[TX_REG_TX_GAIN] = gain_q12;
     // On v4+ bitstream (cap_ver bit 0 = RC windowing), enable 16-sample raised-cosine edge window (CTRL[9:8]=2)
@@ -302,7 +342,8 @@ static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int fec_code, int
     uint32_t port_bit = (uint32_t)(g_tx_port_live == 2 && f->chan_sel_ok) << 12;
     uint32_t sym_bit  = (uint32_t)(g_tx_t2_live && tx_fpga_has_t2(f)) << 14;   // T2 symbol mode, overrides the two below
     uint32_t fec_bit  = (uint32_t)(hw_fec_en && !sym_bit && tx_fpga_has_hw_fec(f)) << 13;
-    uint32_t ctrl = sym_bit | fec_bit | port_bit | mod_bits |
+    // Narrow channels: CTRL[27:17], the CIC interpolator behind the 3x FIR (CAP_VER bit 7)
+    uint32_t ctrl = (tx_fpga_has_narrow(f) ? cic_bits : 0U) | sym_bit | fec_bit | port_bit | mod_bits |
                     (win_sel << 8) |
                     ((uint32_t)(fec_code & 7) << 5) |
                     ((uint32_t)(interp3 ? 1 : 0) << 4) |
@@ -312,6 +353,39 @@ static void tx_fpga_enable(TxFpga* f, int gi_sel, int interp3, int fec_code, int
     struct timespec ts = {0, 2000000L}; // 2 ms
     nanosleep(&ts, NULL);
     f->regs[TX_REG_CTRL] = ctrl;
+}
+
+// FM and AM ATV: the DVB-T core passes on what the FM core makes. Returns when that takes records: the DMA must start later.
+static int tx_fpga_enable_fm(TxFpga* f, const FmSet* s, const AmSet* a) {      // a: AM ATV
+    if (!tx_fpga_has_fm(f)) return -1;
+    FmtxParams p;
+    if (a) fmtx_params_am(&p, a->pal, a->dsb, a->sound ? am_sound_mhz(a->pal) * 1e6 : 0.0, am_sound_dev_khz(a->pal) * 1e3, AM_PEAK, AM_SOUND_LEVEL);
+    else fmtx_params(&p, s->pal, s->emphasis, s->inverted, s->dev_mhz * 1e6, s->sound_mhz * 1e6, s->sound_dev_khz * 1e3, FM_SOUND_LEVEL);
+    f->regs[TX_REG_CTRL] = 0U;
+    f->fm[FMTX_REG_CTRL / 4] = 0U;
+    f->fm[FMTX_REG_VGAIN / 4] = (uint32_t)p.vgain;
+    f->fm[FMTX_REG_CENTER / 4] = p.center;
+    f->fm[FMTX_REG_SINC / 4] = p.sinc;
+    f->fm[FMTX_REG_AGAIN / 4] = (uint32_t)p.again;
+    f->fm[FMTX_REG_SLEVEL / 4] = (uint32_t)p.slevel;
+    const uint32_t c = (p.pal ? FMTX_CTRL_PAL : 0U) | (p.emphasis ? FMTX_CTRL_EMPH : 0U) | (p.am ? FMTX_CTRL_AM : 0U) | (p.dsb ? FMTX_CTRL_DSB : 0U) |
+                       (g_tx_port_live == 2 && f->chan_sel_ok ? FMTX_CTRL_TX2 : 0U);
+    f->fm[FMTX_REG_CTRL / 4] = c;
+    f->fm[FMTX_REG_CTRL / 4] = c | FMTX_CTRL_ENABLE;
+    for (int i = 0; i < 20; ++i) {
+        struct timespec ts = {0, 500000L};
+        nanosleep(&ts, NULL);
+        if (f->fm[FMTX_REG_STATUS / 4] & 1U) return 0;
+    }
+    return -1;
+}
+
+// What the watchdog, the underrun protection and the status look at: symbols sent, or picture lines in FM
+static uint32_t tx_fpga_sent(const TxFpga* f) { return g_tx_fm_live && f->fm ? f->fm[FMTX_REG_LINES / 4] : f->regs[TX_REG_SYM_COUNT]; }
+static uint32_t tx_fpga_underruns(const TxFpga* f) { return g_tx_fm_live && f->fm ? f->fm[FMTX_REG_STATUS / 4] >> 16 : f->regs[TX_REG_UNDERRUNS]; }
+static int tx_fpga_modulating(const TxFpga* f) {
+    if (g_tx_fm_live && f->fm) return (f->fm[FMTX_REG_STATUS / 4] & 1U) && f->fm[FMTX_REG_LINES / 4] != 0U;
+    return (int)(f->regs[TX_REG_STATUS] & 1U);
 }
 
 #define DVBT_RX_BASE      0x43C30000U
@@ -366,11 +440,17 @@ static int fpga_write_bypass_phys(uint32_t phys_base, uint32_t expected_magic) {
 
 static void tx_fpga_disable(TxFpga* f) {
     if (f && f->regs) f->regs[TX_REG_CTRL] = 0U;
+    if (tx_fpga_has_fm(f)) f->fm[FMTX_REG_CTRL / 4] = 0U;
 }
 
 static void tx_fpga_close(TxFpga* f) {
     if (f->regs) {
         f->regs[TX_REG_CTRL] = 0U;
+        if (f->fm) {
+            f->fm[FMTX_REG_CTRL / 4] = 0U;
+            munmap((void*)f->fm, 0x1000);
+            f->fm = NULL;
+        }
         munmap((void*)f->regs, 0x1000);
         f->regs = NULL;
     }
@@ -390,6 +470,8 @@ static void rf_tx_mute(void) {
 
 static void rf_tx_set_atten(double atten_db) {
     if (atten_db > 0.0) atten_db = -atten_db;
+    if (g_tx_fm_live) atten_db += g_fm_att_off + (g_tx_fm_live == 2 ? FM_ABOVE_AM_DB : 0.0);
+    if (atten_db > 0.0) atten_db = 0.0;
     if (atten_db < -89.0) atten_db = -89.0;
     char buf[32];
     snprintf(buf, sizeof(buf), "%.2f", atten_db);
@@ -407,12 +489,22 @@ static void rf_tx_set_atten(double atten_db) {
 // ============================================================================
 static double normalize_bw_mhz(double bw) {
     static const double valid[] = { 1.0, 1.7, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+    const dvbt_narrow_t* nb = dvbt_narrow_have(bw, g_tx_narrow, g_tx_cic_low);
+    if (nb) return nb->bw_mhz;
     double best = 2.0, best_d = 1e9;
     for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
         double d = fabs(bw - valid[i]);
         if (d < best_d) { best_d = d; best = valid[i]; }
     }
     return best;
+}
+
+// A narrow channel (62.5 to 667 kHz) that this bitstream can do
+static int tx_bw_narrow_ok(double bw_mhz) { return dvbt_narrow_have(bw_mhz, g_tx_narrow, g_tx_cic_low) != NULL; }
+// CTRL[27:17]
+static uint32_t tx_cic_bits(double bw_mhz) {
+    const dvbt_narrow_t* n = dvbt_cic_have(bw_mhz, g_tx_narrow, g_tx_cic_low);
+    return dvbt_cic_ctrl(n, n ? n->sh_tx : 0);
 }
 
 static int dvbt_bw_uses_interp3(double bw_mhz) {
@@ -422,10 +514,14 @@ static int dvbt_bw_uses_interp3(double bw_mhz) {
 }
 
 static int dvbt_bw_is_duplex(double bw_mhz) {
+    if (g_tx_standard >= 2) return 0;      // FM and AM ATV have clocks of their own
+    const dvbt_narrow_t* nb = dvbt_cic_have(bw_mhz, g_tx_narrow, g_tx_cic_low);
+    if (nb) return nb->clock_hz == 6857143L;
     return (fabs(bw_mhz - 2.0) < 0.05 || fabs(bw_mhz - 6.0) < 0.05) ? 1 : 0;
 }
 
 static long dvbt_bw_target_fs_hz(double bw_mhz) {
+    if (g_tx_fm_live) return (long)FMTX_RATE / g_tx_fm_live;
     if (dvbt_bw_is_duplex(bw_mhz)) return 6857143L;
     double mult = dvbt_bw_uses_interp3(bw_mhz) ? 3.0 : 1.0;
     // DVB-T2 at 1.7 MHz: the standard's elementary period is 71/131 us, not 7/8 of 1/1.7 us
@@ -436,8 +532,16 @@ static long dvbt_bw_target_fs_hz(double bw_mhz) {
 
 // DVB-T2 is coded in software. Measured on both Zynq-7020 boards (dvbt2_bench, one core): the fastest mode,
 // 256-QAM 5/6, takes 39 % of real time at 6 MHz and 47 % at 8 MHz, so every width of the list runs live.
-#define T2_LIVE_BW_JSON "[1,1.7,2,3,4,5,6,7,8]"
-static int t2_bw_live(double bw_mhz) { return bw_mhz < 8.05; }
+// The widths of DVB-T2 as a JSON list: the narrow channels first, when the bitstream has them
+static const char* t2_bw_json(void) {
+    return DVBT_WIDTHS_JSON(g_tx_narrow, g_tx_cic_low, "1,1.7,2,3,4,5,6,7,8");
+}
+// The widths that leave the receiver its 6 MHz, as a JSON list
+static const char* duplex_bw_json(void) {
+    return g_tx_cic_low ? DVBT_WIDTHS_JSON(g_tx_narrow, 1, "1,2,6") : DVBT_WIDTHS_JSON(g_tx_narrow, 0, "2,6");
+}
+static int t2_bw_live(double bw_mhz) { return tx_bw_narrow_ok(bw_mhz) || (bw_mhz > 0.9 && bw_mhz < 8.05); }
+#define T2_BW_ERR_FMT "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 does not transmit in this width on this board (t2_bandwidths_mhz lists the widths).\"}"
 
 static int parse_fec_code(const char* s, int def_code) {
     if (!s || !s[0]) return def_code;
@@ -504,7 +608,7 @@ static int dvbt_t_muxrate_bps(double bw_mhz, int fec_code, int gi_sel, int mod_c
     static const int glen[4] = { 64, 128, 256, 512 };
     int fc = (fec_code >= 0 && fec_code <= 4) ? fec_code : DVBT_FEC_23;
     int gi = gi_sel & 3;
-    double fs_sym = bw_mhz * (8000000.0 / 7.0);
+    double fs_sym = dvbt_bw_exact_mhz(bw_mhz) * (8000000.0 / 7.0);
     double sym_rate = fs_sym / (2048.0 + (double)glen[gi]);
     double bits_per_sym = 1512.0 * (double)dvbt_tx_fec_bits_per_carrier(mod_code);
     double r = sym_rate * bits_per_sym * ((double)fnum[fc] / (double)fden[fc]) * (188.0 / 204.0);
@@ -512,6 +616,7 @@ static int dvbt_t_muxrate_bps(double bw_mhz, int fec_code, int gi_sel, int mod_c
 }
 
 static int dvbt_muxrate_bps(double bw_mhz, int fec_code, int gi_sel, int mod_code) {
+    if (g_tx_standard >= 2) return FM_TS_BPS;
     if (g_tx_standard == 1) {
         // DVB-T2: what one T2 frame carries over what it lasts (fec_code and mod_code are the DVB-T settings, unused)
         dvbt2_cfg_t c;
@@ -613,10 +718,11 @@ static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     (void)rf_ensure_ad9361_clock(target_fs, 0);
     g_tx_clock_custom = labs(target_fs - dvbt_clock_rx_get()) > 50L;
     if (g_tx_clock_custom)
-        fprintf(stderr, "[tx_rf] Simplex TX clock -> %.6f MSPS (BW %.2g MHz, 3xFIR=%d)\n",
+        fprintf(stderr, "[tx_rf] Simplex TX clock -> %.6f MSPS (BW %.3g MHz, 3xFIR=%d)\n",
                 target_fs / 1e6, bw_mhz, dvbt_bw_uses_interp3(bw_mhz));
     long bw_hz = (long)(bw_mhz * 1000000.0 + 500000.0);
     if (bw_hz < 1000000L) bw_hz = 1000000L;
+    if (g_tx_fm_live) bw_hz = g_tx_fm_live == 2 ? 14000000L : 20000000L;
     long long freq_hz = (long long)(freq_mhz * 1e6 + 0.5);
     snprintf(buf, sizeof(buf), "%ld", bw_hz);
     (void)sysfs_write_str("out_voltage_rf_bandwidth", buf);
@@ -880,6 +986,7 @@ typedef struct {
     int      mod_code;     // 0=QPSK, 1=16QAM (FPGA v5), 2=64QAM (FPGA v5)
     double   atten_db;     // -89 .. 0 (persisted in /boot/dvbt/tx_rf.json)
     double   iq_gain_db;   // -12 .. +20 dB digital IQ drive (maps to Q12 TX_REG_GAIN)
+    double   iq_gain_saved; // the one that is remembered: a start in FM or AM ATV raises iq_gain_db only until the stop
     uint16_t tx_gain_q12;  // default 12128 (+9.42 dB)
     char     rtmp_key[48];      // Configurable OBS RTMP stream key (CSPRNG on first boot, persisted in tx_rf.json)
     int      rtmp_key_generated; // 1 if auto-generated on first boot / via generator
@@ -958,6 +1065,7 @@ typedef struct {
         double   t0, t1, freq, atten, iqg;
         char     mod[8], fec[8], gi[8];
         int      t2;                                 // DVB-T2 session: mod / fec are the T2 constellation and LDPC rate
+        int      fm;                                 // 1 = FM ATV, 2 = AM ATV session: the symbols are picture lines
         uint64_t in0, null0, drop0, catch0;          // ring totals at key-up
         uint64_t in, nulls, drops, catchups;         // deltas at unkey
         uint32_t syms, underruns, clips, hdr_err, seq_err;
@@ -994,9 +1102,10 @@ static void sess_begin_locked(TxDaemon* d, double freq, int mod_c, int fec_c, in
     d->sess.freq = freq; d->sess.atten = d->atten_db; d->sess.iqg = d->iq_gain_db; d->sess.pl_max = -1;
     d->sess.cur_mux = dvbt_muxrate_bps(d->bw_mhz, fec_c, gi, mod_c);
     d->sess.t2 = g_tx_t2_live;                       // latched just before, at this key-up
-    snprintf(d->sess.mod, sizeof(d->sess.mod), "%s", d->sess.t2 ? t2_mod_str(g_t2_mod) : mod_code_to_str(mod_c));
-    snprintf(d->sess.fec, sizeof(d->sess.fec), "%s", d->sess.t2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(fec_c));
-    snprintf(d->sess.gi, sizeof(d->sess.gi), "%s", gi_sel_to_str(gi));
+    d->sess.fm = g_tx_fm_live;
+    snprintf(d->sess.mod, sizeof(d->sess.mod), "%s", d->sess.fm == 2 ? "AM" : d->sess.fm ? "FM" : d->sess.t2 ? t2_mod_str(g_t2_mod) : mod_code_to_str(mod_c));
+    snprintf(d->sess.fec, sizeof(d->sess.fec), "%s", d->sess.fm ? "" : d->sess.t2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(fec_c));
+    snprintf(d->sess.gi, sizeof(d->sess.gi), "%s", d->sess.fm ? "" : gi_sel_to_str(gi));
     pthread_mutex_lock(&d->ring.mtx);
     d->sess.in0 = d->ring.total_in_pkts; d->sess.null0 = d->ring.total_null_pkts;
     d->sess.drop0 = d->ring.total_drops; d->sess.catch0 = d->ring.catchup_drops;
@@ -1018,8 +1127,8 @@ static void sess_fill_counters(TxDaemon* d) {   // d->lock held
         if (pk_ms > d->sess.backlog_max_ms) d->sess.backlog_max_ms = pk_ms;
     }
     if (d->fpga && d->fpga->regs) {
-        d->sess.syms = d->fpga->regs[TX_REG_SYM_COUNT];
-        d->sess.underruns = d->fpga->regs[TX_REG_UNDERRUNS];
+        d->sess.syms = tx_fpga_sent(d->fpga);
+        d->sess.underruns = tx_fpga_underruns(d->fpga);
         if (d->fpga->cap_ver != 0U) {
             uint32_t ec = d->fpga->regs[TX_REG_ERR_COUNT];
             d->sess.clips = d->fpga->regs[TX_REG_CLIP_COUNT];
@@ -1071,7 +1180,7 @@ static void sess_json(TxDaemon* d, char* out, size_t sz) {   // d->lock held
              "\"payload_avg_pct\":%.0f,\"payload_max_pct\":%d,\"backlog_max_ms\":%.0f,"
              "\"symbols\":%u,\"underruns\":%u,\"clips\":%u,\"clips_per_s\":%.0f,\"hdr_errors\":%u,\"seq_errors\":%u}",
              d->sess.active ? "true" : "false", dur, d->sess.active ? -1.0 : now - d->sess.t1,
-             d->sess.freq, d->sess.t2 ? "dvbt2" : "dvbt", d->sess.mod, d->sess.fec, d->sess.gi, d->sess.atten, d->sess.iqg,
+             d->sess.freq, tx_std_str(d->sess.fm ? d->sess.fm + 1 : d->sess.t2), d->sess.mod, d->sess.fec, d->sess.gi, d->sess.atten, d->sess.iqg,
              d->keyup_ms, d->sess.active ? "" : (d->unkey_reason[0] ? d->unkey_reason : "none"),
              d->sess.active ? -1.0 : d->last_unkey_ms,
              (unsigned long long)d->sess.in, (unsigned long long)d->sess.nulls,
@@ -1489,7 +1598,7 @@ static int tx_safety_check_locked(const TxDaemon* d, int* out_limit_sec) {
 static TxStallWd g_tx_wd;        // signal watchdog (dvbt_tx_wd.h), modulator thread only
 
 static int tx_stalled(const TxDaemon* d) {
-    return d->fpga && d->fpga->regs && tx_stall_check(&g_tx_wd, d->fpga->regs[TX_REG_SYM_COUNT], now_sec());
+    return d->fpga && d->fpga->regs && tx_stall_check(&g_tx_wd, tx_fpga_sent(d->fpga), now_sec());
 }
 
 static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
@@ -1593,6 +1702,33 @@ static void stop_tx_output(int* use_direct_dma, IioDma* dma, int* wfd, pid_t* wp
     stop_iio_writer(wfd, wpid);
 }
 
+// FM ATV: everything that has arrived goes to the picture decoder. The test card is played at its own speed.
+static const char* ffmpeg_bin(void) {
+    return access("/usr/bin/ffmpeg_remux", X_OK) == 0 ? "/usr/bin/ffmpeg_remux" :
+           access("/boot/dvbt/ffmpeg_remux", X_OK) == 0 ? "/boot/dvbt/ffmpeg_remux" : NULL;
+}
+static void fm_take_input(TxDaemon* d, FmSrc* fm, AuxCard* card, double card_t0, int64_t* card_slot, int on_air) {
+    uint8_t pkt[188];
+    if (card) {
+        const int64_t due = (int64_t)((now_sec() - card_t0) * FM_TS_BPS / 1504.0);
+        while (*card_slot < due) {
+            if (aux_card_slot(card, (*card_slot)++, FM_TS_BPS, pkt) != 1) continue;
+            fm_src_push(fm, pkt);
+            if (on_air) { tap_push(pkt); codec_sniff_pkt(&g_tx_codec, pkt); }
+        }
+    } else {
+        while (ts_ring_pop(&d->ring, pkt)) {
+            fm_src_push(fm, pkt);
+            if (on_air) { tap_push(pkt); codec_sniff_pkt(&g_tx_codec, pkt); }
+        }
+    }
+    fm_src_pump(fm);
+    pthread_mutex_lock(&d->lock);
+    g_fm_st.w = fm->in_w; g_fm_st.h = fm->in_h;
+    g_fm_st.pics = fm->n_pics; g_fm_st.repeat = fm->n_repeat; g_fm_st.skip = fm->n_skip;
+    pthread_mutex_unlock(&d->lock);
+}
+
 // Main TX modulator worker thread (feeds 96-word symbols into FPGA via direct IIO MMAP DMA)
 static void* tx_mod_thread(void* arg) {
     TxDaemon* d = (TxDaemon*)arg;
@@ -1604,6 +1740,14 @@ static void* tx_mod_thread(void* arg) {
     int       t2_on = 0;              // this key-up is DVB-T2 (latched)
     uint32_t* t2_batch = NULL;        // one DMA block of symbol-mode words
     uint32_t  t2_blk_words = 0, t2_fill = 0;
+    static FmSrc fm;                  // FM ATV: the picture decoder, open from the first input to the unkey
+    int       fm_on = 0, fm_open = 0, fm_big = 0;
+    FmSet     fm_set = g_fm;
+    AmSet     am_set = g_am;
+    const char* atv = "FM ATV";
+    char      atv_set[80] = "";
+    uint32_t* fm_words = NULL;        // one DMA block: a field
+    double    fm_card_t0 = 0.0;
     uint8_t null_pkt[188];
     memset(null_pkt, 0xFF, sizeof(null_pkt));
     null_pkt[0] = 0x47; null_pkt[1] = 0x1F; null_pkt[2] = 0xFF; null_pkt[3] = 0x10;
@@ -1631,6 +1775,7 @@ static void* tx_mod_thread(void* arg) {
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
+    int64_t  mux_hold_ns = 0;     // narrow channels: how far ahead of the air the packets are taken (mux_set_hold)
     static AuxCard tx_card;       // the test card file, played at its own speed (dvbt_aux.h)
     int      card_on = 0;         // it could be loaded; else the file goes out packet by packet (f_ts)
     int64_t  card_slot = 0;       // output packets since key-up
@@ -1837,7 +1982,7 @@ static void* tx_mod_thread(void* arg) {
             }
             pthread_mutex_unlock(&d->ring.mtx);
             should_key = has_data || prekey;
-            if (!should_key && feed_key_recent(idle_s)) {
+            if (!should_key && g_tx_standard < 2 && feed_key_recent(idle_s)) {
                 // A remote receiver that is allowed to key has a signal (doc/dvbt_repeater.md, "Remote
                 // receivers"): its program is a service of the multiplex, so this needs mux mode.
                 pthread_mutex_lock(&g_mux.lock);
@@ -1892,6 +2037,14 @@ static void* tx_mod_thread(void* arg) {
                          "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
                 pthread_mutex_unlock(&d->lock);
             }
+            if (!should_key && (fm_open || fm_big)) {
+                if (fm_open) fm_src_close(&fm);
+                if (f_ts) { fclose(f_ts); f_ts = NULL; }
+                fm_open = fm_big = 0;
+                pthread_mutex_lock(&d->lock);
+                memset(&g_fm_st, 0, sizeof(g_fm_st));
+                pthread_mutex_unlock(&d->lock);
+            }
             if (!should_key) {
                 // every way off the air ends here (stop, deadman, time-out, underrun, end of input)
                 if (!disarmed) rf_tx_restore_duplex_clock();
@@ -1899,6 +2052,12 @@ static void* tx_mod_thread(void* arg) {
                 nanosleep(&slp, NULL);
                 continue;
             }
+        }
+
+        if (restart && !out_open) {              // other settings or another source
+            if (fm_open) fm_src_close(&fm);
+            if ((fm_open || fm_big) && f_ts) { fclose(f_ts); f_ts = NULL; }
+            fm_open = fm_big = 0;
         }
 
         // Transition OFF -> ON AIR (no bare carrier: stay muted until FPGA confirms modulation!)
@@ -1912,12 +2071,86 @@ static void* tx_mod_thread(void* arg) {
             fec_c = d->fec_code;
             gi = d->gi_sel;
             mod_c = d->mod_code;
+            fm_on = g_tx_standard >= 2 ? g_tx_standard - 1 : 0;       // 1 = FM ATV, 2 = AM ATV
+            if (fm_on) { fm_set = g_fm; am_set = g_am; }
             pthread_mutex_unlock(&d->lock);
             if (freq < 70.0 || freq > 6000.0) continue;
+            if (fm_on == 2) {
+                fm_set.pal = am_set.pal;
+                atv = "AM ATV";
+                snprintf(atv_set, sizeof(atv_set), "%s, %s, %s", am_set.pal ? "PAL" : "NTSC", am_set.dsb ? "both sidebands" : "vestigial sideband", am_set.sound ? "with sound" : "no sound");
+            } else if (fm_on) {
+                atv = "FM ATV";
+                snprintf(atv_set, sizeof(atv_set), "%s, %.3g MHz deviation, sound %.3g MHz", fm_set.pal ? "PAL" : "NTSC", fm_set.dev_mhz, fm_set.sound_mhz);
+            }
+            if (fm_open && (!fm_on || fm.pal != fm_set.pal)) {
+                fm_src_close(&fm);
+                fm_open = 0;
+                if (f_ts) { fclose(f_ts); f_ts = NULL; }
+            }
+            // FM ATV: the board decodes the pictures. It keys when the first ones are there, and not at all when they
+            // are too large for it. Without any input (pre-key, netmode, manual start) it sends colour bars.
+            if (fm_on) {
+                char why[200] = "";
+                const char* bin = ffmpeg_bin();
+                int fatal = 1, st = FM_WAIT;
+                if (!(fm_on == 2 ? tx_fpga_has_am(d->fpga) : tx_fpga_has_fm(d->fpga))) snprintf(why, sizeof(why), "Error: this FPGA bitstream has no %s transmitter; update the bitstream", atv);
+                else if (!bin) snprintf(why, sizeof(why), "Error: %s needs ffmpeg on the board", atv);
+                else if (!fm_open && !fm_big && fm_src_open(&fm, bin, fm_set.pal) != 0) snprintf(why, sizeof(why), "Error: not enough memory for %s", atv);
+                else {
+                    if (!fm_big) fm_open = 1;
+                    if (is_file && !f_ts && !fm_big) {
+                        char used[540];
+                        f_ts = fopen(fpath, "rb");
+                        if (!f_ts) snprintf(why, sizeof(why), "Error: cannot open %.120s", fpath);
+                        else if (aux_card_load_fit(&tx_card, fpath, FM_TS_BPS, used, sizeof(used)) != 0)
+                            snprintf(why, sizeof(why), "Error: this test card cannot be played in %s (more than %d Mbit/s, or damaged)", atv, FM_TS_BPS / 1000000);
+                        card_slot = 0;
+                        fm_card_t0 = now_sec();
+                    }
+                    if (!why[0]) {
+                        fatal = 0;
+                        if (fm_big) ts_ring_trim_newest(&d->ring, 0);
+                        else { fm_take_input(d, &fm, is_file ? &tx_card : NULL, fm_card_t0, &card_slot, 0); st = fm_src_state(&fm); }
+                        if (st == FM_TOO_BIG) {
+                            fprintf(stderr, "[fm] input %dx%d is too large: not transmitted\n", fm.in_w, fm.in_h);
+                            fm_src_close(&fm);               // no processor time for it; looked at again after a pause in the input
+                            fm_open = 0;
+                            fm_big = 1;
+                            pthread_mutex_lock(&d->lock);
+                            g_fm_st.too_big = 1;
+                            pthread_mutex_unlock(&d->lock);
+                        }
+                        pthread_mutex_lock(&d->ring.mtx);
+                        int live = is_file || now_sec() - d->ring.last_rx_time < 2.0;
+                        pthread_mutex_unlock(&d->ring.mtx);
+                        if (fm_big) snprintf(why, sizeof(why), "%s: the pictures of the input are too large (%dx%d); send 720x%d", atv, g_fm_st.w, g_fm_st.h, fm_set.pal ? 576 : 480);
+                        else if (st != FM_READY && live) snprintf(why, sizeof(why), "%s: waiting for the first picture of the input", atv);
+                    }
+                }
+                if (why[0]) {
+                    if (fatal) {
+                        if (fm_open) fm_src_close(&fm);
+                        fm_open = 0;
+                        if (f_ts) { fclose(f_ts); f_ts = NULL; }
+                        rf_tx_restore_duplex_clock();
+                    }
+                    pthread_mutex_lock(&d->lock);
+                    if (fatal) d->want_run = 0;
+                    d->keying = 0;
+                    snprintf(d->status_msg, sizeof(d->status_msg), "%.159s", why);
+                    pthread_mutex_unlock(&d->lock);
+                    struct timespec slp = {0, fm_big ? 50000000L : 5000000L};
+                    nanosleep(&slp, NULL);
+                    continue;
+                }
+                if (!fm_words) fm_words = (uint32_t*)malloc(fm_field_words(1) * sizeof(uint32_t));
+                if (!fm_words) continue;
+            }
             // 3..8 MHz run the FPGA core at 1x (one iq_clk per output sample). Bitstreams without
             // CAP_VER bit 5 cannot sustain that rate (IFFT pipeline too shallow): they underrun
             // and auto-mute at once, so refuse with a clear reason instead of keying up.
-            if (d->fpga && d->fpga->regs && !dvbt_bw_uses_interp3(bw) && !(d->fpga->cap_ver & 0x20U)) {
+            if (!fm_on && d->fpga && d->fpga->regs && !dvbt_bw_uses_interp3(bw) && !(d->fpga->cap_ver & 0x20U)) {
                 rf_tx_restore_duplex_clock();
                 pthread_mutex_lock(&d->lock);
                 d->want_run = 0;
@@ -1951,7 +2184,7 @@ static void* tx_mod_thread(void* arg) {
                     if (t2rc == -9)
                         snprintf(d->status_msg, sizeof(d->status_msg), "Error: this FPGA bitstream has no DVB-T2 mode; update the bitstream");
                     else if (t2rc == -10)
-                        snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 at %.2g MHz is too wide for this board; use 1 to 8 MHz", bw);
+                        snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 at %.3g MHz is not possible with this board and bitstream", bw);
                     else
                         snprintf(d->status_msg, sizeof(d->status_msg), "Error: DVB-T2 mode not usable (%s %s GI %s, code %d)",
                                  t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), gi_sel_to_str(gi), t2rc);
@@ -1965,7 +2198,9 @@ static void* tx_mod_thread(void* arg) {
             d->keyup_t0 = (!is_file && vox && !d->keyup_prekey && d->ring.first_rx_time > 0.0)
                           ? d->ring.first_rx_time : now_sec();
             pthread_mutex_unlock(&d->ring.mtx);
-            if (is_file) {
+            if (fm_on) {
+                // the input is with the decoder already
+            } else if (is_file) {
                 f_ts = fopen(fpath, "rb");
                 if (!f_ts) {
                     pthread_mutex_lock(&d->lock);
@@ -2020,19 +2255,22 @@ static void* tx_mod_thread(void* arg) {
             rf_unmuted = 0;
             retune_mute_batches = 0;
             pthread_mutex_lock(&g_mux.lock);
-            mux_on = g_mux.enabled;
+            mux_on = g_mux.enabled && !fm_on;      // FM ATV carries one program
             pthread_mutex_unlock(&g_mux.lock);
             mux_t0 = 0; mux_k = 0;
             if (mux_on) fprintf(stderr, "[mux] key-up in mux mode (%d services)\n", mux_enabled_count(&g_mux));
 
             // 1. Tune clock/LO while muted BEFORE enabling FPGA so divclk is stable
+            g_tx_fm_live = fm_on;
             rf_tx_prepare_muted(freq, bw);
 
             // 2. Latch the RF port, then enable FPGA TX core (cleanly resets IFFT and loads mod_sel / fec / gi / gain)
-            int use_hw_tx_fec = !t2_on && tx_fpga_has_hw_fec(d->fpga);
+            int use_hw_tx_fec = !t2_on && !fm_on && tx_fpga_has_hw_fec(d->fpga);
             g_tx_t2_live = t2_on;
             g_tx_port_live = tx_rf_port_active(d->fpga);
-            tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), fec_c, mod_c, gn, use_hw_tx_fec);
+            if (fm_on) {
+                if (tx_fpga_enable_fm(d->fpga, &fm_set, fm_on == 2 ? &am_set : NULL) != 0) fprintf(stderr, "[tx_fpga] the %s core does not start\n", atv);
+            } else tx_fpga_enable(d->fpga, gi, dvbt_bw_uses_interp3(bw), tx_cic_bits(bw), fec_c, mod_c, gn, use_hw_tx_fec);
             und_win_base = 0;
             und_win_t0 = 0.0;
             memset(&g_tx_wd, 0, sizeof(g_tx_wd));
@@ -2044,7 +2282,10 @@ static void* tx_mod_thread(void* arg) {
             if (want_syms > 68) want_syms = 68;
             uint32_t blk_bytes;
             uint32_t dma_blocks = 3;
-            if (t2_on) {
+            if (fm_on) {
+                batch_target = fm_set.pal ? 288 : 240;          // lines of a field
+                blk_bytes = fm_field_words(fm_set.pal) * (uint32_t)sizeof(uint32_t);
+            } else if (t2_on) {
                 // DVB-T2 symbol mode: the word stream is cut into blocks wherever they fall
                 batch_target = (int)(t2_blk_words / DVBT2_SYMWORD_SYM_WORDS);
                 if (batch_target < 1) batch_target = 1;
@@ -2064,11 +2305,23 @@ static void* tx_mod_thread(void* arg) {
                 batch_target = want_syms;
                 blk_bytes = (uint32_t)(want_syms * cur_sym_words * (int)sizeof(uint32_t));
             }
+            // A narrow channel takes the packets of a T2 frame, or of a DMA block, in one go and up to seconds ahead
+            mux_hold_ns = 0;
+            if (!fm_on && dvbt_narrow_find(bw)) {
+                double burst_s = t2_on ? (double)dvbt2_mod_cfg_frame_samples(&t2.f->cfg) / dvbt2_mod_fs_hz(bw)
+                               : use_hw_tx_fec ? (double)batch_target * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)
+                               : (double)batch_target / (dvbt_bw_exact_mhz(bw) * (8000000.0 / 7.0) / (2048.0 + (double)gi_samps[gi & 3]));
+                double queued = (double)dma_blocks * (t2_on ? (double)t2_blk_words / (double)t2.frame_words : 1.0);
+                mux_hold_ns = (int64_t)(1e9 * (burst_s * (1.0 + queued) + MUX_NB_SI_SLOTS * 1504.0 / (double)dvbt_muxrate_bps(bw, fec_c, gi, mod_c)));
+            }
+            mux_set_hold(&g_mux, mux_hold_ns);
             if (iio_dma_open_ch(&tx_dma, "cf-ad9361-dds-core-lpc", 1, blk_bytes, dma_blocks,
                                 g_tx_port_live == 2 ? 2 : 0) == 0) {
                 use_direct_dma = 1;
                 out_open = 1;
-                if (t2_on) {
+                if (fm_on) {
+                    fprintf(stderr, "[tx_dma] %s line records: %u x %u B/blk, %s\n", atv, tx_dma.num_blocks, tx_dma.block_size, atv_set);
+                } else if (t2_on) {
                     fprintf(stderr, "[tx_dma] DVB-T2 symbol mode DMA active: %u x %u B/blk, %s %s, %d+%d symbols and %d FEC blocks per T2 frame, TS %d bit/s\n",
                             tx_dma.num_blocks, tx_dma.block_size, t2_mod_str(t2.f->cfg.plp_mod), t2_cod_str(t2.f->cfg.plp_cod),
                             DVBT2_N_P2, t2.f->cfg.data_symbols, t2.f->cfg.fec_blocks, dvbt_muxrate_bps(bw, fec_c, gi, mod_c));
@@ -2099,8 +2352,10 @@ static void* tx_mod_thread(void* arg) {
             d->keying = 0;
             snprintf(d->dma_mode, sizeof(d->dma_mode), "%s", use_direct_dma ? "direct_mmap" : "iio_writedev");
             d->dma_block_syms = batch_target;
-            snprintf(d->status_msg, sizeof(d->status_msg),
-                     "ON AIR %.3f MHz (%.2g MHz, %s%s %s GI %s, %s)",
+            if (fm_on) snprintf(d->status_msg, sizeof(d->status_msg), "ON AIR %.3f MHz (%s %s, %s)",
+                                freq, atv, atv_set, is_file ? "SD Test Card" : "Live TS");
+            else snprintf(d->status_msg, sizeof(d->status_msg),
+                     "ON AIR %.3f MHz (%.3g MHz, %s%s %s GI %s, %s)",
                      freq, bw, t2_on ? "DVB-T2 " : "", t2_on ? t2_mod_str(t2.f->cfg.plp_mod) : mod_code_to_str(mod_c),
                      t2_on ? t2_cod_str(t2.f->cfg.plp_cod) : fec_code_to_str(fec_c), gi_sel_to_str(gi),
                      is_file ? "SD Test Card" : "Live TS");
@@ -2117,8 +2372,10 @@ static void* tx_mod_thread(void* arg) {
             (void)sysfs_write_str("out_altvoltage1_TX_LO_frequency", fbuf);
             retune_mute_batches = 3; // ~45 ms PLL lock settle while muted
             pthread_mutex_lock(&d->lock);
-            snprintf(d->status_msg, sizeof(d->status_msg),
-                     "ON AIR %.3f MHz (%.2g MHz, %s%s %s GI %s, %s)",
+            if (fm_on) snprintf(d->status_msg, sizeof(d->status_msg), "ON AIR %.3f MHz (%s %s, %s)",
+                                freq, atv, atv_set, is_file ? "SD Test Card" : "Live TS");
+            else snprintf(d->status_msg, sizeof(d->status_msg),
+                     "ON AIR %.3f MHz (%.3g MHz, %s%s %s GI %s, %s)",
                      freq, bw, t2_on ? "DVB-T2 " : "", t2_on ? t2_mod_str(t2.f->cfg.plp_mod) : mod_code_to_str(mod_c),
                      t2_on ? t2_cod_str(t2.f->cfg.plp_cod) : fec_code_to_str(fec_c), gi_sel_to_str(gi),
                      is_file ? "SD Test Card" : "Live TS");
@@ -2152,18 +2409,20 @@ static void* tx_mod_thread(void* arg) {
             pkts_since_sdt = 400; // emit updated SDT right away
         }
 
-        // Fill ONE batch (16 syms = 14.8 ms direct DMA @ 2 MHz, or 34 syms @ 6 MHz/fallback) and push
+        // Fill ONE batch (FM ATV: a field) (16 syms = 14.8 ms direct DMA @ 2 MHz, or 34 syms @ 6 MHz/fallback) and push
         uint8_t pkt[188];
         int frame_done = 0;
         while (!frame_done && !g_stop) {
             int got_pkt = 0;
-            if (mux_on) {
+            if (fm_on) {
+                // the packets go to the picture decoder, below
+            } else if (mux_on) {
                 // CBR slot clock (re-anchored if it ever drifts far from real time)
                 int mr = dvbt_muxrate_bps(bw, fec_c, gi, mod_c);
                 int64_t now_ns = mux_now_ns();
                 if (!mux_t0) { mux_t0 = now_ns + 30000000LL; mux_k = 0; }
                 int64_t t_slot = mux_t0 + (int64_t)((double)mux_k * 1504.0e9 / (double)(mr > 0 ? mr : 1));
-                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL) {
+                if (t_slot < now_ns - 300000000LL || t_slot > now_ns + 1000000000LL + mux_hold_ns) {
                     fprintf(stderr, "[mux] slot clock re-anchored (%.0f ms off)\n", (double)(t_slot - now_ns) / 1e6);
                     mux_t0 = now_ns + 30000000LL; mux_k = 0; t_slot = mux_t0;
                 }
@@ -2190,7 +2449,7 @@ static void* tx_mod_thread(void* arg) {
             } else {
                 got_pkt = ts_ring_pop(&d->ring, pkt);
             }
-            if (got_pkt == 2) {
+            if (fm_on || got_pkt == 2) {
                 // mux mode: the multiplexer produced this packet (PSI/SI, media or null)
             } else if (got_pkt && pkt[0] == 0x47) {
                 uint16_t pid = (uint16_t)(((pkt[1] & 0x1F) << 8) | pkt[2]);
@@ -2213,14 +2472,23 @@ static void* tx_mod_thread(void* arg) {
                     pkts_since_sdt++;
                 }
             }
-            tap_push(pkt);                          // GET /stream.ts: the output as transmitted
-            codec_sniff_pkt(&g_tx_codec, pkt);      // status: video codec of the program(s) on air
-            int use_hw_tx_fec = !t2_on && tx_fpga_has_hw_fec(d->fpga);
+            if (!fm_on) {
+                tap_push(pkt);                      // GET /stream.ts: the output as transmitted
+                codec_sniff_pkt(&g_tx_codec, pkt);  // status: video codec of the program(s) on air
+            }
+            int use_hw_tx_fec = !t2_on && !fm_on && tx_fpga_has_hw_fec(d->fpga);
             int push_ready = 0;
             uint32_t push_bytes = 0;
             const void* push_buf = batch;
             int ns = 0;
-            if (t2_on) {
+            if (fm_on) {
+                fm_take_input(d, &fm, is_file ? &tx_card : NULL, fm_card_t0, &card_slot, 1);
+                fm_src_field(&fm, fm_words);
+                push_buf = fm_words;
+                push_bytes = fm_field_words(fm_set.pal) * (uint32_t)sizeof(uint32_t);
+                push_ready = 1;
+                ns = 1;
+            } else if (t2_on) {
                 // DVB-T2: nothing until the packet that completes a T2 frame, then the whole frame.
                 // One pass of the loop below per DMA block it fills; the rest waits in t2_batch.
                 if (dvbt2_mod_feed_ts(&t2, pkt)) ns = (int)((t2_fill + dvbt2_mod_avail(&t2)) / t2_blk_words);
@@ -2250,7 +2518,7 @@ static void* tx_mod_thread(void* arg) {
                         push_bytes = t2_blk_words * (uint32_t)sizeof(uint32_t);
                         t2_fill = 0;
                     }
-                } else if (!use_hw_tx_fec) {
+                } else if (!use_hw_tx_fec && !fm_on) {
                     memcpy(&batch[batch_syms * cur_sym_words],
                            &sym_tmp[s * cur_sym_words],
                            (size_t)cur_sym_words * sizeof(uint32_t));
@@ -2282,7 +2550,7 @@ static void* tx_mod_thread(void* arg) {
                             volatile uint32_t* r = d->fpga->regs;
                             char dt[200];
                             snprintf(dt, sizeof(dt), "No signal from the modulator for %.1f s (%u symbols sent, %u underruns, status 0x%08x, %u blocks queued): %s",
-                                     t_now - g_tx_wd.t, r[TX_REG_SYM_COUNT], r[TX_REG_UNDERRUNS], r[TX_REG_STATUS], tx_dma.tx_queued,
+                                     t_now - g_tx_wd.t, tx_fpga_sent(d->fpga), tx_fpga_underruns(d->fpga), fm_on && d->fpga->fm ? d->fpga->fm[FMTX_REG_STATUS / 4] : r[TX_REG_STATUS], tx_dma.tx_queued,
                                      stall_quit ? "stopped" : "restarting");
                             fprintf(stderr, "[tx] %s\n", dt);
                             dvbt_access_log("local", "system", "system", "TX_STALL", dt);
@@ -2352,7 +2620,7 @@ static void* tx_mod_thread(void* arg) {
 
                     // Unmute RF only after FPGA confirms modulated symbols are active (no bare carrier!)
                     if (!rf_unmuted && still_ok) {
-                        int fpga_mod = (!d->fpga || !d->fpga->regs) || (d->fpga->regs[TX_REG_STATUS] & 1U);
+                        int fpga_mod = (!d->fpga || !d->fpga->regs) || tx_fpga_modulating(d->fpga);
                         if (fpga_mod) {
                             rf_tx_set_atten(cur_att);
                             rf_unmuted = 1;
@@ -2363,7 +2631,7 @@ static void* tx_mod_thread(void* arg) {
                                     now_sec(), d->keyup_ms, d->keyup_prekey ? "pre-key start" : "first input",
                                     (unsigned long long)(d->ring.total_in_pkts - prekey_in0));
                             retune_mute_batches = 0;
-                            und_win_base = (d->fpga && d->fpga->regs) ? d->fpga->regs[TX_REG_UNDERRUNS] : 0;
+                            und_win_base = (d->fpga && d->fpga->regs) ? tx_fpga_underruns(d->fpga) : 0;
                             und_win_t0 = now_sec();
                         }
                     } else if (retune_mute_batches > 0 && still_ok) {
@@ -2374,7 +2642,7 @@ static void* tx_mod_thread(void* arg) {
 
                     // Sustained FPGA underrun auto-mute safety interlock (sliding 10 s window: >=15 underruns)
                     if (rf_unmuted && d->fpga && d->fpga->regs) {
-                        uint32_t u_now = d->fpga->regs[TX_REG_UNDERRUNS];
+                        uint32_t u_now = tx_fpga_underruns(d->fpga);
                         double t_now = now_sec();
                         if ((t_now - und_win_t0) >= 10.0) {
                             und_win_base = u_now;
@@ -2414,6 +2682,7 @@ static void* tx_mod_thread(void* arg) {
     tx_fpga_disable(d->fpga);
     stop_tx_output(&use_direct_dma, &tx_dma, &wfd, &wpid);
     if (f_ts) fclose(f_ts);
+    if (fm_open) fm_src_close(&fm);
     return NULL;
 }
 
@@ -2538,17 +2807,26 @@ static void sanitize_rtmp_key(const char* in, char* out, size_t out_sz) {
     if (out && out_sz > 0) out[j] = '\0';
 }
 
+// d->lock held. The end of a transmission that was started with more IQ gain than the saved one
+static void iq_gain_restore_locked(TxDaemon* d) {
+    if (d->iq_gain_db == d->iq_gain_saved) return;
+    d->iq_gain_db  = d->iq_gain_saved;
+    d->tx_gain_q12 = iq_gain_db_to_q12(d->iq_gain_db); fm_att_from_gain(d->iq_gain_db);
+}
+
 static void tx_rf_prefs_save(const TxDaemon* d) {
-    char buf[512];
+    char buf[768];
     const char* rk = d->rtmp_key;
     int n = snprintf(buf, sizeof(buf),
                      "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d,"
-                     "\"standard\":\"%s\",\"t2_mod\":%d,\"t2_cod\":%d,\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,\"bw_mhz\":%.2g}\n",
-                     d->atten_db, d->iq_gain_db, rk,
+                     "\"standard\":\"%s\",\"t2_mod\":%d,\"t2_cod\":%d,\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,\"bw_mhz\":%.3g,"
+                     "\"fm_pal\":%d,\"fm_emphasis\":%d,\"fm_inverted\":%d,\"fm_dev\":%.3f,\"fm_sound\":%.3f,\"fm_sound_dev\":%.1f,\"am_pal\":%d,\"am_dsb\":%d,\"am_sound\":%d}\n",
+                     d->atten_db, d->iq_gain_saved, rk,
                      g_tx_rf_port == 2 ? 2 : 1,
                      (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
                      d->deadman_sec, d->max_tx_sec,
-                     g_tx_standard == 1 ? "dvbt2" : "dvbt", g_t2_mod, g_t2_cod, g_t2_pp, g_t2_frame_ms, g_t2_ti, d->bw_mhz);
+                     tx_std_str(g_tx_standard), g_t2_mod, g_t2_cod, g_t2_pp, g_t2_frame_ms, g_t2_ti, d->bw_mhz,
+                     g_fm.pal, g_fm.emphasis, g_fm.inverted, g_fm.dev_mhz, g_fm.sound_mhz, g_fm.sound_dev_khz, g_am.pal, g_am.dsb, g_am.sound);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0600, buf, (size_t)n);
     }
@@ -2558,20 +2836,35 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     FILE* f = fopen("/boot/dvbt/tx_rf.json", "r");
     if (!f) f = fopen("/tmp/dvbt_tx_rf.json", "r");
     if (!f) return;
-    char buf[512] = {0};
+    char buf[768] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
     {
         char std_s[12] = "";
         double v;
-        if (json_get_str(buf, "standard", std_s, sizeof(std_s)) == 0) g_tx_standard = !strcmp(std_s, "dvbt2");
+        if (json_get_str(buf, "standard", std_s, sizeof(std_s)) == 0) g_tx_standard = !strcmp(std_s, "dvbt2") ? 1 : !strcmp(std_s, "fmatv") ? 2 : !strcmp(std_s, "amatv") ? 3 : 0;
+        if ((g_tx_standard == 2 && !tx_fpga_has_fm(d->fpga)) || (g_tx_standard == 3 && !tx_fpga_has_am(d->fpga))) {
+            fprintf(stderr, "[tx] %s ATV is saved, but this FPGA bitstream does not have it: DVB-T\n", g_tx_standard == 3 ? "AM" : "FM");
+            g_tx_standard = 0;
+        }
+        FmSet fs = g_fm;
+        if (json_get_double(buf, "fm_pal", &v) == 0) fs.pal = v == 1.0;
+        if (json_get_double(buf, "fm_emphasis", &v) == 0) fs.emphasis = v == 1.0;
+        if (json_get_double(buf, "fm_inverted", &v) == 0) fs.inverted = v == 1.0;
+        if (json_get_double(buf, "fm_dev", &v) == 0) fs.dev_mhz = v;
+        if (json_get_double(buf, "fm_sound", &v) == 0) fs.sound_mhz = v;
+        if (json_get_double(buf, "fm_sound_dev", &v) == 0) fs.sound_dev_khz = v;
+        if (fm_set_valid(&fs)) g_fm = fs;
+        if (json_get_double(buf, "am_pal", &v) == 0) g_am.pal = v == 1.0;
+        if (json_get_double(buf, "am_dsb", &v) == 0) g_am.dsb = v == 1.0;
+        if (json_get_double(buf, "am_sound", &v) == 0) g_am.sound = v == 1.0;
         if (g_tx_standard == 1 && !tx_fpga_has_t2(d->fpga)) {
             fprintf(stderr, "[tx] DVB-T2 is saved, but this FPGA bitstream does not have it: DVB-T\n");
             g_tx_standard = 0;
         }
         // DVB-T starts at 2 MHz, as it always has
-        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && v >= 0.95 && t2_bw_live(v)) d->bw_mhz = normalize_bw_mhz(v);
+        if (g_tx_standard == 1 && json_get_double(buf, "bw_mhz", &v) == 0 && t2_bw_live(v = dvbt_narrow_saved(v))) d->bw_mhz = normalize_bw_mhz(v);
         if (json_get_double(buf, "t2_mod", &v) == 0 && v >= 0.0 && v <= 3.0) g_t2_mod = (int)v;
         if (json_get_double(buf, "t2_cod", &v) == 0 && v >= 0.0 && v <= 7.0) g_t2_cod = (int)v;
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
@@ -2588,8 +2881,8 @@ static void tx_rf_prefs_load(TxDaemon* d) {
     if (json_get_double(buf, "iq_gain_db", &iqg) == 0) {
         if (iqg < -12.0) iqg = -12.0;
         if (iqg > 20.0)  iqg = 20.0;
-        d->iq_gain_db  = iqg;
-        d->tx_gain_q12 = iq_gain_db_to_q12(iqg);
+        d->iq_gain_db  = d->iq_gain_saved = iqg;
+        d->tx_gain_q12 = iq_gain_db_to_q12(iqg); fm_att_from_gain(iqg);
     }
     if (json_get_str(buf, "rtmp_key", rk, sizeof(rk)) == 0 && rk[0]) {
         sanitize_rtmp_key(rk, d->rtmp_key, sizeof(d->rtmp_key));
@@ -2689,7 +2982,7 @@ static int presets_parse_array(const char* body, const char* key, DvbtPreset* ds
         pr.freq_mhz = fm;
 
         double bw = 2.0;
-        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && bw >= 1.0 && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
+        if (json_get_double(obuf, "bw_mhz", &bw) == 0 && ((bw = dvbt_narrow_saved(bw)) >= 1.0 || tx_bw_narrow_ok(bw)) && bw <= 8.0) pr.bw_mhz = normalize_bw_mhz(bw);
         else pr.bw_mhz = (strcmp(key, "rx") == 0) ? 6.0 : 2.0;
 
         char fec_raw[16] = "";
@@ -2745,14 +3038,14 @@ static size_t presets_build_json_locked(char* out, size_t sz) {
     for (int i = 0; i < g_rx_preset_cnt && pos + 200 < sz; ++i) {
         const DvbtPreset* p = &g_rx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d}",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel);
     }
     pos += (size_t)snprintf(out + pos, sz - pos, "],\"tx\":[");
     for (int i = 0; i < g_tx_preset_cnt && pos + 320 < sz; ++i) {
         const DvbtPreset* p = &g_tx_presets[i];
         pos += (size_t)snprintf(out + pos, sz - pos,
-                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\","
+                                "%s{\"label\":\"%s\",\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"modulation\":\"%s\","
                                 "\"standard\":\"%s\"",
                                 (i > 0) ? "," : "", p->label, p->freq_mhz, p->bw_mhz, p->fec_rate, p->gi_sel,
                                 p->modulation[0] ? p->modulation : "QPSK", p->t2 ? "dvbt2" : "dvbt");
@@ -3614,10 +3907,69 @@ static int repeater_config_json(Mux* m, char* out, size_t sz) {
     return n;
 }
 
-static int tx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, -1 = neither
+static int tx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, 2 = FM ATV, 3 = AM ATV, -1 = none of them
+    if (!strcasecmp(s, "amatv") || !strcasecmp(s, "am-atv")) return 3;
+    if (!strcasecmp(s, "fmatv") || !strcasecmp(s, "fm-atv")) return 2;
     if (!strcasecmp(s, "dvbt") || !strcasecmp(s, "dvb-t")) return 0;
     if (!strcasecmp(s, "dvbt2") || !strcasecmp(s, "dvb-t2")) return 1;
     return -1;
+}
+
+// The fm_... fields of a request over the settings in *s. -1: one of them is not valid.
+static int fm_set_parse(const char* b, FmSet* s) {
+    char v[16] = "";
+    if (json_get_str(b, "fm_line_standard", v, sizeof(v)) == 0) {
+        if (!strcasecmp(v, "ntsc")) s->pal = 0; else if (!strcasecmp(v, "pal")) s->pal = 1; else return -1;
+    }
+    if (json_get_str(b, "fm_polarity", v, sizeof(v)) == 0) {
+        if (!strcasecmp(v, "normal")) s->inverted = 0; else if (!strcasecmp(v, "inverted")) s->inverted = 1; else return -1;
+    }
+    if (strstr(b, "\"fm_video_emphasis\"") && json_get_bool(b, "fm_video_emphasis", &s->emphasis) != 0) return -1;
+    (void)json_get_double(b, "fm_deviation_mhz", &s->dev_mhz);
+    (void)json_get_double(b, "fm_sound_mhz", &s->sound_mhz);
+    (void)json_get_double(b, "fm_sound_deviation_khz", &s->sound_dev_khz);
+    return fm_set_valid(s) ? 0 : -1;
+}
+static int am_set_parse(const char* b, AmSet* s) {      // likewise, am_...
+    char v[16] = "";
+    if (json_get_str(b, "am_line_standard", v, sizeof(v)) == 0) {
+        if (!strcasecmp(v, "ntsc")) s->pal = 0; else if (!strcasecmp(v, "pal")) s->pal = 1; else return -1;
+    }
+    if (json_get_str(b, "am_sideband", v, sizeof(v)) == 0) {
+        if (!strcasecmp(v, "vsb")) s->dsb = 0; else if (!strcasecmp(v, "dsb")) s->dsb = 1; else return -1;
+    }
+    if (strstr(b, "\"am_sound\"") && json_get_bool(b, "am_sound", &s->sound) != 0) return -1;
+    return 0;
+}
+#define AM_MODE_ERR "{\"ok\":false,\"code\":\"bad_mode\",\"error\":\"This AM ATV setting is not available (GET /api/tx/modes?standard=amatv lists them).\"}"
+#define AM_UNSUPPORTED_ERR "{\"ok\":false,\"code\":\"am_unsupported\",\"am_supported\":false,\"error\":\"This FPGA bitstream has no AM ATV transmitter.\"}"
+#define BAD_STANDARD_ERR "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt, dvbt2, fmatv or amatv.\"}"
+#define FM_MODE_ERR "{\"ok\":false,\"code\":\"bad_mode\",\"error\":\"This FM ATV setting is not available (GET /api/tx/modes?standard=fmatv lists them).\"}"
+#define FM_UNSUPPORTED_ERR "{\"ok\":false,\"code\":\"fm_unsupported\",\"fm_supported\":false,\"error\":\"This FPGA bitstream has no FM ATV transmitter.\"}"
+
+// The object "fm" of the standard and status replies. d->lock held.
+static const char* fm_json(const TxDaemon* d, char* out, size_t sz) {
+    const TxFpga* f = d->fpga;
+    snprintf(out, sz,
+             "{\"supported\":%s,\"line_standard\":\"%s\",\"deviation_mhz\":%.3g,\"sound_mhz\":%.3g,\"sound_deviation_khz\":%.3g,"
+             "\"video_emphasis\":%s,\"polarity\":\"%s\",\"width_mhz\":%.1f,\"max_width\":720,\"max_height\":%d,"
+             "\"picture_width\":%d,\"picture_height\":%d,\"pictures\":%llu,\"repeated\":%llu,\"skipped\":%llu,\"missed_lines\":%u,\"error\":\"%s\"}",
+             tx_fpga_has_fm(f) ? "true" : "false", g_fm.pal ? "pal" : "ntsc", g_fm.dev_mhz, g_fm.sound_mhz, g_fm.sound_dev_khz,
+             g_fm.emphasis ? "true" : "false", g_fm.inverted ? "inverted" : "normal", fm_width_mhz(&g_fm), g_fm.pal ? 576 : 480,
+             g_fm_st.w, g_fm_st.h, g_fm_st.pics, g_fm_st.repeat, g_fm_st.skip,
+             tx_fpga_has_fm(f) ? f->fm[FMTX_REG_MISSED / 4] : 0U, g_fm_st.too_big ? "picture_size" : "");
+    return out;
+}
+
+// The object "am" of the same replies. d->lock held.
+static const char* am_json(const TxDaemon* d, char* out, size_t sz) {
+    const int on = g_tx_standard == 3;
+    snprintf(out, sz, "{\"supported\":%s,\"line_standard\":\"%s\",\"sideband\":\"%s\",\"sound\":%s,\"sound_mhz\":%.3g,\"width_mhz\":%.3g,\"max_width\":720,\"max_height\":%d,"
+             "\"picture_width\":%d,\"picture_height\":%d,\"pictures\":%llu,\"repeated\":%llu,\"skipped\":%llu,\"error\":\"%s\"}",
+             tx_fpga_has_am(d->fpga) ? "true" : "false", g_am.pal ? "pal" : "ntsc", g_am.dsb ? "dsb" : "vsb", g_am.sound ? "true" : "false",
+             am_sound_mhz(g_am.pal), am_width_mhz(&g_am), g_am.pal ? 576 : 480, on ? g_fm_st.w : 0, on ? g_fm_st.h : 0,
+             on ? g_fm_st.pics : 0ULL, on ? g_fm_st.repeat : 0ULL, on ? g_fm_st.skip : 0ULL, on && g_fm_st.too_big ? "picture_size" : "");
+    return out;
 }
 
 // The input standard the receive daemon saved (its RX_STD_FILE): 1 = DVB-T2. It only takes DVB-T2 on a
@@ -3637,14 +3989,16 @@ static int rx_standard_saved(const TxFpga* f) {
 // as they are. All of the request is checked before any of it is applied.
 static void tx_standard_json(TxDaemon* d, char* out, size_t sz) {
     pthread_mutex_lock(&d->lock);
-    int t2 = (g_tx_standard == 1), have = tx_fpga_has_t2(d->fpga);
+    int have = tx_fpga_has_t2(d->fpga), have_fm = tx_fpga_has_fm(d->fpga), have_am = tx_fpga_has_am(d->fpga);
+    char fmj[512], amj[400];
     snprintf(out, sz,
-             "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s],"
-             "\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ","
+             "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s%s%s],"
+             "\"fm_supported\":%s,\"fm\":%s,\"am_supported\":%s,\"am\":%s,\"t2_bandwidths_mhz\":%s,"
              "\"t2_modulation\":\"%s\",\"t2_rate\":\"%s\",\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,"
-             "\"modulation\":\"%s\",\"fec_rate\":\"%s\",\"bw_mhz\":%.2g,\"gi_str\":\"%s\","
+             "\"modulation\":\"%s\",\"fec_rate\":\"%s\",\"bw_mhz\":%.3g,\"gi_str\":\"%s\","
              "\"muxrate_bps\":%d,\"on_air\":%s}",
-             t2 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "",
+             tx_std_str(g_tx_standard), have ? "true" : "false", have ? ",\"dvbt2\"" : "", have_fm ? ",\"fmatv\"" : "", have_am ? ",\"amatv\"" : "",
+             have_fm ? "true" : "false", fm_json(d, fmj, sizeof(fmj)), have_am ? "true" : "false", am_json(d, amj, sizeof(amj)), t2_bw_json(),
              t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod), g_t2_pp, g_t2_frame_ms, g_t2_ti,
              mod_code_to_str(d->mod_code), fec_code_to_str(d->fec_code), d->bw_mhz, gi_sel_to_str(d->gi_sel),
              dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code), d->on_air ? "true" : "false");
@@ -3658,7 +4012,7 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
     *changed = 0;
     int std = (json_get_str(body, "standard", v, sizeof(v)) == 0) ? tx_standard_parse(v) : -1;
     if (std < 0) {
-        snprintf(out, sz, "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}");
+        snprintf(out, sz, BAD_STANDARD_ERR);
         return 400;
     }
     int mod = g_t2_mod, cod = g_t2_cod, pp = g_t2_pp, fms = g_t2_frame_ms, ti = g_t2_ti, bad = 0;
@@ -3668,21 +4022,38 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
     if (json_get_double(body, "t2_frame_ms", &n) == 0) { fms = (int)n; bad |= !(n >= 10.0 && n <= 250.0); }
     if (json_get_double(body, "t2_ti", &n) == 0) { ti = n == 1.0; bad |= !(n == 0.0 || n == 1.0); }
     double bw = -1.0;
-    if (json_get_double(body, "bw_mhz", &bw) == 0) bad |= !(bw >= 0.95 && bw <= 8.05);
+    if (json_get_double(body, "bw_mhz", &bw) == 0) bad |= !((bw >= 0.95 || tx_bw_narrow_ok(bw)) && bw <= 8.05);
     else bw = -1.0;
     int rc = 200;
     pthread_mutex_lock(&d->lock);
     bw = bw < 0.0 ? d->bw_mhz : normalize_bw_mhz(bw);
-    int diff = fabs(bw - d->bw_mhz) > 0.01 || std != g_tx_standard || mod != g_t2_mod || cod != g_t2_cod || pp != g_t2_pp || fms != g_t2_frame_ms || ti != g_t2_ti;
+    FmSet fs = g_fm;
+    int fm_bad = fm_set_parse(body, &fs) != 0;
+    AmSet as = g_am;
+    int am_bad = am_set_parse(body, &as) != 0;
+    int diff = !dvbt_bw_same(bw, d->bw_mhz) || std != g_tx_standard || mod != g_t2_mod || cod != g_t2_cod || pp != g_t2_pp || fms != g_t2_frame_ms || ti != g_t2_ti ||
+               !fm_set_same(&fs, &g_fm) || !am_set_same(&as, &g_am);
     dvbt2_cfg_t c;
     if (bad || (std == 1 && dvbt2_mod_default_cfg(&c, mod, cod, d->gi_sel & 3, pp, bw, (double)fms) != 0)) {
         snprintf(out, sz, "{\"ok\":false,\"code\":\"bad_mode\",\"error\":\"This DVB-T2 mode is not available (GET /api/tx/modes?standard=dvbt2 lists them).\"}");
+        rc = 400;
+    } else if (std == 2 && !tx_fpga_has_fm(d->fpga)) {
+        snprintf(out, sz, FM_UNSUPPORTED_ERR);
+        rc = 409;
+    } else if (std == 3 && !tx_fpga_has_am(d->fpga)) {
+        snprintf(out, sz, AM_UNSUPPORTED_ERR);
+        rc = 409;
+    } else if (fm_bad) {
+        snprintf(out, sz, FM_MODE_ERR);
+        rc = 400;
+    } else if (am_bad) {
+        snprintf(out, sz, AM_MODE_ERR);
         rc = 400;
     } else if (std == 1 && !tx_fpga_has_t2(d->fpga)) {
         snprintf(out, sz, "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 transmit mode.\"}");
         rc = 409;
     } else if (std == 1 && !t2_bw_live(bw)) {
-        snprintf(out, sz, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 transmits at 1, 1.7 and 2 to 8 MHz on this board.\"}");
+        snprintf(out, sz, T2_BW_ERR_FMT, t2_bw_json());
         rc = 409;
     } else if (diff && (d->on_air || d->keying)) {
         snprintf(out, sz, "{\"ok\":false,\"code\":\"on_air\",\"on_air\":true,\"error\":\"Stop transmitting before changing the standard.\"}");
@@ -3695,6 +4066,9 @@ static int tx_standard_post(TxDaemon* d, const char* body, char* out, size_t sz,
         g_t2_pp = pp;
         g_t2_frame_ms = fms;
         g_t2_ti = ti;
+        g_fm = fs;
+        g_am = as;
+        iq_gain_restore_locked(d);
         tx_rf_prefs_save(d);
         *changed = 1;
     }
@@ -3715,14 +4089,22 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     int gi = d->gi_sel & 3;
     int have_t2 = tx_fpga_has_t2(d->fpga), have_v5 = tx_fpga_has_v5(d->fpga);
     pthread_mutex_unlock(&d->lock);
+    int std = g_tx_standard;
+    if (q && (v = strstr(q, "standard=")) != NULL) std = !strncmp(v + 9, "fmatv", 5) ? 2 : !strncmp(v + 9, "amatv", 5) ? 3 : 0;
+    if (std == 3)
+        return snprintf(out, sz, "{\"ok\":true,\"standard\":\"amatv\",\"supported\":%s,\"line_standards\":[\"ntsc\",\"pal\"],\"sidebands\":[\"vsb\",\"dsb\"],"
+                        "\"sound_mhz\":{\"ntsc\":4.5,\"pal\":5.5},\"modes\":[]}", tx_fpga_has_am(d->fpga) ? "true" : "false");
+    if (std == 2)
+        return snprintf(out, sz, "{\"ok\":true,\"standard\":\"fmatv\",\"supported\":%s,\"line_standards\":[\"ntsc\",\"pal\"],\"deviation_mhz\":{\"min\":3,\"max\":8},"
+                        "\"sound_mhz\":[" FM_SOUND_LIST "],\"sound_deviation_khz\":{\"min\":10,\"max\":100},\"modes\":[]}", tx_fpga_has_fm(d->fpga) ? "true" : "false");
     int t2 = (g_tx_standard == 1);
     if (q && (v = strstr(q, "standard=")) != NULL) t2 = (strncmp(v + 9, "dvbt2", 5) == 0 || strncmp(v + 9, "dvb-t2", 6) == 0);
-    if (q && (v = strstr(q, "bw_mhz=")) != NULL) { double b = atof(v + 7); if (b >= 1.0 && b <= 8.0) bw = normalize_bw_mhz(b); }
+    if (q && (v = strstr(q, "bw_mhz=")) != NULL) { double b = atof(v + 7); if ((b >= 1.0 || tx_bw_narrow_ok(b)) && b <= 8.0) bw = normalize_bw_mhz(b); }
     if (q && (v = strstr(q, "gi_sel=")) != NULL && v[7] >= '0' && v[7] <= '3') gi = v[7] - '0';
-    int n = snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"bw_mhz\":%.2g,\"gi_sel\":%d,\"gi_str\":\"%s\",\"supported\":%s,",
+    int n = snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"bw_mhz\":%.3g,\"gi_sel\":%d,\"gi_str\":\"%s\",\"supported\":%s,",
                      t2 ? "dvbt2" : "dvbt", bw, gi, gi_sel_to_str(gi), (!t2 || have_t2) ? "true" : "false");
-    if (t2) n += snprintf(out + n, sz - (size_t)n, "\"pp_setting\":%d,\"frame_ms\":%d,\"bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"live\":%s,",
-                         g_t2_pp, g_t2_frame_ms, t2_bw_live(bw) ? "true" : "false");
+    if (t2) n += snprintf(out + n, sz - (size_t)n, "\"pp_setting\":%d,\"frame_ms\":%d,\"bandwidths_mhz\":%s,\"live\":%s,",
+                         g_t2_pp, g_t2_frame_ms, t2_bw_json(), t2_bw_live(bw) ? "true" : "false");
     n += snprintf(out + n, sz - (size_t)n, "\"modes\":[");
     int cnt = 0;
     if (t2) {
@@ -3754,16 +4136,17 @@ static int tx_caps_json(TxDaemon* d, char* out, size_t sz) {
     uint32_t cap = have_fpga ? f->cap_ver : 0U;
     int have_t2 = tx_fpga_has_t2(f), have_v5 = tx_fpga_has_v5(f), hw_fec = tx_fpga_has_hw_fec(f);
     int full = (!have_fpga || (cap & 0x20U)) ? 1 : 0;    // 3 to 8 MHz: refused at key-up without CAP_VER bit 5
-    int port2 = (f && f->chan_sel_ok) ? 1 : 0;
+    int port2 = (f && f->chan_sel_ok) ? 1 : 0, have_fm = tx_fpga_has_fm(d->fpga), have_am = tx_fpga_has_am(d->fpga);
     int udp = d->udp_port, tcp = d->tcp_port, rtmp = d->rtmp_port;
     pthread_mutex_unlock(&d->lock);
     char dev_name[DVBT_DEVNAME_MAX + 1];
     dvbt_device_name(dev_name, sizeof(dev_name));
-    const char* bws = full ? "[1,1.7,2,3,4,5,6,7,8]" : "[1,1.7,2]";
+    char bws[128];
+    snprintf(bws, sizeof(bws), "[%s%s]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low), full ? "1,1.7,2,3,4,5,6,7,8" : "1,1.7,2");
     return snprintf(out, sz,
         "{\"ok\":true,\"schema\":1,\"role\":\"tx\",\"device_name\":\"%s\","
         "\"fpga\":{\"present\":%s,\"cap_ver\":\"0x%08X\",\"hw_fec\":%s},"
-        "\"standards\":[\"dvbt\"%s],"
+        "\"standards\":[\"dvbt\"%s%s%s],"
         "\"freq_mhz\":{\"min\":70,\"max\":6000},\"atten_db\":{\"min\":-89,\"max\":0},\"rf_ports\":[1%s],"
         "\"bandwidths_mhz\":%s,"
         "\"dvbt\":{\"bandwidths_mhz\":%s,\"modulations\":[\"QPSK\"%s],"
@@ -3774,15 +4157,15 @@ static int tx_caps_json(TxDaemon* d, char* out, size_t sz) {
         "\"code_rates\":[\"1/2\",\"3/5\",\"2/3\",\"3/4\",\"4/5\",\"5/6\"],\"lite_code_rates\":[\"1/3\",\"2/5\"],"
         "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],"
         "\"pilot_patterns\":[0,1,2,3,4,5,7],\"frame_ms\":{\"min\":10,\"max\":250},\"time_interleaving\":true},"
-        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":[2,6]},"
+        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":%s},"
         "\"inputs\":{\"rtmp_port\":%d,\"udp_port\":%d,\"tcp_port\":%d,\"websocket\":\"/ws/tx\",\"cards\":\"/api/tx/cards\"},"
         "\"mux\":{\"services\":%d,\"feed_slots\":[1,2,3],\"feeds\":\"/api/repeater/feeds\"},"
         "\"output_stream\":{\"path\":\"/stream.ts\",\"max_clients\":%d,\"needs_on_air\":true},"
         "\"modes\":\"/api/tx/modes\",\"standard\":\"/api/tx/standard\"}",
         dev_name, have_fpga ? "true" : "false", (unsigned)cap, hw_fec ? "true" : "false",
-        have_t2 ? ",\"dvbt2\"" : "", port2 ? ",2" : "", bws,
+        have_t2 ? ",\"dvbt2\"" : "", have_fm ? ",\"fmatv\"" : "", have_am ? ",\"amatv\"" : "", port2 ? ",2" : "", bws,
         bws, have_v5 ? ",\"16QAM\",\"64QAM\"" : "",
-        have_t2 ? "true" : "false", have_t2 ? bws : "[]",
+        have_t2 ? "true" : "false", have_t2 ? bws : "[]", duplex_bw_json(),
         rtmp, udp, tcp, MUX_MAX_SRC, TAP_MAX_CLIENTS);
 }
 
@@ -3808,8 +4191,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     // own, kept by the receive daemon: rx_standard_saved)
     int out_t2 = (g_tx_standard == 1);
     double out_bw = d->bw_mhz;
-    const char* out_mod = out_t2 ? t2_mod_str(g_t2_mod) : mod_code_to_str(d->mod_code);
-    const char* out_rate = out_t2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(d->fec_code);
+    const char* out_mod = g_tx_standard == 2 ? "FM" : g_tx_standard == 3 ? "AM" : out_t2 ? t2_mod_str(g_t2_mod) : mod_code_to_str(d->mod_code);
+    const char* out_rate = g_tx_standard >= 2 ? "" : out_t2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(d->fec_code);
     const char* out_gi = gi_sel_to_str(d->gi_sel);
     int out_bps = dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code);
     int out_t2_ok = tx_fpga_has_t2(d->fpga);
@@ -3840,7 +4223,7 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     int n = snprintf(out, sz,
         "{\"ok\":true,\"mode\":\"%s\",\"armed\":%s,\"on_air\":%s,\"mux_enabled\":%s,"
         "\"input_standard\":\"%s\","
-        "\"output\":{\"standard\":\"%s\",\"modulation\":\"%s\",\"rate\":\"%s\",\"gi\":\"%s\",\"bw_mhz\":%.2g,\"muxrate_bps\":%d,\"t2_supported\":%s},"
+        "\"output\":{\"standard\":\"%s\",\"modulation\":\"%s\",\"rate\":\"%s\",\"gi\":\"%s\",\"bw_mhz\":%.3g,\"muxrate_bps\":%d,\"t2_supported\":%s},"
         "\"netmode\":{\"active\":%s,\"hold_s\":%d,\"remaining_s\":%.0f,\"since_s\":%.0f,\"since_last_call_s\":%.0f,"
         "\"entered_by\":\"%s\",\"last_end\":\"%s\"},"
         "\"safety\":{\"deadman_sec\":%d,\"max_tx_sec\":%d,\"eff_deadman_sec\":%d,\"eff_max_tx_sec\":%d,"
@@ -3853,7 +4236,7 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         "\"input\":{\"in_pkts\":%llu,\"out_pkts\":%llu,\"drop_pkts\":%llu,\"overflow_drops\":%llu,"
         "\"overflow_episodes\":%llu,\"overload\":%s,\"overload_s\":%.1f}}",
         netmode ? "net" : "repeater", armed ? "true" : "false", on_air ? "true" : "false", m->enabled ? "true" : "false",
-        out_t2_ok && rx_standard_saved(g_tx.fpga) ? "dvbt2" : "dvbt", out_t2 ? "dvbt2" : "dvbt", out_mod, out_rate, out_gi, out_bw, out_bps, out_t2_ok ? "true" : "false",
+        out_t2_ok && rx_standard_saved(g_tx.fpga) ? "dvbt2" : "dvbt", tx_std_str(g_tx_standard), out_mod, out_rate, out_gi, out_bw, out_bps, out_t2_ok ? "true" : "false",
         netmode ? "true" : "false", NETMODE_HOLD_SEC, nm_rem, nm_age, nm_call, by, end,
         dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
         MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_link ? MUX_AUX_APID : m->lay_aux ? aa : 0, m->default_audio_pid,
@@ -4062,10 +4445,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     if (d->fpga && d->fpga->regs) {
         fpga_ok = 1;
         uint32_t st = d->fpga->regs[TX_REG_STATUS];
-        tx_act   = (int)(st & 1U);
+        tx_act   = tx_fpga_modulating(d->fpga);
         fifo_lvl = (int)((st >> 11) & 0x3FFU);
-        sym_cnt  = d->fpga->regs[TX_REG_SYM_COUNT];
-        und_cnt  = d->fpga->regs[TX_REG_UNDERRUNS];
+        sym_cnt  = tx_fpga_sent(d->fpga);
+        und_cnt  = tx_fpga_underruns(d->fpga);
         if (d->fpga->cap_ver != 0U) {
             fpga_v4 = 1;
             fpga_v5 = tx_fpga_has_v5(d->fpga);
@@ -4090,6 +4473,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     dvbt_claim_status_json(ctl_json, sizeof(ctl_json));     // who holds the control claim, if anyone
 
     pthread_mutex_lock(&d->lock);
+    char fmj[512], amj[400];
     char sessj[768];
     sess_json(d, sessj, sizeof(sessj));
     int cur_mux = dvbt_muxrate_bps(d->bw_mhz, d->fec_code, d->gi_sel, d->mod_code);
@@ -4132,10 +4516,10 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
     snprintf(out, sz,
              "{\"ok\":true,\"device_name\":\"%s\",\"standalone_fpga\":true,\"running\":%s,\"on_air\":%s,"
              "\"armed\":%s,\"auto_key\":%s,\"inhibit\":%s,\"sdr_disarmed\":%s,\"stop_hold\":%s,"
-             "\"freq_mhz\":%.3f,\"bw_mhz\":%.2g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
+             "\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
-             "\"standard\":\"%s\",\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d},"
+             "\"standard\":\"%s\",\"fm\":%s,\"am\":%s,\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d},"
              "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d,\"op_mode\":\"%s\",\"netmode_rem_s\":%.0f},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
@@ -4146,7 +4530,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"duplex_mhz\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\",\"last_change\":%s,\"control\":%s}",
              dev_name,
@@ -4160,7 +4544,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->freq_mhz, d->bw_mhz, fec_code_to_str(d->fec_code), d->gi_sel, gi_sel_to_str(d->gi_sel),
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
-             g_tx_standard == 1 ? "dvbt2" : "dvbt", tx_fpga_has_t2(d->fpga) ? "true" : "false", t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod),
+             tx_std_str(g_tx_standard), fm_json(d, fmj, sizeof(fmj)), am_json(d, amj, sizeof(amj)), tx_fpga_has_t2(d->fpga) ? "true" : "false", t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod),
              t2_ok ? t2s.pp : g_t2_pp, g_t2_frame_ms, t2_ok ? t2s.data_symbols : 0, t2_ok ? t2s.fec_blocks : 0, t2_ok ? t2s.ti_blocks : g_t2_ti,
              eff_dm, dm_armed ? "true" : "false", dm_rem, eff_tot, tot_rem, on_air_s, d->safety_tripped,
              d->netmode ? "net" : "repeater", nm_rem,
@@ -4185,7 +4569,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              d->unkey_idle_ms, d->catchup_ms,
              fpga_ok ? "true" : "false",
              fpga_v4 ? "true" : "false",
-             fpga_v5 ? "true" : "false",
+             fpga_v5 ? "true" : "false", g_tx_narrow ? "true" : "false", duplex_bw_json(),
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
@@ -4219,6 +4603,7 @@ static void sdr_disarm_for_external(TxDaemon* d) {
     pthread_mutex_lock(&d->lock);
     d->sdr_disarmed = 1;
     d->want_run = 0;
+    iq_gain_restore_locked(d);
     d->auto_key = 0;
     d->restart_req = 0;
     d->stop_hold_t = 0.0;
@@ -4355,8 +4740,10 @@ static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
         (void)sysfs_read_ll("out_voltage_sampling_frequency", &hw_tx_fs);
         (void)sysfs_read_ll("in_voltage_filter_fir_en", &hw_rx_fir);
         (void)sysfs_read_ll("out_voltage_filter_fir_en", &hw_tx_fir);
-        if ((hw_rx_fs >= 0 && llabs(hw_rx_fs - 6857143LL) > 50LL) ||
-            (hw_tx_fs >= 0 && llabs(hw_tx_fs - 6857143LL) > 50LL) ||
+        // The clock of the other widths is not the duplex clock
+        long long want_fs = g_tx_clock_custom ? (long long)dvbt_bw_target_fs_hz(g_tx.bw_mhz) : 6857143LL;
+        if ((hw_rx_fs >= 0 && llabs(hw_rx_fs - 6857143LL) > 50LL && llabs(hw_rx_fs - want_fs) > 50LL) ||
+            (hw_tx_fs >= 0 && llabs(hw_tx_fs - 6857143LL) > 50LL && llabs(hw_tx_fs - want_fs) > 50LL) ||
             (hw_rx_fir > 0) || (hw_tx_fir > 0)) {
             hw_clock_ok = 0;
         }
@@ -5943,8 +6330,8 @@ int main(int argc, char** argv) {
     g_tx.gi_sel      = 0;
     g_tx.mod_code    = DVBT_MOD_QPSK;
     g_tx.atten_db    = -5.0;
-    g_tx.iq_gain_db  = 9.4;
-    g_tx.tx_gain_q12 = iq_gain_db_to_q12(g_tx.iq_gain_db); // ~12128 (+9.4 dB -> 6000 LSB RMS)
+    g_tx.iq_gain_db  = g_tx.iq_gain_saved = 9.4;
+    g_tx.tx_gain_q12 = iq_gain_db_to_q12(g_tx.iq_gain_db); fm_att_from_gain(g_tx.iq_gain_db); // ~12128 (+9.4 dB -> 6000 LSB RMS)
     g_tx.deadman_sec = 15;      // RF Safety: drop TX if browser/control session lost > 15 s
     g_tx.max_tx_sec  = 180;     // RF Safety: 3-minute default max TX time-out timer (FCC 97.213)
     g_tx.rtmp_key[0] = '\0';    // Generated randomly on first boot (fresh SD) if not in tx_rf.json
@@ -6291,7 +6678,7 @@ int main(int argc, char** argv) {
             } else if ((ctl_code = dvbt_claim_http(method, path, body, req_key, req_user, client_ip,
                                                    dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
                 // control claim: /api/control/status, /claim, /release (dvbt_auth.h)
-                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : "Internal Server Error", NULL, ctl_j);
+                send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : ctl_code == 403 ? "Forbidden" : "Internal Server Error", NULL, ctl_j);
             } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
                 send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
@@ -6761,8 +7148,8 @@ int main(int argc, char** argv) {
                     pthread_mutex_lock(&g_tx.lock);
                     if (got_att) g_tx.atten_db = att;
                     if (got_iqg) {
-                        g_tx.iq_gain_db = iqg;
-                        g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg);
+                        g_tx.iq_gain_db = g_tx.iq_gain_saved = iqg;
+                        g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg); fm_att_from_gain(iqg);
                         if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = g_tx.tx_gain_q12;
                     }
                     if (got_gen) {
@@ -6788,7 +7175,7 @@ int main(int argc, char** argv) {
                              g_tx.rtmp_key_generated ? "true" : "false",
                              g_tx.deadman_sec, g_tx.max_tx_sec);
                     pthread_mutex_unlock(&g_tx.lock);
-                    if (got_att && live) rf_tx_set_atten(att);
+                    if ((got_att || (got_iqg && g_tx_fm_live)) && live) rf_tx_set_atten(g_tx.atten_db);
                     if (got_gen) {
                         dvbt_access_log(client_ip, req_user, "admin", "TX_RTMP_KEY_GEN", "Generated new random OBS RTMP stream key");
                     } else if (got_rk) {
@@ -6978,11 +7365,11 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/perf/stream") == 0) {
                 if (perf_handle_stream(cfd, raw_path)) continue;  // cfd now owned by the perf stream thread
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/status") == 0) {
-                char j[6144];
+                char j[7168];
                 build_tx_status_json_ex(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
-                char j[6144];
+                char j[7168];
                 tx_modes_json(&g_tx, raw_path, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/capabilities") == 0) {
@@ -6995,18 +7382,20 @@ int main(int argc, char** argv) {
                 snprintf(j, sizeof(j), "{\"ok\":true,\"cards\":%s}", a);
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/standard") == 0) {
-                char j[768];
+                char j[2048];
                 tx_standard_json(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/standard") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
                 } else {
-                    char j[768];
+                    char j[2048];
                     int chg = 0, rc = tx_standard_post(&g_tx, body, j, sizeof(j), &chg);
                     if (chg) {
                         char dt[64];
-                        snprintf(dt, sizeof(dt), "%s (T2 mode %s %s)", g_tx_standard == 1 ? "DVB-T2" : "DVB-T",
+                        if (g_tx_standard == 2) snprintf(dt, sizeof(dt), "FM ATV (%s, %.3g MHz)", g_fm.pal ? "PAL" : "NTSC", g_fm.dev_mhz);
+                        else if (g_tx_standard == 3) snprintf(dt, sizeof(dt), "AM ATV (%s, %s)", g_am.pal ? "PAL" : "NTSC", g_am.dsb ? "DSB" : "VSB");
+                        else snprintf(dt, sizeof(dt), "%s (T2 mode %s %s)", g_tx_standard == 1 ? "DVB-T2" : "DVB-T",
                                  t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod));
                         dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STANDARD", dt);
                     }
@@ -7055,6 +7444,10 @@ int main(int argc, char** argv) {
                         double req_bw = g_tx.bw_mhz;
                         (void)json_get_double(body, "bw_mhz", &req_bw);
                         int req_mod = -1;
+                        pthread_mutex_lock(&g_tx.lock);
+                        FmSet req_fm = g_fm;
+                        AmSet req_am = g_am;
+                        pthread_mutex_unlock(&g_tx.lock);
                         if (has_mod_s) {
                             req_mod = parse_mod_code(mod_s, -1);
                         } else if (has_mod_n) {
@@ -7066,12 +7459,22 @@ int main(int argc, char** argv) {
                                          "{\"ok\":false,\"error\":\"Unsupported modulation (use QPSK, 16QAM, or 64QAM).\"}");
                         } else if (has_std_s && tx_standard_parse(std_s) < 0) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
-                                         "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}");
+                                         BAD_STANDARD_ERR);
                         } else if (has_std_s && tx_standard_parse(std_s) == 1 && !tx_fpga_has_t2(g_tx.fpga)) {
                             send_json_ex(cfd, 409, "Conflict", NULL,
                                          "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 transmit mode.\"}");
+                        } else if (has_std_s && tx_standard_parse(std_s) == 2 && !tx_fpga_has_fm(g_tx.fpga)) {
+                            send_json_ex(cfd, 409, "Conflict", NULL, FM_UNSUPPORTED_ERR);
+                        } else if (has_std_s && tx_standard_parse(std_s) == 3 && !tx_fpga_has_am(g_tx.fpga)) {
+                            send_json_ex(cfd, 409, "Conflict", NULL, AM_UNSUPPORTED_ERR);
+                        } else if (am_set_parse(body, &req_am) != 0) {
+                            send_json_ex(cfd, 400, "Bad Request", NULL, AM_MODE_ERR);
+                        } else if (fm_set_parse(body, &req_fm) != 0) {
+                            send_json_ex(cfd, 400, "Bad Request", NULL, FM_MODE_ERR);
                         } else if ((has_std_s ? tx_standard_parse(std_s) : g_tx_standard) == 1 && !t2_bw_live(normalize_bw_mhz(req_bw))) {
-                            send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":" T2_LIVE_BW_JSON ",\"error\":\"DVB-T2 transmits at 1, 1.7 and 2 to 8 MHz on this board.\"}");
+                            char ebw[320];
+                            snprintf(ebw, sizeof(ebw), T2_BW_ERR_FMT, t2_bw_json());
+                            send_json_ex(cfd, 409, "Conflict", NULL, ebw);
                         } else if (req_mod > DVBT_MOD_QPSK && !tx_fpga_has_v5(g_tx.fpga)) {
                             send_json_ex(cfd, 400, "Bad Request", NULL,
                                          "{\"ok\":false,\"error\":\"16-QAM and 64-QAM require FPGA v5 bitstream (current FPGA v4 supports QPSK).\"}");
@@ -7080,7 +7483,7 @@ int main(int argc, char** argv) {
                         int bad_freq = 0;
                         const int inhibited = g_tx.inhibit;
                         if (!inhibited) {
-                            double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.iq_gain_db, gi_d = (double)g_tx.gi_sel;
+                            double f = g_tx.freq_mhz, bw = g_tx.bw_mhz, att = g_tx.atten_db, iqg = g_tx.on_air ? g_tx.iq_gain_db : g_tx.iq_gain_saved, gi_d = (double)g_tx.gi_sel;
                             int vox = 0;
                             char src[128] = "", fec_s[16] = "", gi_s[16] = "", cs[32] = "";
                             (void)json_get_double(body, "freq_mhz", &f);
@@ -7111,7 +7514,10 @@ int main(int argc, char** argv) {
                             if (iqg > 20.0)  iqg = 20.0;
                             // DVB-T2: "standard" ("dvbt" / "dvbt2"), "t2_modulation", "t2_rate", "t2_pp", "t2_frame_ms", "t2_ti".
                             // Values that are absent or not valid leave the setting as it is.
-                            int prev_t2key = g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20);
+                            int fm_changed = !fm_set_same(&req_fm, &g_fm) || !am_set_same(&req_am, &g_am);
+                            g_fm = req_fm;
+                            g_am = req_am;
+                            int prev_t2key = (g_tx_standard << 24) | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20);
                             {
                                 char t2s_[16] = "";
                                 double t2v;
@@ -7122,7 +7528,7 @@ int main(int argc, char** argv) {
                                 if (json_get_double(body, "t2_frame_ms", &t2v) == 0 && t2v >= 10.0 && t2v <= 250.0) g_t2_frame_ms = (int)t2v;
                                 if (json_get_double(body, "t2_ti", &t2v) == 0 && (t2v == 0.0 || t2v == 1.0)) g_t2_ti = (int)t2v;
                             }
-                            int t2_changed = prev_t2key != (g_tx_standard | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20));
+                            int t2_changed = fm_changed || prev_t2key != ((g_tx_standard << 24) | (g_t2_mod << 1) | (g_t2_cod << 3) | (g_t2_pp << 6) | (g_t2_frame_ms << 9) | (g_t2_ti << 20));
                             double prev_bw = g_tx.bw_mhz;
                             int prev_fec   = g_tx.fec_code;
                             int prev_gi    = g_tx.gi_sel;
@@ -7136,8 +7542,10 @@ int main(int argc, char** argv) {
                             if (req_mod >= 0) g_tx.mod_code = req_mod;
                             g_tx.atten_db    = att;
                             g_tx.iq_gain_db  = iqg;
-                            g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg);
-                            if (rf_changed || t2_changed || (g_tx_standard == 1 && fabs(g_tx.bw_mhz - prev_bw) > 0.01)) tx_rf_prefs_save(&g_tx);
+                            // FM and AM ATV: more than the saved gain is for this transmission only, less is remembered
+                            if (g_tx_standard < 2 || iqg < g_tx.iq_gain_saved) g_tx.iq_gain_saved = iqg;
+                            g_tx.tx_gain_q12 = iq_gain_db_to_q12(iqg); fm_att_from_gain(iqg);
+                            if (rf_changed || t2_changed || (g_tx_standard == 1 && !dvbt_bw_same(g_tx.bw_mhz, prev_bw))) tx_rf_prefs_save(&g_tx);
                             {
                                 g_tx.auto_key = vox;
                                 if (strncmp(src, "file:/boot/dvbt/test_", 21) == 0 && strstr(src, "..") == NULL) {
@@ -7168,7 +7576,7 @@ int main(int argc, char** argv) {
                             }
                             int new_file = (strcmp(g_tx.source, "file") == 0);
                             int same_pipe = was_on_air && !prev_file && !new_file &&
-                                            (fabs(g_tx.bw_mhz - prev_bw) < 0.05) &&
+                                            dvbt_bw_same(g_tx.bw_mhz, prev_bw) &&
                                             (g_tx.fec_code == prev_fec) && (g_tx.gi_sel == prev_gi) &&
                                             (g_tx.mod_code == prev_mod) && !t2_changed &&
                                             // DVB-T2 signals the frequency (L1-post, and the NIT in mux mode): a new one needs a new key-up
@@ -7224,7 +7632,13 @@ int main(int argc, char** argv) {
                         } else {
                             char dt[128];
                             int lt2 = (g_tx_standard == 1);   // DVB-T2: its own constellation and LDPC rate
-                            snprintf(dt, sizeof(dt), "TX start %.3f MHz %.2g MHz %s%s %s GI %s TX%d call=%s",
+                            if (g_tx_standard == 2)
+                                snprintf(dt, sizeof(dt), "TX start %.3f MHz FM ATV %s dev %.3g MHz sound %.3g MHz TX%d call=%s", g_tx.freq_mhz, g_fm.pal ? "PAL" : "NTSC",
+                                         g_fm.dev_mhz, g_fm.sound_mhz, tx_rf_port_active(g_tx.fpga), g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
+                            else if (g_tx_standard == 3)
+                                snprintf(dt, sizeof(dt), "TX start %.3f MHz AM ATV %s %s TX%d call=%s", g_tx.freq_mhz, g_am.pal ? "PAL" : "NTSC", g_am.dsb ? "DSB" : "VSB",
+                                         tx_rf_port_active(g_tx.fpga), g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
+                            else snprintf(dt, sizeof(dt), "TX start %.3f MHz %.3g MHz %s%s %s GI %s TX%d call=%s",
                                      g_tx.freq_mhz, g_tx.bw_mhz, lt2 ? "DVB-T2 " : "",
                                      lt2 ? t2_mod_str(g_t2_mod) : mod_code_to_str(g_tx.mod_code),
                                      lt2 ? t2_cod_str(g_t2_cod) : fec_code_to_str(g_tx.fec_code), gi_sel_to_str(g_tx.gi_sel),
@@ -7232,7 +7646,7 @@ int main(int argc, char** argv) {
                                      g_tx.active_tx_callsign[0] ? g_tx.active_tx_callsign : g_tx.callsign);
                             dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_START", dt);
                             dvbt_claim_auto_take(req_key, req_user, client_ip);   // holds the board while on the air
-                            char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                            char j[7168]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                         }
                         }
                     }
@@ -7251,6 +7665,7 @@ int main(int argc, char** argv) {
                         if (!g_tx.on_air) g_tx.tot_hold_t0 = 0.0;
                         g_tx.ctrl_hb_required = 0;
                         netmode_leave_locked(&g_tx, "stop");       // a stop also ends netmode
+                        iq_gain_restore_locked(&g_tx);
                         double idle_s = (g_tx.unkey_idle_ms > 0 ? g_tx.unkey_idle_ms : 2000) / 1000.0;
                         pthread_mutex_lock(&g_tx.ring.mtx);
                         int running = now_sec() - g_tx.ring.last_rx_time < idle_s;
@@ -7282,7 +7697,7 @@ int main(int argc, char** argv) {
                         dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_STOP", "TX stopped and muted (standby armed)");
                         dvbt_claim_auto_tick(0);                                  // off the air: the automatic claim ends
                     }
-                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[7168]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/iq_gain") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
@@ -7294,13 +7709,15 @@ int main(int argc, char** argv) {
                         if (iqg > 20.0)  iqg = 20.0;
                         uint16_t q12 = iq_gain_db_to_q12(iqg);
                         pthread_mutex_lock(&g_tx.lock);
-                        g_tx.iq_gain_db  = iqg;
+                        g_tx.iq_gain_db  = g_tx.iq_gain_saved = iqg;
                         g_tx.tx_gain_q12 = q12;
+                        fm_att_from_gain(iqg);
+                        if (g_tx_fm_live && g_tx.on_air && !g_tx.inhibit && !g_tx.sdr_disarmed) rf_tx_set_atten(g_tx.atten_db);
                         if (!g_tx.sdr_disarmed && g_tx.fpga && g_tx.fpga->regs) g_tx.fpga->regs[TX_REG_TX_GAIN] = q12;
                         tx_rf_prefs_save(&g_tx);
                         pthread_mutex_unlock(&g_tx.lock);
                     }
-                    char j[6144]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[7168]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/atten") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
@@ -7317,7 +7734,7 @@ int main(int argc, char** argv) {
                         pthread_mutex_unlock(&g_tx.lock);
                         if (live) rf_tx_set_atten(att);
                     }
-                    char j[6144]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[7168]; build_tx_status_json_ex(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/operator") == 0) {
                 char j[512];
@@ -7369,7 +7786,7 @@ int main(int argc, char** argv) {
                         pthread_mutex_unlock(&g_tx.lock);
                         save_callsign(clean_cs);
                     }
-                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[7168]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/tx/inhibit") == 0) {
                 int inh = 1;
@@ -7388,6 +7805,7 @@ int main(int argc, char** argv) {
                     g_tx.inhibit = inh ? 1 : 0;
                     g_tx.stop_hold_t = 0.0;
                     if (g_tx.inhibit) {
+                        iq_gain_restore_locked(&g_tx);
                         g_tx.want_run = 0;
                         g_tx.auto_key = 0;
                         g_tx.restart_req = 0;
@@ -7410,7 +7828,7 @@ int main(int argc, char** argv) {
                     if (do_mute) rf_tx_mute();
                     dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "TX_INHIBIT",
                                     inh ? "TX INHIBIT enabled" : "TX INHIBIT cleared");
-                    char j[6144]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
+                    char j[7168]; build_tx_status_json(&g_tx, j, sizeof(j)); send_json(cfd, j);
                 }
             } else {
                 const char* r = "HTTP/1.1 404 Not Found\r\n" DVBT_SEC_HDRS "Content-Length: 9\r\nConnection: close\r\n\r\nNot Found";

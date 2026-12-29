@@ -69,6 +69,9 @@ hear the linked nodes as the sound stream on PID 0x645, labelled AllStar.
   Morse identification. When nobody talks, silence is sent.
 - **Whoever links to the node is heard on the air.** Use the allow list below
   to say who may.
+- It is part of DVB-T and DVB-T2 signals, not of FM or AM ATV. A channel that
+  carries less than 160 kbit/s (62.5 and 125 kHz, and 250 kHz in the slowest
+  modes) goes without it.
 - It takes about 105 kbit/s of the channel (MPEG-1 layer II, 96 kbit/s, 48 kHz,
   the format of ordinary DVB sound) and is dropped, not the picture, when the
   channel is full.

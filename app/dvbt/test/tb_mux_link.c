@@ -5,7 +5,8 @@
 // rate, and its slot clock runs ahead of real time by an amount that changes, as in the transmitter.
 // Checked in every phase: the streams in the PMT, that the audio frames come out whole and in order, their
 // PTS against the PCR of the program, PCR spacing, continuity counters. Phases:
-//   input + aux + link, aux + link, link only (it owns the clock), input + link, link stopped, overload.
+//   input + aux + link, aux + link, link only (it owns the clock), input + link, link stopped, overload,
+//   and the narrow channels, which take their packets in bursts and long before the air (mux_set_hold).
 // Build and run: make -C app/dvbt test
 //
 // tb_mux_link <in.mp2> <out.ts> instead sends the frames of a file through the multiplexer with nothing
@@ -193,6 +194,47 @@ static void check_audio(const Out* o, const char* nm, int secs, int maxlost) {
     printf("%s: %d frames, PTS - PCR %.0f..%.0f ms, PCR gap %.1f ms\n", nm, o->frames, o->lead_min, o->lead_max, o->pcr_gap / 1e6);
 }
 
+// A narrow channel: `burst` packets at a time, `ahead` bursts before the air, as in tb_mux_narrow.c
+static void narrow(int bps, int burst, double ahead, int with_input, int carried) {
+    static Mux m;
+    static Out o;
+    char nm[80];
+    snprintf(nm, sizeof(nm), "narrow, %d bit/s, %d packets at a time, %s", bps, burst, with_input ? "input + link" : "link only");
+    memset(&o, 0, sizeof(o));
+    mux_init(&m);
+    m.enabled = 1; m.n_src = 1; m.src[0].enabled = 1; m.muxrate_bps = bps;
+    int64_t step = 1504 * S / bps, wait = (int64_t)(ahead * burst * (double)step);
+    int64_t hold = burst * step + wait + MUX_NB_SI_SLOTS * step;
+    mux_set_hold(&m, hold);
+    for (int i = 0; i < 8192; ++i) o.cc[i] = -1;
+    Src in = {.si = 0, .clk = 5000 * S};
+    int64_t t0 = 1000 * S, slot = t0 + 30 * MS, nf = t0;
+    uint32_t seq = 0;
+    phase(&o);
+    for (int64_t t = t0; t < t0 + 60 * S; t += MS) {
+        if (t == t0 + 20 * S) phase(&o);
+        if (with_input) src_ms(&m, &in, t, 20);
+        if (t >= nf) {
+            uint8_t f[FLEN];
+            make_frame(f, seq++);
+            mux_link_push(&m, f, FLEN, t);
+            nf += MUX_LINK_FRAME_NS;
+        }
+        if (slot - wait > t) continue;                        // the transmitter's queue is full
+        for (int i = 0; i < burst; ++i, slot += step) {
+            uint8_t p[188];
+            mux_next(&m, p, slot, 0);
+            out_pkt(&o, p, slot);
+        }
+    }
+    if (!carried) { CHECK(!o.n[0x645] && !m.lay_link, "%s: %llu audio packets in a channel too small for it", nm, (unsigned long long)o.n[0x645]); return; }
+    printf("%s: %d frames, PTS - PCR %.0f..%.0f ms, hold %.0f ms, %llu dropped\n", nm, o.frames, o.lead_min, o.lead_max, (double)hold / 1e6, (unsigned long long)m.link.drop_pkts);
+    CHECK(o.frames >= 40 * 1000 / 24 - 60 && !o.bad && !o.lost, "%s: %d frames, %d bad, %d gaps", nm, o.frames, o.bad, o.lost);
+    CHECK(o.lead_min > 30 && o.lead_max < 700 + (double)hold / 1e6, "%s: PTS - PCR %.0f..%.0f ms", nm, o.lead_min, o.lead_max);
+    CHECK(!o.pts_step_bad && !o.cc_err, "%s: %lld steps in the PTS, %llu continuity errors", nm, (long long)o.pts_step_bad, (unsigned long long)o.cc_err);
+    CHECK(o.pcr_pid == (with_input ? 0x641 : 0x64E), "%s: PCR on 0x%x", nm, o.pcr_pid);
+}
+
 static int file_mode(const char* in, const char* out) {
     static Mux m;
     static uint8_t b[4 << 20];
@@ -298,6 +340,15 @@ int main(int argc, char** argv) {
     pthread_mutex_lock(&m.lock); m.enabled = 0; pthread_mutex_unlock(&m.lock);
     run(&r, 1 * S); phase(&o); run(&r, 1 * S);
     CHECK(!o.n[0x645] || !m.lay_link, "carried with the multiplexer off");
+
+    // 333, 500 and 667 kHz: DVB-T2 QPSK 1/2 (a frame at a time) and DVB-T (a DMA block); a long DVB-T2 frame
+    for (int in2 = 0; in2 < 2; ++in2) {
+        narrow(179294, 23, 0.58, in2, 1);
+        narrow(251300, 16, 3.0, in2, 1);
+        narrow(358587, 23, 0.58, in2, 1);
+        narrow(358587, 180, 0.58, in2, 1);
+    }
+    narrow(71314, 23, 0.58, 1, 0);
 
     if (g_fail) printf("tb_mux_link: %d of %d checks FAILED\n", g_fail, g_checks);
     else printf("tb_mux_link: all checks passed (%d checks)\n", g_checks);

@@ -3,7 +3,8 @@
 // Two controllers, A and B, against the claim's HTTP handler and guard, with the claim file and the
 // access log in the current directory. Checks: a claim blocks the other controller and names its owner;
 // no override, no take-over; an explicit override takes over, is logged and becomes the last change;
-// release frees the board; a claim expires by itself; a renewal keeps its start and purpose.
+// release frees the board; a claim expires by itself; a renewal keeps its start and purpose; a role
+// that only watches (viewer, maia) can read the status but cannot claim, take over or release.
 // Build and run: make -C app/dvbt test
 #include "../src/dvbt_auth.h"
 
@@ -16,6 +17,9 @@ static char out[1024];
 
 static int http(const char* m, const char* p, const char* body, const char* key, const char* user, const char* ip) {
     return dvbt_claim_http(m, p, body, key, user, ip, "admin", out, sizeof(out));
+}
+static int http_as(const char* role, const char* m, const char* p, const char* body, const char* key, const char* user, const char* ip) {
+    return dvbt_claim_http(m, p, body, key, user, ip, role, out, sizeof(out));
 }
 static int blocked(const char* key, const char* user, const char* ip) {
     return dvbt_claim_check(key, ip, user, "admin", "POST /api/config", out, sizeof(out));
@@ -59,6 +63,27 @@ int main(void) {
     CHECK(http("POST", "/api/control/claim", "{\"override\":false}", B, "Phone", "10.0.0.2") == 423, "override false accepted");
     CHECK(blocked(B, "Phone", "10.0.0.2") && !blocked(A, "Bench PC", "10.0.0.1"), "claim changed hands without an override");
     CHECK(!log_has("CONTROL_OVERRIDE"), "an override was logged before any happened");
+
+    // a viewer sees the claim but cannot take it over or release it, with or without the override; nor can
+    // the maia role or a request with no role. The owner is still the owner afterwards.
+    {
+        static const char* V = "dev:cccc3333";
+        static const char* low[] = { "viewer", "maia", "none", "" };
+        for (int i = 0; i < 4; ++i) {
+            CHECK(http_as(low[i], "POST", "/api/control/claim", "{\"override\":true,\"purpose\":\"x\"}", V, "Watcher", "10.0.0.3") == 403,
+                  "role '%s' took the claim: %s", low[i], out);
+            CHECK(http_as(low[i], "POST", "/api/control/release", "{\"override\":true}", V, "Watcher", "10.0.0.3") == 403,
+                  "role '%s' released the claim: %s", low[i], out);
+        }
+        CHECK(dvbt_claim_http("POST", "/api/control/claim", "{\"override\":true}", V, "Watcher", "10.0.0.3", NULL, out, sizeof(out)) == 403, "no role took the claim");
+        CHECK(http_as("viewer", "GET", "/api/control/status", "", V, "Watcher", "10.0.0.3") == 200 && strstr(out, "\"owner\":\"Bench PC\"") &&
+              strstr(out, "\"mine\":false"), "viewer status: %s", out);
+        CHECK(blocked(B, "Phone", "10.0.0.2") && !blocked(A, "Bench PC", "10.0.0.1"), "the claim changed after a viewer's attempts");
+        CHECK(log_has("CONTROL_DENIED") && !log_has("CONTROL_OVERRIDE"), "viewer attempt not logged as denied, or logged as an override");
+        // the roles that can transmit can use it
+        CHECK(http_as("operator", "POST", "/api/control/claim", "{}", A, "Bench PC", "10.0.0.1") == 200, "operator renewal refused: %s", out);
+        CHECK(http_as("operator_maia", "POST", "/api/control/claim", "{}", A, "Bench PC", "10.0.0.1") == 200, "operator_maia renewal refused: %s", out);
+    }
 
     // a renewal by the owner keeps the purpose and is not a new claim
     CHECK(http("POST", "/api/control/claim", "{\"ttl_s\":900}", A, "Bench PC", "10.0.0.1") == 200 && strstr(out, "bench matrix") &&

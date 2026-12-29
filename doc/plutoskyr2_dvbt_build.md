@@ -73,7 +73,7 @@ silently when the launch is wrong.
 ### Check and install the result
 
 - `out/timing_impl.log` must say "All user specified timing constraints are met" (current dvbt.xsa:
-  WNS +0.100 ns, WHS +0.036 ns; LUT 74.6 %, DSP 85.0 %, BRAM 62 %; built in `D:\Xilinx\build\ww7ats-plutoskyr2-tps`).
+  WNS +0.100 ns, WHS +0.049 ns; LUT 81.5 %, DSP 85.5 %, BRAM 72.9 %; the other boards are in `fpga/dvbt/README.md`).
 - `out/system_top.bin` can be copied to `/boot/system_top.bin` on a board for a quick test (keep the old one).
 - For the image, copy `maia-sdr/maia-hdl/projects/tezuka/plutoskyr2.sdk/system_top.xsa` over
   `board/tezuka/plutoskyr2/bitstream/dvbt.xsa`, commit it, and rebuild the image.
@@ -133,6 +133,10 @@ setting hung was never measured, so this supports the fix but does not prove it.
 2. Open that port at 115200 with DTR on and read for about 15 s: the U-Boot menu appears. Send one Enter for
    "Boot normaly". Linux was on the network about 25 s later.
 3. Or move the USB cable from the PC to a charger, which also restarts the board (expected to work, not tested yet).
+
+From v0.3.24-dvbt.14 the DVB-T images skip the menu (`bootdelay=0` in `uEnv.txt`): it waited 10 s, and any character
+on the serial port ended the countdown for good. Seen again on 27 Dec 2026 on a board without USB data, so USB is not
+the only way to stay there; that this was the cause is not proven. To have the menu, set `bootdelay=10` on the card.
 
 ## Traps that already cost a build
 

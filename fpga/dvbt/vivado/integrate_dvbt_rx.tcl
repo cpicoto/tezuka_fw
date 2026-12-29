@@ -44,6 +44,7 @@ proc add_dvbt_rx_to_tezuka_bd { dvbt_rtl_dir } {
         "${dvbt_rtl_dir}/dvbt2_delay.v" \
         "${dvbt_rtl_dir}/dvbt2_eq.v" \
         "${dvbt_rtl_dir}/decim3_fir.v" \
+        "${dvbt_rtl_dir}/cic_decim.v" \
         "${dvbt_rtl_dir}/dvbt_rx_axi.v" \
         "${dvbt_rtl_dir}/dvbt_rx_core.v" \
         "${dvbt_rtl_dir}/dvbt_rx_depunc.v" \
@@ -227,19 +228,20 @@ proc set_dvbt_rx_synth_options {} {
         set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE RuntimeOptimized $r
         puts "DVB-T RX: $r -> synth directive RuntimeOptimized"
     }
-    # xc7z010 (Pluto+, -1 speed grade, ~80% LUT / 96% DSP): the stock 125 MHz
-    # adc_fifo -> cs12_8mux_chan0 path (9 logic levels) has almost no slack and
-    # missed by 66-108 ps with the default Explore placement once the TX2
-    # channel-select muxes were added; post-route phys_opt alone could not fix
-    # it. Timing-driven placement + aggressive routing closes it
-    # (WNS +0.085 ns, WHS +0.009 ns in the trial run).
+    # xc7z010 (Pluto+): every slice is in use. With the shifts for the 667 kHz and
+    # 1 MHz channels the placer was 6 slices short, and the timing-driven placement
+    # (ExtraTimingOpt) used until then spreads the logic too much. Optimizing for
+    # area and merging control sets takes out about 1000 LUT; with that the default
+    # placement fits and meets timing (WNS +0.119 ns, WHS +0.008 ns in the trial run).
     set impl [get_runs -quiet impl_1]
     if {$impl ne "" && [string match "xc7z010*" [get_property PART [current_project]]]} {
-        set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE ExtraTimingOpt $impl
+        set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE ExploreArea $impl
+        set_property STEPS.OPT_DESIGN.TCL.POST "$::env(LIBRESDR_DVBT_REPO)/vivado/merge_control_sets.tcl" $impl
+        set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE Default $impl
         set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
         set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
         set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true $impl
         set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore $impl
-        puts "DVB-T: impl_1 on [get_property PART [current_project]] -> place ExtraTimingOpt, route/phys_opt AggressiveExplore"
+        puts "DVB-T: impl_1 on [get_property PART [current_project]] -> opt ExploreArea, place Default, route/phys_opt AggressiveExplore"
     }
 }

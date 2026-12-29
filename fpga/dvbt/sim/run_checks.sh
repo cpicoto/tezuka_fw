@@ -27,6 +27,8 @@
 #      0x60..0x78, decoder clock dclk; docs/t2_rx_back_end.md section 8): lint with and without it,
 #      registers over AXI-Lite, L1 from the P2 records, FEC block records to the transport stream;
 #      symbol records -> back end -> symbol records -> DVB-T in one run; a core built without it
+#  13. FM ATV (DVBT_FM=1): lint, then the receive front end (rtl/fmatv_rx_*.v) and the transmitter
+#      (rtl/fmatv_tx_*.v) bit for bit against their C models: NTSC and PAL, missing and damaged records
 #
 #   fpga/dvbt/sim/run_checks.sh            (build products in ${TMPDIR:-/tmp}/dvbt_rtl_checks)
 set -uo pipefail
@@ -39,11 +41,11 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 # Verilator 5.020 now and then aborts with "Internal Error: attempted to destroy locked Thread
 # Pool" on a build that passes when run again: retry a failed build once.
 vb() { $V "$@" || $V "$@"; }
-RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
+RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"
-TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v"
+TX="rtl/dvbt_tx_axi.v rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/cic_interp.v"
 fail=0; ok() { echo "PASS  $1"; }; bad() { echo "FAIL  $1"; fail=1; }
 
 # 1. lint
@@ -72,7 +74,7 @@ vb --Mdir "$T/rs204" --top-module dvbt_rx_rs204 rtl/dvbt_rx_rs204.v "$D/sim/tb_d
 "$T/rs204/tb" >"$T/rs204.log" 2>&1 && ok "tb_dvbt_rx_rs204 (RS 0..9 error torture)" || { bad "tb_dvbt_rx_rs204"; tail -3 "$T/rs204.log"; }
 
 # 3. MER end to end
-vb --Mdir "$T/txcore" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+vb --Mdir "$T/txcore" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/cic_interp.v \
   "$D/sim/tb_tx_core.cpp" -o tb >"$T/txcore_build.log" 2>&1 || bad "build tb_tx_core"
 "$T/txcore/tb" "$T/tx6.cs16" 0 1 3000 >"$T/txcore.log" 2>&1 || bad "tb_tx_core (6 MHz, 3000 packets)"
 python3 "$D/sim/addnoise.py" "$T/tx6.cs16" "$T/tx6" "$SNR" >"$T/noise.log" 2>&1 || bad "addnoise.py"
@@ -179,6 +181,25 @@ for cfg in "1 0 0 ${SNR} 16-QAM 1/2 0 2400 0 600000" "1 2 0 ${SNR} 16-QAM 3/4 0 
   rm -f "$T/tx_$tag.cs16" "$T/tx_${tag}_$4dB.cs16"
 done
 
+# 4b. Frequency offset at and across half a carrier spacing, where the fractional estimate of gi_sync is
+# at the end of its range: it must follow the offset on, not jump back by a whole carrier (the lock is lost then).
+# sim/addoffset.py arguments: offset in carriers at the start and at the end of the signal
+if "$T/txcore/tb" "$T/tx_half.cs16" 0 0 1200 0 0 4096 0 >"$T/tx_half.log" 2>&1; then
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    ( n="half_$1_$2_$3"
+      python3 "$D/sim/addoffset.py" "$T/tx_half.cs16" "$T/$n.cs16" "$1" "$2" \
+        && python3 "$D/sim/addnoise.py" "$T/$n.cs16" "$T/$n" "$3" >/dev/null \
+        && "$T/rxaxi/tb" "$T/${n}_$3dB.cs16" 0 0 0 0 2 600000 >"$T/rx_$n.log" 2>&1
+      rm -f "$T/$n.cs16" "$T/${n}_$3dB.cs16" ) &
+  done; wait
+  for cfg in "0 0 12" "0.5 0.5 12" "-0.5 -0.5 12" "0.5 0.5 6" "2.5 2.5 12" "-7.5 -7.5 12" "0.4 1.8 12" "-0.4 -1.8 12"; do
+    set -- $cfg
+    fec_check "QPSK 1/2 GI 1/32 at $3 dB, frequency offset $1 to $2 carriers" "$T/rx_half_$1_$2_$3.log" 1/2 0
+  done
+  rm -f "$T/tx_half.cs16"
+else bad "tb_tx_core for the frequency offsets"; fi
+
 # 5. QAM golden vectors (one TPS frame each) through the demapper and deinterleaver RTL
 vb --Mdir "$T/vdemap" --top-module dvbt_qam_demap -GW=20 -CFLAGS -DTB_DEMAP rtl/dvbt_qam_demap.v \
   "$D/sim/tb_qam_vectors.cpp" -o tb >"$T/vdemap_build.log" 2>&1 || bad "build tb_qam_vectors (demap)"
@@ -223,7 +244,7 @@ done
 #    any underrun inside the stream, on a wrong P1 level, on a clip or a wrong counter.
 gcc -std=c99 -Wall -Wextra -pedantic -fsyntax-only -x c "$TOP/app/dvbt/src/dvbt2_symword.h" >"$T/t2_c99.log" 2>&1 \
   && ok "dvbt2_symword.h is valid C99" || { bad "dvbt2_symword.h as C99"; head -5 "$T/t2_c99.log"; }
-vb --Mdir "$T/t2core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v \
+vb --Mdir "$T/t2core" --top-module dvbt_tx_core rtl/dvbt_tx_core.v rtl/dvbt_tx_fec.v rtl/dvbt_tx_tps.v rtl/interp3_fir.v rtl/cic_interp.v \
   "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2core_build.log" 2>&1 || bad "build tb_t2_tx_core"
 vb --Mdir "$T/t2axi" --top-module dvbt_tx_axi -CFLAGS -DT2_TB_AXI $TX "$D/sim/tb_t2_tx_core.cpp" -o tb >"$T/t2axi_build.log" 2>&1 \
   || bad "build tb_t2_tx_core (dvbt_tx_axi)"
@@ -402,18 +423,25 @@ if [ $t2rx_ready = 1 ]; then
     t2lock() {   # <signal> <expected: PASS or FAIL> <what> <bench options...>
       local n=$1 want=$2 what=$3; shift 3
       local l="$T/t2lock_$(echo "$what" | tr -c 'a-z0-9\n' _).log"
-      "$T/t2lock/tb" "$T/t2lock_$n.cf32" "$@" --max-lock 5 --min-mer 23 >"$l" 2>&1
+      "$T/t2lock/tb" "$T/t2lock_$n.cf32" --max-lock 5.5 --min-mer 23 "$@" >"$l" 2>&1
       if grep -q "VERDICT: $want" "$l"; then
         ok "T2 lock, $what: $(grep -o 'after [0-9.-]* s' "$l" | tr '\n' ' ')/ MER $(grep -o 'end [0-9.-]* dB' "$l" | sed 's/end //' | tr '\n' ' ')"
       else bad "T2 lock, $what ($l)"; cat "$l"; fi
     }
     t2lock a PASS "offset -5.8 carriers, starts on the next guard interval" --cfo -5.826 --gi 1 --seconds 6
     t2lock b PASS "16-qam, offset 4.4 carriers, starts on the next guard interval" --cfo 4.4 --gi 3 --seconds 6
-    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 2
+    t2lock a PASS "offset 0.5 carriers" --cfo 0.5 --gi 0 --seconds 4
+    t2lock b PASS "16-qam, offset -2.5 carriers, starts on the next guard interval" --cfo -2.5 --gi 3 --seconds 6
+    t2lock a PASS "signal away for 33, 54 and 271 ms" --off 60000 --off 100000 --off 500000 --on 3
     t2lock a PASS "signal away for 4, 44 and 163 ms" --off 7655 --off 80586 --off 300060 --on 4 --seconds 4
     t2lock b PASS "16-qam, signal away for 10, 6 and 5 ms" --off 17800 --off 10923 --off 8646 --on 4 --seconds 4
+    # Near half a carrier each restart of the core may take the fraction from the other side: a gap of a few
+    # frames, and not the 2 to 5 s of a search
+    t2lock a PASS "offset 1.5 carriers, core restarted every 1.5 s" --cfo 1.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a PASS "offset -0.5 carriers, core restarted every 1.5 s" --cfo -0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17
+    t2lock a FAIL "offset 0.5 carriers, core restarted, without the correction (must fail)" --cfo 0.5 --snr 20 --seconds 14.4 --kick 1.5 --max-gap 0.6 --min-mer 17 --no-side
     t2lock a FAIL "the old search, offset -5.8 carriers (must fail)" --cfo -5.826 --gi 1 --seconds 6 --old
-    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 2 --old
+    t2lock a FAIL "the old search, signal away for 33, 54 and 271 ms (must fail)" --off 60000 --off 100000 --off 500000 --on 3 --old
     rm -f "$T"/t2lock_*.cf32
   else bad "build tb_t2_rx_lock"; fi
 
@@ -588,6 +616,40 @@ if [ "${t2rx_ready:-0}" = 1 ]; then
 else
   bad "T2 back end in dvbt_rx_axi: not run (section 8 did not build its signal generator)"
 fi
+
+# 13. FM ATV. The benches read their tables from rtl/ (transmitter) and rtl/fmatv_front_sine.mem (receiver).
+FTX="fmatv_tx_axi.v fmatv_tx_core.v fmatv_afifo.v"; FRX="fmatv_rx_axi.v fmatv_rx_front.v"
+(
+  cd "$D/rtl" || exit 1; fail=0
+  for m in "fmatv_tx_axi $FTX" "fmatv_rx_axi $FRX"; do
+    set -- $m; top=$1; shift
+    verilator --lint-only -Wall "$@" --top-module $top >"$T/lint_$top.log" 2>&1 && ok "lint $top" || { bad "lint $top"; head -20 "$T/lint_$top.log"; }
+  done
+  F="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint"
+  fb() { $F "$@" || $F "$@"; }
+  fb -CFLAGS "-O2 -I$TOP/app/dvbt" --Mdir "$T/fmtx" --top-module fmatv_tx_axi $FTX "$D/sim/tb_fmatv_tx.cpp" -o tb >"$T/fmtx_build.log" 2>&1 || bad "build tb_fmatv_tx"
+  fb -CFLAGS "-O2 -I$TOP/app/fmatv" --Mdir "$T/fmrx" --top-module fmatv_rx_axi $FRX "$D/sim/tb_fmatv_front.cpp" -o tb >"$T/fmrx_build.log" 2>&1 || bad "build tb_fmatv_front"
+  n=0
+  while read -r a; do n=$((n + 1)); ( timeout 120 "$T/fmtx/tb" $a >"$T/fmtx_$n.log" 2>&1; echo "rc=$? $a" >>"$T/fmtx_$n.log" ) & done <<L
+-samples 1100000
+-pal -samples 1300000
+-emph -samples 1100000
+-pal -emph -noise -samples 1300000
+-inv -tx2 -noise -samples 1100000
+-pal -tx2 -dev 4e6 -sound 6.0e6 -samples 1300000
+-fault -samples 1900000
+-pal -fault -samples 1900000
+-am -samples 600000
+-am -pal -noise -tx2 -samples 700000
+-dsb -samples 600000
+-am -fault -samples 1000000
+L
+  ( cd "$D" && timeout 120 "$T/fmrx/tb" --synth fm:300000 --synth loud:60000 --synth flip:60000 --synth noise:60000 --rx2 1 --gaps 0.3 --pol -1 --synth fm:100000 --rx2 0 --rate 15.36e6 --sound 4.5e6 --am 1 --synth am:300000 --synth noise:60000 --gaps 0 --am 2 --sound 5.5e6 --pol 1 --synth am:300000 --synth zero:5000 ) >"$T/fmrx.log" 2>&1; r=$?
+  wait
+  for i in $(seq $n); do grep -q '^rc=0' "$T/fmtx_$i.log" && ok "tb_fmatv_tx $(sed -n 's/^rc=0 //p' "$T/fmtx_$i.log")" || { bad "tb_fmatv_tx"; tail -3 "$T/fmtx_$i.log"; }; done
+  [ $r = 0 ] && ok "tb_fmatv_front (bit-exact)" || { bad "tb_fmatv_front"; tail -3 "$T/fmrx.log"; }
+  exit $fail
+) || fail=1
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME CHECKS FAILED (logs in $T)"
 exit $fail

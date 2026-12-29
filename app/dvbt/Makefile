@@ -19,7 +19,7 @@ all: $(BINS)
 ZYNQRX ?= ../zynqrx
 T2_CXXFLAGS := -std=c++20 $(CXXFLAGS) -Wall -Wextra -Isrc -I$(ZYNQRX)/include -I$(ZYNQRX)/src
 T2_OBJS := dvbt2_tx.o t2fec.o t2fec_tables.o ldpc.o
-T2_HDRS := src/dvbt2_mod.h src/dvbt2_tx.h src/dvbt2_frame.h src/dvbt2_symword.h src/dvbt2_fast.h
+T2_HDRS := src/dvbt2_mod.h src/dvbt_narrow.h src/dvbt2_tx.h src/dvbt2_frame.h src/dvbt2_symword.h src/dvbt2_fast.h
 
 dvbt2_tx.o: src/dvbt2_tx.cpp src/dvbt2_tx.h src/dvbt2_frame.h src/dvbt2_fast.h src/dvbt2_symword.h
 	$(CXX) $(T2_CXXFLAGS) -c $< -o $@
@@ -60,12 +60,12 @@ dvbt2_fast_check: test/dvbt2_fast_check.cpp src/dvbt2_rx.h $(T2_HDRS) $(T2_OBJS)
 	$(CXX) $(T2_CXXFLAGS) $(LDFLAGS) $< $(T2_OBJS) dvbt2_rx.o $(LDLIBS) -o $@
 
 # DVB-T2 reception (dvbt2_demod.h) is C++ behind a C interface, as the transmit side
-T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_demod_be.h src/dvbt2_search.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
-dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_clock.h src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_spectrum_cfg.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
+T2_RX_HDRS := src/dvbt2_demod.h src/dvbt2_demod_be.h src/dvbt2_search.h src/dvbt2_offset.h src/dvbt_narrow.h src/dvbt2_rxword.h src/dvbt2_rx.h src/dvbt2_frame.h
+dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_rxfm.h src/dvbt_rxfm_run.h src/dvbt_amfir.h src/dvbt_fmrx.h src/dvbt_fmts.h src/dvbt_m2v.h src/dvbt_clock.h src/dvbt_auth.h src/iio_dma.h src/dvbt_gi_search.h src/dvbt_gain_hold.h src/dvbt_auto.h src/dvbt_detect.h src/dvbt_feed.h src/dvbt_codec.h src/dvbt_spectrum_cfg.h $(T2_RX_HDRS) dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_asl.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h $(T2_HDRS) $(T2_OBJS)
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_asl.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h src/dvbt_fm.h src/dvbt_fmtx.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 
@@ -73,12 +73,25 @@ dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_gi_search tb_t2_search tb_mux_feeds tb_mux_link tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_mux_narrow tb_gi_search tb_gain_hold tb_auto tb_afc tb_t2_search tb_t2_offset tb_mux_feeds tb_mux_link tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+# The multiplexer in the narrow channels, where the packets are taken in bursts seconds apart
+tb_mux_narrow: test/tb_mux_narrow.c src/dvbt_mux.h src/dvbt_narrow.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+# Narrow channels: when the gain is fixed and when the AGC gets it back
+tb_gain_hold: test/tb_gain_hold.c src/dvbt_gain_hold.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+tb_auto: test/tb_auto.c src/dvbt_auto.h src/dvbt_detect.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+tb_afc: test/tb_afc.c src/dvbt_afc.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_rtmp_front: test/tb_rtmp_front.c src/dvbt_rtmp_front.h
@@ -89,6 +102,10 @@ tb_control_claim: test/tb_control_claim.c src/dvbt_auth.h
 
 # DVB-T2: the search for the offset and guard interval, and the restarts of an FFT out of step
 tb_t2_search: test/tb_t2_search.c src/dvbt2_search.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+# DVB-T2 in the narrow channels: the offset from the edge of the signal
+tb_t2_offset: test/tb_t2_offset.c src/dvbt2_offset.h src/dvbt2_rxword.h src/dvbt2_frame.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_mux_feeds: test/tb_mux_feeds.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
@@ -118,12 +135,33 @@ tb_si_t2: test/tb_si_t2.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dv
 tb_tx_card: test/tb_tx_card.c src/dvbt_aux.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h src/dvbt_tx_wd.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+# FM ATV: pictures and sound from a real ffmpeg (test/fm_src.sh makes the streams), and the signal of the FPGA model
+tb_fm_src: test/tb_fm_src.c src/dvbt_fm.h src/dvbt_fmtx.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -D_GNU_SOURCE $< $(LDLIBS) -o $@
+fmtx_gen: test/fmtx_gen.c test/fmtx_model.h test/fmtx_tab.h src/dvbt_fmtx.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+# and the FM ATV receiver: the signal of that model through the model of the FPGA front end (test/fm_rx.sh)
+tb_fmrx: test/tb_fmrx.c src/dvbt_fmrx.h ../fmatv/fmfront.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+# AM ATV: the same signal over the air, through the receive filter of the radio chip and the front end
+am_front: test/am_front.c src/dvbt_amfir.h ../fmatv/fmfront.h ../fmatv/fmfront_am.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+# and its MPEG-2 video coder
+tb_m2v: test/tb_m2v.c src/dvbt_m2v.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 test: $(TESTS)
 	./tb_mux_overload
+	./tb_mux_narrow
 	./tb_gi_search
+	./tb_gain_hold
+	./tb_auto
+	./tb_afc
 	./tb_control_claim
 	./tb_rtmp_front
 	./tb_t2_search
+	./tb_t2_offset
 	./tb_t2_l1
 	./tb_mux_feeds
 	./tb_mux_link
@@ -138,8 +176,9 @@ test: $(TESTS)
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --lose 4 --max-lost 40
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --hit 20 --max-lost 8
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --ti 1
+	sh test/maia_start.sh
 
 clean:
-	rm -f $(BINS) $(TESTS) dvbt2_demod_check dvbt2_demod_be_check *.o
+	rm -f $(BINS) $(TESTS) tb_fm_src tb_fmrx tb_m2v fmtx_gen am_front dvbt2_demod_check dvbt2_demod_be_check *.o
 
 .PHONY: all clean test

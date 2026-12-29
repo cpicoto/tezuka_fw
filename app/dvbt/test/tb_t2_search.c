@@ -4,6 +4,7 @@
 #include "../src/dvbt2_search.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail = 0;
@@ -27,7 +28,7 @@ static double find(int good, int real, int max, int* dup) {
         switch (t2_search_poll(&s, 1, fail, max, 3.0, now)) {
         case T2_SEARCH_GI: return -1.0;
         case T2_SEARCH_ICFO:
-            if (s.icfo < -max || s.icfo > max || seen[s.icfo + 32]++) ++*dup;
+            if (((s.icfo < -max || s.icfo > max) && (abs(good) <= max || s.icfo < good - max || s.icfo > good + max)) || seen[s.icfo + 32]++) ++*dup;
             break;
         default: break;
         }
@@ -72,7 +73,7 @@ static double settle(int good, int real, int lag, int ring, int phase) {
 
 int main(void) {
     int good, real, dup, bad = 0, dups = 0, n = 0, k;
-    double worst = 0, t;
+    double worst = 0, worst_wide = 0, t;
     for (good = -8; good <= 8; ++good)
         for (real = -8; real <= 8; ++real) {
             t = find(good, real, 8, &dup);
@@ -96,13 +97,51 @@ int main(void) {
         CHECK(bad == 0 && worst < 13.0, "results %d frames late: the right offset is kept (%d wrong), after %.2f s at most", lag, bad, worst);
     }
 
+    // the offset known of this transmitter is outside the usual range
+    for (k = 0, n = 0; k <= 16; ++k) {
+        int dup;
+        if (find(15, 7 + k, 8, &dup) < 0.0 || dup) ++n;
+        if (find(15, k - 8, 8, &dup) < 0.0 || dup) ++n;
+    }
+    CHECK(n == 0, "starting at 15 carriers: all from -8 to 8 and from 7 to 23 are tried, each once (%d wrong)", n);
+    n = 0;
+
+    // not known, and further off than the usual range: the second round is a wide one
     t2_search_t s;
+    for (int real = -33; real <= 33; ++real) {
+        uint32_t fail = 0;
+        memset(&s, 0, sizeof(s));
+        t2_search_start(&s, 0, 0.0);
+        for (t = 0.0; t < 60.0 && s.icfo != real; t += 0.05) {
+            fail = (uint32_t)(t / 0.192);
+            (void)t2_search_poll(&s, 1, fail, t2_search_max(&s, 8, 33), 3.0, t);
+        }
+        if (t > worst_wide) worst_wide = t;
+    }
+    CHECK(worst_wide < 60.0, "33 carriers off either way at 1.7 or 2 MHz: found after %.1f s at most", worst_wide);
+
     memset(&s, 0, sizeof(s));
     t2_search_start(&s, 0, 0.0);
     CHECK(t2_search_poll(&s, 0, 0, 8, 1.0, 0.1) == T2_SEARCH_STAY && t2_search_poll(&s, 0, 0, 8, 1.0, 0.25) == T2_SEARCH_GI,
           "no guard interval lock: next guard interval after %.1f s", T2_GI_TRY_S);
-    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 1.5) == T2_SEARCH_ICFO && s.icfo == 1,
-          "locked without any L1: next offset after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 1.0) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 2.1) == T2_SEARCH_STAY &&
+          t2_search_poll(&s, 1, 0, 8, 1.0, 2.25) == T2_SEARCH_AGAIN && s.icfo == 0, "locked without any L1: a restart after %.1f s", T2_L1_TRY_S);
+    CHECK(t2_search_poll(&s, 1, 0, 8, 1.0, 3.4) == T2_SEARCH_STAY && t2_search_poll(&s, 1, 0, 8, 1.0, 3.5) == T2_SEARCH_ICFO && s.icfo == 1,
+          "still without any L1: next offset after %.1f s more", T2_L1_TRY_S);
+
+    // failed L1 of frames found in the noise before the signal, some of them still in the ring at the lock
+    for (int ring = 0; ring <= 8; ring += 8) {
+        uint32_t fail = 0;
+        memset(&s, 0, sizeof(s));
+        s.good = -5;
+        s.ring = ring;
+        t2_search_start(&s, 0, 0.0);
+        for (t = 0.05; t < 3.0; t += 0.05) { ++fail; t2_search_block(&s, 1); (void)t2_search_poll(&s, 0, fail, 8, 1.0, t); }
+        n = t2_search_poll(&s, 1, fail, 8, 1.0, t);
+        n += t2_search_poll(&s, 1, fail + (ring ? 5 : 2), 8, 1.0, t + 0.05);
+        CHECK(n == 0 && s.icfo == -5, "failures on noise do not use up the first try (ring of %d)", ring);
+    }
+    n = 0;
 
     t2_align_t a;
     memset(&a, 0, sizeof(a));
@@ -114,9 +153,21 @@ int main(void) {
     // a lock lost and found between two polls: the MER falls from 25 to 15.5 dB, no frame broken
     for (t = 101; t < 103; t += 0.05) n += t2_align_poll(&a, 1, 1, 0, 25.0f, t);
     CHECK(n == 0, "a good signal: no restart");
-    for (; t < 104 && !n; t += 0.05) n += t2_align_poll(&a, 1, 1, 0, 15.5f, t);
-    CHECK(n == 1 && t < 103.6, "the MER falls to 15.5 dB and stays there: restart");
+    for (; t < 106 && !n; t += 0.05) n += t2_align_poll(&a, 1, 1, 0, 15.5f, t);
+    CHECK(n == 1 && t < 103.0 + T2_ALIGN_SURE + 0.2, "the MER falls to 15.5 dB and stays there: restart after %.2f s", t - 103.0);
     t2_align_restarted(&a, t);
+
+    // a signal of 14 to 21 dB is in step: no restart in 300 s, also when a frame breaks now and then
+    memset(&a, 0, sizeof(a));
+    t2_align_restarted(&a, 200.0);
+    srand(7);
+    float mer = 18.0f;
+    for (n = 0, k = 0; k < 20 * 300; ++k) {
+        t = 200.0 + k * 0.05;
+        if (k % 4) mer = 14.0f + 7.0f * (float)rand() / (float)RAND_MAX;
+        if (t2_align_poll(&a, 1, 1, (uint32_t)(k / 300), mer, t)) { ++n; t2_align_restarted(&a, t); }
+    }
+    CHECK(n == 0, "a signal of 14 to 21 dB for 300 s: %d restarts", n);
 
     // a weak signal that loses a frame every second must not be restarted every second
     memset(&a, 0, sizeof(a));
@@ -132,6 +183,34 @@ int main(void) {
     t2_align_restarted(&a, 200.0);
     for (n = 0, k = 0; k < 20 * 300; ++k) n += t2_align_poll(&a, 1, 1, 0, 8.0f, 200.0 + k * 0.05);
     CHECK(n == 0, "a weak signal without broken frames: no restart");
+
+    // near half a carrier: after a new lock the FPGA may take the fraction from the other side
+    {
+        int wrong = 0, idle = 0, late = 0;
+        for (k = -2400; k <= 2400; k += 7) {
+            const double total = k / 100.0 + 0.003, frac = total - floor(total + 0.5);      // -0.5 .. 0.5
+            const double other = frac > 0 ? frac - 1.0 : frac + 1.0;
+            t2_search_t s;
+            memset(&s, 0, sizeof(s));
+            s.good = s.icfo = (int)lround(total - frac);
+            s.ring = 6;
+            t2_search_start(&s, 0, 0.0);
+            idle += t2_search_side(&s, other);                  // nothing known yet
+            wrong += !t2_search_total(&s, frac);
+            idle += t2_search_side(&s, frac + 0.1) + t2_search_side(&s, frac - 0.1);        // same side, a little drift
+            wrong += !t2_search_side(&s, other) || fabs(s.icfo + other - total) > 1e-9 || s.good != s.icfo || s.doubt;
+            wrong += t2_search_total(&s, frac);                 // frames of before, the fraction of after
+            wrong += !t2_search_side(&s, frac) || s.icfo != (int)lround(total - frac);      // and back
+            t2_search_expect(&s, 0, 0.0);                       // the LO was moved
+            idle += t2_search_side(&s, other);
+            t2_search_expect(&s, 1, total);
+            while (t2_search_poll(&s, 1, 1000, 8, 1.0, 100.0 + 10.0 * late++) != T2_SEARCH_ICFO) {}
+            idle += t2_search_side(&s, other);                  // the search is trying offsets of its own
+            late = 0;
+        }
+        CHECK(!wrong, "the fraction from the other side: whole carriers put right at once (%d wrong)", wrong);
+        CHECK(!idle, "left alone when nothing is known, on the same side and in a search (%d times not)", idle);
+    }
 
     printf("%s\n", g_fail ? "FAIL" : "ALL PASS");
     return g_fail;

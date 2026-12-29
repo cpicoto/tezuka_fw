@@ -43,7 +43,7 @@ static inline long dvbt_clock_rx_get(void) {
         fclose(f);
     }
     long hz = strtol(b, NULL, 10);
-    return (hz >= 3000000L && hz <= 10000000L) ? hz : DVBT_CLOCK_DUPLEX_HZ;
+    return (hz >= 3000000L && hz <= 31000000L) ? hz : DVBT_CLOCK_DUPLEX_HZ;
 }
 
 #endif

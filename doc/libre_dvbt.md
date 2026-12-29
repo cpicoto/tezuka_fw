@@ -22,6 +22,26 @@ SD-only image, and installing over an older tezuka.
 | Board files | `board/tezuka/libre` (device tree, U-Boot, the TX-NCO and GPSDO overlay; the TX-NCO controller stays off unless enabled in `/etc/libresdr-tx-nco.conf`) |
 | Hostname | `libresdr` |
 
+## FM ATV
+
+With an FPGA file built with `DVBT_FM=1` (which leaves out the Maia core) the same image also transmits and receives FM
+ATV, chosen on the pages or in the API like DVB-T and DVB-T2: see [dvbt_api_standard.md](dvbt_api_standard.md#fm-atv).
+Without the Maia core the board starts without its driver and web service (`/usr/sbin/maia_core` finds out), so the
+Maia spectrum page and recorder are missing, and the [spectrum service](dvbt_spectrum_service.md) has no picture.
+
+- The signal is about 17 MHz wide with the default settings. Check it against the band plan.
+- Received pictures are 480 points wide, about what NTSC carries. 720 can be chosen, but the processor cannot hold it.
+- Transmitting and receiving share one sample clock and the processor: reception pauses while the board transmits.
+- Browsers cannot show the received picture (MPEG-2). Use a player such as VLC with `/stream.ts`.
+
+## AM ATV
+
+The same FPGA file also has AM ATV, NTSC and PAL, about 6 MHz wide with one sideband:
+see [dvbt_api_standard.md](dvbt_api_standard.md#am-atv). It has been tested in simulation, not on the air.
+
+- The frequency is that of the picture carrier.
+- Use a linear amplifier and drive it well below saturation.
+
 ## Boards that ran the older DVB-T install
 
 A LibreSDR that ran the stand-alone DVB-T install may have a `/mnt/jffs2/autorun.sh` that copies

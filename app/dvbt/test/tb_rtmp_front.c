@@ -3,6 +3,8 @@
 // And the acknowledgements after it, with a thread in place of ffmpeg. The rest of the connection is tested by
 // test/tx_keying.sh. Build and run: make -C app/dvbt test
 #define _GNU_SOURCE
+#define RTMP_FRONT_IDLE_S     1.0        // the limits for a silent publisher, short for the test below
+#define RTMP_FRONT_IDLE_PUB_S 2.0
 #include "../src/dvbt_rtmp_front.h"
 #include <pthread.h>
 
@@ -14,6 +16,14 @@ static void* upstream(void* arg) {                                  // answers, 
         if (!told) { told = 1; (void)!send(fd, START, sizeof(START) - 1, MSG_NOSIGNAL); }
         else (void)!send(fd, "junk", 4, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+static void* upstream_mute(void* arg) {                             // an ffmpeg that takes the bytes and says nothing
+    int l = *(int*)arg, fd = accept(l, NULL, NULL);
+    static uint8_t b[4096];
+    while (fd >= 0 && recv(fd, b, sizeof(b), 0) > 0) {}
     if (fd >= 0) close(fd);
     return NULL;
 }
@@ -56,6 +66,43 @@ static int acks(void) {
     return ok;
 }
 
+// A publisher that connects, sends a little and then nothing must lose the port (one publisher at a time):
+// before the publish after RTMP_FRONT_IDLE_S, once publishing after RTMP_FRONT_IDLE_PUB_S. Returns the seconds
+// until the front end closed the connection, or -1 if it was still open after 6 s.
+static double silent(int publish, int port) {
+    static volatile int stop;
+    static uint8_t out[4096];
+    RtmpFront f = { .port = port, .up_port = port + 1, .output_open = 1, .stop = &stop };
+    int l = rtmp_front_listen(f.up_port), c = socket(AF_INET, SOCK_STREAM, 0);
+    pthread_t a, b;
+    double took = -1.0;
+    if (l < 0) return -1.0;
+    stop = 0;
+    (void)fcntl(l, F_SETFL, fcntl(l, F_GETFL) & ~O_NONBLOCK);
+    pthread_create(&a, NULL, publish ? upstream : upstream_mute, &l);
+    pthread_create(&b, NULL, rtmp_front_thread, &f);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    for (int i = 0; i < 100 && connect(c, (struct sockaddr*)&sa, sizeof(sa)) != 0; ++i) usleep(20000);
+    struct timeval tv = { 6, 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t in[64];
+    // the first bytes make the stand-in for ffmpeg answer "publish started"; without them the publisher is not publishing yet
+    (void)!send(c, out, publish ? sizeof(out) : 1, MSG_NOSIGNAL);
+    if (publish && recv(c, in, sizeof(START) - 1, MSG_WAITALL) != (ssize_t)sizeof(START) - 1) took = -2.0;
+    double t0 = rtmp_front_now();
+    for (;;) {
+        ssize_t r = recv(c, in, sizeof(in), 0);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { if (took > -2.0) took = rtmp_front_now() - t0; break; }
+        if (r < 0) break;                        // the 6 s ran out: still open
+    }
+    close(c);
+    pthread_join(a, NULL);
+    stop = 1;
+    pthread_join(b, NULL);
+    close(l);
+    return took;
+}
+
 static size_t str(uint8_t* o, const char* s, int marker) {
     size_t n = 0, l = strlen(s);
     if (marker) o[n++] = 2;
@@ -96,6 +143,10 @@ int main(void) {
     }
     checks++;
     if (!acks()) { bad++; printf("FAIL: acknowledgements after the publish\n"); }
+    double s0 = silent(0, 21947), s1 = silent(1, 21949);
+    checks += 2;
+    if (!(s0 >= 0.8 && s0 < 2.5)) { bad++; printf("FAIL: a silent client before the publish was closed after %.1f s (want about 1)\n", s0); }
+    if (!(s1 >= 1.8 && s1 < 3.5)) { bad++; printf("FAIL: a silent publisher was closed after %.1f s (want about 2)\n", s1); }
     printf(bad ? "tb_rtmp_front: %d of %d checks FAILED\n" : "tb_rtmp_front: all checks passed (%d checks)\n", bad ? bad : checks, checks);
     return bad != 0;
 }

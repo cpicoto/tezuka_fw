@@ -28,6 +28,14 @@ if grep -q '^std[a-z]*=.*usbacm' "$UENV"; then
 fi
 echo "postimage-dvbt: uEnv.txt console on the serial port only"
 
+# No boot menu: it waits 10 s, and any character on the serial port during that
+# time, noise included, ends the countdown and the board never starts. With 0
+# U-Boot runs the first entry at once. Not -2: this U-Boot then stays at its
+# prompt. To have the menu again, set bootdelay=10 in uEnv.txt on the card.
+sed -i 's/^bootdelay=.*/bootdelay=0/' "$UENV"
+grep -q '^bootdelay=0$' "$UENV" || { echo "postimage-dvbt: no bootdelay in uEnv.txt" >&2; exit 1; }
+echo "postimage-dvbt: uEnv.txt starts without the boot menu"
+
 # Firmware update rollback (dvbt_fwupdate, doc/dvbt_fwupdate.md). uenvboot runs
 # uenvcmd after importing this file and before loading the kernel, ramdisk,
 # devicetree and bitstream. While /dvbt_update/pending exists a new image is on

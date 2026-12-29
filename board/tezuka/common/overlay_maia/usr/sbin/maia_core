@@ -1,0 +1,10 @@
+#!/bin/sh
+# Exit 0 when the FPGA file in use has the Maia core, 1 when not.
+# FPGA files built with DVBT_NO_MAIA=1 have none, and nothing answers at its
+# address: devmem then dies of a bus error and prints nothing. The core's first
+# register reads "maia".
+FLAG=${MAIA_CORE_T2FPGA:-/tmp/dvbt_t2fpga}   # S49dvbt_t2fpga loaded the DVB-T2 decoder
+[ -e "$FLAG" ] && exit 1
+command -v devmem > /dev/null || exit 0      # cannot tell: as before
+{ ID=$(devmem 0x7c460000 32); } 2> /dev/null   # the shell reports the bus error too
+[ "$((ID))" = "$((0x6169616d))" ]

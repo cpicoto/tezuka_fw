@@ -74,7 +74,38 @@ static int run_handshake(const char* client_key, const char* server_key, int cli
     return rc;
 }
 
+// sends one byte every 300 ms, 20 of them, no newline: a line that never ends
+static void* drip_thread(void* arg) {
+    int fd = *(int*)arg;
+    for (int i = 0; i < 20; ++i) {
+        if (send(fd, "a", 1, MSG_NOSIGNAL) != 1) break;
+        usleep(300000);
+    }
+    return NULL;
+}
+
 int main(void) {
+    // ---- the time limit of a line is for the whole line, not for each byte ----
+    {
+        int sv[2];
+        char line[128];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+        pthread_t t;
+        pthread_create(&t, NULL, drip_thread, &sv[1]);
+        long long t0 = feed_mono_ms();
+        int ln = feed_recv_line(sv[0], line, sizeof(line), 1000);
+        long long took = feed_mono_ms() - t0;
+        CHECK(ln == -1 && took >= 900 && took < 2000, "a slow sender kept the line open: rc %d after %lld ms", ln, took);
+        close(sv[0]);
+        pthread_join(t, NULL);
+        close(sv[1]);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+        (void)!send(sv[1], "OK\r\nrest", 8, MSG_NOSIGNAL);
+        ln = feed_recv_line(sv[0], line, sizeof(line), 1000);
+        CHECK(ln == 2 && strcmp(line, "OK") == 0, "a whole line: rc %d '%s'", ln, line);
+        close(sv[0]); close(sv[1]);
+    }
+
     // ---- HMAC-SHA256, RFC 4231 test cases 1 and 2 ----
     {
         uint8_t k1[20], d[32];

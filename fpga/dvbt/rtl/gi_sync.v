@@ -46,6 +46,9 @@ module gi_sync #(
     //  - t2_icfo whole carriers of frequency offset are taken out together with the fraction.
     input  wire        t2_mode,
     input  wire signed [7:0] t2_icfo,
+    // Averaging of the frequency estimate: over about 8, 4, 2 symbols or none (0..3). A symbol of a 62.5 kHz
+    // channel lasts 30 ms and its carriers are 35 Hz apart: there 8 symbols are too slow for a drifting oscillator.
+    input  wire [1:0]  cfo_avg,
     input  wire        p1_hold,
     input  wire        p1_jump,
     output reg  [11:0] sym_tag,
@@ -354,6 +357,7 @@ module gi_sync #(
     reg signed [37:0] peak_iir_re, peak_iir_im;
     reg               peak_iir_init;
     reg               cfo_trig;
+    reg               cfo_first;   // first estimate after a lock: nothing to follow yet
     reg signed [37:0] cfo_in_re, cfo_in_im;
 
     // Pipeline alignment for folded BRAM read (1 cycle behind s4)
@@ -369,8 +373,10 @@ module gi_sync #(
     // Explicitly signed extensions so Verilog NEVER degrades >>> to logical shift!
     wire signed [37:0] s5_pre_ext = $signed({{2{s5_pre[35]}}, s5_pre});
     wire signed [37:0] s5_pim_ext = $signed({{2{s5_pim[35]}}, s5_pim});
-    wire signed [37:0] peak_iir_re_next = peak_iir_re - (peak_iir_re >>> 3) + s5_pre_ext;
-    wire signed [37:0] peak_iir_im_next = peak_iir_im - (peak_iir_im >>> 3) + s5_pim_ext;
+    // The sum settles at 2^sh times the input, so its size follows a change of cfo_avg by itself; the angle is all that is used.
+    wire [1:0]         peak_iir_sh = 2'd3 - cfo_avg;
+    wire signed [37:0] peak_iir_re_next = peak_iir_re - (peak_iir_re >>> peak_iir_sh) + s5_pre_ext;
+    wire signed [37:0] peak_iir_im_next = peak_iir_im - (peak_iir_im >>> peak_iir_sh) + s5_pim_ext;
 
     // Output gating signals into NCO/CORDIC rotator
     reg               rot_in_valid;
@@ -472,6 +478,7 @@ module gi_sync #(
             peak_iir_im     <= 38'sd0;
             peak_iir_init   <= 1'b0;
             cfo_trig        <= 1'b0;
+            cfo_first       <= 1'b1;
             cfo_in_re       <= 38'sd0;
             cfo_in_im       <= 38'sd0;
             s5_valid        <= 1'b0;
@@ -692,11 +699,13 @@ module gi_sync #(
                                     cfo_in_re     <= s5_pre_ext;
                                     cfo_in_im     <= s5_pim_ext;
                                     peak_iir_init <= 1'b1;
+                                    cfo_first     <= 1'b1;
                                 end else begin
                                     peak_iir_re <= peak_iir_re_next;
                                     peak_iir_im <= peak_iir_im_next;
                                     cfo_in_re   <= peak_iir_re_next;
                                     cfo_in_im   <= peak_iir_im_next;
+                                    cfo_first   <= 1'b0;
                                 end
                                 cfo_trig <= 1'b1;
                             end
@@ -777,6 +786,21 @@ module gi_sync #(
     reg signed [39:0] vec_x, vec_y;
     reg signed [31:0] vec_z;
 
+    // The angle is known only within a turn, which is one carrier spacing (2^21 in cfo_phase_inc). With an
+    // offset near half a carrier, noise puts it now at one end of the range, now at the other; followed like
+    // that, the signal jumps by a whole carrier each time and the equalizer loses it. So after the first
+    // estimate of a lock the turn nearest to the correction in use is taken, up to CFO_TURNS from the start.
+    localparam signed [5:0] CFO_TURNS = 6'sd16;
+    reg               vec_done;
+    reg signed [21:0] vec_raw;     // the angle as an increment, -2^20 .. 2^20
+    reg signed [5:0]  cfo_turn;    // whole turns added to it
+    wire signed [31:0] cfo_cand = $signed({{10{vec_raw[21]}}, vec_raw}) + $signed({{5{cfo_turn[5]}}, cfo_turn, 21'd0});
+    wire signed [31:0] cfo_step = cfo_cand - cfo_phase_inc;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [31:0] vec_end  = (vec_y >= 40'sd0) ? (vec_z + $signed(cordic_atan(4'd15)))
+                                                    : (vec_z - $signed(cordic_atan(4'd15)));
+    /* verilator lint_on UNUSEDSIGNAL */
+
     wire signed [39:0] cfo_in_re_ext = $signed({{2{cfo_in_re[37]}}, cfo_in_re});
     wire signed [39:0] cfo_in_im_ext = $signed({{2{cfo_in_im[37]}}, cfo_in_im});
 
@@ -787,7 +811,24 @@ module gi_sync #(
             vec_x         <= 40'sd0;
             vec_y         <= 40'sd0;
             vec_z         <= 32'sd0;
+            vec_done      <= 1'b0;
+            vec_raw       <= 22'sd0;
+            cfo_turn      <= 6'sd0;
             cfo_phase_inc <= 32'sd0;
+        end else if (vec_done) begin
+            vec_done <= 1'b0;
+            if (cfo_first) begin
+                cfo_turn      <= 6'sd0;
+                cfo_phase_inc <= $signed({{10{vec_raw[21]}}, vec_raw});
+            end else if (cfo_step > 32'sh0010_0000 && cfo_turn > -CFO_TURNS) begin
+                cfo_turn      <= cfo_turn - 6'sd1;
+                cfo_phase_inc <= cfo_cand - 32'sh0020_0000;
+            end else if (cfo_step < -32'sh0010_0000 && cfo_turn < CFO_TURNS) begin
+                cfo_turn      <= cfo_turn + 6'sd1;
+                cfo_phase_inc <= cfo_cand + 32'sh0020_0000;
+            end else begin
+                cfo_phase_inc <= cfo_cand;
+            end
         end else if (cfo_trig) begin
             vec_busy <= 1'b1;
             vec_step <= 4'd0;
@@ -821,10 +862,8 @@ module gi_sync #(
             if (vec_step == 4'd15) begin
                 vec_busy <= 1'b0;
                 // Final step angle (combinational lookahead for exact last iteration)
-                if (vec_y >= 40'sd0)
-                    cfo_phase_inc <= (vec_z + $signed(cordic_atan(4'd15))) >>> 11;
-                else
-                    cfo_phase_inc <= (vec_z - $signed(cordic_atan(4'd15))) >>> 11;
+                vec_raw  <= $signed({vec_end[31], vec_end[31:11]});
+                vec_done <= 1'b1;
             end else begin
                 vec_step <= vec_step + 4'd1;
             end

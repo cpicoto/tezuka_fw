@@ -49,9 +49,9 @@ missing means "not stated", not "nothing".
 |---|---|
 | `fpga.cap_ver` | the capability word of the transmit core, for a bug report. Go by the lists, not by this number |
 | `fpga.hw_fec` | the FPGA does the DVB-T coding |
-| `standards` | `dvbt2` is listed only when the bitstream has it |
+| `standards` | `dvbt2`, `fmatv` and `amatv` are listed only when the bitstream has them. The modes of FM and AM ATV are in `standard` |
 | `rf_ports` | 2 is listed when the bitstream can send on TX2 (`rf_port` of `/api/tx/start`) |
-| `bandwidths_mhz` | the channel widths of the board. A bitstream for narrow channels lists 1, 1.7 and 2 only |
+| `bandwidths_mhz` | the channel widths of the board. A bitstream for up to 2 MHz lists 1, 1.7 and 2 only. A bitstream with the narrow channels lists them first: 0.0625, 0.125, 0.25, 0.333, 0.5 and, when it has it, 0.667 |
 | `dvbt` | the modes of `modulation`, `fec_rate` and `gi_str` in `/api/tx/start`. 16QAM and 64QAM need a bitstream that has them |
 | `dvbt2` | the values of `t2_modulation`, `t2_rate`, `t2_pp`, `t2_frame_ms` and `t2_ti`. `lite_code_rates` send a T2-Lite signal. Pilot pattern 0 follows the guard interval. With `supported` false the width list is empty |
 | `duplex` | receiver and transmitter share one sample clock: both run at the same time when each is at one of `free_bandwidths_mhz`, or both have the same width (`doc/dvbt_api_standard.md`, "Limits") |
