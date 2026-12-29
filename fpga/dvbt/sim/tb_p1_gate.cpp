@@ -9,8 +9,8 @@
 struct Ev { long at; bool want; };
 static int fails = 0;
 
-// ev: detections at a sample number, want = passed on. off: enable goes to 0 at this sample
-static void run(const char* name, std::vector<Ev> ev, bool enable = true, long off = -1) {
+// ev: detections at a sample number, want = passed on. off, on: enable goes to 0 or 1 at this sample
+static void run(const char* name, std::vector<Ev> ev, bool enable = true, long off = -1, long on = -1) {
     std::sort(ev.begin(), ev.end(), [](const Ev& a, const Ev& b) { return a.at < b.at; });
     Vdvbt2_p1_gate d;
     auto clk = [&]() { d.clk = 0; d.eval(); d.clk = 1; d.eval(); };
@@ -19,6 +19,7 @@ static void run(const char* name, std::vector<Ev> ev, bool enable = true, long o
     const long end = ev.back().at + 10;
     for (long n = 0; n < end; n++) {
         if (n == off) d.enable = 0;
+        if (n == on) d.enable = 1;
         d.in_valid = 1; d.strobe_in = 0;
         d.hold_in = k < ev.size() && ev[k].at - n <= 40;   // the correlation peak before the strobe
         clk();
@@ -47,6 +48,8 @@ int main() {
     { std::vector<Ev> v; for (int i = 0; i < 9; i++) v.push_back({1000 + i * F + (i & 1) * 30000, true}); run("frames alternating with FEF parts: everything passes", v); }
     { std::vector<Ev> v; for (int i = 0; i < 9; i++) v.push_back({1000 + i * 5000L, true}); run("a run of pulses is not taken for frames", v); }
     run("the longest frame, 250 ms", add(frames(0, 5, 1000, 2285714), {{1000 + 4 * 2285714L - 900000, false}}));
+    run("the time since the reset is not a frame length", {{50000, true}, {100000, true}, {130000, true}, {150000, true}});
+    run("nor is the time since enable = 1", {{150000, true}, {300000, true}, {330000, true}, {400000, true}}, false, -1, 100000);
     run("enable = 0: everything passes", add(frames(0, 6), {{1000 + 4 * F + 60000, true}}), false);
     run("enable goes to 0: everything passes from there", add(frames(0, 6), {{1000 + 3 * F + 60000, false}, {1000 + 4 * F + 60000, true}}), true, 1000 + 4 * F + 10);
     printf(fails ? "%d FAILED\n" : "ALL P1 GATE CHECKS PASSED\n", fails);
