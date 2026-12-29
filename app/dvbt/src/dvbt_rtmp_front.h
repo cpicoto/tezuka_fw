@@ -32,6 +32,10 @@
 #define RTMP_FRONT_REPLAYS  3            // the codec, and the two steps of codec_rtmp_bsf_level()
 #define RTMP_FRONT_ACK      (256u << 10) // acknowledge every so many bytes; publishers ask for 2.5 MB or so
 #define RTMP_FRONT_WAIT_S   10.0         // for the first byte of a publisher, and for ffmpeg to listen
+#ifndef RTMP_FRONT_IDLE_S                // (a test sets shorter ones)
+#define RTMP_FRONT_IDLE_S   15.0         // nothing from the publisher for this long before "publish started": closed
+#define RTMP_FRONT_IDLE_PUB_S 30.0       // the same once it is publishing (a stream sends many times a second)
+#endif
 
 typedef struct {
     int   port;                  // where publishers connect
@@ -148,6 +152,7 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
         rtmp_front_refuse(lfd);
         if (!rtmp_front_run(f) || rtmp_front_now() - t0 > RTMP_FRONT_WAIT_S) return;
     }
+    double t_in = rtmp_front_now();              // the last byte from the publisher
     for (int run = 0; run <= RTMP_FRONT_REPLAYS; ++run) {
         int ufd = rtmp_front_connect(f, cfd, lfd);
         if (ufd < 0) return;
@@ -161,12 +166,20 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
             if (keep && __atomic_load_n(&f->output_open, __ATOMIC_ACQUIRE)) keep = 0;
             if (!keep && pos == n) pos = n = 0;
             if (t_eof > 0.0 && (pos == n || rtmp_front_now() - t_eof > 2.0)) { close(ufd); return; }
+            // One publisher at a time: one that is connected and silent must not keep the others out. Not
+            // counted while it is made to wait (no room), which is this side's doing.
+            if (!(t_eof > 0.0) && rtmp_front_now() - t_in > (published ? RTMP_FRONT_IDLE_PUB_S : RTMP_FRONT_IDLE_S)) {
+                fprintf(stderr, "[rtmp] publisher closed: nothing received for %.0f s\n", rtmp_front_now() - t_in);
+                close(ufd);
+                return;
+            }
             if (published && apos == an && !(t_eof > 0.0) && total - acked >= RTMP_FRONT_ACK) {
                 apos = 0;
                 an = rtmp_front_ack(ans, total);
                 acked = total;
             }
             int room = !(t_eof > 0.0) && n - pos < RTMP_FRONT_PENDING && n < RTMP_FRONT_BUF;
+            if (!room) t_in = rtmp_front_now();
             struct pollfd p[3] = {
                 {.fd = cfd, .events = (short)((room ? POLLIN : 0) | (apos < an ? POLLOUT : 0))},
                 {.fd = ufd, .events = (short)((apos == an ? POLLIN : 0) | (pos < n ? POLLOUT : 0))},
@@ -179,6 +192,7 @@ static inline void rtmp_front_serve(RtmpFront* f, int cfd, int lfd, uint8_t* buf
                 size_t want = RTMP_FRONT_BUF - n < 32768u ? RTMP_FRONT_BUF - n : 32768u;
                 ssize_t r = recv(cfd, buf + n, want, 0);
                 if (r > 0) {
+                    t_in = rtmp_front_now();
                     n += (size_t)r;
                     total += (uint64_t)r;
                     if (n == RTMP_FRONT_BUF) keep = 0;             // too much to start over
