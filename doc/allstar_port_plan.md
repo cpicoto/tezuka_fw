@@ -67,7 +67,9 @@ callsign from the received signal, and a signal without one never passes. There
 is no setting for everybody.
 
 Later on 29 Dec 2026, a LibreSDR variant was added, `libre_dvbt_asl`, so the
-board test can run on .156 before the on-air PlutoSky. Both variants now pass
+board test can run on .156 before the on-air PlutoSky. In the evening
+`fishball7020_dvbt_asl` followed (ramdisk 28.2 MB, boot files 47.5 MB); with
+`main` merged the other two are at 29.8 and 29.6 MB, 46.3 and 46.0 MB. Both variants now pass
 all 75 checks.
 
 | Check | Result |

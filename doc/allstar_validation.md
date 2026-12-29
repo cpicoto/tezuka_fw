@@ -37,7 +37,9 @@ tools/asl3/run_all.sh output/libre_dvbt_asl    # default: output/plutoskyr2_dvbt
 
 `run_all.sh` prints one `PASS` or `FAIL` line per check and ends with
 `ALL PASSED` or `SOME CHECKS FAILED` (exit status 0 or 1). The steps run at the
-same time, in about two minutes on the build PC.
+same time, in about two minutes on the build PC. If only "the tone from the linked
+node is on PID 0x645" fails, run `test_bridge.sh` again by itself: under load the
+emulated sound has had a gap of about 0.1 s now and then, cause not known.
 
 The page itself has no automatic test. To look at it with the emulated node
 behind it, bundle the dashboard and keep step 5 running:

@@ -320,8 +320,11 @@ int main(int argc, char** argv) {
     CHECK(HAS(&o, 0x641, 0x642, 0x646, 0x647, 0x645) && o.pcr_pid == 0x641, "input + link, aux input off: %d streams, PCR 0x%x", o.np, o.pcr_pid);
     check_audio(&o, "input + link, aux input off", 4, 0);
 
+    int64_t sim = m.link.last_rx_ns;
+    m.link.last_rx_ns = mux_now_ns();            // the status asks the real clock, everything else here runs on a simulated one
     static char js[16384];
     int jn = mux_status_json(&m, js, sizeof(js));
+    m.link.last_rx_ns = sim;
     CHECK(jn > 0 && jn < (int)sizeof(js) && strstr(js, "\"link_audio\":{\"running\":true,\"on_air\":true"), "status: %s", js);
 
     r.link = 0; run(&r, 4 * S); phase(&o); run(&r, 2 * S);
