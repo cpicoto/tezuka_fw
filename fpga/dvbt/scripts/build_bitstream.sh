@@ -24,7 +24,7 @@
 #   DVBT_RX_ENABLE_T2_BE  1: DVB-T2 hardware back end in the receiver (default 0)
 #   DVBT_NO_MAIA  1: leave out maia_sdr (spectrum, recorder), the fastlock sweeper and
 #                 the DDS to make room for it (vivado/no_maia.tcl). Default 0
-#   DVBT_FM       1: FM ATV cores beside DVB-T (libre and fishball7020; needs DVBT_NO_MAIA=1 and no
+#   DVBT_FM       1: FM ATV cores beside DVB-T (libre, plutoskyr2 and fishball7020; needs DVBT_NO_MAIA=1 and no
 #                 DVB-T2 back end, there is no room for all of them). Default 0
 #   OUT_DIR       where system_top.bin is written (default: build/bitstream,
 #                 build/bitstream-<BOARD> for the other boards)
@@ -52,8 +52,8 @@ case "$BOARD" in
 esac
 PROJECT_NAME="$BOARD"
 if [ "${DVBT_FM:-0}" = 1 ]; then
-    { [ "$BOARD" = libre ] || [ "$BOARD" = fishball7020 ]; } && [ "${DVBT_NO_MAIA:-0}" = 1 ] && [ "${DVBT_RX_ENABLE_T2_BE:-0}" != 1 ] || {
-        echo "ERROR: DVBT_FM=1 needs BOARD=libre or fishball7020, DVBT_NO_MAIA=1 and DVBT_RX_ENABLE_T2_BE unset" >&2; exit 1; }
+    [ "$BOARD" != plutoplus ] && [ "${DVBT_NO_MAIA:-0}" = 1 ] && [ "${DVBT_RX_ENABLE_T2_BE:-0}" != 1 ] || {
+        echo "ERROR: DVBT_FM=1 needs BOARD=libre, plutoskyr2 or fishball7020, DVBT_NO_MAIA=1 and DVBT_RX_ENABLE_T2_BE unset" >&2; exit 1; }
 fi
 
 REQUIRED_VIVADO_VERSION="${REQUIRED_VIVADO_VERSION:-2023.2}"

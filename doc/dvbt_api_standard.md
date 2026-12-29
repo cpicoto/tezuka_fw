@@ -115,7 +115,7 @@ interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 ## FM ATV
 
 Analog television over FM. This section is about transmitting; see also [FM ATV reception](#fm-atv-reception).
-A bitstream built with `DVBT_FM=1` has it (LibreSDR, Fishball 7020). `standards` then contains `fmatv`, and `fm_supported` is true.
+A bitstream built with `DVBT_FM=1` has it (LibreSDR, PlutoSky R2, Fishball 7020). `standards` then contains `fmatv`, and `fm_supported` is true.
 
 The input is the same as for the digital standards: a transport stream over UDP or TCP, RTMP, or a test card. The
 board decodes it and the FPGA makes the composite signal, so the picture must fit: H.264 or MPEG-2 up to 720x480 in
