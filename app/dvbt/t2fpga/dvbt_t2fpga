@@ -15,6 +15,7 @@
 CONF=${DVBT_T2FPGA_CONF:-/boot/dvbt}
 BIT=${DVBT_T2FPGA_BIT:-/usr/share/dvbt/dvbt2_rx_top.bin.xz}
 ACTIVE=${DVBT_T2FPGA_ACTIVE:-/tmp/dvbt_t2fpga}
+GPSDO=${DVBT_T2FPGA_GPSDO:-/usr/sbin/gpsdo_boot.sh}
 SWITCH=$CONF/t2_decoder
 TRYING=$CONF/t2_decoder.trying
 FW=/lib/firmware/dvbt2_rx_top.bin
@@ -55,6 +56,8 @@ start() {
 		exit 1
 	fi
 	: > "$TRYING"
+	# LibreSDR: S22gpsdo may still be setting the reference clock, in the FPGA
+	[ -x "$GPSDO" ] && killall "${GPSDO##*/}" 2> /dev/null
 	flush
 	# the transmitter stays silent during the change
 	echo 1 > "$PHY/out_altvoltage1_TX_LO_powerdown" 2> /dev/null
@@ -95,6 +98,8 @@ start() {
 		reboot
 		exit 1
 	fi
+	# the load has put the control of the reference clock back to its reset value
+	[ -x "$GPSDO" ] && "$GPSDO" > /dev/null 2>&1 &
 	: > "$ACTIVE"
 	rm -f "$TRYING"
 	flush

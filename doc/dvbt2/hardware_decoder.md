@@ -38,8 +38,9 @@ U-Boot always loads the normal file. `S49dvbt_t2fpga` then loads the other one i
 Maia driver, maia-httpd and the DVB-T daemons start: it mutes the transmitter, detaches the drivers of the converter and
 DMA cores, writes the file through the kernel's FPGA manager, attaches the drivers again and checks the receiver's
 capability register. The transmit driver does not always attach the first time, so the script tries it up to five times
-more; a board that still has no transmit driver counts as a failed load. `app/dvbt/test/t2fpga.sh` checks these steps on
-a PC.
+more; a board that still has no transmit driver counts as a failed load. On the LibreSDR the load also resets the control
+of the reference clock (`gpsdo_boot.sh`), so the script stops that program before the load and starts it again after it.
+`app/dvbt/test/t2fpga.sh` checks these steps on a PC.
 
 A failure cannot lock a board out. The script writes `/boot/dvbt/t2_decoder.trying` first and removes it when all is
 well. If the load fails, or the board hangs and the watchdog resets it, the next start finds that file, stays with the
