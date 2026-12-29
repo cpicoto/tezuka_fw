@@ -156,6 +156,42 @@
           <option value="dvbt" selected>DVB-T</option>
           <option value="dvbt2" disabled>DVB-T2 (waiting for the board)</option>
         </select>
+        <select id="f-fm-line" title="FM ATV line standard" style="display:none">
+          <option value="ntsc" selected>NTSC</option>
+          <option value="pal">PAL</option>
+        </select>
+        <select id="f-fm-dev" title="FM ATV deviation, sync tip to white" style="display:none">
+          <option value="3">3 MHz deviation</option>
+          <option value="4">4 MHz deviation</option>
+          <option value="5">5 MHz deviation</option>
+          <option value="6">6 MHz deviation</option>
+          <option value="8" selected>8 MHz deviation</option>
+        </select>
+        <select id="f-fm-sound" title="FM ATV sound carrier" style="display:none">
+          <option value="0">No sound</option>
+          <option value="4.5">Sound 4.5 MHz</option>
+          <option value="5.5">Sound 5.5 MHz</option>
+          <option value="6">Sound 6.0 MHz</option>
+          <option value="6.5" selected>Sound 6.5 MHz</option>
+          <option value="7.02">Sound 7.02 MHz</option>
+          <option value="7.2">Sound 7.2 MHz</option>
+        </select>
+        <select id="f-fm-pol" title="FM ATV polarity" style="display:none">
+          <option value="normal" selected>Normal polarity</option>
+          <option value="inverted">Inverted polarity</option>
+        </select>
+        <select id="f-am-line" title="AM ATV line standard" style="display:none">
+          <option value="ntsc" selected>NTSC, sound 4.5 MHz</option>
+          <option value="pal">PAL, sound 5.5 MHz</option>
+        </select>
+        <select id="f-am-sb" title="AM ATV sidebands" style="display:none">
+          <option value="vsb" selected>Vestigial sideband (narrow)</option>
+          <option value="dsb">Both sidebands</option>
+        </select>
+        <select id="f-am-sound" title="AM ATV sound" style="display:none">
+          <option value="true" selected>With sound</option>
+          <option value="false">No sound</option>
+        </select>
         <select id="f-t2-mod" title="DVB-T2 constellation" style="display:none">
           <option value="QPSK">QPSK</option>
           <option value="16QAM" selected>16-QAM</option>
@@ -592,12 +628,45 @@ function t2FormKey() {
   return [document.getElementById('f-bw').value, document.getElementById('f-gi').value,
           document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value].join('|');
 }
+const FM_IDS = { 'f-fm-line': 'line_standard', 'f-fm-dev': 'deviation_mhz', 'f-fm-sound': 'sound_mhz', 'f-fm-pol': 'polarity' };
+const atvApplied = {};
+function isFm() { return document.getElementById('f-std').value === 'fmatv'; }
+const AM_IDS = { 'f-am-line': 'line_standard', 'f-am-sb': 'sideband', 'f-am-sound': 'sound' };
+function isAm() { return document.getElementById('f-std').value === 'amatv'; }
+function fmFields() {
+  const v = id => document.getElementById(id).value;
+  if (isAm()) return { am_line_standard: v('f-am-line'), am_sideband: v('f-am-sb'), am_sound: v('f-am-sound') === 'true' };
+  if (!isFm()) return {};
+  return { fm_line_standard: v('f-fm-line'), fm_deviation_mhz: parseFloat(v('f-fm-dev')), fm_sound_mhz: parseFloat(v('f-fm-sound')), fm_polarity: v('f-fm-pol') };
+}
+// each choice is there only when the board has that transmitter; its settings come from the board
+function syncFmStatus(s) {
+  syncAtv(s, s.fm, 'fmatv', 'FM ATV (analog)', FM_IDS);
+  syncAtv(s, s.am, 'amatv', 'AM ATV (analog)', AM_IDS);
+}
+function syncAtv(s, o, std, name, ids) {
+  const sel = document.getElementById('f-std'), sup = !!(o && o.supported), opt = sel.querySelector(`option[value="${std}"]`);
+  if (sup && !opt) sel.add(new Option(name, std));
+  if (!sup && opt) { opt.remove(); syncStd(); updateMuxLabel(); }
+  if (!sup || atvApplied[std]) return;
+  atvApplied[std] = true;
+  for (const [id, k] of Object.entries(ids)) {
+    const el = document.getElementById(id), v = String(o[k]);
+    if ([...el.options].some(x => x.value === v)) el.value = v;
+  }
+  if (((savedTxPrefs && savedTxPrefs.standard) || s.standard) === std) sel.value = std;
+  syncStd();
+  updateMuxLabel();
+}
 function syncStd() {
-  const t2 = isT2();
+  const t2 = isT2(), am = isAm(), fm = isFm() || am;      // fm: analog
+  Object.keys(FM_IDS).forEach(id => { document.getElementById(id).style.display = fm && !am ? '' : 'none'; });
+  Object.keys(AM_IDS).forEach(id => { document.getElementById(id).style.display = am ? '' : 'none'; });
+  ['f-bw', 'f-gi'].forEach(id => { document.getElementById(id).disabled = fm; });
   document.getElementById('f-t2-mod').style.display = t2 ? '' : 'none';
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
-  document.getElementById('f-mod').disabled = t2;
-  document.getElementById('f-fec').disabled = t2;
+  document.getElementById('f-mod').disabled = t2 || fm;
+  document.getElementById('f-fec').disabled = t2 || fm;
   limitNarrow(document.getElementById('f-bw'), duplexList || []);
 }
 function syncT2Status(s) {
@@ -646,6 +715,20 @@ async function loadT2Rate() {
   } catch (e) {}
 }
 function updateMuxLabel() {
+  if (isAm()) {
+    const pal = document.getElementById('f-am-line').value === 'pal', up = pal ? 5.75 : 4.75;
+    document.getElementById('lbl-mux-info').textContent = `about ${(document.getElementById('f-am-sb').value === 'dsb' ? 2 * up : up + 1.25).toFixed(0)} MHz wide`;
+    const h = document.getElementById('lbl-mod-hint');
+    if (h) { h.textContent = `Picture carrier on the TX frequency; needs a linear amplifier. Input up to 720x${pal ? 576 : 480}, H.264 or MPEG-2`; h.style.color = 'var(--muted)'; }
+    return;
+  }
+  if (isFm()) {
+    const dev = parseFloat(document.getElementById('f-fm-dev').value), vid = document.getElementById('f-fm-line').value === 'pal' ? 5.0 : 4.2, snd = parseFloat(document.getElementById('f-fm-sound').value);
+    document.getElementById('lbl-mux-info').textContent = `about ${Math.max(dev + 2 * vid, snd ? 2 * (snd + 0.1) : 0).toFixed(0)} MHz wide`;
+    const h = document.getElementById('lbl-mod-hint');
+    if (h) { h.textContent = `Input up to 720x${document.getElementById('f-fm-line').value === 'pal' ? 576 : 480}, H.264 or MPEG-2; the board decodes it`; h.style.color = 'var(--muted)'; }
+    return;
+  }
   const bw = parseFloat(document.getElementById('f-bw').value) || 2;
   const mod = document.getElementById('f-mod').value || 'QPSK';
   const fec = document.getElementById('f-fec').value || '2/3';
@@ -716,6 +799,7 @@ if (savedTxPrefs) {
   if (typeof savedTxPrefs.auto_key === 'boolean') autoKeyEl.checked = savedTxPrefs.auto_key;
 }
 document.getElementById('f-std').addEventListener('change', syncStd);
+[...Object.keys(FM_IDS), ...Object.keys(AM_IDS)].forEach(id => document.getElementById(id).addEventListener('change', updateMuxLabel));
 ['f-freq', 'f-bw', 'f-mod', 'f-fec', 'f-gi', 'f-std', 'f-t2-mod', 'f-t2-rate'].forEach(id => document.getElementById(id).addEventListener('change', () => { updateMuxLabel(); saveTxPrefs(); }));
 updateMuxLabel();
 
@@ -1014,6 +1098,7 @@ startBtn.addEventListener('click', async () => {
       standard: document.getElementById('f-std').value,
       t2_modulation: document.getElementById('f-t2-mod').value,
       t2_rate: document.getElementById('f-t2-rate').value,
+      ...fmFields(),
       rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
       atten_db: parseFloat(attEl.value),
       iq_gain_db: parseFloat(iqgEl.value),
@@ -1123,7 +1208,7 @@ async function poll() {
     document.getElementById('s-lo').textContent = s.hw_powerdown ? 'MUTED (OFF)' : 'ACTIVE (ON)';
     document.getElementById('s-fs').textContent = `${Number(s.hw_fs_mhz || 0).toFixed(3)} MSPS`;
     document.getElementById('s-fpga').textContent = fp.present
-      ? (fp.tx_active ? `MODULATING (${s.standard === 'dvbt2' && s.t2 ? 'DVB-T2 ' + s.t2.modulation : (s.modulation || 'QPSK')})` : 'IDLE')
+      ? (fp.tx_active ? `MODULATING (${s.standard === 'fmatv' ? 'FM ATV' : s.standard === 'amatv' ? 'AM ATV' : s.standard === 'dvbt2' && s.t2 ? 'DVB-T2 ' + s.t2.modulation : (s.modulation || 'QPSK')})` : 'IDLE')
       : 'OFFLINE';
     document.getElementById('s-syms').textContent = Number(fp.sym_count || 0).toLocaleString();
     const ck = s.clkref || {};
@@ -1160,7 +1245,7 @@ async function poll() {
     if (!ss.valid) { ssEl.textContent = 'none yet'; ssEl.style.color = ''; }
     else {
       const head = ss.active ? `ON AIR ${ss.duration_s.toFixed(0)} s` : `${ss.duration_s.toFixed(0)} s, ended ${ss.ended_ago_s.toFixed(0)} s ago (${ss.unkey_reason})`;
-      ssEl.textContent = `${head} · ${ss.standard === 'dvbt2' ? 'DVB-T2 ' : ''}${ss.modulation} ${ss.fec_rate} · payload ${ss.payload_avg_pct}% avg / ${ss.payload_max_pct}% max · queue max ${ss.backlog_max_ms} ms · ${ss.underruns} und · ${Math.round(ss.clips_per_s).toLocaleString()} clips/s`;
+      ssEl.textContent = `${head} · ${ss.standard === 'dvbt2' ? 'DVB-T2 ' : ss.standard === 'fmatv' || ss.standard === 'amatv' ? 'ATV ' : ''}${ss.modulation} ${ss.fec_rate} · payload ${ss.payload_avg_pct}% avg / ${ss.payload_max_pct}% max · queue max ${ss.backlog_max_ms} ms · ${ss.underruns} und · ${Math.round(ss.clips_per_s).toLocaleString()} clips/s`;
       ssEl.style.color = ss.underruns > 0 ? 'var(--red)' : '';
     }
     const fifoEl = document.getElementById('s-fifo');
@@ -1171,6 +1256,7 @@ async function poll() {
     document.getElementById('s-in').textContent = Number(s.in_pkts || 0).toLocaleString();
     document.getElementById('s-null').textContent = Number(s.null_pkts || 0).toLocaleString();
     syncT2Status(s);
+    syncFmStatus(s);
     {
       // codec of the transmitted program; an H.265 program gives no picture on H.264-only receivers
       const lbl = { h264: 'H.264', hevc: 'H.265 (HEVC)', mpeg2: 'MPEG-2', mpeg1: 'MPEG-1', mpeg4: 'MPEG-4', vvc: 'H.266 (VVC)', none: 'no video' };

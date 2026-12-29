@@ -192,13 +192,21 @@
       <div class="row">
         <label><span>RX Bandwidth</span></label>
         <select id="f-rx-bw">
+          <option value="auto" disabled>Automatic: find bandwidth and standard</option>
+          <option value="0.0625" disabled>62.5 kHz</option>
+          <option value="0.125" disabled>125 kHz</option>
+          <option value="0.25" disabled>250 kHz</option>
+          <option value="0.333" disabled>333 kHz</option>
+          <option value="0.5" disabled>500 kHz</option>
+          <option value="0.667" disabled>667 kHz</option>
           <option value="1">1 MHz</option>
           <option value="1.7">1.7 MHz</option>
           <option value="2" selected>2 MHz</option>
           <option value="6">6 MHz</option>
         </select>
+        <div class="mono" id="lbl-auto" style="line-height:1.5;"></div>
       </div>
-      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock: 2 and 6 MHz work together in any combination, 1 and 1.7 MHz only with the same bandwidth on both sides. DVB-T2 works at 1, 1.7 and 2 MHz. A DVB-T2 input is decoded in software: use QPSK.</div>
+      <div class="mono" style="line-height:1.5;">The receiver finds the modulation, code rate and guard interval by itself. RX and TX share one sample clock: <span id="lbl-duplex">2 and 6 MHz</span> work together in any combination, other widths only with the same bandwidth on both sides. The video is not coded again, so the output must be as fast as the program received: a narrow output needs a program made for it. A DVB-T2 input is decoded in software: use QPSK.</div>
     </div>
 
     <div class="card">
@@ -227,6 +235,12 @@
         <div>
           <label><span>TX Bandwidth</span></label>
           <select id="f-tx-bw">
+            <option value="0.0625" disabled>62.5 kHz</option>
+            <option value="0.125" disabled>125 kHz</option>
+            <option value="0.25" disabled>250 kHz</option>
+            <option value="0.333" disabled>333 kHz</option>
+            <option value="0.5" disabled>500 kHz</option>
+            <option value="0.667" disabled>667 kHz</option>
             <option value="1">1 MHz</option>
             <option value="1.7">1.7 MHz</option>
             <option value="2" selected>2 MHz</option>
@@ -642,24 +656,45 @@ let t2Supported = false;
 function isT2() { return $('f-std').value === 'dvbt2'; }
 // DVB-T2 is received in software: the board keeps up with channels up to 6 MHz, wider ones are DVB-T only
 // (the receiver daemon refuses them, t2_bandwidths_mhz in its replies; transmitting works up to 8 MHz).
-function limitBwForT2(sel, t2) {
+// The narrow channels (62.5 to 667 kHz) are offered when the board says that its FPGA file has them.
+let autoOk = null;                          // the receiver can find bandwidth and standard by itself (status auto.supported)
+const rxAuto = () => $('f-rx-bw').value === 'auto';
+let rxWidths = null, duplexWidths = null;   // receiver: capabilities.bandwidths_mhz; transmitter: fpga.duplex_mhz
+const bwTxt = (b) => b === 'auto' ? 'Automatic: find bandwidth and standard' : Number(b) < 1 ? `${+(Number(b) * 1000).toFixed(1)} kHz` : `${Number(b)} MHz`;
+// The widths on the clock of 2 and 6 MHz: these work together in any combination
+const sharesClock = (b) => (duplexWidths || [2, 6]).includes(b);
+function limitBw(sel, t2, list) {
   [...sel.options].forEach((o) => {
-    const no = t2 && Number(o.value) > 6.1;
-    o.disabled = no;
-    o.textContent = `${o.value} MHz` + (no ? ' (DVB-T only)' : '');
+    if (o.value === 'auto') { o.disabled = !autoOk; o.textContent = bwTxt('auto') + (autoOk === false ? ' (needs newer firmware)' : ''); return; }
+    const b = Number(o.value), wide = t2 && b > 6.1, none = b < 1 && !(list && list.includes(b));
+    o.disabled = wide || none;
+    o.textContent = bwTxt(b) + (wide ? ' (DVB-T only)' : none && list ? ' (not in this FPGA file)' : '');
   });
+  if (sel.value === 'auto' && autoOk === false) sel.value = '2';
   if (t2 && Number(sel.value) > 6.1) sel.value = '6';
+  // a saved narrow width waits for the board's list; without it in the list: 2 MHz
+  if (list && Number(sel.value) < 1 && !list.includes(Number(sel.value))) sel.value = '2';
+}
+function setWidths(rx, dup) {
+  if (Array.isArray(rx) && String(rx) !== String(rxWidths)) rxWidths = rx.map(Number);
+  if (Array.isArray(dup) && dup.length && String(dup) !== String(duplexWidths)) {
+    duplexWidths = dup.map(Number);
+    const n = duplexWidths.map(bwTxt);
+    $('lbl-duplex').textContent = n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n[0];
+  }
 }
 function syncStd() {
-  const t2 = isT2(), rx2 = $('f-rx-std').value === 'dvbt2';
-  limitBwForT2($('f-rx-bw'), rx2);
+  const t2 = isT2(), rx2 = !rxAuto() && $('f-rx-std').value === 'dvbt2';
+  $('f-rx-std').disabled = rxAuto();         // the receiver finds it
+  limitBw($('f-rx-bw'), rx2, rxWidths);
+  limitBw($('f-tx-bw'), t2, duplexWidths);
   $('f-mod').style.display = t2 ? 'none' : '';
   $('f-fec').style.display = t2 ? 'none' : '';
   $('f-t2-mod').style.display = t2 ? '' : 'none';
   $('f-t2-rate').style.display = t2 ? '' : 'none';
   $('lbl-mod-k').textContent = t2 ? 'Constellation (DVB-T2)' : 'Modulation';
   $('lbl-fec-k').textContent = t2 ? 'Code rate (LDPC)' : 'FEC';
-  $('lbl-std-note').textContent = (t2 || rx2) ? `${rx2 ? 'DVB-T2' : 'DVB-T'} in, ${t2 ? 'DVB-T2' : 'DVB-T'} out` : '';
+  $('lbl-std-note').textContent = (t2 || rx2) ? `${rxAuto() ? 'automatic' : rx2 ? 'DVB-T2' : 'DVB-T'} in, ${t2 ? 'DVB-T2' : 'DVB-T'} out` : '';
 }
 // DVB-T2 rates come from the transmitter daemon (GET /api/tx/modes): they depend on the T2 frame layout,
 // which the daemon works out. Kept per bandwidth and guard interval; 0 while not known.
@@ -700,12 +735,13 @@ function updateSliderLabels(clips) {
 updateSliderLabels(0);
 
 // ---- DVB-T capacity of the TX settings ------------------------------------------------------
+const bwExact = (b) => Number(b) === 0.333 ? 1 / 3 : Number(b) === 0.667 ? 2 / 3 : Number(b);
 function txMuxBps() {
   if (isT2()) return t2MuxBps();                    // 0 while the daemon has not given the rate
   const fMap = { '1/2': 1/2, '2/3': 2/3, '3/4': 3/4, '5/6': 5/6, '7/8': 7/8 };
   const mBits = { QPSK: 2, '16QAM': 4, '64QAM': 6 }[$('f-mod').value] || 2;
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
-  const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
+  const fs = bwExact($('f-tx-bw').value || 2) * (8e6 / 7);
   return Math.round((fs / (2048 + gLen)) * (1512 * mBits) * (fMap[$('f-fec').value] || 2/3) * (188 / 204));
 }
 let rxTsMbps = 0;
@@ -729,10 +765,10 @@ function txModeFor(needBps) {
     if (t2Modes.key !== t2ModesKey()) return '';
     const t2o = t2Modes.list.map((x) => ({ bps: Number(x.muxrate_bps) || 0, txt: `DVB-T2 ${T2_MOD_TXT[x.modulation] || x.modulation} ${x.rate}` }))
       .sort((x, y) => x.bps - y.bps).find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
-    return t2o ? `${t2o.txt} (${(t2o.bps / 1e6).toFixed(2)} Mbps)` : '';
+    return t2o ? `${t2o.txt} (${(t2o.bps / 1e6).toFixed(t2o.bps < 1e6 ? 3 : 2)} Mbps)` : '';
   }
   const gLen = [64, 128, 256, 512][parseInt($('f-gi').value, 10) & 3];
-  const fs = Number($('f-tx-bw').value || 2) * (8e6 / 7);
+  const fs = bwExact($('f-tx-bw').value || 2) * (8e6 / 7);
   const opts = [];
   for (const [m, bits, name] of [['QPSK', 2, 'QPSK'], ['16QAM', 4, '16-QAM'], ['64QAM', 6, '64-QAM']]) {
     if ($('f-mod').querySelector(`option[value="${m}"]`)?.disabled) continue;
@@ -742,12 +778,13 @@ function txModeFor(needBps) {
   }
   opts.sort((x, y) => x.bps - y.bps);
   const o = opts.find((x) => x.bps >= needBps * 1.05 && x.bps > capBps * 1.001);
-  return o ? `${o.txt} (${(o.bps / 1e6).toFixed(2)} Mbps)` : '';
+  return o ? `${o.txt} (${(o.bps / 1e6).toFixed(o.bps < 1e6 ? 3 : 2)} Mbps)` : '';
 }
 // the fastest mode of the output standard, for the "even ... is too slow" messages
 function fastestModeTxt() { return isT2() ? 'DVB-T2 256-QAM 5/6' : '64-QAM 7/8'; }
 function updateRateLabels() {
   const cap = txMuxBps() / 1e6;
+  const mb = (v) => v.toFixed(cap < 1 ? 3 : 2);
   const hint = $('lbl-rate-hint');
   if (isT2()) loadT2Modes();
   if (isT2() && !(cap > 0)) {
@@ -764,30 +801,30 @@ function updateRateLabels() {
   const bw6 = Number($('f-tx-bw').value) === 6;
   if (muxDropping) {
     const sug = txModeFor((pay > 0 ? need : rxTsMbps) * 1e6);
-    hint.textContent = `The received program does not fit in ${cap.toFixed(2)} Mbps (the mux is dropping packets): ` +
+    hint.textContent = `The received program does not fit in ${mb(cap)} Mbps (the mux is dropping packets): ` +
       (sug ? `use at least ${sug} at this bandwidth and guard interval${bw6 ? '' : ', or 6 MHz'}.` : `pick a shorter guard interval${bw6 ? '' : ' or 6 MHz'}.`) +
       muxDropInfo;
     hint.style.color = 'var(--red)';
   } else if (auxOn && pay > 0 && (auxDropping || need > cap * 0.97)) {
     // The aux input is never priority: it gets what the received program leaves and is shed first
     const sug = txModeFor(need * 1e6);
-    hint.textContent = `No room for the aux stream: the received program (${pay.toFixed(2)} Mbps without null packets) ` +
-      `plus the aux stream (${auxMbps.toFixed(2)} Mbps) need ${need.toFixed(2)} of ${cap.toFixed(2)} Mbps, so the mux ` +
+    hint.textContent = `No room for the aux stream: the received program (${mb(pay)} Mbps without null packets) ` +
+      `plus the aux stream (${mb(auxMbps)} Mbps) need ${mb(need)} of ${mb(cap)} Mbps, so the mux ` +
       `${auxDropping ? 'is dropping' : 'will drop'} aux packets (the received program keeps priority). ` +
       (sug ? `To carry both, use at least ${sug} at this bandwidth and guard interval.` : `Even ${fastestModeTxt()} is too slow here: use ${bw6 ? '' : '6 MHz, '}a shorter guard interval or a lower input rate.`);
     hint.style.color = 'var(--accent)';
   } else if (pay > 0) {
-    hint.textContent = `The received program (${pay.toFixed(2)} Mbps without null packets)` +
-      (auxOn ? ` and the aux stream (${auxMbps.toFixed(2)} Mbps)` : '') +
-      ` fit in ${cap.toFixed(2)} Mbps, ${Math.max(0, cap - need).toFixed(2)} Mbps to spare.`;
+    hint.textContent = `The received program (${mb(pay)} Mbps without null packets)` +
+      (auxOn ? ` and the aux stream (${mb(auxMbps)} Mbps)` : '') +
+      ` fit in ${mb(cap)} Mbps, ${mb(Math.max(0, cap - need))} Mbps to spare.`;
     hint.style.color = '';
   } else if (rxTsMbps > 0) {
     // The mux drops the received null packets and tables and adds its own tables (~1-2 %), so a
     // received TS at or above the TX capacity can still fit: only the program's payload has to.
     const over = rxTsMbps > cap * 0.97;
     hint.textContent = over
-      ? `The received TS (${rxTsMbps.toFixed(2)} Mbps, null packets included) is at or above ${cap.toFixed(2)} Mbps: it fits only if its null packets leave room. Watch the Drops column.`
-      : `The received TS (${rxTsMbps.toFixed(2)} Mbps) fits in ${cap.toFixed(2)} Mbps.`;
+      ? `The received TS (${mb(rxTsMbps)} Mbps, null packets included) is at or above ${mb(cap)} Mbps: it fits only if its null packets leave room. Watch the Drops column.`
+      : `The received TS (${mb(rxTsMbps)} Mbps) fits in ${mb(cap)} Mbps.`;
     hint.style.color = over ? 'var(--accent)' : '';
   } else {
     hint.textContent = 'Capacity of the transmitted channel, shared by the received program and the tables.';
@@ -818,15 +855,20 @@ function validate() {
   const rxF = parseFloat($('f-rx-freq').value), txF = parseFloat($('f-tx-freq').value);
   if (!isFinite(rxF) || rxF < 70 || rxF > 6000) return 'Enter a valid RX frequency (70–6000 MHz).';
   if (!isFinite(txF) || txF < 70 || txF > 6000) return 'Enter a valid TX frequency (70–6000 MHz).';
-  const rxBw = Number($('f-rx-bw').value), txBw = Number($('f-tx-bw').value);
+  const auto = rxAuto(), txBw = Number($('f-tx-bw').value);
+  // automatic: the width is known once a signal is received; until then only a transmitter on the input itself is refused
+  const rxBw = auto ? 0 : Number($('f-rx-bw').value);
   // The channels must not overlap: the board would hear its own transmitter
   if (Math.abs(txF - rxF) < (rxBw + txBw) / 2) {
-    return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${((rxBw + txBw) / 2).toFixed(1)} MHz apart.`;
+    return `TX ${txF.toFixed(3)} MHz overlaps RX ${rxF.toFixed(3)} MHz: the channels must be at least ${bwTxt((rxBw + txBw) / 2)} apart.`;
   }
-  const duplex = (b) => b === 2 || b === 6;
-  if (!(duplex(rxBw) && duplex(txBw)) && (rxBw !== txBw || (rxBw === 1.7 && $('f-rx-std').value !== $('f-std').value))) {
+  if (auto && !autoOk) return 'This receiver cannot find the bandwidth by itself: choose it, or update the firmware.';
+  if (auto && !sharesClock(txBw)) return `With automatic reception the output must be ${$('lbl-duplex').textContent}: ${bwTxt(txBw)} needs a sample clock of its own.`;
+  if (!auto && rxBw < 1 && !(rxWidths || []).includes(rxBw)) return `The receiver of this board does not have ${bwTxt(rxBw)}: use 1 MHz or more, or a newer FPGA file.`;
+  if (txBw < 1 && !(duplexWidths || []).includes(txBw)) return `The transmitter of this board does not have ${bwTxt(txBw)}: use 1 MHz or more, or a newer FPGA file.`;
+  if (!auto && !(sharesClock(rxBw) && sharesClock(txBw)) && (rxBw !== txBw || (rxBw === 1.7 && $('f-rx-std').value !== $('f-std').value))) {
     return rxBw === txBw ? '1.7 MHz has another sample clock in DVB-T2 than in DVB-T: use the same standard on both sides, or 2 MHz.'
-      : `RX ${rxBw} MHz and TX ${txBw} MHz need different sample clocks: use the same bandwidth, or 2 and 6 MHz.`;
+      : `RX ${bwTxt(rxBw)} and TX ${bwTxt(txBw)} need different sample clocks: use the same bandwidth, or one of ${$('lbl-duplex').textContent} on each side.`;
   }
   if (isT2() && !t2Supported) return 'DVB-T2 output needs an FPGA image with the DVB-T2 mode: choose DVB-T, or update the image.';
   return '';
@@ -840,15 +882,18 @@ $('btn-start').addEventListener('click', async () => {
   savePrefs();
   busy = true;
   try {
-    const rxF = parseFloat($('f-rx-freq').value), rxBw = Number($('f-rx-bw').value), rxPort = Number($('f-rx-port').value);
+    const auto = rxAuto(), rxF = parseFloat($('f-rx-freq').value), rxBw = Number($('f-rx-bw').value), rxPort = Number($('f-rx-port').value);
     // 1. Receiver: retune only if something changed (a retune restarts acquisition)
     const st = await api(RX_BASE, '/api/status');
     const curPort = st.rf_port === 2 ? 2 : 1;
     const curBw = Number(st.bw_mhz) > 0 ? Number(st.bw_mhz) : (st.fpga && st.fpga.decim3) || st.bw_hz <= 3000000 ? 2 : 6;
     const rxStd = ($('f-rx-std').value === 'dvbt2' && st.t2 && st.t2.supported) ? 'dvbt2' : 'dvbt';
-    if (Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curBw !== rxBw || curPort !== rxPort || (st.standard || 'dvbt') !== rxStd) {
+    const isAuto = !!(st.auto && st.auto.enabled);
+    const moved = Math.abs(st.freq_hz / 1e6 - rxF) > 0.0005 || curPort !== rxPort || isAuto !== auto;
+    if (moved || (!auto && (curBw !== rxBw || (st.standard || 'dvbt') !== rxStd))) {
       setMsg('Tuning the receiver...');
-      await api(RX_BASE, '/api/config', { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort, standard: rxStd });
+      await api(RX_BASE, '/api/config', auto ? { freq_mhz: rxF, rf_port: rxPort, auto: true }
+        : { freq_mhz: rxF, bw_mhz: rxBw, rf_port: rxPort, standard: rxStd, ...(isAuto ? { auto: false } : {}) });
     }
     // 2. Multiplexer: on, with the received program as its only service. Keep the previous
     //    settings so Stop can put them back.
@@ -1131,6 +1176,21 @@ function renderRep() {
     (a.testcard_kbps > 0 ? ` The test card uses about ${Math.round(a.testcard_kbps)} kbps.` : '');
 }
 
+// Automatic reception: what it is doing, and whether what it found can be repeated with these transmit settings
+function renderAuto(a, s) {
+  const el = $('lbl-auto');
+  el.style.color = '';
+  if (!a.enabled) { el.textContent = rxAuto() ? 'The search begins with Start Repeater.' : ''; return; }
+  const what = `${a.standard === 'dvbt2' ? 'DVB-T2' : 'DVB-T'}, ${bwTxt(a.bw_mhz)}`;
+  if (a.state !== 'locked') { el.textContent = a.state === 'trying' ? `Automatic: signal found, trying ${what}` : 'Automatic: looking for a signal on this frequency'; return; }
+  const t = txS || {}, tb = Number(t.bw_mhz), gap = Math.abs(Number(t.freq_mhz) - s.freq_hz / 1e6);
+  let bad = '';
+  if (s.repeat_out && !(sharesClock(a.bw_mhz) && sharesClock(tb)) && a.bw_mhz !== tb) bad = ` This width cannot be received while ${bwTxt(tb)} is transmitted (another sample clock): it will not repeat.`;
+  else if (s.repeat_out && gap < (a.bw_mhz + tb) / 2) bad = ' The transmit channel overlaps it: move the TX frequency.';
+  el.textContent = `Automatic: receiving ${what}.${bad}`;
+  if (bad) el.style.color = 'var(--red)';
+}
+const hasBw = (id, bw) => [...$(id).options].some((o) => Number(o.value) === bw);
 function render() {
   renderRep();
   const s = rxS, t = txS;
@@ -1139,10 +1199,14 @@ function render() {
     tsLocked = !!s.ts_locked;
     setBadge('b-rx', tsLocked ? 'RX: TS LOCKED' : 'RX: NO LOCK', tsLocked ? 'ok' : 'warn');
     const bw = Number(s.bw_mhz) > 0 ? Number(s.bw_mhz) : (s.fpga && s.fpga.decim3) || s.bw_hz <= 3000000 ? 2 : 6;
-    $('lbl-rx-now').textContent = s.freq_hz > 0 ? `RX${s.rf_port === 2 ? 2 : 1} · ${(s.freq_hz / 1e6).toFixed(3)} MHz · ${bw} MHz` : '--';
+    $('lbl-rx-now').textContent = s.freq_hz > 0 ? `RX${s.rf_port === 2 ? 2 : 1} · ${(s.freq_hz / 1e6).toFixed(3)} MHz · ${bwTxt(bw)}` : '--';
+    setWidths((s.capabilities || {}).bandwidths_mhz || [], null);
+    const au = s.auto || {};
+    if (autoOk !== !!au.supported) { autoOk = !!au.supported; syncStd(); }
+    renderAuto(au, s);
     if (!formInit && s.freq_hz > 0 && !havePrefs) {
       $('f-rx-freq').value = (s.freq_hz / 1e6).toFixed(3);
-      $('f-rx-bw').value = String([1, 1.7, 2, 6].includes(bw) ? bw : bw <= 3 ? 2 : 6);
+      $('f-rx-bw').value = au.enabled ? 'auto' : String(hasBw('f-rx-bw', bw) ? bw : bw <= 3 ? 2 : 6);
     }
     const o2 = $('f-rx-port').querySelector('option[value="2"]');
     o2.disabled = !s.rf_port_select; o2.textContent = s.rf_port_select ? 'RX2' : 'RX2 (FPGA)';
@@ -1183,11 +1247,12 @@ function render() {
   // Transmitter
   if (t) {
     const fp = t.fpga || {};
+    setWidths(null, fp.duplex_mhz);
     setBadge('b-tx', t.inhibit ? 'TX: INHIBITED' : t.on_air ? 'TX: ON AIR' : t.armed ? 'TX: ARMED' : 'TX: IDLE',
       t.inhibit ? 'warn' : t.on_air ? 'err' : t.armed ? 'warn' : 'ok');
     if (!formInit && !havePrefs) {
       if (t.freq_mhz >= 70) $('f-tx-freq').value = Number(t.freq_mhz).toFixed(3);
-      if ([1, 1.7, 2, 6].includes(t.bw_mhz)) $('f-tx-bw').value = String(t.bw_mhz);
+      if (hasBw('f-tx-bw', t.bw_mhz)) $('f-tx-bw').value = String(t.bw_mhz);
       if (t.fec_rate) $('f-fec').value = t.fec_rate;
       if (t.gi_sel != null) $('f-gi').value = String(t.gi_sel & 3);
       if (t.modulation) $('f-mod').value = t.modulation;
@@ -1214,7 +1279,7 @@ function render() {
       const om = o ? o.modulation : (t2o && t.t2 ? t.t2.modulation : t.modulation);
       const or = o ? o.rate : (t2o && t.t2 ? t.t2.rate : t.fec_rate);
       const ob = Number(o ? o.muxrate_bps : t.muxrate_bps) || 0;
-      $('s-out').textContent = `${t2o ? 'DVB-T2' : 'DVB-T'} ${om || '?'} ${or || '?'} GI ${(o && o.gi) || t.gi_str || '?'}` + (ob > 0 ? ` · ${(ob / 1e6).toFixed(2)} Mbps` : '');
+      $('s-out').textContent = `${t2o ? 'DVB-T2' : 'DVB-T'} ${om || '?'} ${or || '?'} GI ${(o && o.gi) || t.gi_str || '?'}` + (ob > 0 ? ` · ${(ob / 1e6).toFixed(ob < 1e6 ? 3 : 2)} Mbps` : '');
     }
     ['16QAM', '64QAM'].forEach((m) => {
       const o = $('f-mod').querySelector(`option[value="${m}"]`);

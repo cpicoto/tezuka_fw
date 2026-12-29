@@ -41,7 +41,9 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "dvbt_auth.h"
@@ -52,6 +54,7 @@
 #include "dvbt_detect.h"
 #include "dvbt_devname.h"
 #include "dvbt_clock.h"
+#include "dvbt_amfir.h"
 #include "dvbt_narrow.h"
 #include "dvbt_afc.h"
 
@@ -193,7 +196,7 @@ static volatile int g_constel = 0;
 // DVB-T2 (CAP_VER bit 7; fpga/dvbt/docs/t2_rx_front_end.md, dvbt2_demod.h): the FPGA sends equalized
 // symbols, everything after that is software in this daemon (rx_t2_run)
 static volatile double g_t2_cfo_hz = 0.0;     // DVB-T2: the signal's offset from the tuned frequency, 0 without lock
-static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard")
+static volatile int g_rx_standard = 0;      // 0 = DVB-T, 1 = DVB-T2 (-2, POST /api/config "standard"), 2 = FM ATV, 3 = AM ATV
 static volatile int g_t2_icfo_max = 8;      // whole carriers of frequency offset searched either way
                                             // (POST /api/config "t2_icfo_max", 0..40; a carrier is fs/2048)
 // -H: the file of -2 -i is a recording of the stream behind the hardware back end (dvbt2_demod_be.h)
@@ -280,12 +283,15 @@ static const char* fec_rate_text(void) {
 #define T2BE_CTRL_EN       (1U << 0)
 #define T2BE_CTRL_P2FWD    (1U << 1)
 
+#include "dvbt_rxfm.h"
+
 static void fpga_apply_ctrl(FpgaCtrl* f, int gi_sel, int decim3) {
     f->gi_sel = gi_sel & 3;
     f->decim3 = decim3 ? 1 : 0;
     const uint32_t cic = rx_cic_bits_now();   // CTRL[27:17], 0 for the widths of 1 MHz and more
     f->fec_rate_23 = g_fec_rate_23 ? 1 : 0;
     if (!f->regs) return;
+    if (g_rx_standard >= 2) { f->regs[REG_CTRL] = 0; return; }     // FM and AM ATV: the samples pass through to its front end
     int code = (f->all_rates_ok && f->hw_fec_en && g_fec_code_tps >= 2) ? g_fec_code_tps : 0;
     // CTRL[15:14] constellation: takes effect at the next OFDM symbol; the HW FEC restarts its
     // search by itself when it changes
@@ -665,6 +671,7 @@ static int fpga_open(FpgaCtrl* f, uint32_t base, int gi_sel, int want_hw_fec, in
     }
     f->regs = (volatile uint32_t*)p;
     f->base = base;
+    rxfm_open(f->fd);
 
     uint32_t magic = f->regs[REG_MAGIC];
     if (magic != DVBT_MAGIC) {
@@ -833,8 +840,16 @@ static double rx_bw_nearest(double bw) {
         if (fabs(bw - g_rx_bws[i]) < d) { d = fabs(bw - g_rx_bws[i]); best = g_rx_bws[i]; }
     return best;
 }
+// FM ATV has two filters: 17 MHz passes all of the signal, 10 MHz is for weak ones (and cuts most sound carriers off)
+#define RXFM_BWS_JSON "[17,10]"
+#define RXAM_BW 9.0                  // AM ATV has one: the filter of the chip behind it (dvbt_amfir.h) makes the channel
+static double g_rx_dvb_bw = 6.0;     // the DVB width before FM or AM ATV was selected
+static int rx_bw_is_fm(double bw) { return bw == 10.0 || bw == 17.0; }
 static int rx_bw_decim3(double bw) { return bw < 2.1; }
-static long rx_bw_clock_hz(double bw, int t2) {   // of the AD9363
+static long rx_bw_clock_hz(double bw, int std) {   // of the AD9363
+    const int t2 = std == 1;
+    if (std == 2) return RXFM_FS;
+    if (std == 3) return RXAM_FS;
     const dvbt_narrow_t* n = dvbt_cic_have(bw, g_rx_narrow, g_rx_cic_low);
     if (n) return n->clock_hz;
     if (fabs(bw - 2.0) < 0.05 || fabs(bw - 6.0) < 0.05) return 6857143L;
@@ -846,11 +861,14 @@ static long rx_bw_clock_hz(double bw, int t2) {   // of the AD9363
 static long rx_bw_filter_hz(double bw) {
     const dvbt_narrow_t* n = dvbt_narrow_find(bw);
     if (n) return n->filter_hz;
+    if (rx_bw_is_fm(bw) || bw == RXAM_BW) return (long)(bw * 1e6);
     return (long)(bw * 1e6 + 500000.5);
 }
 static double rx_bw_from_filter(long hz) {
     for (size_t i = 0; i < DVBT_NARROW_N; ++i)
         if (labs(hz - DVBT_NARROW[i].filter_hz) < 500L) return DVBT_NARROW[i].bw_mhz;
+    if (hz > 9000000L) return hz > 13500000L ? 17.0 : 10.0;     // FM ATV
+    if (hz > 8900000L) return RXAM_BW;
     return hz > 0 ? rx_bw_nearest((double)hz / 1e6 - 0.5) : 6.0;
 }
 static long g_cached_bw_hz_fwd(void);
@@ -908,30 +926,51 @@ static void rx_last_load(void) {
             (int)code, dvbt_tps_const_str((int)con));
 }
 
-// The input standard chosen on the page is kept over a restart of the daemon: one word, dvbt or
-// dvbt2 (and the bandwidth in MHz after dvbt2), in RX_STD_FILE (DVBT_RX_STD_FILE in the environment names another file). Written only
+// The input standard chosen on the page is kept over a restart of the daemon: one word, dvbt,
+// dvbt2 (and the bandwidth in MHz after dvbt2), fmatv or amatv (and their settings), in RX_STD_FILE (DVBT_RX_STD_FILE in the environment names another file). Written only
 // when the standard changes. -2 on the command line wins over the file.
 #define RX_STD_FILE "/boot/dvbt/rx_standard"
 static const char* rx_std_path(void) {
     const char* e = getenv("DVBT_RX_STD_FILE");
     return (e && *e) ? e : RX_STD_FILE;
 }
-static int rx_std_load(double* bw) {
-    char buf[24] = "";
+static int rx_std_load(double* bw) {      // the standard
+    char buf[64] = "";
     *bw = 2.0;
     FILE* f = fopen(rx_std_path(), "r");
     if (!f) return 0;
     if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
     fclose(f);
+    if (strncmp(buf, "fmatv ", 6) == 0) {      // fmatv WIDTH LINES SOUND DEVIATION INVERTED PICTURE
+        RxFmSet s = RXFM_DEFAULT;
+        double b = 17.0;
+        (void)sscanf(buf + 6, "%lf %d %lf %lf %d %d", &b, &s.line_std, &s.sound_mhz, &s.sound_dev_khz, &s.inverted, &s.width);
+        char j[200];       // the same limits as a request
+        snprintf(j, sizeof(j), "\"fm_sound_mhz\":%g,\"fm_sound_deviation_khz\":%g,\"fm_picture_width\":%d", s.sound_mhz, s.sound_dev_khz, s.width);
+        if (s.line_std >= -1 && s.line_std <= 1 && !rxfm_parse(j, &s)) { s.inverted = s.inverted != 0; g_rxfm_set = s; }
+        *bw = rx_bw_is_fm(b) ? b : 17.0;
+        return 2;
+    }
+    if (strncmp(buf, "amatv ", 6) == 0) {      // amatv LINES SOUND PICTURE
+        int pal = 0, sound = 1, width = 0;
+        (void)sscanf(buf + 6, "%d %d %d", &pal, &sound, &width);
+        g_rxam_set.width = width == 352 || width == 480 || width == 720 ? width : 0;
+        rxam_line(&g_rxam_set, pal == 1, sound != 0);
+        *bw = RXAM_BW;
+        return 3;
+    }
     if (strncmp(buf, "dvbt2", 5) != 0) return 0;
     double v = strtod(buf + 5, NULL);
     if (t2_bw_live(v)) *bw = rx_bw_nearest(v);
     return 1;
 }
-static void rx_std_save(int t2, double bw) {
+static void rx_std_save(int std, double bw) {
     FILE* f = fopen(rx_std_path(), "w");
     if (!f) { fprintf(stderr, "[t2] cannot save the input standard to %s\n", rx_std_path()); return; }
-    if (t2) fprintf(f, "dvbt2 %.3g\n", bw);
+    const RxFmSet* s = &g_rxfm_set;
+    if (std == 2) fprintf(f, "fmatv %.3g %d %g %g %d %d\n", bw, s->line_std, s->sound_mhz, s->sound_dev_khz, s->inverted, s->width);
+    else if (std == 3) fprintf(f, "amatv %d %d %d\n", g_rxam_set.line_std, g_rxam_set.sound_mhz > 0, g_rxam_set.width);
+    else if (std == 1) fprintf(f, "dvbt2 %.3g\n", bw);
     else fputs("dvbt\n", f);
     fclose(f);
 }
@@ -1218,12 +1257,35 @@ static void rx_auto_json(char* out, size_t sz) {
              has ? g_auto_st.level_db : 0.0, g_auto_st.looks, g_auto_st.tries, g_auto_st.locks);
     pthread_mutex_unlock(&g_auto_st_mtx);
 }
+// AM ATV: the receive filter of the radio chip, in the format of its driver (one column: receive only). The clock lock is held.
+// At 15.36 MS/s the driver takes 64 taps.
+static int tx_lo_is_active(void);
+static int g_am_fir = 0;           // the filter in the chip is this one
+static int rx_am_fir_on(void) { char b[16]; return sysfs_read_str("in_voltage_filter_fir_en", b, sizeof(b)) == 0 && atoi(b) != 0; }
+static int rx_am_fir_load(void) {
+    char t[1024];
+    int n = snprintf(t, sizeof(t), "RX 3 GAIN 0 DEC 1\n");
+    for (size_t i = 0; i < sizeof(am_chip) / sizeof(am_chip[0]); ++i) n += snprintf(t + n, sizeof(t) - (size_t)n, "%d\n", (int)am_chip[i]);
+    g_am_fir = sysfs_write_str("filter_fir_config", t) == 0 && sysfs_write_str("in_voltage_filter_fir_en", "1") == 0 && rx_am_fir_on();
+    if (!g_am_fir) fprintf(stderr, "[am] the radio did not take the receive filter\n");
+    return g_am_fir ? 0 : -1;
+}
+// After a transmission the clock is right again, but the filter is off
+static void rx_am_fir_back(void) {
+    char b[32];
+    if (rx_am_fir_on()) return;
+    const int lk = dvbt_clock_lock();
+    if (!tx_lo_is_active() && !rx_am_fir_on() && sysfs_read_str("in_voltage_sampling_frequency", b, sizeof(b)) == 0 &&
+        labs(strtol(b, NULL, 10) - RXAM_FS) <= 50L && g_rx_standard == 3) (void)rx_am_fir_load();
+    dvbt_clock_unlock(lk);
+}
 // freq_mhz 0 and gain_mode NULL leave those as they are. Returns 0; -1 without a local radio, or when it did not
 // take the frequency; -2 the transmitter is on the air at another sample clock; -3 the radio did not take
 // the sample rate. After -2 and -3 the settings are as before.
-static int ad9361_configure(double freq_mhz, double bw_mhz, int t2, const char* gain_mode, int gain_db) {
-    long fs_hz = rx_bw_clock_hz(bw_mhz, t2);
+static int ad9361_configure(double freq_mhz, double bw_mhz, int std, const char* gain_mode, int gain_db) {
+    long fs_hz = rx_bw_clock_hz(bw_mhz, std);
     long bw_hz = rx_bw_filter_hz(bw_mhz);
+    const int am = std == 3;
 
     rx_gain_free();     // before another mode is noted below
     const long long was_freq = g_cached_freq_hz;
@@ -1266,7 +1328,7 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, int t2, const char* 
         int fir_on = 0;
         if (sysfs_read_str("in_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) fir_on = 1;
         if (sysfs_read_str("out_voltage_filter_fir_en", fbuf, sizeof(fbuf)) == 0 && atoi(fbuf) != 0) fir_on = 1;
-        if (labs(cur_fs - target_fs) > 50L || labs(cur_out_fs - target_fs) > 50L || fir_on) {
+        if (labs(cur_fs - target_fs) > 50L || labs(cur_out_fs - target_fs) > 50L || (am ? !(fir_on && g_am_fir) && !tx_lo_is_active() : fir_on)) {
             (void)sysfs_write_str("ensm_mode", "fdd");
             (void)sysfs_write_str("trx_rate_governor", "nominal");
             if (fir_on || cur_fs < 2500000L || cur_out_fs < 2500000L) {
@@ -1289,6 +1351,15 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, int t2, const char* 
             (void)sysfs_write_str("in_out_voltage_filter_fir_en", "0");
             (void)sysfs_write_str("in_voltage_filter_fir_en", "0");
             (void)sysfs_write_str("out_voltage_filter_fir_en", "0");
+            g_am_fir = 0;
+            if (am && rx_am_fir_load() != 0) {
+                snprintf(buf, sizeof(buf), "%ld", cur_fs);
+                (void)sysfs_write_str("in_voltage_sampling_frequency", buf);
+                (void)sysfs_write_str("out_voltage_sampling_frequency", buf);
+                dvbt_clock_unlock(lk);
+                g_cached_freq_hz = was_freq; g_cached_fs_hz = was_fs; g_cached_bw_hz = was_bw;
+                return -3;
+            }
         }
         dvbt_clock_rx_set(target_fs);
         dvbt_clock_unlock(lk);
@@ -1296,13 +1367,15 @@ static int ad9361_configure(double freq_mhz, double bw_mhz, int t2, const char* 
         snprintf(buf, sizeof(buf), "%ld", bw_hz);
         (void)sysfs_write_str("in_voltage_rf_bandwidth", buf);
 
-        // A narrow channel starts at the offset of the last lock; the others need none (the FPGA finds it)
+        // A narrow channel starts at the offset of the last lock; the others need none (the FPGA finds it). AM ATV has a fixed one
         const long long was_afc = g_rx_afc_hz;
         long long nom = freq_hz;
-        if (nom <= 0 && (was_afc != 0 || dvbt_narrow_find(bw_mhz)) &&
-            sysfs_read_str("out_altvoltage0_RX_LO_frequency", buf, sizeof(buf)) == 0)
+        if (nom <= 0 && (was_afc != 0 || dvbt_narrow_find(bw_mhz) || am) &&
+            sysfs_read_str("out_altvoltage0_RX_LO_frequency", buf, sizeof(buf)) == 0) {
             nom = rx_lo_nominal(strtoll(buf, NULL, 10));
-        g_rx_afc_hz = (nom > 0 && dvbt_narrow_find(bw_mhz)) ? llround(g_rx_ppm * 1e-6 * (double)nom) : 0;
+            if ((am || was_afc == RXAM_LO_HZ) && llabs(nom - g_cached_freq_hz) < 1000) nom = g_cached_freq_hz;    // the LO reads back some Hz off
+        }
+        g_rx_afc_hz = (nom > 0 && am) ? RXAM_LO_HZ : (nom > 0 && dvbt_narrow_find(bw_mhz)) ? llround(g_rx_ppm * 1e-6 * (double)nom) : 0;
         if (nom > 0) {
             snprintf(buf, sizeof(buf), "%lld", nom + g_rx_afc_hz);
             if (sysfs_write_str("out_altvoltage0_RX_LO_frequency", buf) != 0) { g_rx_afc_hz = was_afc; return -1; }
@@ -1613,6 +1686,8 @@ static void sysfs_cache_get(WebServer* w, long long* freq_hz, long* bw_hz, long*
     pthread_mutex_unlock(&w->sysfs_lock);
 }
 
+static const char* rx_std_id(int s) { return s == 3 ? "amatv" : s == 2 ? "fmatv" : s == 1 ? "dvbt2" : "dvbt"; }
+static const char* rx_std_text(int s) { return s == 3 ? "AM ATV" : s == 2 ? "FM ATV" : s == 1 ? "DVB-T2" : "DVB-T"; }
 // The end of /api/status: ,"standard":..,"t2":{..}} written over the closing brace
 static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
     static const char* mods[4] = {"QPSK", "16QAM", "64QAM", "256QAM"};
@@ -1637,7 +1712,7 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
              "\"hw_backend\":{\"supported\":%s,\"active\":%s,\"mode_ok\":%s,\"ldpc_fail\":%llu,"
              "\"overrun_blocks\":%llu,\"seq_errors\":%llu,\"blocks_dropped\":%llu,\"configurations\":%u,"
              "\"hw_frames_broken\":%u,\"hw_p2_dropped\":%u,\"hw_map_overflow\":%s,\"hw_overrun\":%s}}}",
-             aj, g_rx_standard == 1 ? "dvbt2" : "dvbt", (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
+             aj, rx_std_id(g_rx_standard), (f && f->t2_ok) ? "true" : "false", s.active ? "true" : "false",
              lk ? "true" : "false", lk ? mods[d->cfg.plp_mod & 3] : "", lk ? rates[d->cfg.plp_cod & 7] : "", (lk && d->cfg.lite) ? "true" : "false",
              lk ? (32 >> (d->cfg.gi & 3)) : 0, lk ? d->cfg.pp : 0, (lk && d->cfg.plp_rotation) ? "true" : "false",
              lk ? d->cfg.data_symbols : 0, lk ? d->cfg.fec_blocks : 0, lk ? d->cfg.ti_blocks : 0, lk ? d->l1.frame_idx : 0,
@@ -1660,20 +1735,26 @@ static void rx_t2_status_json(char* out, size_t sz, const FpgaCtrl* f) {
 // GET and POST /api/standard
 static void rx_standard_json(const WebServer* w, char* out, size_t sz) {
     int have = (w->fpga && w->fpga->t2_ok) ? 1 : 0;
-    snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s],"
-             "\"t2_bandwidths_mhz\":%s,\"bw_mhz\":%.3g}",
-             g_rx_standard == 1 ? "dvbt2" : "dvbt", have ? "true" : "false", have ? ",\"dvbt2\"" : "", t2_bw_json(),
-             rx_bw_from_filter(g_cached_bw_hz));
+    char fj[1400];
+    rxfm_json(fj, sizeof(fj));
+    snprintf(out, sz, "{\"ok\":true,\"standard\":\"%s\",\"t2_supported\":%s,\"standards\":[\"dvbt\"%s%s%s],"
+             "\"t2_bandwidths_mhz\":%s,\"bw_mhz\":%.3g,\"fm_supported\":%s,\"fm_bandwidths_mhz\":%s,\"am_supported\":%s%s}",
+             rx_std_id(g_rx_standard), have ? "true" : "false", have ? ",\"dvbt2\"" : "", g_rxfm_regs ? ",\"fmatv\"" : "", g_rxfm_am ? ",\"amatv\"" : "", t2_bw_json(),
+             rx_bw_from_filter(g_cached_bw_hz), g_rxfm_regs ? "true" : "false", g_rxfm_regs ? RXFM_BWS_JSON : "[]", g_rxfm_am ? "true" : "false", fj);
 }
 
-static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, -1 = neither
+static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, 2 = FM ATV, 3 = AM ATV, -1 = none of them
     if (!strcasecmp(s, "dvbt") || !strcasecmp(s, "dvb-t")) return 0;
     if (!strcasecmp(s, "dvbt2") || !strcasecmp(s, "dvb-t2")) return 1;
+    if (!strcasecmp(s, "fmatv") || !strcasecmp(s, "fm-atv")) return 2;
+    if (!strcasecmp(s, "amatv") || !strcasecmp(s, "am-atv")) return 3;
     return -1;
 }
-#define RX_ERR_BAD_STD "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt or dvbt2.\"}"
+#define RX_ERR_BAD_STD "{\"ok\":false,\"code\":\"bad_standard\",\"error\":\"standard must be dvbt, dvbt2, fmatv or amatv.\"}"
 #define RX_ERR_NO_AUTO "{\"ok\":false,\"code\":\"auto_unsupported\",\"error\":\"This receiver cannot find the bandwidth by itself.\"}"
 #define RX_ERR_RADIO   "{\"ok\":false,\"code\":\"radio\",\"error\":\"The radio did not take the new sample rate.\"}"
+#define RX_ERR_NO_FM   "{\"ok\":false,\"code\":\"fm_unsupported\",\"fm_supported\":false,\"error\":\"This FPGA bitstream has no FM ATV receiver.\"}"
+#define RX_ERR_NO_AM   "{\"ok\":false,\"code\":\"am_unsupported\",\"am_supported\":false,\"error\":\"This FPGA bitstream has no AM ATV receiver.\"}"
 #define RX_ERR_NO_T2   "{\"ok\":false,\"code\":\"t2_unsupported\",\"t2_supported\":false,\"error\":\"This FPGA bitstream has no DVB-T2 receive mode.\"}"
 static const char* rx_err_t2_bw(char* b, size_t sz) {
     snprintf(b, sz, "{\"ok\":false,\"code\":\"t2_bandwidth\",\"t2_bandwidths_mhz\":%s,\"error\":\"DVB-T2 is received up to 6 MHz on this board (wider channels are too fast for its processor), and in narrow channels when the bitstream has them.\"}", t2_bw_json());
@@ -1816,6 +1897,16 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     // DVB-T2: the DVB-T equalizer and TPS are off. Their locks stand for the same steps there, so that a client that
     // only knows DVB-T sees the stages pass: frames found, L1 read (the mode), packets.
     int eq_hw = eq_l;
+    double fm_cfo = 0.0;
+    if (g_rx_standard >= 2) {       // likewise: lines found, pictures found, packets
+        pthread_mutex_lock(&g_rxfm_mtx);
+        gi_l = g_rxfm_snap.active && g_rxfm_snap.line_locked;
+        eq_l = tps_lock = g_rxfm_snap.active && g_rxfm_snap.locked;
+        if (eq_l) fm_cfo = g_rxfm_snap.cfo_hz;
+        pthread_mutex_unlock(&g_rxfm_mtx);
+        fec_l = ts_l;
+        mer_db = -1.0;
+    }
     if (g_rx_standard == 1) {
         pthread_mutex_lock(&g_t2_mtx);
         int t2_lk = g_t2_snap.active && g_t2_snap.st.locked;
@@ -1864,7 +1955,7 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
 
     // Carrier frequency offset: integer part (whole 2K carriers) + fractional part (NCO), valid with EQ lock
     // counted from the tuned frequency, also when a narrow channel was found beside it (g_rx_afc_hz)
-    double cfo_hz = g_rx_standard == 1 ? g_t2_cfo_hz : (fpga_present && eq_hw) ? (double)icfo * carrier_hz + fcfo + (double)g_rx_afc_hz : 0.0;
+    double cfo_hz = g_rx_standard >= 2 ? fm_cfo : g_rx_standard == 1 ? g_t2_cfo_hz : (fpga_present && eq_hw) ? (double)icfo * carrier_hz + fcfo + (double)g_rx_afc_hz : 0.0;
     char dev_name[DVBT_DEVNAME_MAX + 1];
     dvbt_device_name(dev_name, sizeof(dev_name));
     long long ts_bps = ts_l ? llround(ts_r * 1e6) : 0;
@@ -1925,6 +2016,11 @@ static void build_status_json(WebServer* w, char* out, size_t out_sz, int ok_fla
     {   // DVB-T2 fields, in place of the closing brace
         size_t len = strlen(out);
         if (len > 0 && out[len - 1] == '}' && len + 1500 < out_sz) rx_t2_status_json(out + len - 1, out_sz - len + 1, w->fpga);
+        len = strlen(out);
+        if (len > 0 && out[len - 1] == '}' && len + 1500 < out_sz) {
+            rxfm_json(out + len - 1, out_sz - len - 1);
+            strcat(out, "}");
+        }
     }
 }
 
@@ -2066,6 +2162,7 @@ static int rx_clock_blocked(long want_fs) {
 // restart. Returns what ad9361_configure does. With g_auto_mtx.
 static int rx_channel_set(WebServer* w, int want, double bw, int save) {
     const double cur_bw = rx_bw_from_filter(g_cached_bw_hz);
+    if (g_rx_standard < 2) g_rx_dvb_bw = cur_bw;
     // another bandwidth, or 1.7 MHz, whose sample rate depends on the standard
     const int reclock = !dvbt_bw_same(bw, cur_bw) || rx_bw_clock_hz(bw, want) != rx_bw_clock_hz(cur_bw, g_rx_standard);
     // the decimator too: a look of the automatic reception changes the clock without it
@@ -2079,8 +2176,8 @@ static int rx_channel_set(WebServer* w, int want, double bw, int save) {
     pthread_mutex_unlock(&g_rx_lo_mtx);
     if (rc != 0) return rc;
     if (save) {
-        if (want != g_rx_standard || want == 1) rx_std_save(want, bw);
-        rx_tune_note(g_cached_freq_hz, bw, g_rf_port, g_cached_gmode, (int)g_cached_gain_db);
+        if (want != g_rx_standard || want >= 1) rx_std_save(want, bw);
+        rx_tune_note(g_cached_freq_hz, want >= 2 ? g_rx_dvb_bw : bw, g_rf_port, g_cached_gmode, (int)g_cached_gain_db);
     }
     g_rx_standard = want;
     tps_reset();
@@ -2617,7 +2714,7 @@ static void* http_worker_fn(void* arg) {
                 // another controller holds the board: no retune, no repeater feed change
                 send_rc = send_json_resp(cfd, 423, "Locked", ctl_j, keep_alive, 1);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-                char jbuf[8192];
+                char jbuf[9216];
                 build_status_json(w, jbuf, sizeof(jbuf), 1, "");
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/metrics") == 0) {
@@ -2662,15 +2759,22 @@ static void* http_worker_fn(void* arg) {
                     if (parse_json_str(body, "standard", std_str, sizeof(std_str)) == 0) want = rx_standard_parse(std_str);
                     // DVB-T2: without bw_mhz the bandwidth stays (DVB-T keeps its default of 6 MHz)
                     // A value that is no channel width (0, null, text) counts as absent
+                    const double bw_raw = bw_d;
+                    RxFmSet* const set = want == 3 ? &g_rxam_set : &g_rxfm_set;
+                    RxFmSet fmset = *set;
+                    const char* fm_err = want == 3 ? rxam_parse(body, &fmset) : rxfm_parse(body, &fmset);
                     if (!((bw_d >= 0.95 || rx_bw_narrow_ok(bw_d)) && bw_d <= 8.05)) bw_d = 0.0;
                     // "auto": only the frequency, the input and the gain are taken. A request that names a width or a
                     // standard ends it; one with only a frequency leaves it on.
                     int want_auto = -1;
                     if (fwd_json_bool(body, "auto", &want_auto) != 0) want_auto = -1;
                     if (want_auto < 0) want_auto = (rx_auto_on() && bw_d == 0.0 && !std_str[0]) ? 1 : 0;
-                    if (want_auto) { want = g_rx_standard; bw_d = rx_bw_from_filter(g_cached_bw_hz); }
-                    if (bw_d == 0.0) bw_d = (want == 1) ? rx_bw_from_filter(g_cached_bw_hz) : 6.0;
+                    const double bw_was = g_rx_standard >= 2 ? g_rx_dvb_bw : rx_bw_from_filter(g_cached_bw_hz);
+                    if (want_auto) { want = g_rx_standard >= 2 ? 0 : g_rx_standard; bw_d = bw_was; }
+                    if (bw_d == 0.0) bw_d = (want == 1) ? bw_was : 6.0;
                     double bw_i = rx_bw_nearest(bw_d);
+                    if (want == 2) bw_i = rx_bw_is_fm(bw_raw) ? bw_raw : g_rx_standard == 2 ? rx_bw_from_filter(g_cached_bw_hz) : 17.0;
+                    if (want == 3) bw_i = RXAM_BW;
                     if (has_freq && (freq_mhz < 70.0 || freq_mhz > 6000.0)) {
                         send_rc = send_json_resp(cfd, 400, "Bad Request",
                                                  "{\"ok\":false,\"error\":\"Enter a valid RX frequency (70–6000 MHz).\"}",
@@ -2679,6 +2783,14 @@ static void* http_worker_fn(void* arg) {
                         send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_AUTO, keep_alive, 1);
                     } else if (want < 0) {
                         send_rc = send_json_resp(cfd, 400, "Bad Request", RX_ERR_BAD_STD, keep_alive, 1);
+                    } else if (want == 2 && !g_rxfm_regs) {
+                        send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_FM, keep_alive, 1);
+                    } else if (want == 3 && !g_rxfm_am) {
+                        send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_AM, keep_alive, 1);
+                    } else if (want >= 2 && fm_err) {
+                        char ef[200];
+                        snprintf(ef, sizeof(ef), "{\"ok\":false,\"code\":\"bad_%s_setting\",\"error\":\"%s\"}", want == 3 ? "am" : "fm", fm_err);
+                        send_rc = send_json_resp(cfd, 400, "Bad Request", ef, keep_alive, 1);
                     } else if (want == 1 && !(w->fpga && w->fpga->t2_ok)) {
                         send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_T2, keep_alive, 1);
                     } else if (want == 1 && !t2_bw_live(bw_i)) {
@@ -2756,11 +2868,14 @@ static void* http_worker_fn(void* arg) {
                                                  : send_json_resp(cfd, 500, "Internal Server Error", RX_ERR_RADIO, keep_alive, 1);
                         } else {
                         pthread_mutex_unlock(&g_rx_lo_mtx);
-                        if (want != g_rx_standard || (want == 1 && !dvbt_bw_same(bw_i, was_bw))) rx_std_save(want, bw_i);
+                        if (g_rx_standard < 2) g_rx_dvb_bw = was_bw;
+                        const int fm_new = want >= 2 && !rxfm_same(&fmset, set);
+                        if (fm_new) { *set = fmset; g_rxfm_seq++; }
+                        if (want != g_rx_standard || fm_new || (want >= 1 && !dvbt_bw_same(bw_i, was_bw))) rx_std_save(want, bw_i);
                         if (want != g_rx_standard) {
                             g_rx_standard = want;
                             dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD",
-                                            want ? "DVB-T2" : "DVB-T");
+                                            rx_std_text(want));
                         }
                         tps_reset();
                         if (use_last) {
@@ -2778,23 +2893,23 @@ static void* http_worker_fn(void* arg) {
                         g_pv_gen++;
                         pthread_mutex_unlock(&g_pv_mtx);
                         g_cfg_seq++;
-                        if (rc == 0) rx_tune_note(g_cached_freq_hz, bw_i, g_rf_port, gmode, (int)gain_d);
+                        if (rc == 0) rx_tune_note(g_cached_freq_hz, want >= 2 ? g_rx_dvb_bw : bw_i, g_rf_port, gmode, (int)gain_d);
                         rx_auto_set(want_auto);
                         pthread_mutex_unlock(&g_auto_mtx);
                         {
                             char dt[96];
                             if (want_auto) snprintf(dt, sizeof(dt), "Tuned %.3f MHz (automatic)", freq_mhz);
-                            else snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.3g MHz, FEC %s)", freq_mhz, bw_i, fec_rate_text());
+                            else snprintf(dt, sizeof(dt), "Tuned %.3f MHz (BW %.3g MHz, %s%s)", freq_mhz, bw_i, want >= 2 ? rx_std_text(want) : "FEC ", want >= 2 ? "" : fec_rate_text());
                             dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_TUNE", dt);
                         }
-                        char jbuf[8192];
+                        char jbuf[9216];
                         build_status_json(w, jbuf, sizeof(jbuf), rc == 0, rc == 0 ? "" : "AD9361 sysfs unavailable (offline host?)");
                         send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                         }
                     }
                 }
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/standard") == 0) {
-                char jbuf[256];
+                char jbuf[2400];
                 rx_standard_json(w, jbuf, sizeof(jbuf));
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/standard") == 0) {
@@ -2805,8 +2920,15 @@ static void* http_worker_fn(void* arg) {
                 char v[16] = "";
                 int want = (parse_json_str(body, "standard", v, sizeof(v)) == 0) ? rx_standard_parse(v) : -1;
                 double cur_bw = rx_bw_from_filter(g_cached_bw_hz), bw = cur_bw;
+                RxFmSet* const set = want == 3 ? &g_rxam_set : &g_rxfm_set;
+                RxFmSet fmset = *set;
+                const char* fm_err = want == 3 ? rxam_parse(body, &fmset) : want == 2 ? rxfm_parse(body, &fmset) : NULL;
+                if (want == 2 && g_rx_standard != 2) bw = 17.0;
+                if (want < 2 && g_rx_standard >= 2) bw = want == 1 && !t2_bw_live(g_rx_dvb_bw) ? 6.0 : g_rx_dvb_bw;
                 int bad_bw = (parse_json_double(body, "bw_mhz", &bw) == 0) && !((bw >= 0.95 || rx_bw_narrow_ok(bw)) && bw <= 8.05);
-                bw = rx_bw_nearest(bw);
+                if (want == 2) bad_bw = !rx_bw_is_fm(bw);
+                else if (want == 3) { bad_bw = 0; bw = RXAM_BW; }          // there is no choice, so bw_mhz does not matter
+                else bw = rx_bw_nearest(bw);
                 // another bandwidth, or 1.7 MHz, whose sample rate depends on the standard
                 int reclock = !dvbt_bw_same(bw, cur_bw) || rx_bw_clock_hz(bw, want) != rx_bw_clock_hz(cur_bw, g_rx_standard);
                 if (!dvbt_role_can_tx(req_role)) {
@@ -2821,7 +2943,16 @@ static void* http_worker_fn(void* arg) {
                     send_rc = send_json_resp(cfd, 400, "Bad Request", RX_ERR_BAD_STD, keep_alive, 1);
                 } else if (bad_bw) {
                     send_rc = send_json_resp(cfd, 400, "Bad Request",
+                                             want == 2 ? "{\"ok\":false,\"code\":\"bad_bandwidth\",\"error\":\"bw_mhz must be 17 or 10 for FM ATV.\"}" :
                                              "{\"ok\":false,\"code\":\"bad_bandwidth\",\"error\":\"bw_mhz must be 1 to 8.\"}", keep_alive, 1);
+                } else if (want == 2 && !g_rxfm_regs) {
+                    send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_FM, keep_alive, 1);
+                } else if (want == 3 && !g_rxfm_am) {
+                    send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_AM, keep_alive, 1);
+                } else if (fm_err) {
+                    char ef[200];
+                    snprintf(ef, sizeof(ef), "{\"ok\":false,\"code\":\"bad_%s_setting\",\"error\":\"%s\"}", want == 3 ? "am" : "fm", fm_err);
+                    send_rc = send_json_resp(cfd, 400, "Bad Request", ef, keep_alive, 1);
                 } else if (want == 1 && !(w->fpga && w->fpga->t2_ok)) {
                     send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_NO_T2, keep_alive, 1);
                 } else if (want == 1 && !t2_bw_live(bw)) {
@@ -2832,15 +2963,21 @@ static void* http_worker_fn(void* arg) {
                 } else {
                     pthread_mutex_lock(&g_auto_mtx);
                     rx_auto_set(0);
-                    const int changes = want != g_rx_standard || reclock;
+                    const int fm_new = want >= 2 && !rxfm_same(&fmset, set);
+                    const int changes = want != g_rx_standard || reclock || fm_new;
+                    const RxFmSet fm_was = *set;
+                    if (fm_new) *set = fmset;     // rx_channel_set saves it
+                    const int same = want == g_rx_standard && !reclock;
                     const int rc = rx_channel_set(w, want, bw, 1);
+                    if (fm_new && rc != 0) *set = fm_was;
+                    else if (fm_new) { g_rxfm_seq++; if (same) rx_std_save(want, bw); }
                     pthread_mutex_unlock(&g_auto_mtx);
                     if (rc == 0 && changes) {
                         char dt[48];
-                        snprintf(dt, sizeof(dt), "%s, %.3g MHz", want ? "DVB-T2" : "DVB-T", bw);
+                        snprintf(dt, sizeof(dt), "%s, %.3g MHz", rx_std_text(want), bw);
                         dvbt_access_log_ctl(client_ip, req_user, dvbt_role_to_str(req_role), "RX_STANDARD", dt);
                     }
-                    char jbuf[256];
+                    char jbuf[2400];
                     rx_standard_json(w, jbuf, sizeof(jbuf));
                     if (rc == 0) send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
                     else if (rc == -2) send_rc = send_json_resp(cfd, 409, "Conflict", RX_ERR_CLOCK, keep_alive, 1);
@@ -3900,7 +4037,7 @@ static void repeat_send(TsPipeline* ts) {
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     pts_probe_pkt(pkt);
     codec_sniff_pkt(&g_rx_codec, pkt);              // status: video codec of the received program
-    if (g_repeat_out && g_web.ts_locked) {
+    if (g_repeat_out && g_web.ts_locked && g_rx_standard < 2) {     // FM and AM ATV: more bits than a DVB channel takes
         memcpy(&ts->rep_buf[ts->rep_fill], pkt, 188);
         ts->rep_fill += 188;
         g_repeat_pkts++;
@@ -3908,7 +4045,7 @@ static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     } else if (ts->rep_fill > 0) {
         ts->rep_fill = 0;   // lock lost or repeater off: drop the partial datagram
     }
-    if (__atomic_load_n(&g_fwd.active, __ATOMIC_RELAXED) && g_web.ts_locked) fwd_push(pkt);   // POST /api/forward
+    if (__atomic_load_n(&g_fwd.active, __ATOMIC_RELAXED) && g_web.ts_locked && g_rx_standard < 2) fwd_push(pkt);   // POST /api/forward
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -5380,6 +5517,8 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
     return ok;
 }
 
+#include "dvbt_rxfm_run.h"
+
 static void usage(const char* prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
@@ -5575,7 +5714,7 @@ int main(int argc, char** argv) {
         if (tune.port == 2 && fpga.chan_sel_ok) { g_rf_port = 2; fpga.chan2 = 1; }
         // in DVB-T2 at once with its own clock: a transmitter on the air at that clock does not block it
         double unused;
-        const int t2 = fpga.t2_ok && t2_bw_live(tune.bw_mhz) && (g_rx_standard == 1 || rx_std_load(&unused));
+        const int t2 = fpga.t2_ok && t2_bw_live(tune.bw_mhz) && (g_rx_standard == 1 || rx_std_load(&unused) == 1);
         int rc = ad9361_configure((double)tune.freq_hz / 1e6, tune.bw_mhz, t2, g_rx_tune_gm[tune.manual], tune.gain_db);
         // -2: only the receiver was restarted, and the transmitter is on the air at another sample clock
         if (rc >= -1) {
@@ -5587,7 +5726,14 @@ int main(int argc, char** argv) {
                 g_rf_port, rc == 0 ? "" : rc == -2 ? ": not set, the transmitter is on the air" : ": the radio did not take it");
     }
     double std_bw = 2.0;
-    if (g_rx_standard == 0 && fpga_base != 0 && fpga.t2_ok && rx_std_load(&std_bw)) {
+    const int std_saved = (g_rx_standard == 0 && fpga_base != 0) ? rx_std_load(&std_bw) : 0;
+    if ((std_saved == 2 && g_rxfm_regs) || (std_saved == 3 && g_rxfm_am)) {
+        g_rx_dvb_bw = rx_bw_from_filter(g_cached_bw_hz);
+        const int rc = ad9361_configure(0.0, std_bw, std_saved, NULL, 0);
+        fprintf(stderr, "[fm] input standard %s, %.3g MHz (saved)%s\n", rx_std_text(std_saved), std_bw, rc == -2 ? ": the transmitter is on the air, DVB-T for now" : "");
+        if (rc >= -1) g_rx_standard = std_saved;
+    }
+    if (std_saved == 1 && fpga.t2_ok) {
         // the radio starts at 6 MHz (S99dvbt), which is too wide for DVB-T2 here
         int rc = ad9361_configure(0.0, std_bw, 1, NULL, 0);
         fprintf(stderr, "[t2] input standard DVB-T2, %.3g MHz (saved)%s\n", std_bw,
@@ -5736,6 +5882,16 @@ int main(int argc, char** argv) {
         while (!g_stop) {
             if (g_auto_look) {
                 rx_auto_scan(&fpga, &rx_in, 32U * 188U);
+                acc_len = 0;
+                t_gi_search = 0.0;
+                prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
+                prev_hw_bad = fpga.regs[REG_TS_BAD_PKTS];
+                prev_hw_fix = fpga.regs[REG_TS_RS_FIXES];
+                continue;
+            }
+            if (g_rx_standard >= 2 && g_rxfm_regs) {
+                (void)gi_log_end(&gi_log);
+                rx_fm_run(&fpga, &rx_in, &ts, direct_dma ? 32U * 188U : 0U);
                 acc_len = 0;
                 t_gi_search = 0.0;
                 prev_hw_ok = fpga.regs[REG_TS_OK_PKTS];
