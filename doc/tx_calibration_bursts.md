@@ -63,4 +63,15 @@ The signal is not worse without the calibration. DVB-T2 QPSK 1/2 after a search,
 | 3 MHz, no calibration | 0 of 23,047 | 22.9 dB (20.0 to 27.5) |
 | 6 MHz, calibrated once on the air | 0 of 63,095 | 23.1 dB (21.3 to 25.4) |
 
-Not tested: a restart of the chip driver at a real start with this fix, and other modes than QPSK.
+Another run, after a restart of the board and without any calibration, 10 to 20 s each:
+
+| | Level | Lost packets | MER |
+|---|---|---|---|
+| 1 MHz QPSK 5/6 | -15 dB | 0 of 6,605 | 17.4 to 27.1 dB |
+| 1 MHz QPSK 5/6 | -5 dB | 0 of 6,562 | 17.1 to 27.5 dB |
+| 1 MHz QPSK 5/6 | 0 dB | 0 of 6,997 | 16.6 to 23.2 dB |
+| 62.5 kHz 256-QAM 1/2 | -15 dB | 0 of 1,941 | 16.0 to 18.6 dB |
+| 62.5 kHz 256-QAM 1/2 | -10 dB | 0 of 2,038 | 16.3 to 18.3 dB |
+
+Not tested: a restart of the chip driver at a real start with this fix; the fix on a LibreSDR or a PlutoSky R2; 16-QAM,
+64-QAM and 256-QAM above rate 1/2 without the calibration; Automatic on a real 8 MHz signal.
