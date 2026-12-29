@@ -147,7 +147,7 @@ am_front: test/am_front.c src/dvbt_amfir.h ../fmatv/fmfront.h ../fmatv/fmfront_a
 tb_m2v: test/tb_m2v.c src/dvbt_m2v.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-test: $(TESTS)
+test: $(TESTS) dvbt_tx_daemon
 	./tb_mux_overload
 	./tb_mux_narrow
 	./tb_gi_search
@@ -173,6 +173,7 @@ test: $(TESTS)
 	./dvbt2_rx_load --bw 2 --mode 1 2 --frames 80 --speed 2 --ti 1
 	sh test/maia_start.sh
 	bash test/tx_cal_mode.sh
+	python3 test/tx_off_bursts.py --self-test
 
 clean:
 	rm -f $(BINS) $(TESTS) tb_fm_src tb_fmrx tb_m2v fmtx_gen am_front dvbt2_demod_check dvbt2_demod_be_check *.o
