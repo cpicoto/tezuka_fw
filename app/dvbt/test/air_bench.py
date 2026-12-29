@@ -43,12 +43,14 @@ MODES = {  # name: (standard, DVB-T2 modulation, code rate, channel width in MHz
     "dvbt2_qpsk_2_3": ("dvbt2", "QPSK", "2/3", None, 1200),
     "dvbt2_16qam_2_3": ("dvbt2", "16QAM", "2/3", None, 1400),
     "dvbt2_64qam_3_5": ("dvbt2", "64QAM", "3/5", None, 1600),
+    "dvbt2_gi16_qpsk_2_3": ("dvbt2", "QPSK", "2/3", None, 1300),
     # narrow channels: no room for the picture, sound only
     "dvbt_333k_qpsk_1_2": ("dvbt", None, "1/2", 0.333, 700),
     "dvbt_125k_qpsk_1_2": ("dvbt", None, "1/2", 0.125, 800),
     "dvbt_62k5_qpsk_1_2": ("dvbt", None, "1/2", 0.0625, 900),
     "dvbt2_333k_qpsk_1_2": ("dvbt2", "QPSK", "1/2", 0.333, 1100),
 }
+GI = {"dvbt2_gi16_qpsk_2_3": "1/16"}     # guard interval, 1/32 for the others
 CARD_BPS = 1500000          # the test card's transport stream rate, less where the channel is slower
 CARD_MIN = 800000           # the picture needs that much
 TX_KEYS = ("freq_mhz", "bw_mhz", "fec_rate", "gi_str", "modulation", "atten_db", "iq_gain_db", "rf_port", "source", "auto_key")
@@ -187,7 +189,7 @@ def run_mode(a, name, out):
             time.sleep(3)
 
     try:
-        c, d = b.http(8089, "/api/tx/start", {"standard": std, "freq_mhz": a.freq, "bw_mhz": bw, "fec_rate": fec, "gi_str": "1/32",
+        c, d = b.http(8089, "/api/tx/start", {"standard": std, "freq_mhz": a.freq, "bw_mhz": bw, "fec_rate": fec, "gi_str": GI.get(name, "1/32"),
                                               "modulation": "QPSK", "atten_db": a.atten, "rf_port": a.port, "source": "udp",
                                               "auto_key": True, "require_heartbeat": True})
         log("tx_armed", code=c, freq=d.get("freq_mhz"), port=d.get("rf_port"), atten=d.get("atten_db"), on_air=d.get("on_air"), err=d.get("error"))
