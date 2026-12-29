@@ -57,9 +57,14 @@ on using the aux port, and it never keys the transmitter. What differs from the
 drawing in section 5: the bridge sends bare MPEG audio frames, not a transport
 stream, and the multiplexer stamps them with the clock of the signal they join.
 
-**The direction from DVB-T to AllStar is not built, on purpose** (question 3ii).
-A plain on/off setting would send every received user, flagged or not. It needs
-a way for the board to know the transmitting user and their redirect flag first.
+The direction from DVB-T to AllStar was left out at first, because a plain on/off
+setting would send every received user, flagged or not. You asked for it later on
+29 Dec 2026, configurable and with an API, and it is built that way
+(`asl_dvbt_rx`, `DVBT_RX_AUDIO`, "DVB-T sound to AllStar" in
+`doc/allstar_node.md`): off by default, then only callsigns on the board's list,
+or the one a paired program names for a limited time. The board takes the
+callsign from the received signal, and a signal without one never passes. There
+is no setting for everybody.
 
 Later on 29 Dec 2026, a LibreSDR variant was added, `libre_dvbt_asl`, so the
 board test can run on .156 before the on-air PlutoSky. Both variants now pass
@@ -369,9 +374,9 @@ Design rules proposed for (b), each one yours to confirm (open question 3):
    netmode logic exactly as they are.
 2. **Receive direction is off by default.** Received DVB-T audio goes to
    AllStar only when the same condition HiDesReceiver applies is met. The
-   board has no notion of a per-user redirect flag yet, so until that exists
-   the gate is a single explicit setting, default off, and when it is off no
-   audio packet is ever sent to `chan_usrp`.
+   board has no users with a redirect flag, so (as built) it has a list of
+   callsigns of its own, or a paired program that knows the flags opens the
+   gate. While the gate is closed no audio packet is sent to `chan_usrp`.
 3. The aux input today takes one TS with video and audio. If the PC keeps
    sending the spectrum video on 5010, the bridge's audio has to be merged
    with it; this needs either a second aux input in the mux or the bridge
@@ -466,7 +471,7 @@ small proxy route, made last and rebased on whatever that branch is then.
 | 1. Build (**done**) | Buildroot `asterisk` (timerfd on, modules trimmed from `asl3-app-rpt.mk`), `asl3-app-rpt`, new `plutoskyr2_dvbt_asl_defconfig`. WSL only, own clone (`/root/tezuka-asl`), not `/root/tezuka`. | Image builds clean; `app_rpt.so`, `chan_usrp.so`, `res_rpt_http_registrations.so` are ARM EABI5 hard-float; no new compiler warning class left unexamined in `app_rpt` (pointer/integer size, format, `time_t`); ramdisk and `sdimg` sizes recorded against section 2. |
 | 2. Runs, no network identity (emulation: **done**; board: waiting) | Start Asterisk under `qemu-arm` user mode in WSL with the board's sysroot, then (your OK) on a board from `/tmp`, nothing installed, with a private node number (1999-style, not registered). | `rpt localnodes` lists the node; `core show version`; no crash in 24 h; RSS and CPU recorded; DVB-T figures unchanged. |
 | 3. Hub node on the network | `asl3-node`: init script, templates, `/boot/asl/node.conf`. Real node number. | HTTP registration succeeds; an outbound link to a test node (for example a parrot node) passes audio both ways; an inbound link works after the port forward; survives reboot and a firmware update; node stays off when `node.conf` is absent. |
-| 4. DVB-T audio bridge (**AllStar to DVB-T written 29 Dec**, tested in emulation; DVB-T to AllStar not built) | `asl_dvbt_bridge` and `chan_usrp`; AllStar audio to aux 0x645; receive direction behind the gate. | AllStar audio plays on a HiDes receiver from PID 0x645; with the gate off, a packet capture on `lo` shows zero USRP audio packets from the bridge; with it on, a linked node hears the received audio; AllStar activity never changes TX keying; DVB-T figures unchanged. |
+| 4. DVB-T audio bridge (**both directions written 29 Dec**, tested in emulation) | `asl_dvbt_bridge` and `chan_usrp`; AllStar audio to aux 0x645; receive direction behind the gate. | AllStar audio plays on a HiDes receiver from PID 0x645; with the gate off, a packet capture on `lo` shows zero USRP audio packets from the bridge; with it on, a linked node hears the received audio; AllStar activity never changes TX keying; DVB-T figures unchanged. |
 | 5. Dashboard (**written 29 Dec**, tested in emulation) | `/api/asl/*`, AllStar page, `g_perf_procs`. | Links can be listed, connected and disconnected from a paired device; an unpaired device gets 401; passwords are never returned. |
 | 6. Extras | EchoLink (`chan_echolink`), autopatch trunk, announcement files; upstreaming the 32-bit fixes. | EchoLink test server (node 9999) echoes audio; an autopatch call completes; an uploaded announcement plays on a link. |
 
@@ -520,7 +525,7 @@ Still open. Each has a recommended answer so a yes or no is enough:
 |---|---|---|---|
 | 2 | Node identity and target board | **A new node number, on the repeater board (LibreSDR, .156) first.** Not .158 until it has run for a week elsewhere. | A new number leaves the node HiDesReceiver calls today untouched, so the two can be linked and compared, and nothing on the air changes until you move over. .158 is the on-air station. |
 | 3i | May AllStar key the DVB-T transmitter? | **No, never.** AllStar audio rides on PID 0x645 only while the transmitter is on for its own reasons. | Keeps the deadman, time-out timer and netmode rules exactly as they are; a stuck link can not hold the transmitter on. |
-| 3ii | What lets received DVB-T audio go out to AllStar? | **A single setting, off by default, plus the same condition HiDesReceiver uses once the board knows the transmitting user.** Until the board can identify the user and their redirect flag, the only way audio leaves is HiDesReceiver, as today. | Your standing rule: a user without the audio-redirect flag must never go out over IAX, no exceptions. The board has no user accounts with that flag, so it must not guess. Enforced in the bridge (no packets sent), tested by packet capture. |
+| 3ii (**decided 29 Dec**: configurable, with an API; built as a list of callsigns or a program's permission) | What lets received DVB-T audio go out to AllStar? | **A single setting, off by default, plus the same condition HiDesReceiver uses once the board knows the transmitting user.** Until the board can identify the user and their redirect flag, the only way audio leaves is HiDesReceiver, as today. | Your standing rule: a user without the audio-redirect flag must never go out over IAX, no exceptions. The board has no user accounts with that flag, so it must not guess. Enforced in the bridge (no packets sent), tested by packet capture. |
 | 3iii | Does the PC keep sending spectrum video on the aux port? | **Assume yes.** The bridge gets its own audio-only input into the mux rather than replacing the aux stream. | Does not break the current PC feed; costs a second aux input in `dvbt_mux.h`, sized in phase 4. |
 | 4 | One image or two | **One image carries DVB-T and AllStar; the node stays off until `/boot/asl/node.conf` exists.** `plutoskyr2_dvbt_asl` stays as the development build until phase 3 passes, then the package moves into the `*_dvbt` defconfigs. | Your answer was that both must run at the same time, and (as I read it) that a separate image is not needed. The measured cost is about 7 MB of ramdisk (section 2). Please confirm the reading. |
 | 6 | Read-only look at a board (`free`, `df /boot`, `/api/perf`) | **Yes, on .156**, no restart, no transmit, nothing written. | The RAM and CPU baselines are the two numbers still missing; everything else in section 2 is measured. |

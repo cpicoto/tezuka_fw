@@ -78,8 +78,8 @@ is() { python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(0 if eva
 
 # --------------------------------------------------------------- permissions
 daemon
-for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power"; do
-	t "not paired: $r is refused" 401 "j['auth_required']" "${r% *}" "/api/asl/${r#* }" '{"node":"1998","mode":"transceive","action":"start"}'
+for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power" "POST rx_gate"; do
+	t "not paired: $r is refused" 401 "j['auth_required']" "${r% *}" "/api/asl/${r#* }" '{"node":"1998","mode":"transceive","action":"start","callsign":"W1AW","seconds":9}'
 done
 TOKEN=$(req POST /api/pair '{"name":"test"}' | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
 [ -n "$TOKEN" ]; check "a browser pairs" $?
@@ -155,6 +155,39 @@ t "it can be switched off" 200 "j['ok']" POST $C '{"dvbt_audio":false}'
 quiet() { is "not j['dvbt_audio'] and not j['audio_arrives']"; }
 until_ok 30 quiet; check "then no sound arrives any more" $?
 until_ok 90 is "j['ready']"; check "the node is ready after the changes" $?
+
+# ---------------------------------------------------- DVB-T sound to AllStar
+G=/api/asl/rx_gate
+t "received sound stays off AllStar unless it is asked for" 200 "j['rx_audio']=='off' and j['rx_allow']==''" GET $C
+t "the status says so" 200 "j['rx_audio']['mode']=='off' and j['rx_audio']['state']=='off'" GET $S
+t "a lease is refused then" 409 "not j['ok']" POST $G '{"callsign":"W1AW","seconds":30}'
+t "there is no value that lets everybody pass" 400 "'DVBT_RX_AUDIO' in j['error']" POST $C '{"rx_audio":"all"}'
+t "a list of callsigns can be switched on" 200 "j['ok']" POST $C '{"rx_audio":"list","rx_allow":"W1AW, N0CALL"}'
+t "it reads back" 200 "j['rx_audio']=='list' and j['rx_allow']=='W1AW, N0CALL'" GET $C
+until_ok 90 is "j['ready'] and j['rx_audio']['state']=='no_signal'"; check "the node waits for a signal" $?
+pid=$(cat "$W/a/run/asterisk.pid")
+t "the list alone can be changed" 200 "j['ok']" POST $C '{"rx_allow":"K7XYZ"}'
+[ "$(cat "$W/a/run/asterisk.pid")" = "$pid" ] && kill -0 "$pid" && grep -qx 'ALLOW K7XYZ' "$W/a/etc/dvbt_rx.conf"; check "it counts at once, without a restart" $?
+t "other characters in it are refused" 400 "'DVBT_RX_ALLOW' in j['error']" POST $C '{"rx_allow":"K7XYZ\"; reboot"}'
+grep -qx 'ALLOW K7XYZ' "$W/a/etc/dvbt_rx.conf"; check "and change nothing" $?
+t "a program can be put in charge" 200 "j['ok']" POST $C '{"rx_audio":"api"}'
+until_ok 90 is "j['ready'] and j['rx_audio']['mode']=='api'"; check "the node runs with it" $?
+for b in '{"callsign":"W1AW"}' '{"seconds":30}' '{"callsign":"W1AW","seconds":301}' '{"callsign":"W1AW K7XYZ","seconds":30}' '{"callsign":"W1AW","seconds":-1}'; do
+	t "a wrong lease is refused: $b" 400 "not j['ok']" POST $G "$b"
+done
+[ ! -e "$W/a/etc/dvbt_rx.lease" ]; check "and leaves nothing" $?
+t "a lease is given" 200 "j['ok'] and j['new'] and j['callsign']=='W1AW' and j['seconds']==30" POST $G '{"callsign":"w1aw","seconds":30}'
+req POST /api/asl/connect '{"node":"2999","mode":"transceive"}' > "$W/slow" &
+SLOW=$!; sleep 1
+t "it can be renewed while the node is busy" 200 "j['ok'] and not j['new']" POST $G '{"callsign":"W1AW","seconds":30}'
+kill -0 $SLOW 2> /dev/null; check "(it still was)" $?
+wait $SLOW
+t "and ended" 200 "j['ok']" POST $G '{"callsign":"W1AW","seconds":0}'
+[ ! -e "$W/a/etc/dvbt_rx.lease" ]; check "then it is gone" $?
+[ "$(grep -c 'ASL_RX_GATE.*W1AW' "$W/access.log")" = 1 ]; check "the access log has the lease once, not its renewal" $?
+expect "and who changed the setting" "$(cat "$W/access.log")" 'ASL_CONFIG.*DVB-T sound to AllStar: api'
+t "it can be switched off" 200 "j['ok']" POST $C '{"rx_audio":"off"}'
+until_ok 90 is "j['ready'] and j['rx_audio']['mode']=='off'"; check "the node runs without it" $?
 
 # --------------------------------------------------------- start, stop, daemon
 t "stop" 200 "j['ok']" POST /api/asl/power '{"action":"stop"}'

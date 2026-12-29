@@ -340,7 +340,7 @@ static double perf_temp_c(void) {
 
 // Processes shown in the "procs" list (aggregated by name)
 static const char* const g_perf_procs[] = {"dvbt_rx_daemon", "dvbt_tx_daemon", "ffmpeg_remux",
-                                           "dvbt_ssdpd", "socat", "maia-httpd", "iiod", "asterisk", "asl_dvbt_bridge"};
+                                           "dvbt_ssdpd", "socat", "maia-httpd", "iiod", "asterisk", "asl_dvbt_bridge", "asl_dvbt_rx"};
 #define PERF_NPROCS ((int)(sizeof(g_perf_procs) / sizeof(g_perf_procs[0])))
 
 typedef struct { int pid; unsigned long long ticks; } PerfPid;

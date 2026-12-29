@@ -10,7 +10,7 @@
 
 set -u
 TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BOARDS="plutoskyr2 libre"
+BOARDS="plutoskyr2 libre fishball7020"
 
 expected() {
 	tr -d '\r' < "$TOP/configs/$1_dvbt_defconfig"

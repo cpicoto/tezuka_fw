@@ -23,6 +23,14 @@ const aslUptime = (s) => {
 };
 const ASL_MODES = { transceive: 'Talk and listen', monitor: 'Listen only', local_monitor: 'Listen only, local' };
 // 1000 to 1999 are private numbers: AllStarLink has no page about them.
+const ASL_RX_STATES = {
+  no_signal: () => 'Waiting for a signal',
+  no_sound: () => 'The received signal has no sound',
+  no_callsign: (r) => (r.station ? `“${r.station}” is not a callsign: stays here` : 'The signal does not say who it is: stays here'),
+  not_allowed: (r) => `${r.callsign} is not allowed: stays here`,
+  quiet: (r) => `${r.callsign} is allowed, nobody talks`,
+  talking: (r) => `${r.callsign} is on AllStar`,
+};
 const aslPublic = (n) => /^[2-9]\d{3,5}$|^1\d{4,5}$/.test(n);
 
 function AslNode({ n }) {
@@ -33,7 +41,7 @@ function AslNode({ n }) {
 
 function AslSettings({ onSaved }) {
   const [saved, setSaved] = useAS(null);
-  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false });
+  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '' });
   const [pw, setPw] = useAS('');
   const [dropPw, setDropPw] = useAS(false);
   const [busy, setBusy] = useAS(false);
@@ -41,7 +49,7 @@ function AslSettings({ onSaved }) {
   const load = async () => {
     const j = await aslApi('config');
     setSaved(j);
-    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio });
+    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow });
     setPw(''); setDropPw(false);
   };
   useAEf(() => { load().catch((e) => setMsg({ bad: true, text: e.message })); }, []);
@@ -50,11 +58,14 @@ function AslSettings({ onSaved }) {
     e.preventDefault();
     setBusy(true); setMsg(null);
     try {
-      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio };
+      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase() };
+      // The list of callsigns alone needs no restart, so it goes alone.
+      const listOnly = saved.configured && !pw && !dropPw && Object.keys(body).every((k) => k === 'rx_allow' || body[k] === saved[k]);
+      if (listOnly) Object.keys(body).forEach((k) => { if (k !== 'rx_allow') delete body[k]; });
       if (dropPw) body.password = ''; else if (pw) body.password = pw;
       await aslApi('config', body);
       await load();
-      setMsg({ text: 'Saved. The node is starting with the new settings.' });
+      setMsg({ text: listOnly ? 'Saved. The callsigns count from now on.' : 'Saved. The node is starting with the new settings.' });
       onSaved();
     } catch (ex) { setMsg({ bad: true, text: ex.message }); }
     setBusy(false);
@@ -86,12 +97,24 @@ function AslSettings({ onSaved }) {
         <Field label="Report activity to stats.allstarlink.org">
           <Toggle on={f.stats} onChange={(v) => setF({ ...f, stats: v })} labels={['No', 'Yes']} />
         </Field>
-        <Field label="Send the node's sound on DVB-T" hint="Viewers hear the linked nodes as the AllStar sound (PID 0x645) while the transmitter is on. It never switches the transmitter on, and received DVB-T sound never goes to AllStar.">
+        <Field label="Send the node's sound on DVB-T" hint="Viewers hear the linked nodes as the AllStar sound (PID 0x645) while the transmitter is on. It never switches the transmitter on.">
           <Toggle on={f.dvbt_audio} onChange={(v) => setF({ ...f, dvbt_audio: v })} labels={['No', 'Yes']} />
         </Field>
-        <button className="btn primary block" type="submit" disabled={busy || !saved}>{busy ? 'Saving…' : 'Save and restart the node'}</button>
+        <Field label="Send received DVB-T sound to AllStar" hint={{
+          off: 'Received sound stays on DVB-T.',
+          list: 'Every linked node hears these stations while they talk. All others stay on DVB-T.',
+          api: 'A paired program names the callsign, and repeats it, over the API. Without it nothing goes to AllStar.',
+        }[f.rx_audio]}>
+          <Select value={f.rx_audio} onChange={(v) => setF({ ...f, rx_audio: v })} options={[{ v: 'off', l: 'Off' }, { v: 'list', l: 'Only the callsigns I list' }, { v: 'api', l: 'Only while a program allows it' }]} />
+        </Field>
+        {f.rx_audio === 'list' && (
+          <Field label="Callsigns that may go to AllStar" hint="The station's signal must name its callsign as the service name. -SDR at the end does not matter.">
+            <div className="text-input"><input className="mono" aria-label="Callsigns that may go to AllStar" placeholder="W7ABC, K7XYZ" value={f.rx_allow} onChange={put('rx_allow')} /></div>
+          </Field>
+        )}
+        <button className="btn primary block" type="submit" disabled={busy || !saved}>{busy ? 'Saving…' : 'Save'}</button>
         <span className="field-hint" role="status" style={msg ? { color: msg.bad ? 'var(--warn)' : 'var(--ok)', fontSize: 13 } : undefined}>
-          {msg ? msg.text : 'A restart ends the links that are up.'}
+          {msg ? msg.text : 'Saving restarts the node, which ends the links that are up. A change of the callsigns alone does not.'}
         </span>
       </form>
     </Card>
@@ -137,6 +160,8 @@ function AllStarPage() {
   const state = !st.configured ? ['neutral', 'Not set up'] : st.problem ? ['bad', 'Settings are wrong'] : !st.running ? ['neutral', 'Stopped'] : !st.ready ? ['warn', 'Starting'] : ['ok', 'Running'];
   const reg = !st.ready ? '–' : !st.register ? 'Off: private node or no password' : st.registration === 'registered' ? 'Registered with AllStarLink' : 'Not registered yet';
   const sound = !st.dvbt_audio ? 'Off' : !st.ready ? '–' : !st.audio_arrives ? 'Not arriving at the transmitter' : !st.mux_enabled ? 'Ready, but the multiplexer is off' : 'On while transmitting';
+  const rx = st.rx_audio || { mode: 'off' };
+  const toStar = rx.mode === 'off' ? 'Off' : !st.ready ? '–' : (ASL_RX_STATES[rx.state] || (() => '–'))(rx);
   const power = (action, label, text) => (
     <button className={`btn sm ${action === 'start' ? 'primary' : 'ghost'}`} disabled={!!busy} onClick={() => act(action, 'power', { action }, () => text)}>{busy === action ? 'Wait…' : label}</button>
   );
@@ -158,6 +183,7 @@ function AllStarPage() {
             <div className="ro"><span>Registration</span><b>{reg}</b></div>
             <div className="ro"><span>Running for</span><b>{st.ready ? aslUptime(st.uptime_s) : '–'}</b></div>
             <div className="ro"><span>Sound on DVB-T</span><b>{sound}</b></div>
+            <div className="ro"><span>DVB-T to AllStar</span><b>{toStar}</b></div>
             <div className="ro"><span>Links</span><b>{st.ready ? `${st.links.length}${others > 0 ? `, and ${others} more nodes behind them` : ''}` : '–'}</b></div>
           </div>
           {st.configured && (

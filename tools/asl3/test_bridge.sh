@@ -42,7 +42,7 @@ else fail "the multiplexer carries such audio next to every other input"; grep F
 # ---------------------------------------------------------------- the setting
 base='CALLSIGN=N0CALL\nIAX_BIND=127.0.0.1\nLOOKUP=file\n'
 printf "NODE=1997\nIAX_PORT=14591\n$base" > "$A"
-expect "without the setting the node has no part in DVB-T" "$(node a check)" 'DVB-T audio no$'
+expect "without the setting the node has no part in DVB-T" "$(node a check)" 'DVB-T audio no,'
 printf "NODE=1997\nIAX_PORT=14591\n${base}DVBT_AUDIO=1\n" > "$A"
 expect "a value other than yes or no is refused" "$(node a check)" 'DVBT_AUDIO must be yes or no'
 printf "NODE=1997\nIAX_PORT=14591\n${base}DVBT_AUDIO=yes\n" > "$A"

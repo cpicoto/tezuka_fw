@@ -31,10 +31,11 @@ cp -a "$O/target/lib" "$W/root/"
 cp -a "$O/target/usr/lib" "$W/root/usr/"
 cp -a "$O/target/usr/share/asl3-node" "$W/root/usr/share/"
 cp -a "$O/target/usr/sbin/asterisk" "$O/target/usr/sbin/asl_node" \
-	"$O/target/usr/sbin/asl_dvbt_bridge" "$W/root/usr/sbin/"
+	"$O/target/usr/sbin/asl_dvbt_bridge" "$O/target/usr/sbin/asl_dvbt_rx" "$W/root/usr/sbin/"
 # Users are added while the image is packed: take them from the packed image.
 for f in passwd group; do
 	cpio -i --quiet --to-stdout "etc/$f" < "$O/images/rootfs.cpio" > "$W/root/etc/$f" 2> /dev/null
 done
 export QEMU_LD_PREFIX="$W/root" ASL_ROOT="$W/root"
+export ASL_RX="$W/qemu $W/root/usr/sbin/asl_dvbt_rx"
 export ASL_AST="$W/qemu $W/root/usr/sbin/asterisk" ASL_BRIDGE="$W/qemu $W/root/usr/sbin/asl_dvbt_bridge"

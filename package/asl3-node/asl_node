@@ -18,18 +18,20 @@
 # Exit status: 0 done, 1 failed or wrong settings, 3 no node.conf / not running.
 #
 # With DVBT_AUDIO=yes the node's radio is the DVB-T transmitter: asl_dvbt_bridge
-# takes what the node transmits to dvbt_tx_daemon. Nothing goes the other way.
+# takes what the node transmits to dvbt_tx_daemon. With DVBT_RX_AUDIO=list or api
+# asl_dvbt_rx takes received DVB-T sound to the node, of allowed callsigns only.
 #
-# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE and ASL_AUDIO_PORT are for the
-# tests (tools/asl3).
+# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX and ASL_AUDIO_PORT are
+# for the tests (tools/asl3).
 
 ROOT="${ASL_ROOT:-}"
 CONF="${ASL_CONF:-/boot/asl}"
 RUN="${ASL_RUN:-/run/asl3}"
 AST="${ASL_AST:-/usr/sbin/asterisk}"
 BRIDGE="${ASL_BRIDGE:-/usr/sbin/asl_dvbt_bridge}"
-# On 127.0.0.1: the DVB-T daemon's port for the node's audio, then the node's
-# and the bridge's port of the USRP channel.
+RXPROG="${ASL_RX:-/usr/sbin/asl_dvbt_rx}"
+# On 127.0.0.1: the DVB-T daemon's port for the node's audio, the node's and the
+# bridge's port of the USRP channel, and asl_dvbt_rx's port for received sound.
 AUDIO_PORT="${ASL_AUDIO_PORT:-15645}"
 SHARE="$ROOT/usr/share/asl3-node"
 VARLIB="$ROOT/usr/lib/asterisk"
@@ -50,6 +52,7 @@ read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
 	STATS=no; DVBT_AUDIO=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
+	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line#"$BOM"}; line=${line%"$CR"}
 		line=${line#"${line%%[! 	]*}"}
@@ -67,6 +70,8 @@ read_settings() {
 		IAX_BIND) IAX_BIND=$val ;;
 		STATS) STATS=$val ;;
 		DVBT_AUDIO) DVBT_AUDIO=$val ;;
+		DVBT_RX_AUDIO) DVBT_RX_AUDIO=$val ;;
+		DVBT_RX_ALLOW) DVBT_RX_ALLOW=$val ;;
 		LOOKUP) LOOKUP=$val ;;
 		REGISTRAR) REGISTRAR=$val ;;
 		*) err "unknown setting in node.conf: $key" ;;
@@ -94,6 +99,11 @@ read_settings() {
 	case "$IAX_BIND" in ''|*[!0-9.]*) err "IAX_BIND must be an IPv4 address" ;; esac
 	case "$STATS" in yes|no) ;; *) err "STATS must be yes or no" ;; esac
 	case "$DVBT_AUDIO" in yes|no) ;; *) err "DVBT_AUDIO must be yes or no" ;; esac
+	case "$DVBT_RX_AUDIO" in off|list|api) ;; *) err "DVBT_RX_AUDIO must be off, list or api" ;; esac
+	case "$DVBT_RX_ALLOW" in
+	*[!A-Za-z0-9/,\ -]*) err "DVBT_RX_ALLOW must be callsigns with spaces or commas between them" ;;
+	*) if [ ${#DVBT_RX_ALLOW} -gt 400 ]; then err "DVBT_RX_ALLOW is too long (400 characters)"; fi ;;
+	esac
 	case "$LOOKUP" in dns|file) ;; *) err "LOOKUP must be dns or file" ;; esac
 	case "$REGISTRAR" in ''|*[!A-Za-z0-9.-]*) err "REGISTRAR must be a host name" ;; esac
 	[ "$NERR" -eq 0 ] || return 1
@@ -118,6 +128,21 @@ local_part() {
 	echo
 }
 
+# share <new> <file>: Asterisk's user may read it, others may not. It takes the
+# place of the old one, which may be in use.
+share() {
+	ids=$(awk -F: '$1 == "asterisk" { print $4 }' "$ROOT/etc/passwd")
+	chmod 640 "$1" && chown "0:$ids" "$1" && mv "$1" "$2"
+}
+
+# Who may go to AllStar, for asl_dvbt_rx, which reads it again and again
+write_rx_conf() {
+	{
+		echo "MODE $DVBT_RX_AUDIO"
+		echo "ALLOW $(printf '%s' "$DVBT_RX_ALLOW" | tr ',a-z' ' A-Z')"
+	} > "$ETC/dvbt_rx.$$" && share "$ETC/dvbt_rx.$$" "$ETC/dvbt_rx.conf"
+}
+
 write_config() {
 	umask 027
 	mkdir -p "$ETC" "$RUN/db/keys" "$RUN/spool" "$RUN/run" "$RUN/log" || return 1
@@ -139,7 +164,9 @@ EOF
 		"$SHARE/manager.conf" "$ETC/" || return 1
 
 	channel=Local/pseudo
-	if [ "$DVBT_AUDIO" = yes ]; then
+	rm -f "$ETC/dvbt_rx.lease" "$RUN/run/dvbt_rx.status"
+	write_rx_conf || return 1
+	if [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ]; then
 		# With 127.0.0.1 as its peer, chan_usrp listens there too and nowhere else.
 		channel="USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1))"
 		echo "load = chan_usrp.so" >> "$ETC/modules.conf"
@@ -159,6 +186,12 @@ EOF
 		echo "[$NODE](node-main)"
 		echo "rxchannel = $channel"
 		echo "idrecording = |i$CALLSIGN"
+		if [ "$DVBT_RX_AUDIO" != off ]; then
+			# Viewers hear the station in its own signal: not once more in the
+			# node's sound. And tones in it are not commands to the node.
+			echo "duplex = 3"
+			echo "functions = functions-none"
+		fi
 		[ "$STATS" = no ] || echo "statpost_url = http://stats.allstarlink.org/uhandler"
 		local_part rpt.local.conf
 	} > "$ETC/rpt.conf" || return 1
@@ -209,14 +242,15 @@ trim_logs() {
 	done
 }
 
-# Runs the audio bridge for as long as the node runs, and again when it ends.
-bridge() {
+# helper <name> <command>: runs a sound program for as long as the node runs, and
+# again when it ends.
+helper() {
 	trap 'exit 0' TERM
+	name=$1; shift
 	while :; do
-		# shellcheck disable=SC2086 # ASL_BRIDGE may be a command with arguments
-		$BRIDGE -u asterisk -i $((AUDIO_PORT + 2)) -o "$AUDIO_PORT" >> "$RUN/log/console.log" 2>&1 &
+		"$@" >> "$RUN/log/console.log" 2>&1 &
 		wait $!
-		echo "$(date '+%F %T') asl_dvbt_bridge ended with status $?, starting it again" >> "$RUN/log/restarts.log"
+		echo "$(date '+%F %T') $name ended with status $?, starting it again" >> "$RUN/log/restarts.log"
 		sleep 5
 	done
 }
@@ -235,9 +269,18 @@ supervise() {
 	while sleep 60; do trim_logs; done &
 	TRIMMER=$!
 	BRIDGER=
-	if read_settings "$CONF/node.conf" 2> /dev/null && [ "$DVBT_AUDIO" = yes ]; then
-		bridge &
-		BRIDGER=$!
+	RXER=
+	if read_settings "$CONF/node.conf" 2> /dev/null; then
+		# shellcheck disable=SC2086 # both may be a command with arguments
+		if [ "$DVBT_AUDIO" = yes ]; then
+			helper asl_dvbt_bridge $BRIDGE -u asterisk -i $((AUDIO_PORT + 2)) -o "$AUDIO_PORT" &
+			BRIDGER=$!
+		fi
+		# shellcheck disable=SC2086
+		if [ "$DVBT_RX_AUDIO" != off ]; then
+			helper asl_dvbt_rx $RXPROG -u asterisk -c "$ETC" -s "$RUN/run" -i $((AUDIO_PORT + 3)) -o $((AUDIO_PORT + 1)) &
+			RXER=$!
+		fi
 	fi
 	delay=5
 	while [ $STOPPING = 0 ]; do
@@ -260,8 +303,8 @@ supervise() {
 		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
 		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
 	done
-	# shellcheck disable=SC2086 # BRIDGER may be empty
-	kill "$TRIMMER" $BRIDGER 2> /dev/null
+	# shellcheck disable=SC2086 # the last two may be empty
+	kill "$TRIMMER" $BRIDGER $RXER 2> /dev/null
 	save_db
 	rm -f "$PIDFILE"
 }
@@ -309,6 +352,8 @@ cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
 #   json disconnect <node>
 #   json start|stop|restart
 #   json set                 KEY=value lines on standard input, written to node.conf
+#   json allow <callsign> <seconds>   DVBT_RX_AUDIO=api: this callsign may go to AllStar
+#                            from now on for so long; 0 ends it
 #
 # Exit status: 0 done, 1 refused (wrong value), 3 the node is off, 4 it did not work.
 
@@ -331,12 +376,29 @@ load_settings() {
 	return 1
 }
 
+# What asl_dvbt_rx says about the received station
+rx_status() {
+	st=off; who=; left=0; from=
+	if [ "${DVBT_RX_AUDIO:-off}" != off ]; then
+		st=no_signal
+		if [ $up = true ] && [ -f "$RUN/run/dvbt_rx.status" ]; then
+			while read -r k v; do
+				case "$k" in STATE) st=$v ;; CALL) who=$v ;; LEASE) left=$v ;; STATION) from=$v ;; esac
+			done < "$RUN/run/dvbt_rx.status"
+			case "$left" in ''|*[!0-9]*) left=0 ;; esac
+		fi
+	fi
+	printf '"rx_audio":{"mode":"%s","state":"%s","station":"%s","callsign":"%s","lease_s":%s},' \
+		"$(clean "${DVBT_RX_AUDIO:-off}")" "$(clean "$st")" "$(clean "$from")" "$(clean "$who")" "$left"
+}
+
 json_status() {
 	load_settings; have=$?
 	up=false; ! running || up=true
 	configured=true; [ $have != 3 ] || configured=false
 	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,"dvbt_audio":%s,' \
 		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")" "$(yesno "${DVBT_AUDIO:-no}")"
+	rx_status
 	{
 		if [ $up = true ] && [ $have = 0 ]; then
 			quick "rpt xnode $NODE"
@@ -394,11 +456,13 @@ json_config() {
 	if [ $have = 3 ]; then
 		configured=false
 		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; DVBT_AUDIO=no; IAX_BIND=0.0.0.0; LOOKUP=dns
+		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=
 	fi
 	set=no; [ -z "$PASSWORD" ] || set=yes
-	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"lookup":"%s"}\n' \
+	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"rx_audio":"%s","rx_allow":"%s","lookup":"%s"}\n' \
 		$configured "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno $set)" \
-		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(yesno "$DVBT_AUDIO")" "$(clean "$LOOKUP")"
+		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(yesno "$DVBT_AUDIO")" \
+		"$(clean "$DVBT_RX_AUDIO")" "$(clean "$DVBT_RX_ALLOW")" "$(clean "$LOOKUP")"
 }
 
 need_node() {
@@ -452,6 +516,28 @@ json_disconnect() {
 	json_fail 4 "$1 is still connected."
 }
 
+# A lease: asl_dvbt_rx lets this callsign pass until it runs out, and only while
+# the received signal itself names it.
+json_allow() {
+	case "$1" in ''|*[!A-Za-z0-9/-]*) json_fail 1 "Specify the callsign." ;; esac
+	[ ${#1} -le 15 ] || json_fail 1 "The callsign is too long."
+	case "$2" in ''|*[!0-9]*|????*) json_fail 1 "The time must be 0 to 300 seconds." ;; esac
+	[ "$2" -le 300 ] || json_fail 1 "The time must be 0 to 300 seconds."
+	load_settings || json_fail 3 "The node has no valid settings yet."
+	[ "$DVBT_RX_AUDIO" = api ] || json_fail 3 "The node's settings do not leave this to a program (DVBT_RX_AUDIO=api)."
+	running || json_fail 3 "The node is not running."
+	f="$ETC/dvbt_rx.lease"; call=$(printf '%s' "$1" | tr a-z A-Z); new=true
+	read -r now _ < /proc/uptime; now=${now%.*}
+	if [ -f "$f" ] && read -r who end < "$f" && [ "$who" = "$call" ] && [ "$end" -gt "$now" ]; then new=false; fi
+	if [ "$2" = 0 ]; then
+		new=false
+		rm -f "$f"
+	else
+		{ echo "$call $((now + $2))" > "$f.$$" && share "$f.$$" "$f"; } || json_fail 4 "It could not be saved."
+	fi
+	printf '{"ok":true,"callsign":"%s","seconds":%d,"new":%s}\n' "$call" "$2" $new
+}
+
 json_power() {
 	if [ "$1" != stop ]; then
 		load_settings
@@ -476,7 +562,7 @@ json_set() {
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
-		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO) ;;
+		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
 		# In quotes, so that quotes that belong to the password are kept.
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
@@ -511,6 +597,10 @@ json_set() {
 		json_fail 1 "Not saved: ${PROBLEM%; }"
 	fi
 	sync && mv "$CONF/node.new" "$CONF/node.conf" && sync || json_fail 4 "The settings could not be saved."
+	# The list alone takes effect at once, without a restart that ends the links.
+	if [ "$KEYS" = " DVBT_RX_ALLOW" ] && running; then
+		write_rx_conf || json_fail 4 "The list is saved, but the node needs a restart to use it."
+	fi
 	printf '{"ok":true}\n'
 }
 
@@ -520,6 +610,7 @@ json() {
 	config) json_config ;;
 	connect) json_connect "$2" "$3" ;;
 	disconnect) json_disconnect "$2" ;;
+	allow) json_allow "$2" "$3" ;;
 	start|stop|restart) json_power "$1" ;;
 	set) json_set ;;
 	*) json_fail 1 "Unknown request." ;;
@@ -530,7 +621,7 @@ case "$1" in
 	json) shift; json "$@" ;;
 	check)
 		settings_or_exit
-		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP, DVB-T audio $DVBT_AUDIO"
+		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP, DVB-T audio $DVBT_AUDIO, DVB-T to AllStar $DVBT_RX_AUDIO"
 		;;
 	start) start ;;
 	stop) stop ;;

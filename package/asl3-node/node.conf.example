@@ -22,9 +22,18 @@ CALLSIGN=N0CALL
 
 # yes: what the node transmits (linked nodes, its own announcements and
 # identification) is the AllStar sound of this board's DVB-T transmitter, PID
-# 0x645. It never switches the transmitter on, and received DVB-T sound never
-# goes to the node.
+# 0x645. It never switches the transmitter on.
 #DVBT_AUDIO=no
+
+# Received DVB-T sound to AllStar, for all linked nodes to hear:
+#   off   never
+#   list  only stations whose callsign is in DVBT_RX_ALLOW
+#   api   only a station that a paired program allows, for as long as it says so
+#         (POST /api/asl/rx_gate, see doc/allstar_node.md)
+# The callsign is the first word of the service name in the received signal. A
+# signal without one never goes to AllStar.
+#DVBT_RX_AUDIO=off
+#DVBT_RX_ALLOW=N0CALL, N1CALL
 
 # Address the link port listens on: 127.0.0.1 keeps the node off the network.
 #IAX_BIND=0.0.0.0

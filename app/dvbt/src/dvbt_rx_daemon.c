@@ -74,6 +74,7 @@ static uint32_t rx_cic_bits_now(void);
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
+#include "dvbt_asl_rx.h"
 #include "dvbt_spectrum_cfg.h"
 #include "dvbt_codec.h"
 #include "dvbt2_demod.h"
@@ -4098,6 +4099,32 @@ static void repeat_send(TsPipeline* ts) {
     ts->rep_fill = 0;
 }
 
+// The received sound for the AllStarLink node, on images that have one (dvbt_asl_rx.h). asl_dvbt_rx decides
+// whether any of it goes there; while that program does not run, these datagrams go nowhere.
+static AslRxTap g_asl_rx;
+static int g_asl_rx_sock = -1;
+
+static void asl_rx_send(void* ctx, const uint8_t* d, int len) {
+    (void)ctx;
+    (void)!send(g_asl_rx_sock, d, (size_t)len, MSG_DONTWAIT);
+}
+
+static void asl_rx_open(void) {
+    const char* e = getenv("DVBT_ASL_RX_PORT");      // the tests
+    if (!(e && e[0]) && access("/usr/sbin/asl_dvbt_rx", X_OK) != 0) return;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    if (bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0) { close(fd); return; }
+    a.sin_port = htons((uint16_t)(e && e[0] ? atoi(e) : ASL_RX_PORT));
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) { close(fd); return; }
+    asl_rx_init(&g_asl_rx, asl_rx_send, NULL);
+    g_asl_rx_sock = fd;
+}
+
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     pts_probe_pkt(pkt);
     codec_sniff_pkt(&g_rx_codec, pkt);              // status: video codec of the received program
@@ -4110,6 +4137,10 @@ static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
         ts->rep_fill = 0;   // lock lost or repeater off: drop the partial datagram
     }
     if (__atomic_load_n(&g_fwd.active, __ATOMIC_RELAXED) && g_web.ts_locked && g_rx_standard < 2) fwd_push(pkt);   // POST /api/forward
+    if (g_asl_rx_sock >= 0) {
+        if (g_web.ts_locked && g_rx_standard < 2) asl_rx_push(&g_asl_rx, pkt);
+        else asl_rx_lost(&g_asl_rx);
+    }
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -5711,6 +5742,7 @@ int main(int argc, char** argv) {
         pthread_t fwd_tid;
         if (g_fwd.ring && pthread_create(&fwd_tid, NULL, fwd_thread_fn, NULL) == 0) pthread_detach(fwd_tid);
     }
+    asl_rx_open();
     rx_last_load();
     rx_afc_load();
     if (fpga_base != 0) {

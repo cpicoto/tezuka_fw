@@ -8,12 +8,13 @@ works. Setting a node up: `doc/allstar_node.md`. The plan and the design:
 |---|---|
 | `libre_dvbt_asl` | LibreSDR: the one to test on a board first |
 | `plutoskyr2_dvbt_asl` | PlutoSky R2 |
+| `fishball7020_dvbt_asl` | Fishball / PlutoSky with a Z7020. On some of these boards the power amplifier is always on (`doc/fishball7020_dvbt.md`) |
 
 Each is its board's `*_dvbt` image plus the node, and is a development image:
 its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
 released `libre_dvbt` updates, which would remove the node.
 
-There are seven steps. The first six need no board; the last is the only
+There are eight steps. The first seven need no board; the last is the only
 one that proves anything about real hardware, and it has not been run yet.
 
 | Step | Script | Needs | What it proves |
@@ -24,9 +25,10 @@ one that proves anything about real hardware, and it has not been run yet.
 | 4. Node package | `tools/asl3/test_node_package.sh` | as step 3, run as root | `asl_node` and its settings file: wrong settings are refused, nothing starts without `node.conf`, the node runs as its own user, opens only the link port, links both ways, refuses a caller whose address is not the listed one, speaks the time, comes back after a crash, and keeps its allow list over a reboot. |
 | 5. Dashboard API | `tools/asl3/test_api.sh` | as step 4, `gcc`, `g++`, `curl` | The requests behind the AllStar page, over HTTP through the transmit daemon (compiled for the PC) to the emulated node: an unpaired browser gets 401, links are made, listed and ended, wrong input is refused and changes nothing, the password is in no reply and no log, the transmitter's requests do not wait for the node, and the node outlives the daemon. |
 | 6. DVB-T audio | `tools/asl3/test_bridge.sh` | as step 4, `gcc` | The node's sound on DVB-T: a tone into one emulated node goes over the link, out of the other, through the image's `asl_dvbt_bridge` and the transmitter's multiplexer (compiled for the PC), and the image's own ffmpeg must find it, clean, on PID 0x645. No packet may go into the node that feeds the transmitter; the ports listen on 127.0.0.1 only; the bridge comes back after a crash, ends with the node, and is not there without the setting. |
-| 7. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
+| 7. DVB-T to AllStar | `tools/asl3/test_rx_audio.sh` | as step 4, `gcc` | Who gets through. Signals of different stations are played in as the receive daemon does. An allowed one is heard on a linked node. One that is not on the list, one whose callsign only begins like an allowed one, one that names nobody, one that takes over in the middle, one taken off the list while it talks, and one whose permission from a program is missing, for somebody else, ended or run out: not one packet more goes into the node, counted on the loopback interface. Also: pauses release the node, telephone tones do not command it, and nothing of it runs with the setting off. |
+| 8. On a board | `tools/asl3/node_test.sh` from a bundle | a board running the asl image | The same node test on the real CPU, next to the DVB-T daemons, with memory and CPU limits. |
 
-## Steps 1 to 6 (build machine)
+## Steps 1 to 7 (build machine)
 
 ```bash
 ./build.sh libre_dvbt_asl
@@ -35,7 +37,7 @@ tools/asl3/run_all.sh output/libre_dvbt_asl    # default: output/plutoskyr2_dvbt
 
 `run_all.sh` prints one `PASS` or `FAIL` line per check and ends with
 `ALL PASSED` or `SOME CHECKS FAILED` (exit status 0 or 1). The steps run at the
-same time, in about a minute on the build PC.
+same time, in about two minutes on the build PC.
 
 The page itself has no automatic test. To look at it with the emulated node
 behind it, bundle the dashboard and keep step 5 running:
@@ -51,8 +53,7 @@ cookie `dvbt_auth` and in local storage as `dvbt_auth_token`.
 Steps 3 to 6 need user-mode QEMU for ARM (Debian/Ubuntu: `qemu-user-static`), or
 `QEMU=/path/to/qemu-arm-static`.
 
-After a change to `configs/libre_dvbt_defconfig` or
-`configs/plutoskyr2_dvbt_defconfig`, step 1 fails until the asl defconfigs
+After a change to the `*_dvbt_defconfig` of one of these boards, step 1 fails until the asl defconfigs
 follow: `tools/asl3/test_defconfig.sh --fix` rewrites them.
 
 ## What the node test does
@@ -106,9 +107,16 @@ registration line or a listener that is not on localhost.
 received signal, an aux stream, both, or alone. It checks that every sound frame
 comes out whole and in order, that the time stamps stay ahead of the clock also
 while the transmitter's buffer grows by 900 ms, and that a full channel drops the
-sound and not the received signal.
+sound and not the received signal. It also runs the narrow channels of 333 to
+667 kHz, where packets are taken in bursts long before they go out.
 
-## Step 7 (on a board)
+## The receiver's own test
+
+`tb_asl_rx`, also in `make -C app/dvbt test`: the receive daemon offers the
+right sound stream, and never with a name from before the signal changed (lost
+lock, missing packets, a jump in time, other tables, a damaged name table, noise).
+
+## Step 8 (on a board)
 
 The board must run an image built from its own `*_dvbt_asl` variant. An image
 is for one board only: never load the LibreSDR image on a PlutoSky or the
@@ -152,5 +160,8 @@ packaging, sound-file locations and codecs this image does not build.
 - A long run (memory growth, timer drift over hours).
 - The sound on DVB-T on a real receiver (a HiDes box, HiDesReceiver, VLC), and
   the processor time the bridge takes: only a board shows these. The dashboard's
-  performance list names `asl_dvbt_bridge`.
+  performance list names `asl_dvbt_bridge` and `asl_dvbt_rx`.
+- Received sound to AllStar from a real signal: level, delay, how often a weak
+  signal goes silent, and what other makes of transmitter send as service name.
+  The test plays recorded streams, it does not go through the radio.
 - EchoLink and autopatch: not configured yet (phase 6 of the plan).

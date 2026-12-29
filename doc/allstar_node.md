@@ -3,8 +3,8 @@
 The `*_dvbt_asl` images carry an AllStarLink (ASL3) node next to DVB-T. It is a
 **hub node**: other nodes and IAX clients can link through it. If you switch it
 on, its sound is also the AllStar sound of the DVB-T transmitter ("Sound on
-DVB-T" below). Nothing received by DVB-T goes out to AllStar, and AllStar never
-keys the transmitter.
+DVB-T" below). Received DVB-T sound goes to AllStar only for callsigns you
+allow, and only if you switch that on too. AllStar never keys the transmitter.
 
 Tested on the build machine only (`doc/allstar_validation.md`). Not yet run on
 a board, and never yet registered with AllStarLink.
@@ -39,6 +39,8 @@ for good, rename the file and run `/etc/init.d/S98allstar stop`.
 | `IAX_PORT` | UDP port for links. | 4569 |
 | `STATS` | `yes` reports activity to stats.allstarlink.org. | `no` |
 | `DVBT_AUDIO` | `yes` sends the node's sound to the DVB-T transmitter. | `no` |
+| `DVBT_RX_AUDIO` | `list` or `api` lets received DVB-T sound of allowed callsigns go to AllStar. | `off` |
+| `DVBT_RX_ALLOW` | The callsigns for `list`, with commas or spaces. | none |
 | `IAX_BIND` | Address the link port listens on. `127.0.0.1` keeps the node off the network. | `0.0.0.0` |
 | `LOOKUP` | `dns` finds nodes through AllStarLink, `file` only those you list. | `dns` |
 | `REGISTRAR` | Registration server. | `register.allstarlink.org` |
@@ -78,19 +80,84 @@ hear the linked nodes as the sound stream on PID 0x645, labelled AllStar.
 - It is about a third of a second late in the node and the bridge, and up to
   half a second more in the DVB-T signal and the receiver's buffer.
 
-**There is no way back.** Received DVB-T sound does not go to AllStar. The
-station's rule is that a user without the audio-redirect flag must never go out
-over IAX, and the board does not know who is transmitting or what their flag
-is. The program that carries the sound (`asl_dvbt_bridge`) has no code that
-sends to the node, and `tools/asl3/test_bridge.sh` counts the packets that go
-in: none.
+## DVB-T sound to AllStar
+
+The other way is a setting of its own, `DVBT_RX_AUDIO` (on the page: **Send
+received DVB-T sound to AllStar**), and off unless you change it. Every linked
+node then hears the received station while it talks.
+
+| `DVBT_RX_AUDIO` | Who goes to AllStar |
+|---|---|
+| `off` | Nobody. |
+| `list` | Stations whose callsign is in `DVBT_RX_ALLOW`, for example `W7ABC, K7XYZ`. |
+| `api` | The one callsign a paired program names, for as long as it repeats it. The program knows the users, as HiDesReceiver does with its audio redirect flag. |
+
+There is no setting that lets everybody pass: the station's rule is that a user
+without the audio-redirect flag must never go out over IAX.
+
+**Who is it?** The board takes the callsign from the received signal: the first
+word of the service name, without a final `-SDR` or `_SDR`, in capital or small
+letters. `AD7NP`, `ad7np_sdr` and `AD7NP LibreSDR-3A7F` are all AD7NP. These
+boards send their callsign there; for another transmitter, set its service name.
+
+- A signal that names no callsign never goes to AllStar, in any setting.
+- The name is only as honest as the sender: anybody can put a listed callsign
+  in their signal. The same is true of HiDesReceiver.
+- When the signal is lost, jumps or changes, the name is forgotten until the
+  signal gives it again, usually within 2 seconds. A weak signal with errors in
+  its sound is therefore silent on AllStar for moments.
+- The list and the program's permission are looked at five times a second, also
+  in the middle of a transmission. Changing only the list does not restart the
+  node; changing `DVBT_RX_AUDIO` does.
+- `DVBT_RX_ALLOW` is this board's own list. It is not connected to the redirect
+  flags in HiDesReceiver: keep both in step, or use `api`.
+
+**What goes out.** The first sound stream of the received program: MPEG, AAC or
+AC-3. PID 0x645 is passed over, because that is a repeater's AllStar sound.
+Not from FM or AM ATV, which name no station.
+
+- The node is keyed while there is sound above -40 dB, and released after one
+  second without. So a long transmission with pauses is many short ones. Sound
+  without any pause for 3 minutes runs into the node's time-out (`totime`), as
+  on any repeater.
+- Viewers hear the station in its own signal, so the node does not repeat it on
+  PID 0x645 (`duplex = 3`).
+- Telephone tones in the received sound do not command the node.
+- It is at least 0.2 s late, more on narrow channels, on top of the delay of
+  the DVB-T signal.
+- **Do not let HiDesReceiver send the same station to the same node** at the
+  same time: it would be heard twice.
+
+### For a program
+
+With `DVBT_RX_AUDIO=api`, a paired program that may transmit (Operator or
+Administrator) says who may pass, for up to 300 seconds, and repeats it for as
+long as it should go on:
+
+```
+POST /api/asl/rx_gate    {"callsign": "W7ABC", "seconds": 30}
+                         {"ok":true,"callsign":"W7ABC","seconds":30,"new":true}
+```
+
+`"seconds": 0` ends it at once. If the program stops or loses the network, the
+time runs out and nothing more goes to AllStar. It only counts while the signal
+itself names that callsign, so it does not pass on to the next station. One
+callsign at a time: a new one replaces the old. `GET /api/asl/status` tells the
+program what is received:
+
+```
+"rx_audio": {"mode":"api", "state":"talking", "station":"W7ABC LibreSDR-3A7F", "callsign":"W7ABC", "lease_s":27}
+```
+
+`state` is `off`, `no_signal`, `no_sound`, `no_callsign`, `not_allowed`, `quiet`
+(allowed, nobody talks) or `talking`. HiDesReceiver does not use this yet.
 
 ## The dashboard page
 
 **AllStar node** shows whether the node runs and is registered, and its links,
 with who is talking. It connects to a node (talk and listen, or listen only),
 disconnects a link, starts, stops and restarts the node, and changes the number,
-callsign, password, port, statistics and the sound on DVB-T. The other settings, and the three files
+callsign, password, port, statistics and the sound to and from DVB-T. The other settings, and the three files
 below, are for a text editor; saving on the page keeps them and any comments.
 
 It only works in a browser paired with the board. **Stop** lasts until the board
@@ -102,16 +169,19 @@ The page uses these requests of `dvbt_tx_daemon` (port 8089, pairing token):
 
 ```
 GET  /api/asl/status       running, registered, links (node, direction, mode, talking, time),
-                           dvbt_audio (switched on), audio_arrives, mux_enabled
+                           dvbt_audio (switched on), audio_arrives, mux_enabled,
+                           rx_audio (see above)
 GET  /api/asl/config       settings; of the password only password_set
-POST /api/asl/config       any of {node, callsign, password, iax_port, stats, dvbt_audio}; restarts the node
+POST /api/asl/config       any of {node, callsign, password, iax_port, stats, dvbt_audio, rx_audio, rx_allow};
+                           restarts the node, except for rx_allow alone
+POST /api/asl/rx_gate      {callsign, seconds}   see above; the role that may transmit is enough
 POST /api/asl/connect      {node, mode}   mode: transceive or monitor
 POST /api/asl/disconnect   {node}
 POST /api/asl/power        {action}       start, stop or restart
 ```
 
 A refused request answers 4xx with `{"ok":false,"error":"..."}`. Every change is
-in the board's access log. The daemon runs `asl_node json ...` for each request,
+in the board's access log; of `rx_gate`, each new callsign, not every repeat. The daemon runs `asl_node json ...` for each request,
 in a thread of its own, so the transmitter's controls never wait for the node.
 
 ## Everyday commands
@@ -161,7 +231,8 @@ secret = a-long-password
 
 These files can change anything, including which audio drivers are configured.
 The rule for this station is that a user without the audio-redirect flag must
-never go out over IAX: do not connect received audio to the node here.
+never go out over IAX: do not connect received audio to the node here. Use
+`DVBT_RX_AUDIO`.
 
 ## How it runs
 
@@ -172,11 +243,14 @@ never go out over IAX: do not connect received audio to the node here.
   `messages.log` and `console.log` start over at 512 kB, keeping one old copy.
 - `asl_dvbt_bridge` turns the node's sound into MPEG audio for the transmit
   daemon, as the same user, and is started again if it ends.
+- `asl_dvbt_rx` is the only program that sends sound to the node, and runs only
+  with `DVBT_RX_AUDIO=list` or `api`, in the same way. The receive daemon gives it
+  the received sound and name (`app/dvbt/src/dvbt_asl_rx.h`).
 - If Asterisk dies it is started again after 5 seconds, then 10, and so on up to
   5 minutes. `asl_node status` shows the last restarts.
 - The start waits up to two minutes for the clock, because registration needs
   the right date.
-- The only port it opens to the network is the link port. With `DVBT_AUDIO=yes`
-  the sound passes through UDP ports 15645 to 15647 on 127.0.0.1. ASL3's shared public logins and the
+- The only port it opens to the network is the link port. Sound from and to
+  DVB-T passes through UDP ports 15645 to 15648 on 127.0.0.1. ASL3's shared public logins and the
   manager port are off.
 - Firmware updates do not touch `/boot/asl`.

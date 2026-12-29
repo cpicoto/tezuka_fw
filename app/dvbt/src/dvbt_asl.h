@@ -2,8 +2,13 @@
 //
 //   GET  /api/asl/status                        what the node is doing, its links (any paired device)
 //   GET  /api/asl/config                        its settings, without the password (administrators)
-//   POST /api/asl/config      {"node","callsign","password","iax_port","stats","dvbt_audio"}   only the keys to change;
-//                                               saves node.conf and restarts the node (administrators)
+//   POST /api/asl/config      {"node","callsign","password","iax_port","stats","dvbt_audio",
+//                             "rx_audio":"off|list|api","rx_allow":"CALL, CALL"}   only the keys to change; saves
+//                                               node.conf and restarts the node (administrators); rx_allow alone
+//                                               takes effect without a restart
+//   POST /api/asl/rx_gate     {"callsign":"W7ABC","seconds":30}   rx_audio "api": the received sound of this
+//                                               callsign may go to AllStarLink for so long (0 to 300; 0 ends it).
+//                                               Repeat it to go on (whoever may transmit)
 //   POST /api/asl/connect     {"node":"2000","mode":"transceive|monitor"}         (administrators)
 //   POST /api/asl/disconnect  {"node":"2000"}                                     (administrators)
 //   POST /api/asl/power       {"action":"start|stop|restart"}                     (administrators)
@@ -13,8 +18,8 @@
 // in a thread of its own: the web server's loop, which also unkeys the transmitter, never waits for it.
 //
 // The node's audio comes here too: asl_dvbt_bridge sends it as MPEG audio frames to a UDP port on
-// 127.0.0.1, and asl_audio_thread hands them to the multiplexer (link audio in dvbt_mux.h). One way only:
-// nothing here sends audio to the node.
+// 127.0.0.1, and asl_audio_thread hands them to the multiplexer (link audio in dvbt_mux.h). Received audio goes
+// to the node another way (dvbt_asl_rx.h); here are only its settings.
 #ifndef DVBT_ASL_H
 #define DVBT_ASL_H
 
@@ -30,10 +35,10 @@
 typedef struct {
     int   cfd;
     char  a1[16], a2[40], a3[16];                // asl_node json a1 a2 a3
-    char  input[640];                            // its standard input
+    char  input[2560];                           // its standard input
     int   restart_after;                         // settings saved: restart the node with them
     int   change;                                // holds g_asl_busy
-    char  ip[48], user[32], role[16], event[24], detail[64];
+    char  ip[48], user[32], role[16], event[24], detail[96];
 } AslReq;
 
 // One MPEG audio frame per datagram, from this board only
@@ -150,6 +155,7 @@ static void* asl_thread(void* arg) {
         }
         if (rc == 0 && a->restart_after) rc = asl_run("restart", "", NULL, "", out, ASL_OUT_MAX);
     }
+    if (rc == 0 && out && strcmp(a->a1, "allow") == 0 && a->a3[0] != '0' && !strstr(out, "\"new\":true")) a->event[0] = '\0';   // renewed
     if (a->event[0] && rc == 0) dvbt_access_log(a->ip, a->user, a->role, a->event, a->detail);
     if (rc == 0) send_json(a->cfd, out);
     else if (rc == 1) send_json_ex(a->cfd, 400, "Bad Request", NULL, out);
@@ -169,7 +175,7 @@ static void* asl_thread(void* arg) {
 // Appends "KEY=value\n" when the body has the key. The decoder drops control characters, so a value
 // cannot bring a line of its own; one that is too long for asl_node still arrives too long.
 static void asl_put(AslReq* a, const char* body, const char* key, const char* name) {
-    char v[130];
+    char v[440];
     if (json_get_str_dec(body, key, v, sizeof(v)) != 0) return;
     size_t n = strlen(a->input);
     snprintf(a->input + n, sizeof(a->input) - n, "%s=%s\n", name, v);
@@ -182,9 +188,11 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
                       const char* ip, const char* user, int role) {
     const char* what = path + 9;                 // after "/api/asl/"
     int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0, on = 0;
-    if (!(get && strcmp(what, "status") == 0) && !dvbt_role_is_admin(role)) {
+    int gate = post && strcmp(what, "rx_gate") == 0;
+    if (!(get && strcmp(what, "status") == 0) && !(gate && dvbt_role_can_tx(role)) && !dvbt_role_is_admin(role)) {
         dvbt_access_log(ip, user, dvbt_role_to_str(role), "FORBIDDEN", "Unauthorized /api/asl request");
-        send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
+        send_json_ex(cfd, 403, "Forbidden", NULL, gate ? "{\"ok\":false,\"error\":\"Operator or Admin role required\"}"
+                                                      : "{\"ok\":false,\"error\":\"Admin role required\"}");
         return 0;
     }
     if (access(asl_bin(), X_OK) != 0) {
@@ -197,7 +205,7 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         return 0;
     }
     a->cfd = cfd;
-    a->change = post;
+    a->change = post && !gate;                   // a program renews its lease also while a link is being made
     snprintf(a->ip, sizeof(a->ip), "%s", ip);
     snprintf(a->user, sizeof(a->user), "%s", user);
     snprintf(a->role, sizeof(a->role), "%s", dvbt_role_to_str(role));
@@ -221,7 +229,16 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
             bad = "Specify action: start, stop or restart";
         strcpy(a->event, "ASL_POWER");
         snprintf(a->detail, sizeof(a->detail), "AllStarLink node: %s", a->a1);
+    } else if (gate) {
+        double s = -1;
+        strcpy(a->a1, "allow");
+        if (json_get_str_dec(body, "callsign", a->a2, sizeof(a->a2)) != 0 || !a->a2[0] ||
+            json_get_double(body, "seconds", &s) != 0 || !(s >= 0 && s <= 300)) bad = "Specify callsign, and seconds from 0 to 300";
+        else snprintf(a->a3, sizeof(a->a3), "%d", (int)s);
+        strcpy(a->event, "ASL_RX_GATE");
+        snprintf(a->detail, sizeof(a->detail), "DVB-T sound to AllStar: %s, %s s", a->a2, a->a3);
     } else if (post && strcmp(what, "config") == 0) {
+        char m[16];
         strcpy(a->a1, "set");
         asl_put(a, body, "node", "NODE");
         asl_put(a, body, "callsign", "CALLSIGN");
@@ -229,10 +246,13 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         asl_put(a, body, "iax_port", "IAX_PORT");
         if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
         if (json_get_bool(body, "dvbt_audio", &on) == 0) strcat(a->input, on ? "DVBT_AUDIO=yes\n" : "DVBT_AUDIO=no\n");
+        asl_put(a, body, "rx_audio", "DVBT_RX_AUDIO");
+        a->restart_after = a->input[0] != 0;
+        asl_put(a, body, "rx_allow", "DVBT_RX_ALLOW");
         if (!a->input[0]) bad = "Nothing to change";
-        a->restart_after = 1;
         strcpy(a->event, "ASL_CONFIG");
-        strcpy(a->detail, "AllStarLink node settings saved");
+        if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);
+        else strcpy(a->detail, a->restart_after ? "AllStarLink node settings saved" : "Callsigns whose DVB-T sound may go to AllStar saved");
     } else {
         send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such AllStarLink request\"}");
         free(a);
