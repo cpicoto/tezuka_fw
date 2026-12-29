@@ -10,9 +10,9 @@ case "$1" in
 		echo "Skipping maia-sdr.ko load (dma_test_skip on cmdline)"
 		exit 0
 	fi
-	# DVB-T images: the FPGA file with the DVB-T2 decoder has no Maia core, and
-	# nothing answers at its address (S49dvbt_t2fpga)
-	if [ -e /tmp/dvbt_t2fpga ]; then
+	# Some FPGA files of the DVB-T images have no Maia core, and nothing answers
+	# at its address
+	if ! /usr/sbin/maia_core; then
 		echo "Skipping maia-sdr.ko load (FPGA file without the Maia core)"
 		exit 0
 	fi
