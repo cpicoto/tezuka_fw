@@ -575,9 +575,16 @@ static int tps_auto_apply(FpgaCtrl* f, int ts_locked, int* gi_out, double now) {
         return 1;
     }
     int wrong_constel = g_fec_qam && g_constel != t.constellation;
-    if (!tps_supported(&t) || (ts_locked && !wrong_constel)) return 0;
     int want23   = (t.rate_hp == 1) ? 1 : 0;
     int want_hw  = (t.rate_hp >= 2) ? t.rate_hp : -1;   // 3/4 .. 7/8: CTRL[13:11] (CAP_VER[5])
+    if (!tps_supported(&t)) return 0;
+    if (!applied && !f->fec_auto && !wrong_constel && g_fec_rate_23 == want23 && g_fec_code_tps == want_hw) {
+        pthread_mutex_lock(&g_tps.mtx);   // on that rate already, without a search: the TPS confirms it
+        g_tps.applied = 1;
+        pthread_mutex_unlock(&g_tps.mtx);
+        return 0;
+    }
+    if (ts_locked && !wrong_constel) return 0;
     if (f->fec_auto || g_fec_rate_23 != want23 || g_fec_code_tps != want_hw || g_constel != t.constellation) {
         fprintf(stderr, "[tps] transmitter uses %s %s: setting the decoder to %s rate %s\n",
                 dvbt_tps_const_str(t.constellation), dvbt_tps_rate_str(t.rate_hp),
@@ -841,6 +848,7 @@ static void rx_afc_note(double offset_hz, long long freq_hz) {
 }
 static RxLastLock      g_rx_last;
 static pthread_mutex_t g_rx_last_mtx = PTHREAD_MUTEX_INITIALIZER;
+static t2_gi_mem_t     g_t2_gi_mem;     // DVB-T2: guard intervals of the last channels, not saved. With g_rx_last_mtx
 
 // Channel bandwidths: 1 to 2 MHz run the AD9363 at three times the rate, with the FPGA's 3x decimator.
 // 1.7 MHz has a sample rate of its own in DVB-T2 (131/71 MS/s, EN 302 755).
@@ -1137,6 +1145,18 @@ static double rx_offset_now(const FpgaCtrl* f) {
     if (icfo & 0x40) icfo -= 128;
     const double fs = rx_modem_hz(f);
     return (double)icfo * fs / 2048.0 + (double)(int32_t)f->regs[REG_CFO_INC] / 4294967296.0 * fs;
+}
+
+// The watchdog is about to restart the receiver core: what the core had at that moment
+static void rx_wd_log(const FpgaCtrl* f, const char* what, uint64_t bad) {
+    char ga[48], g[32] = "";
+    const unsigned st = f->regs[REG_STATUS];
+    snprintf(ga, sizeof(ga), "in_voltage%d_hardwaregain", (g_rf_port == 2) ? 1 : 0);
+    if (sysfs_read_str(ga, g, sizeof(g)) != 0) snprintf(g, sizeof(g), "0");
+    fprintf(stderr, "[rx_wd] GI 1/%d locked %.0f s with 0 %s pkts - forcing clean FPGA re-acquisition "
+                    "(EQ lock %u, MER %.1f dB, offset %+.0f Hz, gain %.0f dB, bad pkts %llu)\n",
+            32 >> (f->gi_sel & 3), 3.0 * g_rx_stretch, what, (st >> 1) & 1U, fpga_read_mer(f),
+            rx_offset_now(f), strtod(g, NULL), (unsigned long long)bad);
 }
 
 // Start the FEC rate search at the saved code rate (the search itself stays on)
@@ -2866,6 +2886,12 @@ static void* http_worker_fn(void* arg) {
                         long long tune_hz = has_freq ? llround(freq_mhz * 1e6) : g_cached_freq_hz;
                         int use_last = rx_last_for(tune_hz, bw_i, &last);
                         if (use_last) gi_sel = last.gi;
+                        if (want == 1) {    // DVB-T2 has its own, the lock above is one of DVB-T
+                            pthread_mutex_lock(&g_rx_last_mtx);
+                            const int gi_t2 = t2_gi_mem_get(&g_t2_gi_mem, tune_hz, bw_i);
+                            pthread_mutex_unlock(&g_rx_last_mtx);
+                            if (gi_t2 >= 0) gi_sel = gi_t2;
+                        }
                         pthread_mutex_lock(&w->stats_lock);
                         w->gi_sel = gi_sel;
                         pthread_mutex_unlock(&w->stats_lock);
@@ -4714,7 +4740,7 @@ static void* stage2_thread_fn(void* arg) {
                     if (gi_l && ok_delta == 0 && !tps_unsupported_now(t1)) {
                         if (t_gi_stall_start == 0.0) t_gi_stall_start = t1;
                         if ((t1 - t_gi_stall_start) >= 3.0 * g_rx_stretch && (t1 - t_last_reacq) >= 4.0 * g_rx_stretch) {
-                            fprintf(stderr, "[rx_wd] GI locked 3s with 0 TS pkts — forcing clean FPGA re-acquisition\n");
+                            rx_wd_log(fp, "TS", ts->bad_pkts);
                             rx_wd_park(fp);
                             fpga_restart_core(fp);
                             t_last_reacq = t1;
@@ -5303,6 +5329,9 @@ static int rx_t2_run(FpgaCtrl* fpga, RxInput* in, TsPipeline* ts, uint32_t resto
                         t2_search_total(&srch, t2_offset_frac(fpga))) {
                         g_t2_cfo_hz = (narrow ? (double)g_rx_afc_hz : 0.0) + srch.total * fs / 2048.0;
                         rx_afc_note(g_t2_cfo_hz, rx_freq_now());
+                        pthread_mutex_lock(&g_rx_last_mtx);
+                        (void)t2_gi_mem_note(&g_t2_gi_mem, rx_freq_now(), rx_bw_from_filter(g_cached_bw_hz), fpga->gi_sel);
+                        pthread_mutex_unlock(&g_rx_last_mtx);
                     }
                 }
             }
@@ -6015,6 +6044,22 @@ int main(int argc, char** argv) {
                 int hw_ts_l = (int)((st >> 16) & 1U);
                 int hw_eq_l = (int)((st >> 1) & 1U);
 
+                // A narrow channel just retuned: start the core again. Its symbols are up to 30 ms long, so the
+                // lock from before can outlast the retune, and a false one was then never checked (dvbt_afc.h)
+                if (g_gi_search_restart && g_rx_stretch > 1.0 && web_port > 0 && (st & 1U)) {
+                    fpga_restart_core(&fpga);
+                    st = 0;
+                    hw_ts_l = hw_eq_l = 0;
+                }
+                // Narrow channels stay on the code rate they start with (the saved or the configured one). The
+                // search gives each rate 32768 soft pairs: 0.64 s at 62.5 kHz, and about 8 s until the right one
+                // has its turn again if that was too soon after the lock. The TPS names another rate before that.
+                const int fec_auto = (g_rx_stretch > 1.0 && fpga.tps_ok && web_port > 0) ? 0 : fpga.fec_auto_default;
+                if (fpga.fec_auto != fec_auto && !tps_rate_applied()) {
+                    fpga.fec_auto = fec_auto;
+                    fpga_apply_ctrl(&fpga, fpga.gi_sel, fpga.decim3);
+                }
+
                 // TPS: read the transmitter's parameters and use its code rate and guard interval
                 tps_poll(&fpga, hw_eq_l, now);
                 if (web_port > 0) {
@@ -6302,7 +6347,7 @@ int main(int argc, char** argv) {
                     if (gi_l && pkts_delta == 0 && !tps_unsupported_now(now)) {
                         if (t_gi_stall == 0.0) t_gi_stall = now;
                         if ((now - t_gi_stall) >= 3.0 * g_rx_stretch && (now - t_last_reacq) >= 4.0 * g_rx_stretch) {
-                            fprintf(stderr, "[rx_wd] GI locked 3s with 0 HW-FEC TS pkts — forcing clean FPGA re-acquisition\n");
+                            rx_wd_log(&fpga, "HW-FEC TS", tot_hw_bad);
                             rx_wd_park(&fpga);
                             fpga_restart_core(&fpga);
                             t_last_reacq = now;

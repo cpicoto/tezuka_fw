@@ -206,8 +206,8 @@ firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0
 - All DVB-T modulations, code rates and guard intervals can be set. See the release notes for the ones tested.
 - **Input:** send a transport stream over UDP that fits the channel, with few PCR, PAT and SDT packets (ffmpeg:
   `-pcr_period 200 -pat_period 1 -sdt_period 5`; at 62.5 kHz `-pcr_period 500 -pat_period 2 -sdt_period 10`).
-  The multiplexer adds a PCR every 30 ms, about 50 kbit/s: switch it off at 62.5 kHz. The webcam page
-  does not offer these widths.
+  The multiplexer can stay on: in a narrow channel it spaces its own packets out, with at most one PCR in 10
+  packets and one PAT and PMT in 20. The webcam page does not offer these widths.
 - **Delay:** a symbol lasts 2.8 ms at 667 kHz and 29.6 ms at 62.5 kHz, so locking takes longer in a narrower channel.
 - **Frequency:** two boards are off from each other by some parts per million, which is more than a narrow channel
   forgives. The receiver looks up to 25 ppm to each side of the tuned frequency and remembers the last
