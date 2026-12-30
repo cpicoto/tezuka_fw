@@ -16,6 +16,10 @@ Dashboard/vendor/
 /fpga/dvbt/maia-sdr/
 /fpga/maia-sdr/
 
+# AllStarLink node settings hold the node password (doc/allstar_node.md)
+node.conf
+*.local.conf
+
 # DVB-T firmware update signing keys never go in the repository
 # (doc/dvbt_fwupdate.md); only the public key is tracked.
 *.pem

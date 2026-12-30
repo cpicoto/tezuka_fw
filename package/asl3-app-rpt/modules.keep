@@ -1,0 +1,63 @@
+# Asterisk modules built when asl3-app-rpt is selected; every other module of
+# Buildroot's asterisk package is switched off with menuselect before the
+# build, because the root filesystem lives in RAM and /boot is small.
+# Base: the load/require list of ASL3's own modules.conf (app_rpt 3.10.9,
+# configs/rpt/modules.conf), without the USB radio and DAHDI modules, plus
+# the modules marked "added" that the board's node uses.
+app_authenticate
+app_dial
+app_exec
+app_playback
+app_sayunixtime
+app_sendtext
+app_system
+app_transfer
+bridge_softmix
+chan_bridge_media
+chan_iax2
+codec_adpcm
+codec_alaw
+codec_a_mu
+codec_g726
+codec_gsm
+codec_ulaw
+format_g726
+format_gsm
+format_pcm
+format_sln
+format_wav
+format_wav_gsm
+func_base64
+func_callerid
+func_cdr
+func_channel
+func_curl
+func_cut
+func_db
+func_env
+func_global
+func_groupcount
+func_logic
+func_math
+func_md5
+func_rand
+func_strings
+pbx_config
+res_crypto
+res_curl
+res_timing_timerfd
+# added: bridges that app_dial (autopatch) and Local channels need
+bridge_simple
+bridge_builtin_features
+bridge_holding
+# added: dialplan helpers
+app_echo
+app_originate
+app_read
+app_senddtmf
+app_softhangup
+app_stack
+app_verbose
+func_shell
+func_timeout
+res_clioriginate

@@ -1,0 +1,34 @@
+config BR2_PACKAGE_ASL3_APP_RPT
+	bool "asl3-app-rpt"
+	depends on BR2_INSTALL_LIBSTDCPP # asterisk
+	depends on !BR2_STATIC_LIBS # asterisk
+	depends on !BR2_TOOLCHAIN_USES_MUSL # asterisk
+	depends on BR2_TOOLCHAIN_HAS_THREADS # asterisk
+	depends on BR2_USE_MMU # asterisk
+	depends on BR2_USE_WCHAR # asterisk
+	select BR2_PACKAGE_ASTERISK
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_LIBGSM
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_ZLIB
+	help
+	  AllStarLink (ASL3) repeater and linking modules for Asterisk:
+	  app_rpt, chan_usrp, chan_echolink and
+	  res_rpt_http_registrations, built out of tree against
+	  Buildroot's asterisk package.
+
+	  ASL3 does not support 32-bit ARM upstream; the patches in this
+	  package are the 32-bit fixes. No DAHDI kernel module is used:
+	  timing comes from res_timing_timerfd, which this package turns
+	  on in the asterisk build. Only DAHDI's user-space header is
+	  needed, at build time.
+
+	  See doc/allstar_port_plan.md.
+
+	  https://github.com/AllStarLink/app_rpt
+
+comment "asl3-app-rpt needs a glibc or uClibc toolchain w/ C++, threads, wchar, dynamic library"
+	depends on BR2_USE_MMU
+	depends on !BR2_INSTALL_LIBSTDCPP || BR2_STATIC_LIBS || \
+		BR2_TOOLCHAIN_USES_MUSL || !BR2_TOOLCHAIN_HAS_THREADS || \
+		!BR2_USE_WCHAR

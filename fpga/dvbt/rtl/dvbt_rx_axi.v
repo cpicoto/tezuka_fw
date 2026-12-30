@@ -140,7 +140,10 @@
 //                             (dropped) since the receiver was last reset
 //   0x78 T2_BE_RECS  (RO) : [15:0] FEC block records, [31:16] frame records sent to the DMA
 //                             since enable was last set (they wrap; kept after it is cleared)
-//   0x7C                    reads 0
+//   0x7C RX_SLIDE    (R/W): [9:0] signed step (CAP_VER bit 10): the input samples are turned by
+//                             step / 1024 of their rate before the decimators (rx_slide.v), for an
+//                             LO that stands that much above the wanted frequency. Reset 0 = none.
+//                             Change it with CTRL[0] = 0. An older bitstream reads 0.
 // ============================================================================
 
 module dvbt_rx_axi #(
@@ -229,8 +232,9 @@ module dvbt_rx_axi #(
     // bit 8: DVB-T2 hardware back end (0x60..0x78); the version goes up by one with it
     localparam integer HAS_BE    = (ENABLE_T2 != 0 && ENABLE_T2_BE != 0) ? 1 : 0;
     localparam [31:0] CAP_VER_F  = (ENABLE_T2 != 0) ? (CAP_VER_T + 32'h0001_0080) : CAP_VER_T;
-    // bit 9: CIC decimator for the narrow channels (CTRL[27:17]); the version stays
-    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0A00;
+    // bit 9: CIC decimator for the narrow channels (CTRL[27:17]), bit 10: RX_SLIDE, bit 11: the CIC's shifts
+    // for the ratios 2 and 3; the version stays
+    localparam [31:0] CAP_VER    = ((HAS_BE != 0) ? (CAP_VER_F + 32'h0001_0100) : CAP_VER_F) | 32'h0000_0E00;
 
     // ------------------------------------------------------------------------
     // HW FEC clock: 50 MHz from the 100 MHz AXI clock (MMCM: VCO 1000 MHz / 20)
@@ -279,6 +283,7 @@ module dvbt_rx_axi #(
     reg        reg_t2_mode;
     reg [5:0]  reg_cic_ratio;       // CTRL[22:17]: CIC decimator ratio - 1 (CAP_VER bit 9), 0 = none
     reg [4:0]  reg_cic_shift;       // CTRL[27:23]: its output shift
+    reg [9:0]  reg_slide;           // RX_SLIDE
     reg [7:0]  reg_t2_icfo;
     reg [9:0]  reg_t2_p1_thr;
     reg [1:0]  reg_cfo_avg;         // T2_CFG[19:18]
@@ -298,6 +303,7 @@ module dvbt_rx_axi #(
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
     reg [27:0] cdc_ctrl_shadow;
+    reg [9:0]  cdc_slide_shadow;
     reg [20:0] cdc_t2_shadow;
     reg [61:0] cdc_be_shadow;
     reg [15:0] cdc_fft_shadow;
@@ -409,6 +415,7 @@ module dvbt_rx_axi #(
             reg_t2_mode          <= 1'b0;       // Default DVB-T
             reg_cic_ratio        <= 6'd0;
             reg_cic_shift        <= 5'd0;
+            reg_slide            <= 10'd0;
             reg_t2_icfo          <= 8'd0;
             reg_cfo_avg          <= 2'd0;
             reg_p1_gate          <= 1'b0;
@@ -474,6 +481,7 @@ module dvbt_rx_axi #(
             if ((cdc_ctrl_req_tog == cdc_ctrl_ack_s2) && cdc_ctrl_dirty) begin
                 cdc_ctrl_shadow      <= {reg_cic_shift, reg_cic_ratio, reg_t2_mode, reg_constel, reg_fec_code, reg_sp_smooth, reg_fec_auto, reg_fec_rate_23, reg_hw_fec_en,
                                          reg_chan2, reg_decim3, reg_soft_rst, reg_gi_sel, reg_enable};
+                cdc_slide_shadow     <= reg_slide;
                 cdc_t2_shadow        <= {reg_p1_gate, reg_cfo_avg, reg_t2_p1_thr, reg_t2_icfo};
                 cdc_be_shadow        <= {reg_be_l1post, reg_be_plp_cells, reg_be_data_symbols, reg_be_ti, reg_be_cod,
                                          reg_be_mod, reg_be_fc, reg_be_ppi, reg_be_max_iter, reg_be_p2_fwd, reg_be_enable};
@@ -621,6 +629,12 @@ module dvbt_rx_axi #(
                                 cdc_ctrl_dirty <= 1'b1;
                         end
                     end
+                    5'h1F: begin   // RX_SLIDE
+                        if (wr_strb_eff[0]) reg_slide[7:0] <= wr_data_eff[7:0];
+                        if (wr_strb_eff[1]) reg_slide[9:8] <= wr_data_eff[9:8];
+                        if (wr_strb_eff[0] || wr_strb_eff[1])
+                            cdc_ctrl_dirty <= 1'b1;
+                    end
                     5'h07: begin
                         if (wr_strb_eff[0]) reg_fft_cfg[7:0]  <= wr_data_eff[7:0];
                         if (wr_strb_eff[1]) reg_fft_cfg[15:8] <= wr_data_eff[15:8];
@@ -677,6 +691,7 @@ module dvbt_rx_axi #(
                     5'h1C: s_axi_rdata <= {{12{axi_be_theta_snap[19]}}, axi_be_theta_snap};
                     5'h1D: s_axi_rdata <= axi_be_gain_snap;
                     5'h1E: s_axi_rdata <= axi_be_recs_snap;
+                    5'h1F: s_axi_rdata <= {22'd0, reg_slide};
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
@@ -695,6 +710,7 @@ module dvbt_rx_axi #(
     (* ASYNC_REG = "TRUE" *) reg cdc_snap_req_iq2;
 
     reg [27:0] iq_ctrl;
+    reg signed [9:0] iq_slide;
     reg [20:0] iq_t2_cfg;
     reg [61:0] iq_be_cfg;
     reg [15:0] iq_fft_cfg;
@@ -792,6 +808,21 @@ module dvbt_rx_axi #(
     wire signed [15:0] core_re_in = sel2 ? re2_in : re_in;
     wire signed [15:0] core_im_in = sel2 ? im2_in : im_in;
 
+    // LO beside the channel: the samples are turned back before the decimators
+    wire               sl_valid;
+    wire signed [15:0] sl_i, sl_q;
+    rx_slide u_rx_slide (
+        .clk       (iq_clk),
+        .rst_n     (iq_rst_n && !iq_soft_rst && !iq_mode_rst && iq_enable),
+        .step      (iq_enable ? iq_slide : 10'sd0),
+        .in_valid  (strobe_in),
+        .in_i      (core_re_in),
+        .in_q      (core_im_in),
+        .out_valid (sl_valid),
+        .out_i     (sl_i),
+        .out_q     (sl_q)
+    );
+
     dvbt_rx_core #(
         .ENABLE_HW_FEC (ENABLE_HW_FEC),
         .FFT_IN_BITREV (FFT_IN_BITREV),
@@ -829,9 +860,9 @@ module dvbt_rx_axi #(
         .be_data_symbols   (iq_be_cfg[29:18]),
         .be_plp_cells      (iq_be_cfg[50:30]),
         .be_l1post_cells   (iq_be_cfg[61:51]),
-        .in_valid          (strobe_in),
-        .in_i              (core_re_in),
-        .in_q              (core_im_in),
+        .in_valid          (sl_valid),
+        .in_i              (sl_i),
+        .in_q              (sl_q),
         .out_valid         (strobe_out),
         .out_i             (re_out),
         .out_q             (im_out),
@@ -900,6 +931,7 @@ module dvbt_rx_axi #(
             cdc_ctrl_req_iq2      <= 1'b0;
             cdc_ctrl_ack_iq       <= 1'b0;
             iq_ctrl               <= 28'd0;
+            iq_slide              <= 10'sd0;
             iq_t2_cfg             <= (ENABLE_T2 != 0) ? {3'd0, 10'd256, 8'd0} : 21'd0;
             iq_be_cfg             <= (HAS_BE != 0) ? {54'd0, 6'd22, 1'b1, 1'b0} : 62'd0;
             iq_fft_cfg            <= 16'h0AAB;
@@ -951,6 +983,7 @@ module dvbt_rx_axi #(
             // Atomically latch stable control shadow registers on toggle arrival
             if (cdc_ctrl_req_iq2 != cdc_ctrl_ack_iq) begin
                 iq_ctrl         <= cdc_ctrl_shadow;
+                iq_slide        <= cdc_slide_shadow;
                 iq_t2_cfg       <= cdc_t2_shadow;
                 iq_be_cfg       <= cdc_be_shadow;
                 iq_fft_cfg      <= cdc_fft_shadow;

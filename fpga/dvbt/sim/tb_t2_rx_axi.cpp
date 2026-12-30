@@ -61,6 +61,7 @@
 #include "verilated.h"
 
 #include "dvbt2_demod.h"
+#include "lo_fault.h"
 
 typedef std::complex<double> cd;
 
@@ -138,7 +139,7 @@ static inline int bitrev11(int k) {
 enum : uint32_t {
     R_CTRL = 0x00, R_MAGIC = 0x04, R_STATUS = 0x08, R_CFO = 0x0C, R_PEAK = 0x10, R_SYMS = 0x14, R_DMA = 0x18,
     R_FFT_CFG = 0x1C, R_CAP = 0x20, R_TS_OK = 0x24, R_TS_BAD = 0x28, R_TS_FIX = 0x2C,
-    R_T2_CFG = 0x4C, R_T2_STAT = 0x50, R_T2_PEAK = 0x54, R_T2_REC = 0x58, R_T2_DROP = 0x5C
+    R_T2_CFG = 0x4C, R_T2_STAT = 0x50, R_T2_PEAK = 0x54, R_T2_REC = 0x58, R_T2_DROP = 0x5C, R_SLIDE = 0x7C
 };
 
 int main(int argc, char** argv) {
@@ -151,7 +152,8 @@ int main(int argc, char** argv) {
     std::string wanderPath; int cfoAvg = 0;
     bool p1Gate = false; std::vector<double> falseP1;
     bool decim3 = false, rx2 = false, noT2 = false, bitrev = false;
-    int cicR = 0, cicShift = 0;
+    int cicR = 0, cicShift = 0, slide = 0;
+    bool loFault = false;
     std::string wordsPath;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -177,6 +179,8 @@ int main(int argc, char** argv) {
         else if (a == "--cic") { std::string v = val(); if (sscanf(v.c_str(), "%d:%d", &cicR, &cicShift) != 2) return 2; decim3 = true; }
         else if (a == "--words") wordsPath = val();
         else if (a == "--rx2") rx2 = true;
+        else if (a == "--slide") slide = atoi(val().c_str());   // LO beside the channel by this / 1024 of the rate, RX_SLIDE
+        else if (a == "--lo-fault") loFault = true;             // DC, notch and image of the radio (lo_fault.h)
         else if (a == "--no-t2") noT2 = true;
         else if (a == "--bitrev") bitrev = true;
         else if (a[0] == '+') continue;
@@ -233,6 +237,7 @@ int main(int argc, char** argv) {
         if (decim3 && !cicR) x = resample(x, 1.0 / 3.0);
         double sc = level / std::sqrt(p);
         t2Signal = x.size();
+        if (slide || loFault) lo_beside(x, slide, loFault);
         size_t flush = cicR ? (size_t)12000 * 3 * (size_t)cicR : decim3 ? 36000 : 12000;
         t2i.assign(x.size() + flush, 0);
         t2q.assign(x.size() + flush, 0);
@@ -390,6 +395,10 @@ int main(int argc, char** argv) {
         axi_write(R_T2_CFG, cfg0);
         // CTRL: bit 16 is stored (with the T2 front end), bits 27:17 are (the CIC decimator of the narrow
         // channels, CAP_VER bit 9), bits 31:28 are not, the low bits are untouched by it
+        axi_write(R_SLIDE, 0xFFFFFFFFu);
+        uint32_t sl1 = axi_read(R_SLIDE);
+        axi_write(R_SLIDE, 0);
+        check(sl1 == 0x3FFu && axi_read(R_SLIDE) == 0 && ((cap >> 10) & 1) == 1u, "RX_SLIDE written with all ones reads 0x%08X, CAP_VER bit 10 is %u", sl1, (cap >> 10) & 1);
         axi_write(R_CTRL, 0xFFFF0000u);
         uint32_t c1 = axi_read(R_CTRL);
         axi_write(R_CTRL, 0x00000620u);
@@ -459,6 +468,7 @@ int main(int argc, char** argv) {
         if (thr >= 0 || icfo != 0 || cfoAvg || p1Gate) axi_write(R_T2_CFG, t2cfg);
         uint32_t ctrl = 0x10001u | ((uint32_t)gi << 1) | (decim3 ? 0x10u : 0u) | (rx2 ? 0x20u : 0u) |
                         (cicR ? ((uint32_t)(cicR - 1) << 17) | ((uint32_t)cicShift << 23) : 0u);
+        if (slide) axi_write(R_SLIDE, (uint32_t)slide & 0x3FFu);
         axi_write(R_CTRL, ctrl);   // from DVB-T (when --dvbt) straight to T2: no soft reset
         uint32_t rbCtrl = axi_read(R_CTRL), rbCfg = axi_read(R_T2_CFG);
         check(rbCtrl == ctrl && rbCfg == t2cfg, "CTRL reads 0x%08X (written 0x%08X), T2_CFG reads 0x%08X (expected 0x%08X)", rbCtrl, ctrl, rbCfg, t2cfg);

@@ -69,7 +69,8 @@ DVBT_BOARD_ID = $(patsubst %_defconfig,%,$(notdir $(call qstrip,$(BR2_DEFCONFIG)
 # The FPGA file with the DVB-T2 hardware decoder, for the boards that have one
 # (doc/dvbt2/hardware_decoder.md). It is part of the root file system, so it
 # always matches the daemons, and the updater has no extra file to handle.
-DVBT_T2FPGA_BIT = $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/$(patsubst %_dvbt,%,$(DVBT_BOARD_ID))/dvbt2/dvbt2_rx_top.bin.xz
+# The AllStarLink variants (<board>_dvbt_asl) use their board's file too.
+DVBT_T2FPGA_BIT = $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/$(patsubst %_dvbt,%,$(patsubst %_asl,%,$(DVBT_BOARD_ID)))/dvbt2/dvbt2_rx_top.bin.xz
 define DVBT_INSTALL_T2FPGA
 	$(INSTALL) -D -m 0755 $(@D)/t2fpga/dvbt_t2fpga $(TARGET_DIR)/usr/sbin/dvbt_t2fpga
 	$(INSTALL) -D -m 0755 $(DVBT_PKGDIR)/S49dvbt_t2fpga $(TARGET_DIR)/etc/init.d/S49dvbt_t2fpga

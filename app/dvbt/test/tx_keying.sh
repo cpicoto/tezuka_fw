@@ -5,7 +5,7 @@
 # of the radio. Needs root (unshare), python3, curl and ffmpeg. Use: make all && sudo test/tx_keying.sh
 [ -n "$TX_KEY_NS" ] || exec env TX_KEY_NS=1 unshare -mn bash "$0" "$@"
 cd "$(dirname "$0")/.." || exit 1
-mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /tmp || exit 1   # no settings of this PC
+mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /run && mount -t tmpfs none /tmp || exit 1   # no settings of this PC
 python3 - <<'P' || exit 1                     # and a network of its own (ports, no NTP): switch its loopback on
 import fcntl, socket, struct
 fcntl.ioctl(socket.socket(), 0x8914, struct.pack("16sh14x", b"lo", 1))

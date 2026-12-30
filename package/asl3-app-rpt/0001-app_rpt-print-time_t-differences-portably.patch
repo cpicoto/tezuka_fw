@@ -1,0 +1,28 @@
+From: tezuka_fw <noreply@invalid>
+Subject: [PATCH] app_rpt: print time_t differences portably
+
+time_t is 64 bits on 32-bit ARM built with _TIME_BITS=64 (glibc), so
+passing it to a %ld conversion reads the wrong half of the argument.
+Cast the two elapsed-seconds values to long.
+
+Upstream: not submitted yet (ASL3 does not target 32-bit platforms)
+---
+--- a/apps/app_rpt.c	2026-12-11 21:53:55.035771794 -0800
++++ b/apps/app_rpt.c	2026-12-11 21:53:55.045771796 -0800
+@@ -6668,14 +6668,14 @@
+ 				if (thread_hung[i]) { /* We were hung and a new update time */
+ 					thread_hung[i] = rpt_false;
+ 					ast_log(LOG_WARNING, "RPT thread on %s has recovered after %ld seconds.\n", rpt_vars[i].name,
+-						current_time - last_thread_time[i]);
++						(long) (current_time - last_thread_time[i]));
+ 				}
+ 				last_thread_time[i] = rpt_vars[i].lastthreadupdatetime; /* Only log message one time */
+ 			}
+ 
+ 			if (current_loop_time > RPT_THREAD_TIMEOUT && !thread_hung[i]) {
+ 				thread_hung[i] = rpt_true;
+-				ast_log(LOG_WARNING, "RPT thread on %s is hung for %ld seconds.\n", rpt_vars[i].name, current_loop_time);
++				ast_log(LOG_WARNING, "RPT thread on %s is hung for %ld seconds.\n", rpt_vars[i].name, (long) current_loop_time);
+ 				ast_assert(0); /* Why are we hung coredump */
+ 			}
+ 

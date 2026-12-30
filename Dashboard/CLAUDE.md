@@ -37,6 +37,7 @@ python3 -m http.server 8080
 | `pages1.jsx` | Dashboard overview + RF Parameters page |
 | `pages2.jsx` | DATV Controller, Versions, Analysis, Network pages |
 | `pages3.jsx` | Architecture page (clickable AD9361 block diagram) |
+| `allstar.jsx` | AllStarLink node page, only on images with the `asl` feature (`TEZUKA_DASHBOARD_FEATURES`); talks to `dvbt_tx_daemon`'s `/api/asl/*`, not MQTT |
 | `app.jsx` | App shell: `<Sidebar>`, `<Topbar>`, routing (hash-based), `<TweaksPanel>` wiring, operator profile |
 | `styles.css` | All CSS — dark theme, CSS custom properties for accent/density |
 
