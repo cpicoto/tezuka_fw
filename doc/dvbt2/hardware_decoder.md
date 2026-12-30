@@ -11,9 +11,10 @@ The FPGA does not have room for everything, so there is a choice:
 | DVB-T receive and transmit | yes | yes |
 | DVB-T2 transmit | yes | yes |
 | DVB-T2 receive | in software | in hardware; modes it cannot do go to the software by themselves |
-| Maia SDR: waterfall, spectrum, recorder, classifier | yes | **no** |
+| FM and AM ATV | yes | **no** |
+| Maia SDR: waterfall, spectrum, recorder, classifier | no, since the release after dvbt.14 | no |
 
-Boards: LibreSDR and PlutoSky R2 (`libre_dvbt`, `plutoskyr2_dvbt`).
+Boards: LibreSDR, PlutoSky R2 and Fishball 7020 (`libre_dvbt`, `plutoskyr2_dvbt`, `fishball7020_dvbt`).
 
 ## Choosing
 

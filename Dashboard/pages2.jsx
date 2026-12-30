@@ -111,7 +111,7 @@ function RootPwBanner() {
   );
 }
 
-// DVB-T images: what the FPGA holds next to the transmitter and the DVB-T receiver, the Maia SDR core or
+// DVB-T images: what the FPGA holds next to the transmitter and the DVB-T receiver, FM and AM ATV or
 // the hardware decoder of DVB-T2 (doc/dvbt2/hardware_decoder.md). Takes effect when the board starts.
 const t2fpgaApi = async (body) => {
   const r = await fetch(fwTxBase() + '/api/admin/t2_decoder', body
@@ -145,24 +145,24 @@ function T2DecoderCard() {
     setBusy(false);
   };
   return (
-    <Card title="DVB-T2 reception" sub="The FPGA has room for the Maia SDR spectrum or for the DVB-T2 hardware decoder, not for both" className="span-12">
+    <Card title="DVB-T2 reception" sub="The FPGA has room for FM and AM ATV or for the DVB-T2 hardware decoder, not for both" className="span-12">
       <div className="update-row">
         <div className="up-status">
           <Pill tone={st.failed ? 'warn' : st.active ? 'ok' : 'neutral'} dot>
-            {st.failed ? 'Hardware decoder did not start' : st.active ? 'Hardware decoder in use' : 'Maia SDR spectrum in use'}
+            {st.failed ? 'Hardware decoder did not start' : st.active ? 'Hardware decoder in use' : 'Normal FPGA file in use'}
           </Pill>
           <span className="dim">
             {err || (st.failed
-              ? 'The board went back to the Maia SDR spectrum. Choose the hardware decoder again to retry.'
+              ? 'The board went back to the normal FPGA file. Choose the hardware decoder again to retry.'
               : st.restart_needed
-                ? `Restart the board to change to ${st.enabled ? 'the hardware decoder' : 'the Maia SDR spectrum'} (Reboot page).`
+                ? `Restart the board to change to ${st.enabled ? 'the hardware decoder' : 'the normal FPGA file'} (Reboot page).`
                 : st.active
-                  ? 'DVB-T2 up to 256-QAM in 6 MHz. The Maia SDR, spectrum and classifier pages have no signal.'
-                  : 'The processor decodes DVB-T2: good up to about 2 MHz, or 6 MHz with QPSK. The hardware decoder takes 6 MHz up to 256-QAM.')}
+                  ? 'DVB-T2 up to 256-QAM in 6 MHz. There is no FM and AM ATV with it.'
+                  : 'The processor decodes DVB-T2: good up to about 2 MHz, or 6 MHz with QPSK. The hardware decoder takes 6 MHz up to 256-QAM, without FM and AM ATV.')}
           </span>
         </div>
         <div className="ab-btns">
-          <button className="btn ghost" onClick={() => choose(false)} disabled={busy || !st.enabled}>Maia SDR spectrum</button>
+          <button className="btn ghost" onClick={() => choose(false)} disabled={busy || !st.enabled}>Normal (FM and AM ATV)</button>
           <button className="btn primary" onClick={() => choose(true)} disabled={busy || (st.enabled && !st.failed)}>Hardware decoder</button>
         </div>
       </div>

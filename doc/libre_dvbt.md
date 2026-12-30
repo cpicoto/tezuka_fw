@@ -24,10 +24,12 @@ SD-only image, and installing over an older tezuka.
 
 ## FM ATV
 
-With an FPGA file built with `DVBT_FM=1` (which leaves out the Maia core) the same image also transmits and receives FM
-ATV, chosen on the pages or in the API like DVB-T and DVB-T2: see [dvbt_api_standard.md](dvbt_api_standard.md#fm-atv).
-Without the Maia core the board starts without its driver and web service (`/usr/sbin/maia_core` finds out), so the
-Maia spectrum page and recorder are missing, and the [spectrum service](dvbt_spectrum_service.md) has no picture.
+The image's FPGA file is built with `DVBT_NO_MAIA=1 DVBT_FM=1` since the release after dvbt.14: the image also transmits
+and receives FM ATV, chosen on the pages or in the API like DVB-T and DVB-T2: see [dvbt_api_standard.md](dvbt_api_standard.md#fm-atv).
+There is no room for the Maia SDR core beside it. The board starts without its driver and web service
+(`/usr/sbin/maia_core` finds out), so the Maia waterfall, spectrum page, recorder and signal classifier are missing, and
+the [spectrum service](dvbt_spectrum_service.md) has no picture. A file with Maia and without FM and AM ATV can still be
+built: leave both variables out.
 
 - The signal is about 17 MHz wide with the default settings. Check it against the band plan.
 - Received pictures are 480 points wide, about what NTSC carries. 720 can be chosen, but the processor cannot hold it.

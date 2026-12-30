@@ -3,9 +3,9 @@
 # dvbt_t2fpga on|off    choose the FPGA file for the next start of the board
 # dvbt_t2fpga start     called at boot (S49dvbt_t2fpga): load the chosen file
 #
-# The FPGA of these boards has room for the Maia SDR core (spectrum, recorder)
-# or for the hardware decoder of DVB-T2 (deinterleaver, demapper, LDPC), not
-# for both. U-Boot always loads the normal file, with Maia. When the switch
+# The FPGA of these boards has room for FM and AM ATV or for the hardware
+# decoder of DVB-T2 (deinterleaver, demapper, LDPC), not for both. U-Boot
+# always loads the normal file, with FM and AM ATV. When the switch
 # file exists, this script then loads the other one in the running system,
 # before anything uses the FPGA. A board can therefore not be locked out by
 # it: a load that does not finish ends in a watchdog reset, and the next start

@@ -34,8 +34,8 @@ the SD card.
 
 ## FM and AM ATV
 
-FM and AM ATV work as on the LibreSDR, with an FPGA file built with `DVBT_NO_MAIA=1 DVBT_FM=1`: see
-[libre_dvbt.md](libre_dvbt.md#fm-atv). Such a file has no Maia core, so the Maia spectrum page and recorder are missing.
+FM and AM ATV work as on the LibreSDR: see [libre_dvbt.md](libre_dvbt.md#fm-atv), also for what is missing without the
+Maia SDR core. The FPGA file is built with `DVBT_NO_MAIA=1 DVBT_FM=1` since the release after dvbt.14.
 FM ATV has been tested on the air in both directions at 5.6 GHz, with sound; AM ATV has not been transmitted.
 
 ## Access control

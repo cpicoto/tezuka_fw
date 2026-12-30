@@ -47,9 +47,10 @@ Limits:
 - The picture shows antenna input 1 (RX1), also when the receiver uses input 2:
   the Maia core is connected to the first one only.
 - The level is close to dBm but not calibrated; `offset_db` shifts it.
-- The service needs the Maia core. With the DVB-T2 decoder file loaded
-  ([dvbt2/hardware_decoder.md](dvbt2/hardware_decoder.md)) the picture says
-  "no spectrum from Maia SDR".
+- The service needs the Maia core. The FPGA files of the LibreSDR, PlutoSky R2
+  and Fishball 7020 images have none since the release after dvbt.14, and the
+  picture says "no spectrum from Maia SDR". It works with an FPGA file built
+  without `DVBT_NO_MAIA=1` and `DVBT_FM=1`.
 - The frequency in the middle of each look is bridged, because the receiver's
   own DC offset shows there.
 
