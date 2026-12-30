@@ -41,7 +41,7 @@ V="verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Irtl -
 # Verilator 5.020 now and then aborts with "Internal Error: attempted to destroy locked Thread
 # Pool" on a build that passes when run again: retry a failed build once.
 vb() { $V "$@" || $V "$@"; }
-RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
+RX="rtl/dvbt_rx_axi.v rtl/dvbt_rx_core.v rtl/rx_slide.v rtl/decim3_fir.v rtl/cic_decim.v rtl/gi_sync.v rtl/pilot_eq.v rtl/dvbt_qam_demap.v rtl/sym_deinterleaver.v \
     rtl/dvbt_rx_fec.v rtl/dvbt_rx_depunc.v rtl/dvbt_rx_viterbi.v rtl/dvbt_rx_sync_forney.v rtl/dvbt_rx_rs204.v \
     rtl/dvbt_async_fifo.v rtl/dvbt_cdc_bus.v rtl/dvbt2_p1_detect.v rtl/dvbt2_p1_gate.v rtl/dvbt2_delay.v rtl/dvbt2_eq.v"
 RXCORE="${RX/rtl\/dvbt_rx_axi.v /}"

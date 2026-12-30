@@ -9,6 +9,7 @@
 
 #include "Vdvbt_rx_axi.h"
 #include "verilated.h"
+#include "lo_fault.h"
 #include "dvbt_tps.h"   // app/dvbt/src, on the include path
 
 static constexpr double FS = 48e6 / 7.0;
@@ -299,6 +300,9 @@ int main(int argc, char** argv) {
                                  (fec_sel < 0 ? 0x100U : (static_cast<uint32_t>(fec_sel & 7) << 11)) |
                                  (rx_const << 14) | (((cic_ratio - 1U) & 63U) << 17) | ((cic_shift & 31U) << 23);
         if (std::getenv("CFO_AVG")) axi_write(0x4C, (256U << 8) | ((uint32_t)(std::atoi(std::getenv("CFO_AVG")) & 3) << 18));   // averaging of the frequency estimate
+        const int slide = std::getenv("SLIDE") ? std::atoi(std::getenv("SLIDE")) : 0;   // LO beside the channel, RX_SLIDE
+        const bool lo_fault = std::getenv("LO_FAULT") != nullptr;                      // lo_fault.h
+        if (slide) axi_write(0x7C, (uint32_t)slide & 0x3FFU);
         axi_write(0x00, ctrl_hw);
         uint32_t ctrl_rb = axi_read(0x00);
         std::printf("[axi][HW_FEC] CTRL readback = 0x%08X (expected 0x%08X), fec_clk = %d x iq_clk\n",
@@ -312,6 +316,15 @@ int main(int argc, char** argv) {
             std::fseek(f2, static_cast<long>(start * 4), SEEK_SET);
             rd_ok = (std::fread(iq2.data(), sizeof(int16_t), n_fec * 2, f2) == n_fec * 2);
             std::fclose(f2);
+        }
+        if (rd_ok && (slide || lo_fault)) {
+            std::vector<std::complex<double>> x(n_fec);
+            for (size_t n = 0; n < n_fec; ++n) x[n] = {(double)iq2[2 * n], (double)iq2[2 * n + 1]};
+            lo_beside(x, slide, lo_fault);
+            for (size_t n = 0; n < n_fec; ++n) {
+                iq2[2 * n]     = (int16_t)std::lround(std::max(-32768.0, std::min(32767.0, x[n].real())));
+                iq2[2 * n + 1] = (int16_t)std::lround(std::max(-32768.0, std::min(32767.0, x[n].imag())));
+            }
         }
         std::vector<uint8_t> ts_bytes;
         if (rd_ok) {

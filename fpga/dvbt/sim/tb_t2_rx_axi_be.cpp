@@ -42,7 +42,7 @@
 //             and the P1 symbol that follows has no record.
 //   --idle    the back end is never enabled: all symbol records, decoded in software. Prints the
 //             number of DMA words and a hash of them ("dma: ...").
-//   --no-be   for a core built with ENABLE_T2_BE = 0: CAP_VER bit 8 must be 0, 0x60..0x7C must read 0
+//   --no-be   for a core built with ENABLE_T2_BE = 0: CAP_VER bit 8 must be 0, 0x60..0x78 must read 0
 //             whatever is written; then as --idle. The "dma:" lines of the two must be equal.
 //
 // Run it in fpga/dvbt/rtl (the back end reads its .mem files from the working directory).
@@ -138,7 +138,7 @@ enum : uint32_t {
     R_CTRL = 0x00, R_MAGIC = 0x04, R_STATUS = 0x08, R_DMA = 0x18, R_CAP = 0x20, R_TS_OK = 0x24, R_TS_BAD = 0x28, R_TS_FIX = 0x2C,
     R_T2_CFG = 0x4C, R_T2_STAT = 0x50, R_T2_REC = 0x58, R_T2_DROP = 0x5C,
     R_BE_CTRL = 0x60, R_BE_FRAME = 0x64, R_BE_CELLS = 0x68, R_BE_STAT = 0x6C, R_BE_SLOPE = 0x70, R_BE_GAIN = 0x74, R_BE_RECS = 0x78,
-    R_BE_SPARE = 0x7C
+    R_SLIDE = 0x7C
 };
 
 // The software chain on symbol records: tb_t2_rx_core.cpp's, without its extra checks
@@ -418,10 +418,13 @@ int main(int argc, char** argv) {
         uint32_t r0 = axi_read(R_BE_CTRL), r1 = axi_read(R_BE_FRAME), r2 = axi_read(R_BE_CELLS);
         check(r0 == beCtrlReset && r1 == 0 && r2 == 0, "after reset T2_BE_CTRL 0x%08X, T2_BE_FRAME 0x%08X, T2_BE_CELLS 0x%08X", r0, r1, r2);
         // the receiver is off: enable must not stick, everything else is stored
-        for (uint32_t a = R_BE_CTRL; a <= R_BE_SPARE; a += 4) axi_write(a, 0xFFFFFFFFu);
+        for (uint32_t a = R_BE_CTRL; a <= R_SLIDE; a += 4) axi_write(a, 0xFFFFFFFFu);
         uint32_t w0 = axi_read(R_BE_CTRL), w1 = axi_read(R_BE_FRAME), w2 = axi_read(R_BE_CELLS);
         check(w0 == (noBe ? 0u : 0x3F02u) && w1 == (noBe ? 0u : 0x0FFF03FFu) && w2 == (noBe ? 0u : 0xFFFFFFFFu),
               "written with all ones: T2_BE_CTRL 0x%08X, T2_BE_FRAME 0x%08X, T2_BE_CELLS 0x%08X", w0, w1, w2);
+        const uint32_t sl = axi_read(R_SLIDE);     // the input shift, not of the back end: back to none
+        axi_write(R_SLIDE, 0);
+        check(sl == 0x3FFu && ((cap >> 10) & 1) == 1u, "RX_SLIDE written with all ones reads 0x%08X, CAP_VER bit 10 is %u", sl, (cap >> 10) & 1);
         settle();
         uint32_t s[5];
         for (int k = 0; k < 5; k++) s[k] = axi_read(R_BE_STAT + 4 * (uint32_t)k);
@@ -867,7 +870,7 @@ int main(int argc, char** argv) {
     if (fail) printf("VERDICT: FAIL\n");
     else if (!useBe)
         printf("VERDICT: PASS  %s: CAP_VER 0x%08X, %s; %d frames decoded in software from the symbol records, %zu TS bytes equal the transmitter's\n",
-               noBe ? "no T2 back end" : "T2 back end never enabled", cap, noBe ? "0x60..0x7C read 0" : "registers consistent", sw[0]->frames, sw[0]->ts.size());
+               noBe ? "no T2 back end" : "T2 back end never enabled", cap, noBe ? "0x60..0x78 read 0" : "registers consistent", sw[0]->frames, sw[0]->ts.size());
     else {
         char tail[200] = "";
         if (seq)

@@ -77,6 +77,17 @@ the clock of 6 MHz, and 667 kHz. `sim/run_narrow.sh`
 tests both. The Pluto+ is built with `ENABLE_T2 = 0` and `CIC_DSP = 1` (the integrators in DSP blocks,
 not in LUTs), since its FPGA is full: `CAP_VER` `0x000501AF`.
 
+### The receive LO beside the channel
+
+What the radio does at its LO (leakage, the DC tracking, the I/Q image) falls on the carriers in the middle of the
+channel. In a narrow channel that costs 256-QAM blocks. RX `CAP_VER` bit 10 announces `RX_SLIDE` (`0x7C`, `[9:0]`,
+signed, reset 0): the software tunes the LO `RX_SLIDE / 1024` of the sample rate beside the channel, and
+`rtl/rx_slide.v` turns the samples back before the decimators, whose stopband takes the LO out. The table is exact for
+these steps, so there are no spurs (below -100 dB). It uses 4 DSP blocks and no block RAM; 0 passes the samples on
+unchanged. Write it while the core is disabled. In the raw I/Q bypass it is not in use: the software that takes the
+samples sees the LO in the middle. `sim/tb_rx_slide.cpp` tests the block; `SLIDE=1 LOFAULT=1 sim/run_t2_narrow.sh` and
+`SLIDE=105 LO_FAULT=1 sim/run_narrow.sh` test the receiver with the faults of the radio (`sim/lo_fault.h`).
+
 ## RX DVB-T2 front end
 
 From `CAP_VER` bit 7 (RX `CAP_VER` `0x000700FF`) the receiver has a DVB-T2 mode, `CTRL[16]`: the

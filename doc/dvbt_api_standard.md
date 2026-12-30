@@ -202,6 +202,14 @@ firmware. The FPGA file must have them: `fpga.narrow` in `/api/tx/status`, and 0
   `/api/tx/status` lists the widths that do. 1 MHz is one of them, and 667 kHz exists, only with a newer FPGA file
   (`CAP_VER` bit 8 of the transmitter and bit 11 of the receiver); without it 1 MHz has a clock of its own, as 1.7, 3, 4,
   5, 7 and 8 MHz have, and receiving 6 MHz stops while it is on the air.
+- **Tuned beside the channel:** up to 2 MHz the receiver sets the radio's LO 127 kHz or 0.7 of the width, whichever is
+  more, above the channel, and the FPGA shifts the signal back (needs a newer FPGA file, receiver `CAP_VER` bit 10).
+  What the radio does at its LO otherwise falls on the middle of the channel, which 256-QAM does not survive well. The
+  API and the pages show the frequency of the channel. Only programs that read the radio itself see the other one:
+  `out_altvoltage0_RX_LO_frequency`, MQTT `rx/frequency`, and the raw samples. Do not write that attribute while this
+  receiver runs. The RF filter is wider with it, so a strong signal within some hundred kHz on that side can disturb;
+  put `down` into `/boot/dvbt/rx_slide` to have the LO below the channel, or `off` to have it on the channel. It
+  counts from the next tuning. 3 MHz and wider are always tuned in the middle.
 - **Older firmware** (up to v0.3.24-dvbt.13) had 0.032, 0.064, 0.128 and 0.256 on another clock. They are refused now,
   and a board that still has them does not work with this one in those widths. Saved settings go to the nearest width.
 - All DVB-T modulations, code rates and guard intervals can be set. See the release notes for the ones tested.

@@ -366,7 +366,7 @@ before this change, 8.4).
 | `0x70` | `T2_BE_SLOPE` | RO | `st_theta`, sign-extended to 32 bits: slope of the last symbol, 2^-24 turn per carrier (x 2048 / 2^24 = samples of timing offset) |
 | `0x74` | `T2_BE_GAIN` | RO | `[15:0]` `st_gain` of the last symbol. `[31:16]` `st_p2_dropped` since the receiver was last reset |
 | `0x78` | `T2_BE_RECS` | RO | `[15:0]` FEC block records, `[31:16]` frame records put on the DMA since enable was last set (they wrap; kept after it is cleared) |
-| `0x7C` | | | reads 0 |
+| `0x7C` | `RX_SLIDE` | R/W | Not of the back end: `[9:0]` the input shift of the receiver (`rtl/rx_slide.v`, `CAP_VER` bit 10) |
 
 The values of section 3 go into `0x64` and `0x68` as they are (`tb_t2_rx_axi_be.cpp`, function
 `doEnable`, is the reference for the driver).
@@ -470,7 +470,7 @@ to the hardware go through the software chain (`dvbt2_rx_frame`).
 | `dclk` at 8.6 times the sample clock with p2_fwd = 0 (64-QAM); at 20.9 times with 30 iterations allowed (QPSK) | the same; no P2 record in the stream with p2_fwd = 0 |
 | One run, 16-QAM: symbol records (a frame decoded in software), back end enabled (2 frames), `T2_BE_CTRL` written with another iteration limit and enable still 1 (restart by the core, 1 more frame), enable cleared, symbol records (a frame decoded in software), then DVB-T by a `CTRL` write only; the writes fall inside a record | no word outside a record, no record cut, every part of the transport stream equal to the transmitter's and in order; the stream changed over 1700 sample clocks after the enable write and 1450 after the write that cleared it (the records under way were finished first); one frame lost at each change and at the restart; DVB-T locks with no bad packet, and its DMA words are those of the same signal through the core without the back end (section 9 of the script) |
 | The same without the restart, 256-QAM at 26 dB (changes 1300 and 650 clocks after the writes); and 16-QAM with the writes right after a record | the same; in the last one the frame decoded in software before, the two in hardware and the frames in software after are consecutive: no frame lost |
-| Core with the back end, never enabled; core built with `ENABLE_T2_BE = 0` | 4 frames decoded in software; `CAP_VER` `0x000700FF` and `0x60`..`0x7C` read 0 without it; the DMA words of the two runs are equal |
+| Core with the back end, never enabled; core built with `ENABLE_T2_BE = 0` | 4 frames decoded in software; `CAP_VER` `0x000700FF` and `0x60`..`0x78` read 0 without it; the DMA words of the two runs are equal |
 | Outside the script, once: the DMA words of four T2 runs (QPSK clean, 16-QAM GI 1/4, 64-QAM at 18 dB, 256-QAM +20 ppm) from the RTL before this change, from `ENABLE_T2_BE = 0` and from `ENABLE_T2_BE = 1` never enabled | equal, word for word (count and hash) |
 
 Not verified here: anything in Vivado or on a board (8.3); the driver (`app/`); a change of
