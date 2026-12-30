@@ -158,8 +158,8 @@ Service 1 keeps its usual layout (service id 435, PMT PID 0x640):
 | 0x642 | Received audio (first audio stream) |
 | 0x643 | WW7T data / directory |
 | 0x644 | Aux video (or test card) while the received video is on 0x641 |
-| 0x645 | Aux audio (AllStar) |
-| 0x646..0x648 | Further received audio streams, while the aux stream is on (0x644 and 0x645 are kept for the aux stream) |
+| 0x645 | Aux audio (AllStar). On an image with an AllStarLink node whose sound is switched on ([allstar_node.md](allstar_node.md)), the node's sound instead, with or without an aux stream. |
+| 0x646..0x648 | Further received audio streams, while the aux stream or the node's sound is on (0x644 and 0x645 are kept for them) |
 
 So with no received signal (netmode) receivers see the aux video or the test
 card on the usual video PID 0x641; as soon as a signal is received, the

@@ -98,7 +98,18 @@ static int phy_read(const char* attr, double* v) {
     return e == b ? -1 : 0;
 }
 
+// The radio is the AllStar node's FM radio (package/asl3-node/src/asl_fm.c): then it is not ours to tune
+static int fm_radio(void) {
+    FILE* f = fopen("/run/ptt_owner", "r");
+    int pid = 0;
+    if (!f) return 0;
+    if (fscanf(f, "%d", &pid) != 1) pid = 0;
+    fclose(f);
+    return pid > 0 && kill(pid, 0) == 0;
+}
+
 static int phy_write(const char* attr, double v) {
+    if (fm_radio()) return -1;
     char p[192], b[32];
     snprintf(p, sizeof(p), "%s/%s", g_phy, attr);
     int fd = open(p, O_WRONLY | O_CLOEXEC);

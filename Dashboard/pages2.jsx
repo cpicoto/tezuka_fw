@@ -3039,4 +3039,4 @@ function ClockRef({ d }) {
   );
 }
 
-Object.assign(window, { RootPwBanner, DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });
+Object.assign(window, { fwTxBase, fwAuthHeaders, RootPwBanner, DATV, Versions, Network, Transverter, IQTape, SigGen, Calibrate, Diagnostic, Reboot, Operator, Kalibrate, Persistent, Performance, GPIO, GpsPage, ClockRef });

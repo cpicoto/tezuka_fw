@@ -89,6 +89,8 @@ ${INSTALL} -D -m 0644 "${BOARD_DIR}/msd/index.html" "${TARGET_DIR}/root/info.htm
 # DVB-S2 DATV Controller.
 DASH_FEATURES=""
 [ -x "${TARGET_DIR}/usr/bin/dvbt_tx_daemon" ] && DASH_FEATURES="dvbt"
+# The AllStar page (package/asl3-node) talks to the node through dvbt_tx_daemon.
+[ -n "${DASH_FEATURES}" ] && [ -x "${TARGET_DIR}/usr/sbin/asl_node" ] && DASH_FEATURES="${DASH_FEATURES},asl"
 TEZUKA_DASHBOARD_FEATURES="${DASH_FEATURES}" \
 	python3 "${BOARD_DIR}/../../../Dashboard/bundle.py" "${TARGET_DIR}/root/index.html"
 

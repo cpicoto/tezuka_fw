@@ -7,7 +7,7 @@
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d); TXP=18089; RXP=18088; fail=0
 trap 'kill $TX $RX 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
-mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt || exit 1
+mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /run && mkdir -p /boot/dvbt || exit 1
 echo '{"pairing":false}' > /boot/dvbt/auth.json
 ${CC:-gcc} -shared -fPIC -O1 -o "$T/shim.so" test/devmem_shim.c -ldl || exit 1
 export DEVMEM_FILE="$T/mem" DVBT_CLAIM_FILE="$T/claim.json" DVBT_DEVNAME_OWN_FILE="$T/devname" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard
@@ -64,6 +64,11 @@ t "tx: DVB-T2 at 8 MHz" 200 "j['bw_mhz']==8" $TXP /api/tx/standard '{"standard":
 t "tx: and back to 2 MHz" 200 "j['bw_mhz']==2" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":2}'
 for b in 1 1.7 2; do t "tx: DVB-T2 at $b MHz" 200 "j['bw_mhz']==$b and j['standard']=='dvbt2'" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"bw_mhz\":$b}"; done
 t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==32" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
+t "tx: capabilities" 200 "j['schema']==1 and j['role']=='tx' and j['standards']==['dvbt','dvbt2'] and j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8] and j['dvbt']['modulations']==['QPSK','16QAM','64QAM'] and j['fpga']=={'present':True,'cap_ver':'0x0006007F','hw_fec':True} and j['mux']['services']==4 and j['output_stream']['max_clients']==4 and j['inputs']['udp_port']==5000" $TXP /api/tx/capabilities
+curl -s localhost:$TXP/api/tx/capabilities > "$T/caps"
+t "tx: capabilities and /api/tx/standard agree" 200 "j['t2_bandwidths_mhz']==json.load(open('$T/caps'))['dvbt2']['bandwidths_mhz'] and j['standards']==json.load(open('$T/caps'))['standards']" $TXP /api/tx/standard
+t "rx: capabilities" 200 "j['schema']==1 and j['role']=='rx' and j['standards']==['dvbt','dvbt2'] and j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[1,1.7,2,3,4,5,6] and j['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8] and j['fpga']['cap_ver']=='0x000700FF' and j['freq_mhz']=={'min':70,'max':6000}" $RXP /api/capabilities
+t "rx: the status lists every bandwidth" 200 "j['capabilities']['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8]" $RXP /api/status
 curl -s localhost:$RXP/api/status > "$T/before"
 t "rx: starts in DVB-T, DVB-T2 offered" 200 "j['standard']=='dvbt' and j['t2_supported'] and j['standards']==['dvbt','dvbt2']" $RXP /api/standard
 t "rx: to DVB-T2" 200 "j['standard']=='dvbt2'" $RXP /api/standard '{"standard":"dvbt2"}'
@@ -95,6 +100,10 @@ t "tx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/standard '
 t "tx: start in DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $TXP /api/tx/start '{"freq_mhz":1265,"standard":"dvbt2"}'
 t "tx: still DVB-T" 200 "j['standard']=='dvbt' and not j['on_air']" $TXP /api/tx/status
 t "rx: DVB-T2 refused" 409 "j['code']=='t2_unsupported'" $RXP /api/standard '{"standard":"dvbt2"}'
+t "tx: capabilities without DVB-T2" 200 "j['standards']==['dvbt'] and not j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[] and 8 in j['dvbt']['bandwidths_mhz']" $TXP /api/tx/capabilities
+t "rx: capabilities without DVB-T2" 200 "j['standards']==['dvbt'] and not j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[]" $RXP /api/capabilities
+stop; start 0006007F 0005000F
+t "tx: capabilities of a bitstream for 1 to 2 MHz" 200 "j['bandwidths_mhz']==[1,1.7,2] and j['dvbt']['bandwidths_mhz']==[1,1.7,2] and not j['fpga']['hw_fec']" $TXP /api/tx/capabilities
 stop
 
 echo "== TX INHIBIT (issue 68)"
@@ -275,12 +284,14 @@ for b in 0.0625:47126 0.125:94251 0.25:188503 0.333:251337 0.5:377005 0.667:5026
     t "tx: its rate" 200 "[m['muxrate_bps'] for m in j['modes'] if (m['modulation'],m['rate'])==('QPSK','1/2')]==[${b#*:}]" $TXP "/api/tx/modes?standard=dvbt&bw_mhz=${b%:*}&gi_sel=0"
 done
 t "tx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1]" $TXP /api/tx/standard
+t "tx: capabilities list the narrow channels" 200 "all(x[:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1] for x in (j['bandwidths_mhz'],j['dvbt']['bandwidths_mhz'],j['dvbt2']['bandwidths_mhz'])) and 0.0625 in j['duplex']['free_bandwidths_mhz']" $TXP /api/tx/capabilities
 for b in 0.0625:35657 0.125:71314 0.333:179294 0.5:268940 0.667:358587; do   # QPSK 1/2, the rates of fpga/dvbt/sim/run_t2_narrow.sh
     t "tx: DVB-T2 at ${b%:*} MHz" 200 "(j['standard'],j['bw_mhz'],j['muxrate_bps'])==('dvbt2',${b%:*},${b#*:})" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"t2_modulation\":\"QPSK\",\"t2_rate\":\"1/2\",\"bw_mhz\":${b%:*}}"
 done
 t "tx: its modes" 200 "j['live'] and len(j['modes'])==32 and all(16<=m['data_symbols']<=30 for m in j['modes'])" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=0.0625&gi_sel=0"
 t "tx: back to DVB-T" 200 "j['standard']=='dvbt'" $TXP /api/tx/standard '{"standard":"dvbt","bw_mhz":0.333}'
 t "rx: DVB-T2 lists the narrow channels" 200 "j['t2_bandwidths_mhz'][:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1]" $RXP /api/standard
+t "rx: capabilities list the narrow channels" 200 "all(x[:7]==[0.0625,0.125,0.25,0.333,0.5,0.667,1] for x in (j['bandwidths_mhz'],j['dvbt']['bandwidths_mhz'],j['dvbt2']['bandwidths_mhz']))" $RXP /api/capabilities
 t "rx: DVB-T2 at 500 kHz" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":0.5,"standard":"dvbt2"}'
 sleep 0.5; is "rx: DVB-T2 bit and CIC ratio 4 in CTRL" "$((0x$(ctrl 43C30000) >> 16 & 1)) $((0x$(ctrl 43C30000) >> 17 & 63))" "1 3"
 t "rx: back to DVB-T" 200 "j['ok']" $RXP /api/config '{"freq_mhz":1265,"bw_mhz":6,"standard":"dvbt"}'

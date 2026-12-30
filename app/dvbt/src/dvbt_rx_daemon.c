@@ -81,6 +81,7 @@ static uint32_t rx_cic_bits_now(void);
 #include "iio_dma.h"
 #include "dvbt_pts_probe.h"
 #include "dvbt_feed.h"
+#include "dvbt_asl_rx.h"
 #include "dvbt_spectrum_cfg.h"
 #include "dvbt_codec.h"
 #include "dvbt2_demod.h"
@@ -1838,6 +1839,42 @@ static void rx_standard_json(const WebServer* w, char* out, size_t sz) {
              rx_bw_from_filter(g_cached_bw_hz), g_rxfm_regs ? "true" : "false", g_rxfm_regs ? RXFM_BWS_JSON : "[]", g_rxfm_am ? "true" : "false", fj);
 }
 
+// GET /api/capabilities (doc/dvbt_api_capabilities.md): what this board and bitstream can receive, for a
+// program that fills its lists from the board. The DVB-T lists are those of "capabilities" in /api/status.
+static void rx_caps_json(const WebServer* w, char* out, size_t sz) {
+    const FpgaCtrl* f = w->fpga;
+    int have_fpga = (f && f->regs) ? 1 : 0;
+    uint32_t cap = have_fpga ? f->regs[REG_CAP_VER] : 0U;
+    int have_t2 = (f && f->t2_ok) ? 1 : 0;
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
+    snprintf(out, sz,
+        "{\"ok\":true,\"schema\":1,\"role\":\"rx\",\"device_name\":\"%s\","
+        "\"fpga\":{\"present\":%s,\"cap_ver\":\"0x%08X\",\"hw_fec\":%s,\"tps\":%s,\"mer\":%s},"
+        "\"standards\":[\"dvbt\"%s%s%s],"
+        "\"freq_mhz\":{\"min\":70,\"max\":6000},\"rf_ports\":[1%s],"
+        "\"gain_modes\":[\"slow_attack\",\"fast_attack\",\"manual\"],\"pilot_smooth\":[1%s],"
+        "\"bandwidths_mhz\":[%s1,1.7,2,3,4,5,6,7,8],"
+        "\"dvbt\":{\"bandwidths_mhz\":[%s1,1.7,2,3,4,5,6,7,8],\"modulations\":[%s],\"code_rates\":[%s],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],\"hierarchical\":false,"
+        "\"gi_search\":%s,\"code_rate_search\":%s},"
+        "\"dvbt2\":{\"supported\":%s,\"bandwidths_mhz\":%s,\"hw_decoder\":%s,"
+        "\"software_limits\":[{\"max_bw_mhz\":2,\"modulation\":\"256QAM\"},{\"max_bw_mhz\":4,\"modulation\":\"16QAM\"},"
+        "{\"max_bw_mhz\":6,\"modulation\":\"QPSK\"}]},"
+        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":[2,6]},"
+        "\"outputs\":{\"stream\":\"/stream.ts\",\"forward\":\"/api/forward\",\"spectrum_service\":\"/api/spectrum_service\"},"
+        "\"standard\":\"/api/standard\"}",
+        dev_name, have_fpga ? "true" : "false", (unsigned)cap,
+        (f && f->hw_fec_ok) ? "true" : "false", (f && f->tps_ok) ? "true" : "false", (f && f->mer_ok) ? "true" : "false",
+        have_t2 ? ",\"dvbt2\"" : "", g_rxfm_regs ? ",\"fmatv\"" : "", g_rxfm_am ? ",\"amatv\"" : "",
+        (have_fpga && f->chan_sel_ok) ? ",2" : "", (have_fpga && f->smooth_ok) ? ",3,5,7" : "",
+        dvbt_narrow_json(g_rx_narrow, g_rx_cic_low), dvbt_narrow_json(g_rx_narrow, g_rx_cic_low),
+        g_fec_qam ? "\"QPSK\",\"16-QAM\",\"64-QAM\"" : "\"QPSK\"",
+        g_fec_all_rates ? "\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"" : "\"1/2\",\"2/3\"",
+        (f && f->tps_ok && f->hw_fec_en) ? "true" : "false", (f && f->fec_auto_default) ? "true" : "false",
+        have_t2 ? "true" : "false", have_t2 ? t2_bw_json() : "[]", (f && f->t2be_ok) ? "true" : "false");
+}
+
 static int rx_standard_parse(const char* s) {   // 0 = DVB-T, 1 = DVB-T2, 2 = FM ATV, 3 = AM ATV, -1 = none of them
     if (!strcasecmp(s, "dvbt") || !strcasecmp(s, "dvb-t")) return 0;
     if (!strcasecmp(s, "dvbt2") || !strcasecmp(s, "dvb-t2")) return 1;
@@ -3013,6 +3050,10 @@ static void* http_worker_fn(void* arg) {
                 char jbuf[2400];
                 rx_standard_json(w, jbuf, sizeof(jbuf));
                 send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/capabilities") == 0) {
+                char jbuf[2048];
+                rx_caps_json(w, jbuf, sizeof(jbuf));
+                send_rc = send_json_resp(cfd, 200, "OK", jbuf, keep_alive, 0);
             } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/standard") == 0) {
                 // The input standard, and the bandwidth when given; frequency, gain and RF port stay (doc/dvbt_api_standard.md)
                 DvbtNetLock nl;
@@ -4135,6 +4176,32 @@ static void repeat_send(TsPipeline* ts) {
     ts->rep_fill = 0;
 }
 
+// The received sound for the AllStarLink node, on images that have one (dvbt_asl_rx.h). asl_dvbt_rx decides
+// whether any of it goes there; while that program does not run, these datagrams go nowhere.
+static AslRxTap g_asl_rx;
+static int g_asl_rx_sock = -1;
+
+static void asl_rx_send(void* ctx, const uint8_t* d, int len) {
+    (void)ctx;
+    (void)!send(g_asl_rx_sock, d, (size_t)len, MSG_DONTWAIT);
+}
+
+static void asl_rx_open(void) {
+    const char* e = getenv("DVBT_ASL_RX_PORT");      // the tests
+    if (!(e && e[0]) && access("/usr/sbin/asl_dvbt_rx", X_OK) != 0) return;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    if (bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0) { close(fd); return; }
+    a.sin_port = htons((uint16_t)(e && e[0] ? atoi(e) : ASL_RX_PORT));
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) { close(fd); return; }
+    asl_rx_init(&g_asl_rx, asl_rx_send, NULL);
+    g_asl_rx_sock = fd;
+}
+
 static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
     pts_probe_pkt(pkt);
     codec_sniff_pkt(&g_rx_codec, pkt);              // status: video codec of the received program
@@ -4147,6 +4214,10 @@ static void ts_emit_packet(TsPipeline* ts, const uint8_t pkt[188]) {
         ts->rep_fill = 0;   // lock lost or repeater off: drop the partial datagram
     }
     if (__atomic_load_n(&g_fwd.active, __ATOMIC_RELAXED) && g_web.ts_locked && g_rx_standard < 2) fwd_push(pkt);   // POST /api/forward
+    if (g_asl_rx_sock >= 0) {
+        if (g_web.ts_locked && g_rx_standard < 2) asl_rx_push(&g_asl_rx, pkt);
+        else asl_rx_lost(&g_asl_rx);
+    }
     if (ts->out_file) {
         fwrite(pkt, 1, 188, ts->out_file);
     }
@@ -5762,6 +5833,7 @@ int main(int argc, char** argv) {
         pthread_t fwd_tid;
         if (g_fwd.ring && pthread_create(&fwd_tid, NULL, fwd_thread_fn, NULL) == 0) pthread_detach(fwd_tid);
     }
+    asl_rx_open();
     rx_last_load();
     rx_afc_load();
     if (fpga_base != 0) {

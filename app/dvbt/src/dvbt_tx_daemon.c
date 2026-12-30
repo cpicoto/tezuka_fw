@@ -72,6 +72,7 @@ static int g_rtmp_codec = VC_H264;               // atomic; follows the publishe
 #define MUX_CFG_FILE "/boot/dvbt/mux.json"
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile int g_radio_fm = 0;   // disarmed for the FM radio of the AllStar node, not for an external SDR program
 static volatile sig_atomic_t g_emer_inhibit = 0;
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 static void on_sigusr1(int sig) { (void)sig; g_emer_inhibit = 1; }
@@ -1816,6 +1817,11 @@ static void* tx_mod_thread(void* arg) {
         }
 
         pthread_mutex_lock(&d->lock);
+        // TX INHIBIT stops the FM radio of the AllStar node too. It is a program of its own and looks for this file.
+        if (g_radio_fm && d->inhibit) {
+            int fd = open("/tmp/dvbt_tx_inhibit", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd >= 0) close(fd);
+        }
         d->keying = 0;       // a key-up that did not get to on_air
         int was_netmode = d->netmode;
         int disarmed = d->sdr_disarmed;
@@ -2014,7 +2020,7 @@ static void* tx_mod_thread(void* arg) {
                 snprintf(d->dma_mode, sizeof(d->dma_mode), "idle");
                 d->dma_block_syms = 0;
                 snprintf(d->status_msg, sizeof(d->status_msg),
-                         d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
+                         d->sdr_disarmed ? (g_radio_fm ? "Radio in use by the AllStar node (FM)" : "SDR Disarmed — External SDR / Raw IQ Bypass") :
                          d->inhibit ? "TX INHIBITED (muted)" :
                          (d->safety_tripped == 1) ? "Auto-muted: browser/control session lost (deadman timeout)" :
                          (d->safety_tripped == 2) ? "Auto-muted: max TX time-out timer reached" :
@@ -2607,7 +2613,7 @@ static void* tx_mod_thread(void* arg) {
                                  is_tot ? "Auto-muted: max TX time-out timer reached" :
                                  stall_quit ? "Auto-muted: the modulator keeps stopping (no signal); see the access log" :
                                  is_stall ? "Muted: the modulator stopped, restarting" :
-                                 d->sdr_disarmed ? "SDR Disarmed — External SDR / Raw IQ Bypass" :
+                                 d->sdr_disarmed ? (g_radio_fm ? "Radio in use by the AllStar node (FM)" : "SDR Disarmed — External SDR / Raw IQ Bypass") :
                                  d->inhibit ? "TX INHIBITED (muted)" : "Idle (TX muted)");
                         pthread_mutex_unlock(&d->lock);
                         break;
@@ -3770,15 +3776,7 @@ static void mux_aux_config_apply_locked(Mux* m, const char* b) {
         pthread_mutex_lock(&a->lock);
         a->cap_kbps = m->aux.cap_kbps;
         pthread_mutex_unlock(&a->lock);
-        // the input's audio PIDs step around 0x644 / 0x645 while the aux input is on
-        MuxSource* s0 = &m->src[0];
-        pthread_mutex_lock(&s0->lock);
-        int want = m->aux.enabled ? 1 : 0;
-        if (s0->reserve_aux != want) {
-            s0->reserve_aux = want;
-            if (s0->n_es > 0) mux_map_es(s0, 1);
-        }
-        pthread_mutex_unlock(&s0->lock);
+        mux_reserve_aux(m);                          // the input's audio PIDs step around 0x644 / 0x645
     }
 }
 
@@ -4138,6 +4136,49 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     return n;
 }
 
+// GET /api/tx/capabilities (doc/dvbt_api_capabilities.md): what this board and bitstream can transmit, for a
+// program that fills its lists from the board. Nothing here changes while the daemon runs, except that a
+// list follows the bitstream found at start. Each entry comes from the test that refuses a request.
+static int tx_caps_json(TxDaemon* d, char* out, size_t sz) {
+    pthread_mutex_lock(&d->lock);
+    const TxFpga* f = d->fpga;
+    int have_fpga = (f && f->regs) ? 1 : 0;
+    uint32_t cap = have_fpga ? f->cap_ver : 0U;
+    int have_t2 = tx_fpga_has_t2(f), have_v5 = tx_fpga_has_v5(f), hw_fec = tx_fpga_has_hw_fec(f);
+    int full = (!have_fpga || (cap & 0x20U)) ? 1 : 0;    // 3 to 8 MHz: refused at key-up without CAP_VER bit 5
+    int port2 = (f && f->chan_sel_ok) ? 1 : 0, have_fm = tx_fpga_has_fm(d->fpga), have_am = tx_fpga_has_am(d->fpga);
+    int udp = d->udp_port, tcp = d->tcp_port, rtmp = d->rtmp_port;
+    pthread_mutex_unlock(&d->lock);
+    char dev_name[DVBT_DEVNAME_MAX + 1];
+    dvbt_device_name(dev_name, sizeof(dev_name));
+    char bws[128];
+    snprintf(bws, sizeof(bws), "[%s%s]", dvbt_narrow_json(g_tx_narrow, g_tx_cic_low), full ? "1,1.7,2,3,4,5,6,7,8" : "1,1.7,2");
+    return snprintf(out, sz,
+        "{\"ok\":true,\"schema\":1,\"role\":\"tx\",\"device_name\":\"%s\","
+        "\"fpga\":{\"present\":%s,\"cap_ver\":\"0x%08X\",\"hw_fec\":%s},"
+        "\"standards\":[\"dvbt\"%s%s%s],"
+        "\"freq_mhz\":{\"min\":70,\"max\":6000},\"atten_db\":{\"min\":-89,\"max\":0},\"rf_ports\":[1%s],"
+        "\"bandwidths_mhz\":%s,"
+        "\"dvbt\":{\"bandwidths_mhz\":%s,\"modulations\":[\"QPSK\"%s],"
+        "\"code_rates\":[\"1/2\",\"2/3\",\"3/4\",\"5/6\",\"7/8\"],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"]},"
+        "\"dvbt2\":{\"supported\":%s,\"bandwidths_mhz\":%s,"
+        "\"modulations\":[\"QPSK\",\"16QAM\",\"64QAM\",\"256QAM\"],"
+        "\"code_rates\":[\"1/2\",\"3/5\",\"2/3\",\"3/4\",\"4/5\",\"5/6\"],\"lite_code_rates\":[\"1/3\",\"2/5\"],"
+        "\"guard_intervals\":[\"1/32\",\"1/16\",\"1/8\",\"1/4\"],\"fft_modes\":[\"2K\"],"
+        "\"pilot_patterns\":[0,1,2,3,4,5,7],\"frame_ms\":{\"min\":10,\"max\":250},\"time_interleaving\":true},"
+        "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":%s},"
+        "\"inputs\":{\"rtmp_port\":%d,\"udp_port\":%d,\"tcp_port\":%d,\"websocket\":\"/ws/tx\",\"cards\":\"/api/tx/cards\"},"
+        "\"mux\":{\"services\":%d,\"feed_slots\":[1,2,3],\"feeds\":\"/api/repeater/feeds\"},"
+        "\"output_stream\":{\"path\":\"/stream.ts\",\"max_clients\":%d,\"needs_on_air\":true},"
+        "\"modes\":\"/api/tx/modes\",\"standard\":\"/api/tx/standard\"}",
+        dev_name, have_fpga ? "true" : "false", (unsigned)cap, hw_fec ? "true" : "false",
+        have_t2 ? ",\"dvbt2\"" : "", have_fm ? ",\"fmatv\"" : "", have_am ? ",\"amatv\"" : "", port2 ? ",2" : "", bws,
+        bws, have_v5 ? ",\"16QAM\",\"64QAM\"" : "",
+        have_t2 ? "true" : "false", have_t2 ? bws : "[]", duplex_bw_json(),
+        rtmp, udp, tcp, MUX_MAX_SRC, TAP_MAX_CLIENTS);
+}
+
 // GET /api/repeater/status and the reply of POST /api/repeater/mode
 static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
     pthread_mutex_lock(&d->lock);
@@ -4208,8 +4249,8 @@ static int repeater_status_json(TxDaemon* d, Mux* m, char* out, size_t sz) {
         out_t2_ok && rx_standard_saved(g_tx.fpga) ? "dvbt2" : "dvbt", tx_std_str(g_tx_standard), out_mod, out_rate, out_gi, out_bw, out_bps, out_t2_ok ? "true" : "false",
         netmode ? "true" : "false", NETMODE_HOLD_SEC, nm_rem, nm_age, nm_call, by, end,
         dm, tot, eff_dm, eff_tot, NETMODE_SAFETY_SEC, tot_rem, rx_age, hb_age,
-        MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_aux ? aa : 0, m->default_audio_pid,
-        (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
+        MUX_MAIN_VPID, m->lay_aux ? av : 0, m->lay_link ? MUX_AUX_APID : m->lay_aux ? aa : 0, m->default_audio_pid,
+        m->lay_owner_link ? "link" : (m->lay_aux && m->lay_owner_aux) ? "aux" : "input", m->lay_main ? "true" : "false", m->lay_main_video ? "true" : "false",
         m->lay_main_video ? codec_stream_type_name(in_vtype) : "", m->lay_aux ? codec_stream_type_name(aux_vtype) : "",
         m->aux.enabled ? "true" : "false", org, aux_run ? "true" : "false", m->lay_aux ? "true" : "false", m->aux.port,
         (unsigned long long)m->aux.ep_datagrams, (unsigned long long)m->aux.ep_rtp,
@@ -4567,6 +4608,28 @@ static int rx_daemon_is_running(void) {
     return (rc == 0) ? 1 : 0;
 }
 
+// The radio belongs to one program at a time: this daemon holds the lock while DVB-T is armed, and the FM radio of
+// the AllStar node (package/asl3-node/src/asl_fm.c) holds it while that runs.
+#define RADIO_LOCK "/run/radio.lock"
+static int g_radio_fd = -1;
+
+static int radio_lock(int wait_ms) {  // 1 = it is ours
+    if (g_radio_fd >= 0) return 1;
+    int fd = open(RADIO_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return 1;             // no such directory, as on a PC: nobody to share with
+    for (;; wait_ms -= 100) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) { g_radio_fd = fd; return 1; }
+        if (wait_ms <= 0) break;
+        usleep(100000);
+    }
+    close(fd);
+    return 0;
+}
+
+static void radio_unlock(void) {
+    if (g_radio_fd >= 0) { close(g_radio_fd); g_radio_fd = -1; }
+}
+
 static void sdr_disarm_for_external(TxDaemon* d) {
     pid_t rpid = -1;
     pthread_mutex_lock(&d->lock);
@@ -4578,7 +4641,7 @@ static void sdr_disarm_for_external(TxDaemon* d) {
     d->stop_hold_t = 0.0;
     d->retune_req = 0;
     d->active_tx_callsign[0] = '\0';
-    snprintf(d->status_msg, sizeof(d->status_msg), "SDR Disarmed — External SDR / Raw IQ Bypass");
+    snprintf(d->status_msg, sizeof(d->status_msg), "%s", g_radio_fm ? "Radio in use by the AllStar node (FM)" : "SDR Disarmed — External SDR / Raw IQ Bypass");
     rpid = d->rtmp_pid;
     pthread_mutex_unlock(&d->lock);
 
@@ -4608,11 +4671,16 @@ static void sdr_disarm_for_external(TxDaemon* d) {
     tx_fpga_disable(d->fpga);
     (void)fpga_write_bypass_phys(0x43C40000U, DVBT_TX_MAGIC);
 
-    // One-time RF safety mute before handing exclusive AD9363A control to external SDR software
-    rf_tx_mute();
+    // One-time RF safety mute before handing exclusive AD9363A control to external SDR software. Not when the radio
+    // was handed over before: then this would cut off whoever has it now
+    if (radio_lock(0)) rf_tx_mute();
+    radio_unlock();
 }
 
-static void sdr_arm_dvbt(TxDaemon* d) {
+// 0 = done, -1 = the FM radio of the AllStar node is in use
+static int sdr_arm_dvbt(TxDaemon* d, int wait_ms) {
+    if (!radio_lock(wait_ms)) return -1;
+    g_radio_fm = 0;
     // Always start safely muted with TX core in bypass until keyed
     rf_tx_mute();
     tx_fpga_disable(d->fpga);
@@ -4673,6 +4741,7 @@ static void sdr_arm_dvbt(TxDaemon* d) {
         snprintf(d->status_msg, sizeof(d->status_msg), "TX INHIBITED (muted)");
     }
     pthread_mutex_unlock(&d->lock);
+    return 0;
 }
 
 static void build_sdr_mode_json(TxDaemon* d, char* out, size_t sz) {
@@ -5208,6 +5277,8 @@ static void send_json_ex(int fd, int code, const char* status, const char* extra
 static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
+
+#include "dvbt_asl.h"
 
 // The automatic control claim of whoever started the transmitter lives as long as the transmission.
 // Armed in standby (waiting for a stream, the resting state of a station) is not a transmission:
@@ -6257,8 +6328,9 @@ int main(int argc, char** argv) {
 
     int cli_rf_port = 0;
     int opt;
-    while ((opt = getopt(argc, argv, "p:R:M:f:H:t:c:U:C:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:R:M:f:H:t:c:U:C:Xh")) != -1) {
         switch (opt) {
+            case 'X': g_radio_fm = 1; break;     // the radio is the AllStar node's: start disarmed
             case 'p': port = atoi(optarg); break;
             case 'R': rx_port = atoi(optarg); break;
             case 'c': cli_rf_port = (atoi(optarg) == 2) ? 2 : 1; g_tx_rf_port = cli_rf_port; break;
@@ -6269,7 +6341,7 @@ int main(int argc, char** argv) {
             case 'H': html_path = optarg; break;
             case 't': ts_file = optarg; break;
             default:
-                fprintf(stderr, "Usage: %s [-p 8089] [-R 8088] [-M 80] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-p 8089] [-R 8088] [-M 80] [-f 0x43C40000] [-H tx_standalone.html] [-t test_pattern.ts] [-c 1|2 (TX port)] [-U unkey_idle_ms (2000)] [-C catchup_ms (50, 0 = off)] [-X (leave the radio to the AllStar node)]\n", argv[0]);
                 return 1;
         }
     }
@@ -6279,8 +6351,12 @@ int main(int argc, char** argv) {
     signal(SIGUSR1, on_sigusr1);
     signal(SIGPIPE, SIG_IGN);
 
-    // Always start safely muted!
-    rf_tx_mute();
+    // Always start safely muted! Except when the FM radio of the AllStar node is running already. The wait is for a
+    // daemon before this one that has not quite ended.
+    int radio_ours = radio_lock(g_radio_fm ? 0 : 3000);
+    if (radio_ours) rf_tx_mute();
+    if (!radio_ours) g_radio_fm = 1;
+    if (g_radio_fm) radio_unlock();
 
     TxFpga fpga = {.fd = -1, .regs = NULL, .base = 0};
     if (fpga_base != 0) (void)tx_fpga_open(&fpga, fpga_base);
@@ -6308,6 +6384,14 @@ int main(int argc, char** argv) {
     strcpy(g_tx.source, "udp");
     g_tx.auto_key    = 1; // Boot armed in Auto-Key Standby (RF stays muted at -89 dB / LO off until stream arrives!)
     g_tx.want_run    = (access("/tmp/dvbt_tx_inhibit", F_OK) == 0) ? 0 : 1;
+    if (g_radio_fm) {
+        g_tx.sdr_disarmed = 1;
+        g_tx.auto_key = g_tx.want_run = 0;
+        // both DVB-T cores let the samples of the FM radio through
+        if (!is_pluto_board()) (void)fpga_write_bypass_phys(DVBT_RX_BASE, DVBT_RX_MAGIC);
+        tx_fpga_disable(g_tx.fpga);
+        (void)fpga_write_bypass_phys(0x43C40000U, DVBT_TX_MAGIC);
+    }
     strncpy(g_tx.ts_file, ts_file, sizeof(g_tx.ts_file) - 1);
     load_operator_profile(&g_tx);
     if (!g_tx.rtmp_key[0]) {
@@ -6336,7 +6420,7 @@ int main(int argc, char** argv) {
     g_tx.rx_port     = rx_port;
     g_tx.maia_port   = maia_port;
     g_tx.rtmp_pid    = -1;
-    strcpy(g_tx.status_msg, "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
+    strcpy(g_tx.status_msg, g_radio_fm ? "Radio in use by the AllStar node (FM)" : "Standby (Armed) — waiting for RTMP :1935 / UDP :5000 / TCP :5000...");
 
     mux_init(&g_mux);
     mux_defaults(&g_mux);
@@ -6351,6 +6435,8 @@ int main(int argc, char** argv) {
     {
         pthread_t at;
         if (pthread_create(&at, NULL, mux_aux_ingest_thread, NULL) == 0) pthread_detach(at);
+        // audio of the board's AllStarLink node, on images that have one
+        if (access(asl_bin(), X_OK) == 0 && pthread_create(&at, NULL, asl_audio_thread, NULL) == 0) pthread_detach(at);
     }
     pthread_t net_tid, mod_tid, rtmp_tid, ntp_tid;
     pthread_create(&net_tid, NULL, net_ingest_thread, &g_tx);
@@ -6646,6 +6732,8 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
                 send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
+            } else if (strncmp(path, "/api/asl/", 9) == 0) {
+                if (asl_handle(cfd, method, path, body, client_ip, req_user, req_role)) continue;   // its thread owns cfd now
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/pair/devices") == 0) {
                 if (req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
@@ -6942,8 +7030,9 @@ int main(int argc, char** argv) {
                         char j[512];
                         build_sdr_mode_json(&g_tx, j, sizeof(j));
                         send_json(cfd, j);
+                    } else if (sdr_arm_dvbt(&g_tx, 0) != 0) {
+                        send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"The radio is in use by the AllStar node as its FM radio. Choose DVB-T on the AllStar node page first.\"}");
                     } else {
-                        sdr_arm_dvbt(&g_tx);
                         dvbt_access_log(client_ip, req_user, "admin", "SDR_ARM",
                                         "Re-armed DVB-T TX & restarted DVB-T RX daemon (6.857143 MSPS full-duplex restored)");
                         char j[512];
@@ -7333,6 +7422,10 @@ int main(int argc, char** argv) {
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/modes") == 0) {
                 char j[7168];
                 tx_modes_json(&g_tx, raw_path, j, sizeof(j));
+                send_json(cfd, j);
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/capabilities") == 0) {
+                char j[2048];
+                tx_caps_json(&g_tx, j, sizeof(j));
                 send_json(cfd, j);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/tx/cards") == 0) {
                 char a[4096], j[4200];                      // the test cards on the SD card, with their codec
@@ -7756,7 +7849,7 @@ int main(int argc, char** argv) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required\"}");
                 } else if (!inh && req_role < DVBT_ROLE_ADMIN) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required to clear TX INHIBIT maintenance lockout\"}");
-                } else if (is_disarmed && !inh) {
+                } else if (is_disarmed && !inh && !g_radio_fm) {
                     send_json_ex(cfd, 409, "Conflict", NULL, "{\"ok\":false,\"error\":\"DVB-T services are disarmed (External SDR mode). Re-arm DVB-T services in the Admin panel first.\"}");
                 } else {
                     pthread_mutex_lock(&g_tx.lock);
@@ -7771,6 +7864,8 @@ int main(int argc, char** argv) {
                         if (!g_tx.sdr_disarmed) {
                             snprintf(g_tx.status_msg, sizeof(g_tx.status_msg), "TX INHIBITED (muted)");
                         }
+                    } else if (g_radio_fm) {
+                        (void)unlink("/tmp/dvbt_tx_inhibit");
                     } else if (!g_tx.sdr_disarmed) {
                         (void)unlink("/tmp/dvbt_tx_inhibit");
                         strcpy(g_tx.source, "udp");
@@ -7802,7 +7897,7 @@ int main(int argc, char** argv) {
     pthread_join(net_tid, NULL);
     pthread_join(rtmp_tid, NULL);
     pthread_join(ntp_tid, NULL);
-    rf_tx_mute();
+    if (!g_radio_fm) rf_tx_mute();
     tx_fpga_close(&fpga);
     return 0;
 }
