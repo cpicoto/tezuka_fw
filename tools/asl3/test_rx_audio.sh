@@ -44,13 +44,13 @@ ts() { # <file> <service name> <codec> <sound for rx_audio.py make>
 	timeout 100 "$W/qemu" "$O/target/usr/bin/ffmpeg" -v error -y -f s16le -ar 48000 -ac 1 -i "$W/$f.pcm" -ac 2 -c:a "$codec" -b:a 128k \
 		-metadata service_name="$name" -metadata service_provider=TEST -f mpegts "$W/$f.ts" >> "$W/ff.log" 2>&1
 }
-ts good "AD7NP LibreSDR-3A7F" mp2 1000 6 &
-ts aac  "ad7np_sdr" aac 1000 6 &
+ts good "W1AW LibreSDR-3A7F" mp2 1000 6 &
+ts aac  "w1aw_sdr" aac 1000 6 &
 ts bad  "K7XYZ" mp2 400 6 &
-ts near "AD7NPX" mp2 400 4 &
+ts near "W1AWX" mp2 400 4 &
 ts none "Channel One" mp2 400 4 &
-ts pause "AD7NP" mp2 1000 9 3 6 &
-ts dtmf "AD7NP" mp2 dtmf '*31996' &     # connects node 1996, where a node takes commands from its radio
+ts pause "W1AW" mp2 1000 9 3 6 &
+ts dtmf "W1AW" mp2 dtmf '*31996' &     # connects node 1996, where a node takes commands from its radio
 wait
 for f in good aac bad near none pause dtmf; do [ -s "$W/$f.ts" ] || { echo "ERROR no $f.ts, see $W/ff.log" >&2; exit 2; }; done
 cat "$W/good.ts" "$W/bad.ts" > "$W/switch.ts"
@@ -60,10 +60,10 @@ printf "NODE=1995\nIAX_PORT=$IA\n$base" > "$A"
 expect "without the setting nothing goes to AllStar" "$(node a check)" 'DVB-T to AllStar off$'
 printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_RX_AUDIO=all\n" > "$A"
 expect "there is no setting that lets everybody pass" "$(node a check)" 'must be off, list or api'
-printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_RX_AUDIO=list\nDVBT_RX_ALLOW=W1AW;AD7NP\n" > "$A"
+printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_RX_AUDIO=list\nDVBT_RX_ALLOW=N0XYZ;W1AW\n" > "$A"
 expect "a list with other characters is refused" "$(node a check)" 'must be callsigns'
-printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_RX_AUDIO=list\nDVBT_RX_ALLOW=w1aw,ad7np\n" > "$A"
-[ "$PART" != api ] || printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_AUDIO=yes\nDVBT_RX_AUDIO=api\nDVBT_RX_ALLOW=AD7NP\n" > "$A"
+printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_RX_AUDIO=list\nDVBT_RX_ALLOW=w1aw,w1aw\n" > "$A"
+[ "$PART" != api ] || printf "NODE=1995\nIAX_PORT=$IA\n${base}DVBT_AUDIO=yes\nDVBT_RX_AUDIO=api\nDVBT_RX_ALLOW=W1AW\n" > "$A"
 printf "NODE=1996\nIAX_PORT=$IB\n${base}DVBT_AUDIO=yes\n" > "$W/b/conf/node.conf"
 printf "[nodes](+)\n1996 = radio@127.0.0.1:$IB/1996,127.0.0.1\n" > "$W/a/conf/rpt.local.conf"
 printf "[nodes](+)\n1995 = radio@127.0.0.1:$IA/1995,127.0.0.1\n" > "$W/b/conf/rpt.local.conf"
@@ -107,14 +107,14 @@ closed "a signal that names no callsign" "$(hear 5 none 3 'node a json status > 
 is "the status says that" "$(cat "$W/seen")" "j['rx_audio']['state'] == 'no_callsign' and j['rx_audio']['station'] == 'Channel One'"
 r=$(hear 14 switch)
 is "another station takes over: the first is heard, the second never" "$r" "j['heard'].get('1000', 0) > 4 and set(j['tones']) == {'1000'} and '400' not in j['heard'] and j['last_in'] < 8"
-r=$(hear 8 good 3 'printf "DVBT_RX_ALLOW=W1AW\n" | node a json set')
+r=$(hear 8 good 3 'printf "DVBT_RX_ALLOW=N0XYZ\n" | node a json set')
 is "taken off the list while talking: silent within a second" "$r" "2 < j['last_in'] < 4.5 and j['in'] > 50"
 linked; check "and the links stay up" $?
 closed "and it stays so" "$(hear 7 good)"
 printf 'DVBT_RX_ALLOW=\n' | node a json set > /dev/null
 closed "an empty list" "$(hear 7 good)"
-expect "a lease is refused while the list decides" "$(node a json allow AD7NP 30)" 'do not leave this to a program'
-printf 'DVBT_RX_ALLOW=AD7NP\n' | node a json set > /dev/null
+expect "a lease is refused while the list decides" "$(node a json allow W1AW 30)" 'do not leave this to a program'
+printf 'DVBT_RX_ALLOW=W1AW\n' | node a json set > /dev/null
 old=$(rxpid); r=$(hear 8 good 2 "kill -9 $old")
 is "the program is killed: nothing more goes in until it runs again" "$r" "j['in'] > 10"
 back() { [ -n "$(rxpid)" ] && [ "$(rxpid)" != "$old" ]; }
@@ -125,29 +125,29 @@ if [ "$PART" != list ]; then
 
 # -------------------------------------------------------------- a program decides
 if [ "$PART" = both ]; then
-	printf 'DVBT_RX_AUDIO=api\nDVBT_RX_ALLOW=AD7NP\n' | node a json set > /dev/null
+	printf 'DVBT_RX_AUDIO=api\nDVBT_RX_ALLOW=W1AW\n' | node a json set > /dev/null
 	node a restart; until_ok 90 up a; node a cli rpt cmd 1995 ilink 3 1996 > /dev/null
 	until_ok 30 linked; check "the node runs with a program in charge" $?
 	sleep 6
 fi
 closed "nobody allowed it, though it is on the list" "$(hear 7 good)"
-r=$(hear 9 good 2 'node a json allow ad7np 3 > $W/lease; node a json status > $W/seen')
-is "a lease lets it pass" "$(cat "$W/lease")" "j['ok'] and j['new'] and j['callsign'] == 'AD7NP'"
+r=$(hear 9 good 2 'node a json allow w1aw 3 > $W/lease; node a json status > $W/seen')
+is "a lease lets it pass" "$(cat "$W/lease")" "j['ok'] and j['new'] and j['callsign'] == 'W1AW'"
 is "from then until it runs out" "$r" "2 <= j['first_in'] and j['last_in'] - j['first_in'] < 3.6 and j['heard'].get('1000', 0) > 1.5"
 is "with DVBT_AUDIO=yes too, viewers do not get the station's own sound a second time" "$r" "j['back'].get('1000', 0) < 10"
 is "the status shows the time left" "$(cat "$W/seen")" "j['rx_audio']['mode'] == 'api' and 0 <= j['rx_audio']['lease_s'] <= 3"
 node a json allow K7XYZ 60 > /dev/null
 closed "a lease for somebody else" "$(hear 7 good)"
-r=$(hear 14 switch 1 'node a json allow AD7NP 60 > /dev/null')
+r=$(hear 14 switch 1 'node a json allow W1AW 60 > /dev/null')
 is "the lease does not pass on to the next station" "$r" "j['heard'].get('1000', 0) > 3 and set(j['tones']) == {'1000'} and j['last_in'] < 8"
-expect "a renewal is not a new permission" "$(node a json allow AD7NP 60)" '"new":false'
-r=$(hear 8 good 3 'node a json allow AD7NP 0 > /dev/null')
+expect "a renewal is not a new permission" "$(node a json allow W1AW 60)" '"new":false'
+r=$(hear 8 good 3 'node a json allow W1AW 0 > /dev/null')
 is "ended by the program while talking: silent within a second" "$r" "2 < j['last_in'] < 4.5"
-expect "wrong times are refused" "$(node a json allow AD7NP 301; node a json allow AD7NP -1; node a json allow 'AD7NP K7XYZ' 5)" 'false.*'
-[ "$(node a json allow AD7NP 301; node a json allow 'AD7NP K7XYZ' 5)" = "$(printf '%s\n%s' '{"ok":false,"error":"The time must be 0 to 300 seconds."}' '{"ok":false,"error":"Specify the callsign."}')" ]; check "a wrong callsign too" $?
+expect "wrong times are refused" "$(node a json allow W1AW 301; node a json allow W1AW -1; node a json allow 'W1AW K7XYZ' 5)" 'false.*'
+[ "$(node a json allow W1AW 301; node a json allow 'W1AW K7XYZ' 5)" = "$(printf '%s\n%s' '{"ok":false,"error":"The time must be 0 to 300 seconds."}' '{"ok":false,"error":"Specify the callsign."}')" ]; check "a wrong callsign too" $?
 
 # ------------------------------------------------------------- tones, quiet, off
-node a json allow AD7NP 200 > /dev/null
+node a json allow W1AW 200 > /dev/null
 r=$(hear 12 pause)
 is "a pause releases the node" "$r" "1.5 <= j['pause'] <= 2.5"
 node a cli rpt cmd 1995 ilink 11 1996 > /dev/null; sleep 4

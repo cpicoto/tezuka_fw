@@ -107,7 +107,7 @@ static int allowed(void) {
     return 0;
 }
 
-// "AD7NP LibreSDR-3A7F", "AD7NP_SDR", "ad7np-sdr": AD7NP. Something that is no callsign gives nothing.
+// "W1AW LibreSDR-3A7F", "W1AW_SDR", "w1aw-sdr": W1AW. Something that is no callsign gives nothing.
 static void set_station(const char* name) {
     snprintf(station, sizeof(station), "%s", name);
     size_t n = strcspn(name, " ");

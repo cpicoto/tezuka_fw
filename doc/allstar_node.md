@@ -99,7 +99,7 @@ without the audio-redirect flag must never go out over IAX.
 
 **Who is it?** The board takes the callsign from the received signal: the first
 word of the service name, without a final `-SDR` or `_SDR`, in capital or small
-letters. `AD7NP`, `ad7np_sdr` and `AD7NP LibreSDR-3A7F` are all AD7NP. These
+letters. `W1AW`, `w1aw_sdr` and `W1AW LibreSDR-3A7F` are all W1AW. These
 boards send their callsign there; for another transmitter, set its service name.
 
 - A signal that names no callsign never goes to AllStar, in any setting.

@@ -114,8 +114,8 @@ int main(int argc, char** argv) {
     CHECK(!sent, "packets of other streams sent: %d", sent);
     cc_aud = 0; sound(0x102, 9);
     CHECK(sent == 8 && got_codec == ASL_RX_MPEG && !got_name[0], "%d packets, codec %d, name '%s'", sent, got_codec, got_name);
-    sdt(1, "AD7NP LibreSDR-3A7F"); sound(0x102, 5);
-    CHECK(!strcmp(got_name, "AD7NP LibreSDR-3A7F"), "name '%s'", got_name);
+    sdt(1, "W1AW LibreSDR-3A7F"); sound(0x102, 5);
+    CHECK(!strcmp(got_name, "W1AW LibreSDR-3A7F"), "name '%s'", got_name);
     static const struct { int type, pid, type2, want, codec; } S[] = {
         {0x0F, 0x102, 3, 0x102, ASL_RX_AAC}, {0x11, 0x102, 3, 0x102, ASL_RX_LATM}, {6, 0x102, 3, 0x102, ASL_RX_AC3}, {0x81, 0x102, 3, 0x102, ASL_RX_AC3},
         {3, 0x645, 4, 0x103, ASL_RX_MPEG},       // a repeater's AllStar sound is passed over
@@ -132,29 +132,29 @@ int main(int argc, char** argv) {
     CHECK(!sent, "PID 0x645 as the only sound: %d packets sent", sent);
 
     // whose name: every sign of another signal clears it until the next SDT
-    start("AD7NP_SDR"); sound(0x102, 12); asl_rx_flush(&t, 0);
-    CHECK(named_pkts >= 12 && !strcmp(got_name, "AD7NP_SDR") && !got_fresh, "steady: %d packets, '%s'", named_pkts, got_name);
-    start("AD7NP"); asl_rx_flush(&t, 0); named_pkts = 0; cc_aud += 3; sound(0x102, 40);
+    start("W1AW_SDR"); sound(0x102, 12); asl_rx_flush(&t, 0);
+    CHECK(named_pkts >= 12 && !strcmp(got_name, "W1AW_SDR") && !got_fresh, "steady: %d packets, '%s'", named_pkts, got_name);
+    start("W1AW"); asl_rx_flush(&t, 0); named_pkts = 0; cc_aud += 3; sound(0x102, 40);
     CHECK(!named_pkts, "packets missing: %d with the old name", named_pkts);
-    sdt(1, "AD7NP"); sound(0x102, 8);
-    CHECK(named_pkts && !strcmp(got_name, "AD7NP"), "and again after an SDT");
+    sdt(1, "W1AW"); sound(0x102, 8);
+    CHECK(named_pkts && !strcmp(got_name, "W1AW"), "and again after an SDT");
     for (int back = 0; back < 2; back++) {
-        start("AD7NP"); while (cc_aud % 4) sound(0x102, 1);
+        start("W1AW"); while (cc_aud % 4) sound(0x102, 1);
         asl_rx_flush(&t, 0); named_pkts = 0; clock90 += back ? -90000 : 5 * 90000; sound(0x102, 40);
         CHECK(!named_pkts, "clock jump %d: %d with the old name", back, named_pkts);
     }
-    start("AD7NP"); asl_rx_lost(&t); named_pkts = 0; pat(1); pmt(1, 3, 0x102, 0x0F, 0x103); sound(0x102, 40);
+    start("W1AW"); asl_rx_lost(&t); named_pkts = 0; pat(1); pmt(1, 3, 0x102, 0x0F, 0x103); sound(0x102, 40);
     CHECK(!named_pkts, "lock lost: %d with the old name", named_pkts);
-    start("AD7NP"); pat(2); asl_rx_flush(&t, 0); named_pkts = 0; pmt(2, 3, 0x102, 0x0F, 0x103); sound(0x102, 40);
+    start("W1AW"); pat(2); asl_rx_flush(&t, 0); named_pkts = 0; pmt(2, 3, 0x102, 0x0F, 0x103); sound(0x102, 40);
     CHECK(!named_pkts, "other program: %d with the old name", named_pkts);
-    start("AD7NP"); pmt(1, 0x0F, 0x102, 3, 0x103); named_pkts = 0; sound(0x102, 40);
+    start("W1AW"); pmt(1, 0x0F, 0x102, 3, 0x103); named_pkts = 0; sound(0x102, 40);
     CHECK(!named_pkts, "other codec: %d with the old name", named_pkts);
-    start("AD7NP"); sdt(1, "K7XYZ"); named_pkts = 0; got_name[0] = 0; sound(0x102, 8);
+    start("W1AW"); sdt(1, "K7XYZ"); named_pkts = 0; got_name[0] = 0; sound(0x102, 8);
     CHECK(!strcmp(got_name, "K7XYZ"), "new name at once: '%s'", got_name);
-    start("AD7NP"); sdt(1, ""); sound(0x102, 8);
+    start("W1AW"); sdt(1, ""); sound(0x102, 8);
     CHECK(!got_name[0], "a name that became empty: '%s'", got_name);
-    start("AD7NP"); sdt(5, "K7XYZ"); sound(0x102, 8);
-    CHECK(!strcmp(got_name, "AD7NP"), "another program's name: '%s'", got_name);
+    start("W1AW"); sdt(5, "K7XYZ"); sound(0x102, 8);
+    CHECK(!strcmp(got_name, "W1AW"), "another program's name: '%s'", got_name);
     start(""); sound(0x102, 8);
     CHECK(!got_name[0], "no name");
     start("A\"B\\C"); sound(0x102, 8);
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
     for (int how = 0; how < 3; how++) {
         uint8_t s[SI_MAX_SECTION], p[8][188];
         start("");
-        int k = si_section_to_ts(s, sdt_make(s, 1, "AD7NP"), 0x11, &cc_sdt, p, 8);
+        int k = si_section_to_ts(s, sdt_make(s, 1, "W1AW"), 0x11, &cc_sdt, p, 8);
         CHECK(k == 3, "%d packets", k);
         if (how == 0) p[1][100] ^= 1;
         for (int i = 0; i < k; i++) {
