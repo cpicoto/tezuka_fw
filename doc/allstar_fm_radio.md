@@ -5,8 +5,8 @@ voice radio, on 70 cm or 2 m. The board is then an FM repeater or a simplex
 station with AllStar behind it, and there is **no DVB-T** until the setting is
 changed back.
 
-> **State: tested in emulation only.** No board has run this and nothing has
-> been transmitted. See "Not tested" below before you connect an antenna.
+> **State: runs on a PlutoSky R2, which registers and listens.** Everything else
+> is tested in emulation only: nothing has been received or transmitted on the air. See "Not tested" below before you connect an antenna.
 
 ## Why not next to DVB-T
 
@@ -124,12 +124,12 @@ chip.
 
 ## Not tested
 
-- The real driver and chip: whether they accept every setting, and how long
-  the transmitter takes to start.
+- Transmitting with the real driver and chip, and how long the transmitter takes
+  to start.
 - Sensitivity, the squelch on a real band, and strong signals near the channel.
 - How clean the transmitted signal is.
-- CPU load on the board. The page shows it: `cpu_pct` in the status, for the
-  receiver alone.
+- CPU load while transmitting. The receiver alone takes about half of one core of
+  a PlutoSky R2 (`cpu_pct` in the status).
 - The change of radio while DVB-T is on the air: it is refused, but the
   test daemon cannot go on the air to show it.
 
