@@ -384,6 +384,40 @@ restart (`/boot/dvbt/rx_auto`).
 
 **Older firmware** answers 404 to the two switch calls. Treat such a board as DVB-T only.
 
+## Stopping the transmitter
+
+`POST /api/tx/stop` with `{}`, on the transmitter's port: 8089 for HTTP, 8489 for HTTPS. It needs the operator or admin
+role, and works while another controller holds the board.
+
+It mutes the transmitter at once and ends netmode and a pre-key. The board stays armed for the network input, also after
+a test card. **The input that is running does not key it again:** `stop_hold` in `GET /api/tx/status` is `true` until
+
+- the input has paused for `latency.unkey_idle_ms` (2000 by default), or its TCP or RTMP connection has closed. A remote
+  receiver that may key counts as input too. The next input then keys the transmitter;
+- `POST /api/tx/start` or netmode, which transmit with the running input;
+- TX INHIBIT is set. Clearing it has no hold: a running input keys the transmitter right away.
+
+So late packets of an encoder that is still closing do not put the board back on the air. With nothing running, a stop
+holds nothing, and `stop_hold` stays `false`.
+
+The reply is the one of `GET /api/tx/status`, made before the transmission has been closed: it can still have
+`"on_air":true` and an old `unkey_reason`. `stop_hold` is already right in it. Read the status again a moment later:
+
+| Field | In the reply to the stop | 0.3 s later | After the input has ended |
+|---|---|---|---|
+| `on_air` | `true` | `false` | `false` |
+| `stop_hold` | `true` | `true` | `false` |
+| `armed` | `false` | `true` | `true` |
+| `session.unkey_reason` | empty | `stop` | `stop` |
+
+- **`armed` is `true` during the hold.** To know whether an input would key the board, check that `armed` is `true` and
+  `stop_hold` is `false`.
+- A second stop does no harm: the hold goes on, and `unkey_reason` stays `stop`. The 2 s without input count again from it.
+- While TX INHIBIT is on, or the board is disarmed for other SDR programs, a stop changes nothing on the air. `stop_hold` is
+  `false`, and the reply still has `"ok":true`.
+- The field is named `stop_hold`. There is no `stopping`. Firmware up to v0.3.24-dvbt.11 has no hold and no such field: there,
+  end the input before the stop, or it can key the board again.
+
 ## Why the transmitter stopped
 
 `session.unkey_reason` in `/api/tx/status` (also `latency.unkey_reason`):
@@ -397,11 +431,11 @@ restart (`/boot/dvbt/rx_auto`).
 | `eof`, `idle` | the video stream ended or paused |
 | `stop`, `inhibit`, `disarm`, `dma_error` | as named |
 | `restart` | keyed again at once with other settings: a new mode, or the multiplexer switched on or off. The board itself did not restart |
+| `no_freq` | no valid transmit frequency is set |
+| `none` | the board has not transmitted since it started |
 
-`POST /api/tx/stop` takes the transmitter off the air and leaves the board armed, but not for the input that is running:
-`stop_hold` is `true` in `/api/tx/status` until that input has ended or paused for `latency.unkey_idle_ms` (2 s). The next
-input then keys the transmitter again. `POST /api/tx/start` and netmode end the hold at once. Clearing TX INHIBIT has no
-hold: a running input keys the transmitter right away.
+While the board is on the air, `session.unkey_reason` is empty and `latency.unkey_reason` still has the reason of the
+transmission before. A normal stop is `stop`, never `restart`.
 
 The built-in test card and `file:/boot/dvbt/test_*.ts` are played at the speed they were made for. If the card does not
 fit the mode, the board takes the largest `<name>_<kbit/s>k.ts` next to it that fits. If there is none, it does not
