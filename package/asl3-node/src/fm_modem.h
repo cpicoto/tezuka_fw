@@ -16,6 +16,9 @@
 // test tone is at -6.4 dB. Speech never deviates more than FM_LIMIT of the rated 5 (2.5) kHz.
 #ifndef FM_MODEM_H
 #define FM_MODEM_H
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -31,6 +34,7 @@
 #define FM_DELAY     3                 // blocks the sound waits for the squelch
 
 #define FM_PI        3.14159265358979f
+#define FM_PIECE     960               // samples taken at a time: they stay in the first-level cache
 #define N384         (FM_BLOCK / 8)
 #define N48          (N384 / 8)        // 960
 #define T1           48                // taps
@@ -71,6 +75,40 @@ static inline float fm_dot(const float* a, const float* b, int n) {
     return s;
 }
 
+// Copies a piece out of the DMA block. That memory is not cached: read sample by sample it takes longer than real
+// time on the Cortex-A9, in bursts of 64 bytes it does not matter.
+static inline void fm_fetch(int16_t* to, const int16_t* from) {
+#ifdef __ARM_NEON
+    int n = FM_PIECE * 4 / 64;
+    __asm__ volatile("1: vldmia %1!, {d0-d7}\n\tvstmia %0!, {d0-d7}\n\tsubs %2, %2, #1\n\tbne 1b"
+                     : "+r"(to), "+r"(from), "+r"(n) : : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
+#else
+    memcpy(to, from, FM_PIECE * 4);
+#endif
+}
+
+// The complex filter of the first stage: (x + jy) with the taps (hr + j hi)
+static inline void fm_dot2(const float* hr, const float* hi, const float* x, const float* y, float* re, float* im) {
+#ifdef __ARM_NEON
+    float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
+    for (int i = 0; i < T1; i += 4) {
+        float32x4_t r = vld1q_f32(hr + i), m = vld1q_f32(hi + i), u = vld1q_f32(x + i), v = vld1q_f32(y + i);
+        a = vmlaq_f32(a, r, u);
+        b = vmlaq_f32(b, m, v);
+        c = vmlaq_f32(c, r, v);
+        d = vmlaq_f32(d, m, u);
+    }
+    a = vsubq_f32(a, b);
+    c = vaddq_f32(c, d);
+    float32x2_t s = vpadd_f32(vadd_f32(vget_low_f32(a), vget_high_f32(a)), vadd_f32(vget_low_f32(c), vget_high_f32(c)));
+    *re = vget_lane_f32(s, 0);
+    *im = vget_lane_f32(s, 1);
+#else
+    *re = fm_dot(hr, x, T1) - fm_dot(hi, y, T1);
+    *im = fm_dot(hr, y, T1) + fm_dot(hi, x, T1);
+#endif
+}
+
 // buf holds taps - 1 old samples and then n new ones; the filters are symmetric
 static void fm_decimate(const float* h, int taps, int by, float* buf, int n, float* out) {
     for (int i = 0; i < n / by; i++) out[i] = fm_dot(h, buf + i * by + by - 1, taps);
@@ -106,7 +144,7 @@ typedef struct {
     float noise_ref;                   // noise power of an empty channel, dB
     // filters and what they remember
     float h1r[T1], h1i[T1], h2[T2], h3[T3], hn[T3], h4[T4], h5[T5], hv[TV];
-    float b1i[T1 + FM_BLOCK], b1q[T1 + FM_BLOCK], b2i[T2 + N384], b2q[T2 + N384], b3i[T3 + N48], b3q[T3 + N48];
+    float b1i[T1 + FM_PIECE], b1q[T1 + FM_PIECE], b2i[T2 + N384], b2q[T2 + N384], b3i[T3 + N48], b3q[T3 + N48];
     float bn[T3 + N48], b4[T4 + N48], b5[T5 + FM_VOICE], bv[TV + FM_VOICE];
     float pi, pq, de_a, de_g, de_y;
     // CTCSS
@@ -161,15 +199,19 @@ static float fm_tone_share(const FmRx* r) {
 // Takes 20 ms of samples (12 bits in 16, I and Q in turn). Returns 1 when somebody is received; pcm is then his sound.
 static int fm_rx_block(FmRx* r, const int16_t* iq, int16_t* pcm) {
     static float c[N48], d[N48], f[N48], n[N48], v[FM_VOICE], t[FM_VOICE / 8];
-    for (int i = 0; i < FM_BLOCK; i++) { r->b1i[T1 - 1 + i] = iq[2 * i]; r->b1q[T1 - 1 + i] = iq[2 * i + 1]; }
-    for (int i = 0; i < N384; i++) {           // complex taps bring the channel to 0 Hz; the sign is the rest of the shift
-        const float *x = r->b1i + 8 * i + 7, *y = r->b1q + 8 * i + 7;
-        float re = fm_dot(r->h1r, x, T1) - fm_dot(r->h1i, y, T1), im = fm_dot(r->h1r, y, T1) + fm_dot(r->h1i, x, T1);
-        r->b2i[T2 - 1 + i] = i & 1 ? -re : re;
-        r->b2q[T2 - 1 + i] = i & 1 ? -im : im;
+    for (int at = 0; at < FM_BLOCK; at += FM_PIECE) {
+        static int16_t w[2 * FM_PIECE];
+        fm_fetch(w, iq + 2 * at);
+        for (int i = 0; i < FM_PIECE; i++) { r->b1i[T1 - 1 + i] = w[2 * i]; r->b1q[T1 - 1 + i] = w[2 * i + 1]; }
+        for (int i = 0; i < FM_PIECE / 8; i++) {   // complex taps bring the channel to 0 Hz; the sign is the rest of the shift
+            float re, im;
+            fm_dot2(r->h1r, r->h1i, r->b1i + 8 * i + 7, r->b1q + 8 * i + 7, &re, &im);
+            r->b2i[T2 - 1 + at / 8 + i] = i & 1 ? -re : re;
+            r->b2q[T2 - 1 + at / 8 + i] = i & 1 ? -im : im;
+        }
+        memmove(r->b1i, r->b1i + FM_PIECE, (T1 - 1) * sizeof(float));
+        memmove(r->b1q, r->b1q + FM_PIECE, (T1 - 1) * sizeof(float));
     }
-    memmove(r->b1i, r->b1i + FM_BLOCK, (T1 - 1) * sizeof(float));
-    memmove(r->b1q, r->b1q + FM_BLOCK, (T1 - 1) * sizeof(float));
     fm_decimate(r->h2, T2, 8, r->b2i, N384, r->b3i + T3 - 1);
     fm_decimate(r->h2, T2, 8, r->b2q, N384, r->b3q + T3 - 1);
     fm_decimate(r->h3, T3, 1, r->b3i, N48, c);
