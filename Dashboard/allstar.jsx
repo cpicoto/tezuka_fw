@@ -51,7 +51,7 @@ const ASL_TESTS = [
   ['id', 'Send the callsign', 'The node sends its callsign in Morse.'],
   ['status', 'Say the status', 'The node says its number and its links.'],
   ['tone', 'Test tone, 10 s', 'A 1000 Hz tone for 10 seconds.'],
-  ['parrot', 'Parrot', 'Now transmit from another radio: the node plays that back once.'],
+  ['parrot', 'Parrot', 'Now talk to the node, by radio or from an app: it plays that back once.'],
 ];
 const aslPublic = (n) => /^[2-9]\d{3,5}$|^1\d{4,5}$/.test(n);
 
@@ -108,7 +108,7 @@ function AslTests({ st, fm, busy, act }) {
           <button key={action} className="btn sm ghost" disabled={!!busy || !st.ready || !!mute} onClick={() => act('t' + action, 'test', { action }, () => text)}>{busy === 't' + action ? 'Wait…' : label}</button>
         ))}
       </div>
-      <span className="field-hint" style={{ display: 'block', marginTop: 12 }}>{mute || (fm ? `Each button transmits on ${fm.tx_mhz} MHz.` : 'You hear them in the AllStar sound on DVB-T.')}</span>
+      <span className="field-hint" style={{ display: 'block', marginTop: 12 }}>{mute || (fm ? `Each button transmits on ${fm.tx_mhz} MHz.` : `You hear them ${[st.voice && st.voice.enabled && 'in a connected app', st.dvbt_audio && 'in the AllStar sound on DVB-T'].filter(Boolean).join(' and ')}.`)}</span>
     </Card>
   );
 }
@@ -161,7 +161,7 @@ function AslLevels({ fm }) {
 
 function AslSettings({ onSaved }) {
   const [saved, setSaved] = useAS(null);
-  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '', radio: 'dvbt', timezone: 'UTC0' });
+  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '', app_voice: false, radio: 'dvbt', timezone: 'UTC0' });
   const [pw, setPw] = useAS('');
   const [dropPw, setDropPw] = useAS(false);
   const [busy, setBusy] = useAS(false);
@@ -169,7 +169,7 @@ function AslSettings({ onSaved }) {
   const load = async () => {
     const j = await aslApi('config');
     setSaved(j);
-    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow, radio: j.radio, timezone: j.timezone, ...Object.fromEntries(ASL_FM.map((k) => [k, j[k]])) });
+    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow, app_voice: j.app_voice, radio: j.radio, timezone: j.timezone, ...Object.fromEntries(ASL_FM.map((k) => [k, j[k]])) });
     setPw(''); setDropPw(false);
   };
   useAEf(() => { load().catch((e) => setMsg({ bad: true, text: e.message })); }, []);
@@ -178,7 +178,7 @@ function AslSettings({ onSaved }) {
     e.preventDefault();
     setBusy(true); setMsg(null);
     try {
-      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase(), radio: f.radio, timezone: f.timezone };
+      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase(), app_voice: f.app_voice, radio: f.radio, timezone: f.timezone };
       if (f.radio === 'fm') {
         ASL_FM.forEach((k) => { body[k] = typeof f[k] === 'string' ? f[k].trim() : f[k]; });
         if (f.fm_mode === 'simplex') body.fm_tx_mhz = '';     // the one frequency
@@ -228,6 +228,9 @@ function AslSettings({ onSaved }) {
           <Select value={f.radio} onChange={(v) => setF({ ...f, radio: v })} options={[{ v: 'dvbt', l: 'DVB-T' }, { v: 'fm', l: 'FM voice, 70 cm or 2 m' }]} />
         </Field>
         {f.radio === 'fm' ? <AslFmFields f={f} setF={setF} /> : (<>
+        <Field label="Talk from a paired app" hint="A program such as WW7ATS on Windows, paired with this board, becomes a microphone and loudspeaker of the node. The radio stays with DVB-T.">
+          <Toggle on={f.app_voice} onChange={(v) => setF({ ...f, app_voice: v })} labels={['No', 'Yes']} />
+        </Field>
         <Field label="Send the node's sound on DVB-T" hint="Viewers hear the linked nodes as the AllStar sound (PID 0x645) while the transmitter is on. It never switches the transmitter on.">
           <Toggle on={f.dvbt_audio} onChange={(v) => setF({ ...f, dvbt_audio: v })} labels={['No', 'Yes']} />
         </Field>
@@ -294,6 +297,8 @@ function AllStarPage() {
   const sound = !st.dvbt_audio ? 'Off' : !st.ready ? '–' : !st.audio_arrives ? 'Not arriving at the transmitter' : !st.mux_enabled ? 'Ready, but the multiplexer is off' : 'On while transmitting';
   const rx = st.rx_audio || { mode: 'off' };
   const toStar = rx.mode === 'off' ? 'Off' : !st.ready ? '–' : (ASL_RX_STATES[rx.state] || (() => '–'))(rx);
+  const voice = st.voice || {};
+  const apps = !voice.enabled ? 'Off' : !st.ready ? '–' : voice.talker ? `${voice.talker} talks` : voice.open ? `${voice.open} connected` : 'On, none connected';
   const fm = st.radio === 'fm' && (st.fm || { state: 'off' });
   const heard = fm && ['receiving', 'both', 'no_tone'].includes(fm.state);
   const power = (action, label, text) => (
@@ -326,6 +331,7 @@ function AllStarPage() {
               <>
                 <div className="ro"><span>Sound on DVB-T</span><b>{sound}</b></div>
                 <div className="ro"><span>DVB-T to AllStar</span><b>{toStar}</b></div>
+                <div className="ro"><span>Voice of apps</span><b>{apps}</b></div>
               </>
             )}
             <div className="ro"><span>Links</span><b>{st.ready ? `${st.links.length}${others > 0 ? `, and ${others} more nodes behind them` : ''}` : '–'}</b></div>
@@ -342,7 +348,7 @@ function AllStarPage() {
       </Card>
 
       <div className="span-7 tile-stack">
-        {st.running && (fm || st.dvbt_audio) && <AslTests st={st} fm={fm} busy={busy} act={act} />}
+        {st.running && (fm || st.dvbt_audio || voice.enabled) && <AslTests st={st} fm={fm} busy={busy} act={act} />}
         {fm && <AslLevels fm={fm} />}
         <Card title="Connect">
           <form onSubmit={connect} style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>

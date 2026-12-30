@@ -35,6 +35,10 @@ CALLSIGN=N0CALL
 #DVBT_RX_AUDIO=off
 #DVBT_RX_ALLOW=N0CALL, N1CALL
 
+# yes: paired programs such as WW7ATS may talk and listen through this node, over
+# the network (UDP port 15650), while RADIO is dvbt. See doc/allstar_voice.md.
+#APP_VOICE=no
+
 # Address the link port listens on: 127.0.0.1 keeps the node off the network.
 #IAX_BIND=0.0.0.0
 

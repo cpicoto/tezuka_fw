@@ -22,10 +22,13 @@
 # takes what the node transmits to dvbt_tx_daemon. With DVBT_RX_AUDIO=list or api
 # asl_dvbt_rx takes received DVB-T sound to the node, of allowed callsigns only.
 #
+# With APP_VOICE=yes paired programs talk and listen through asl_voice
+# (doc/allstar_voice.md), which then stands between the node and those two.
+#
 # With RADIO=fm the node's radio is the board's radio chip itself, as an FM voice
 # radio (asl_fm), and there is no DVB-T.
 #
-# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX, ASL_FM and ASL_AUDIO_PORT are
+# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX, ASL_VOICE, ASL_FM and ASL_AUDIO_PORT are
 # for the tests (tools/asl3).
 
 ROOT="${ASL_ROOT:-}"
@@ -34,6 +37,7 @@ RUN="${ASL_RUN:-/run/asl3}"
 AST="${ASL_AST:-/usr/sbin/asterisk}"
 BRIDGE="${ASL_BRIDGE:-/usr/sbin/asl_dvbt_bridge}"
 RXPROG="${ASL_RX:-/usr/sbin/asl_dvbt_rx}"
+VOICEPROG="${ASL_VOICE:-/usr/sbin/asl_voice}"
 FMPROG="${ASL_FM:-/usr/sbin/asl_fm}"
 # On 127.0.0.1: the DVB-T daemon's port for the node's audio, the node's and the
 # bridge's port of the USRP channel, and asl_dvbt_rx's port for received sound.
@@ -129,7 +133,7 @@ read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
 	STATS=no; DVBT_AUDIO=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
-	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
+	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; APP_VOICE=no; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line#"$BOM"}; line=${line%"$CR"}
 		line=${line#"${line%%[! 	]*}"}
@@ -149,6 +153,7 @@ read_settings() {
 		DVBT_AUDIO) DVBT_AUDIO=$val ;;
 		DVBT_RX_AUDIO) DVBT_RX_AUDIO=$val ;;
 		DVBT_RX_ALLOW) DVBT_RX_ALLOW=$val ;;
+		APP_VOICE) APP_VOICE=$val ;;
 		LOOKUP) LOOKUP=$val ;;
 		REGISTRAR) REGISTRAR=$val ;;
 		RADIO) RADIO=$val ;;
@@ -195,6 +200,7 @@ read_settings() {
 	case "$IAX_BIND" in ''|*[!0-9.]*) err "IAX_BIND must be an IPv4 address" ;; esac
 	case "$STATS" in yes|no) ;; *) err "STATS must be yes or no" ;; esac
 	case "$DVBT_AUDIO" in yes|no) ;; *) err "DVBT_AUDIO must be yes or no" ;; esac
+	case "$APP_VOICE" in yes|no) ;; *) err "APP_VOICE must be yes or no" ;; esac
 	case "$DVBT_RX_AUDIO" in off|list|api) ;; *) err "DVBT_RX_AUDIO must be off, list or api" ;; esac
 	case "$DVBT_RX_ALLOW" in
 	*[!A-Za-z0-9/,\ -]*) err "DVBT_RX_ALLOW must be callsigns with spaces or commas between them" ;;
@@ -288,11 +294,11 @@ EOF
 		"$SHARE/manager.conf" "$ETC/" || return 1
 
 	channel=Local/pseudo
-	rm -f "$ETC/dvbt_rx.lease" "$RUN/run/dvbt_rx.status"
+	rm -f "$ETC/dvbt_rx.lease" "$RUN/run/dvbt_rx.status" "$RUN/run/voice.status" "$RUN/run/voice.sock"
 	write_rx_conf || return 1
 	rm -f "$ETC/fm.conf" "$ETC/fm.status"
 	[ "$RADIO" != fm ] || write_fm_conf || return 1
-	if [ "$RADIO" = fm ] || [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ]; then
+	if [ "$RADIO" = fm ] || [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ] || [ "$APP_VOICE" = yes ]; then
 		# With 127.0.0.1 as its peer, chan_usrp listens there too and nowhere else.
 		channel="USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1))"
 		echo "load = chan_usrp.so" >> "$ETC/modules.conf"
@@ -317,9 +323,10 @@ EOF
 			# 2: a repeater. 1: one frequency, never both ways at once.
 			if [ "$FM_MODE" = simplex ]; then echo "duplex = 1"; else echo "duplex = 2"; fi
 			[ "$FM_DTMF" = yes ] || echo "functions = functions-none"
-		elif [ "$DVBT_RX_AUDIO" != off ]; then
+		elif [ "$DVBT_RX_AUDIO" != off ] || [ "$APP_VOICE" = yes ]; then
 			# Viewers hear the station in its own signal: not once more in the
-			# node's sound. And tones in it are not commands to the node.
+			# node's sound. A program does not get its own voice back. And tones
+			# in either are not commands to the node.
 			echo "duplex = 3"
 			echo "functions = functions-none"
 		fi
@@ -402,21 +409,33 @@ supervise() {
 	BRIDGER=
 	RXER=
 	FMER=
+	VOICER=
 	if read_settings "$CONF/node.conf" 2> /dev/null; then
-		# shellcheck disable=SC2086 # all three may be a command with arguments
+		# shellcheck disable=SC2086 # all of these may be a command with arguments
 		if [ "$RADIO" = fm ]; then
 			# As root: it sets the radio chip and holds the radio's lock.
 			helper asl_fm $FMPROG -c "$ETC/fm.conf" -s "$ETC/fm.status" -i $((AUDIO_PORT + 2)) -o $((AUDIO_PORT + 1)) &
 			FMER=$!
 		fi
+		# The ports of the two below: with asl_voice between them and the node others.
+		from=$((AUDIO_PORT + 2)); to=$((AUDIO_PORT + 1))
+		if [ "$RADIO" = dvbt ] && [ "$APP_VOICE" = yes ]; then
+			more=
+			if [ "$DVBT_AUDIO" = yes ]; then from=$((AUDIO_PORT + 4)); more="-b $from"; fi
+			if [ "$DVBT_RX_AUDIO" != off ]; then to=$((AUDIO_PORT + 6)); more="$more -r $to"; fi
+			# shellcheck disable=SC2086
+			helper asl_voice $VOICEPROG -u asterisk -s "$RUN/run" -p $((AUDIO_PORT + 5)) \
+				-i $((AUDIO_PORT + 2)) -o $((AUDIO_PORT + 1)) $more &
+			VOICER=$!
+		fi
 		# shellcheck disable=SC2086
 		if [ "$RADIO" = dvbt ] && [ "$DVBT_AUDIO" = yes ]; then
-			helper asl_dvbt_bridge $BRIDGE -u asterisk -i $((AUDIO_PORT + 2)) -o "$AUDIO_PORT" &
+			helper asl_dvbt_bridge $BRIDGE -u asterisk -i "$from" -o "$AUDIO_PORT" &
 			BRIDGER=$!
 		fi
 		# shellcheck disable=SC2086
 		if [ "$RADIO" = dvbt ] && [ "$DVBT_RX_AUDIO" != off ]; then
-			helper asl_dvbt_rx $RXPROG -u asterisk -c "$ETC" -s "$RUN/run" -i $((AUDIO_PORT + 3)) -o $((AUDIO_PORT + 1)) &
+			helper asl_dvbt_rx $RXPROG -u asterisk -c "$ETC" -s "$RUN/run" -i $((AUDIO_PORT + 3)) -o "$to" &
 			RXER=$!
 		fi
 	fi
@@ -441,8 +460,8 @@ supervise() {
 		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
 		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
 	done
-	# shellcheck disable=SC2086 # the last three may be empty
-	kill "$TRIMMER" $BRIDGER $RXER $FMER 2> /dev/null
+	# shellcheck disable=SC2086 # the last four may be empty
+	kill "$TRIMMER" $BRIDGER $RXER $VOICER $FMER 2> /dev/null
 	save_db
 	rm -f "$PIDFILE"
 }
@@ -492,6 +511,7 @@ cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
 #   json set                 KEY=value lines on standard input, written to node.conf
 #   json test <what>         time, id, status, parrot or tone: said or played here only, never to a linked node.
 #                            With RADIO=fm and FM_TX=yes this transmits
+#   json voice               why a program cannot talk: asked when asl_voice does not answer
 #   json allow <callsign> <seconds>   DVBT_RX_AUDIO=api: this callsign may go to AllStar
 #                            from now on for so long; 0 ends it
 #
@@ -532,6 +552,18 @@ rx_status() {
 		"$(clean "${DVBT_RX_AUDIO:-off}")" "$(clean "$st")" "$(clean "$from")" "$(clean "$who")" "$left"
 }
 
+# What asl_voice says about the programs that talk through this node
+voice_status() {
+	n=0; who=
+	if [ "${RADIO:-dvbt}" = dvbt ] && [ "${APP_VOICE:-no}" = yes ] && [ $up = true ] && [ -f "$RUN/run/voice.status" ]; then
+		while read -r k v; do
+			case "$k" in OPEN) n=$v ;; TALKER) who=$v ;; esac
+		done < "$RUN/run/voice.status"
+		case "$n" in [0-9]) ;; *) n=0 ;; esac
+	fi
+	printf '"voice":{"enabled":%s,"open":%d,"talker":"%s"},' "$(yesno "${APP_VOICE:-no}")" "$n" "$(clean "$who")"
+}
+
 # What asl_fm says. level: dB, for comparing one signal with another. quieting: how much less noise than in an
 # empty channel, dB, which is what the squelch looks at. offset: how far off its frequency the station is, Hz.
 fm_status() {
@@ -559,6 +591,7 @@ json_status() {
 	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,"dvbt_audio":%s,' \
 		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")" "$(yesno "${DVBT_AUDIO:-no}")"
 	rx_status
+	voice_status
 	fm_status
 	{
 		if [ $up = true ] && [ $have = 0 ]; then
@@ -617,13 +650,14 @@ json_config() {
 	if [ $have = 3 ]; then
 		configured=false
 		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; DVBT_AUDIO=no; IAX_BIND=0.0.0.0; LOOKUP=dns
-		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
+		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; APP_VOICE=no; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
 	fi
 	set=no; [ -z "$PASSWORD" ] || set=yes
 	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"rx_audio":"%s","rx_allow":"%s","lookup":"%s",' \
 		$configured "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno $set)" \
 		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(yesno "$DVBT_AUDIO")" \
 		"$(clean "$DVBT_RX_AUDIO")" "$(clean "$DVBT_RX_ALLOW")" "$(clean "$LOOKUP")"
+	printf '"app_voice":%s,' "$(yesno "$APP_VOICE")"
 	printf '"radio":"%s","fm_rx_mhz":"%s","fm_tx_mhz":"%s","fm_mode":"%s","fm_width":"%s","fm_rx_tone":"%s","fm_tx_tone":"%s","fm_squelch":"%s",' \
 		"$(clean "$RADIO")" "$(clean "$FM_RX_MHZ")" "$(clean "$FM_TX_MHZ")" "$(clean "$FM_MODE")" "$(clean "$FM_WIDTH")" \
 		"$(clean "$FM_RX_TONE")" "$(clean "$FM_TX_TONE")" "$(clean "$FM_SQUELCH")"
@@ -738,6 +772,16 @@ json_allow() {
 	printf '{"ok":true,"callsign":"%s","seconds":%d,"new":%s}\n' "$call" "$2" $new
 }
 
+json_voice() {
+	load_settings; have=$?
+	no() { printf '{"ok":false,"error":"%s","reason":"%s"}\n' "$2" "$1"; exit 3; }
+	[ $have = 0 ] || no node_off "The node has no valid settings yet."
+	[ "$RADIO" = dvbt ] || no radio_fm "The node uses the radio for FM: its voice is on the air, not in programs."
+	[ "$APP_VOICE" = yes ] || no voice_off "The node's settings do not let programs talk (APP_VOICE)."
+	running || no node_off "The node is not running."
+	no starting "The node is still starting. Try again in a moment."
+}
+
 json_power() {
 	if [ "$1" != stop ]; then
 		load_settings
@@ -762,7 +806,7 @@ json_set() {
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
-		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
+		NODE|CALLSIGN|IAX_PORT|STATS|APP_VOICE|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
 		RADIO|FM_RX_MHZ|FM_TX_MHZ|FM_MODE|FM_WIDTH|FM_RX_TONE|FM_TX_TONE|FM_SQUELCH) ;;
 		FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|TIMEZONE) ;;
 		FM_TX|FM_TX_ATTEN|FM_RX_PORT|FM_TX_PORT|FM_TX_LIMIT|FM_PPM|FM_DTMF) ;;
@@ -820,6 +864,7 @@ json() {
 	disconnect) json_disconnect "$2" ;;
 	allow) json_allow "$2" "$3" ;;
 	test) json_test "$2" ;;
+	voice) json_voice ;;
 	start|stop|restart) json_power "$1" ;;
 	set) json_set ;;
 	*) json_fail 1 "Unknown request." ;;

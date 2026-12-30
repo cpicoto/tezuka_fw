@@ -3,7 +3,7 @@
 //   GET  /api/asl/status                        what the node is doing, its links (any paired device)
 //   GET  /api/asl/config                        its settings, without the password (administrators)
 //   POST /api/asl/config      {"node","callsign","password","iax_port","stats","dvbt_audio",
-//                             "rx_audio":"off|list|api","rx_allow":"CALL, CALL"}   only the keys to change; saves
+//                             "rx_audio":"off|list|api","rx_allow":"CALL, CALL","app_voice"}   only the keys to change; saves
 //                                               node.conf and restarts the node (administrators); rx_allow alone and
 //                                               the levels (fm_tx_atten, fm_rx_gain, fm_rx_audio,
 //                                               fm_tx_audio, fm_squelch) take effect without a restart
@@ -15,6 +15,9 @@
 //   POST /api/asl/test        {"action":"time|id|status|parrot|tone"}   says or plays it on this node's radio or
 //                                               DVB-T sound, not on linked nodes. With radio "fm" it
 //                                               transmits (administrators)
+//   POST /api/asl/voice       {"action":"open"} or {"action":"close","session":"..."}   the caller's program becomes
+//                                               a microphone and loudspeaker of the node, over UDP: doc/allstar_voice.md
+//                                               (whoever may transmit)
 //   POST /api/asl/power       {"action":"start|stop|restart"}                     (administrators)
 //
 // /usr/sbin/asl_node does the work and answers with one line of JSON (see "for the dashboard" there).
@@ -28,7 +31,9 @@
 #define DVBT_ASL_H
 
 #include <sched.h>
+#include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/un.h>
 
 #define ASL_BIN_DEFAULT  "/usr/sbin/asl_node"
 #define ASL_AUDIO_PORT   15645                   // asl_dvbt_bridge sends the node's audio here
@@ -164,6 +169,49 @@ static int asl_radio(int before, char* out) {
     return 0;
 }
 
+// Opens or closes a session of asl_voice, the program between paired programs and the node. a2: open or close,
+// a3 of a close: nothing, the session is in input. Exit status as from asl_node.
+static int asl_voice(AslReq* a, char* out) {
+    const char* e = getenv("DVBT_ASL_VOICE_SOCK");      // the tests
+    struct sockaddr_un u;
+    struct timeval tv = {2, 0};
+    char msg[128], r[64] = "", id[33];
+    int open_it = strcmp(a->a2, "open") == 0, port = 0, limit = 0;
+    memset(&u, 0, sizeof(u));
+    u.sun_family = AF_UNIX;
+    snprintf(u.sun_path, sizeof(u.sun_path), "%s", e && e[0] ? e : "/run/asl3/run/voice.sock");
+    if (open_it) {
+        uint8_t k[16];
+        if (getrandom(k, sizeof(k), 0) != sizeof(k)) return -1;
+        for (int i = 0; i < 16; i++) snprintf(id + 2 * i, 3, "%02x", k[i]);
+        snprintf(msg, sizeof(msg), "OPEN %s %s", id, a->user);
+    } else snprintf(msg, sizeof(msg), "CLOSE %.32s", a->input);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, (struct sockaddr*)&u, sizeof(u)) == 0 && send(fd, msg, strlen(msg), MSG_NOSIGNAL) > 0) {
+            ssize_t n = recv(fd, r, sizeof(r) - 1, 0);
+            r[n > 0 ? n : 0] = '\0';
+        }
+        close(fd);
+    }
+    if (!open_it) {                                     // no program, no session: closed as well
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":true}");
+        return 0;
+    }
+    if (sscanf(r, "OK %d %d", &port, &limit) == 2) {
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":true,\"session\":\"%s\",\"udp_port\":%d,\"codec\":\"ulaw\",\"rate\":8000,"
+                 "\"frame_ms\":20,\"talk_limit_s\":%d,\"idle_timeout_s\":10}", id, port, limit);
+        return 0;
+    }
+    if (strcmp(r, "BUSY") == 0) {
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":false,\"error\":\"Too many programs use the node's voice\",\"reason\":\"busy\"}");
+        return 3;
+    }
+    return asl_run("voice", "", NULL, "", out, ASL_OUT_MAX);
+}
+
 static void* asl_thread(void* arg) {
     AslReq* a = (AslReq*)arg;
     char* out = (char*)malloc(ASL_OUT_MAX);
@@ -174,6 +222,8 @@ static void* asl_thread(void* arg) {
         rc = 3;
     } else if (out && starts && !a->restart_after && asl_radio(1, out) != 0) {
         rc = 3;
+    } else if (out && strcmp(a->a1, "voice") == 0) {
+        rc = asl_voice(a, out);
     } else if (out) {
         rc = asl_run(a->a1, a->a2, a->a3[0] ? a->a3 : NULL, a->input, out, ASL_OUT_MAX);
         memset(a->input, 0, sizeof(a->input));
@@ -224,10 +274,10 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
                       const char* ip, const char* user, int role) {
     const char* what = path + 9;                 // after "/api/asl/"
     int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0, on = 0;
-    int gate = post && strcmp(what, "rx_gate") == 0;
-    if (!(get && strcmp(what, "status") == 0) && !(gate && dvbt_role_can_tx(role)) && !dvbt_role_is_admin(role)) {
+    int gate = post && strcmp(what, "rx_gate") == 0, voice = post && strcmp(what, "voice") == 0;
+    if (!(get && strcmp(what, "status") == 0) && !((gate || voice) && dvbt_role_can_tx(role)) && !dvbt_role_is_admin(role)) {
         dvbt_access_log(ip, user, dvbt_role_to_str(role), "FORBIDDEN", "Unauthorized /api/asl request");
-        send_json_ex(cfd, 403, "Forbidden", NULL, gate ? "{\"ok\":false,\"error\":\"Operator or Admin role required\"}"
+        send_json_ex(cfd, 403, "Forbidden", NULL, gate || voice ? "{\"ok\":false,\"error\":\"Operator or Admin role required\"}"
                                                       : "{\"ok\":false,\"error\":\"Admin role required\"}");
         return 0;
     }
@@ -241,7 +291,7 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         return 0;
     }
     a->cfd = cfd;
-    a->change = post && !gate;                   // a program renews its lease also while a link is being made
+    a->change = post && !gate && !voice;         // these two also while a link is being made
     snprintf(a->ip, sizeof(a->ip), "%s", ip);
     snprintf(a->user, sizeof(a->user), "%s", user);
     snprintf(a->role, sizeof(a->role), "%s", dvbt_role_to_str(role));
@@ -278,6 +328,14 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         else snprintf(a->a3, sizeof(a->a3), "%d", (int)s);
         strcpy(a->event, "ASL_RX_GATE");
         snprintf(a->detail, sizeof(a->detail), "DVB-T sound to AllStar: %s, %s s", a->a2, a->a3);
+    } else if (voice) {
+        strcpy(a->a1, "voice");
+        if (json_get_str_dec(body, "action", a->a2, sizeof(a->a2)) != 0 || (strcmp(a->a2, "open") != 0 && strcmp(a->a2, "close") != 0))
+            bad = "Specify action: open or close";
+        else if (strcmp(a->a2, "close") == 0 && (json_get_str_dec(body, "session", a->input, sizeof(a->input)) != 0 || strlen(a->input) != 32))
+            bad = "Specify the session";
+        strcpy(a->event, "ASL_VOICE");
+        snprintf(a->detail, sizeof(a->detail), "AllStarLink voice %s", strcmp(a->a2, "open") == 0 ? "opened" : "closed");
     } else if (post && strcmp(what, "config") == 0) {
         char m[16];
         strcpy(a->a1, "set");
@@ -287,6 +345,7 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         asl_put(a, body, "iax_port", "IAX_PORT");
         if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
         if (json_get_bool(body, "dvbt_audio", &on) == 0) strcat(a->input, on ? "DVBT_AUDIO=yes\n" : "DVBT_AUDIO=no\n");
+        if (json_get_bool(body, "app_voice", &on) == 0) strcat(a->input, on ? "APP_VOICE=yes\n" : "APP_VOICE=no\n");
         asl_put(a, body, "rx_audio", "DVBT_RX_AUDIO");
         static const char* const fm_keys[][2] = {
             {"radio", "RADIO"}, {"fm_rx_mhz", "FM_RX_MHZ"}, {"fm_tx_mhz", "FM_TX_MHZ"}, {"fm_mode", "FM_MODE"},

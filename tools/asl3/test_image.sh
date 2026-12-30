@@ -83,7 +83,7 @@ done
 
 # the node package: runner, init script, templates, sounds, its own user
 for f in usr/sbin/asl_node etc/init.d/S98allstar; do ok "$f is in the image" test -x "$T/$f"; done
-for f in "$T/usr/sbin/asl_dvbt_bridge" "$T/usr/sbin/asl_dvbt_rx" "$T/usr/sbin/asl_fm"; do
+for f in "$T/usr/sbin/asl_dvbt_bridge" "$T/usr/sbin/asl_dvbt_rx" "$T/usr/sbin/asl_voice" "$T/usr/sbin/asl_fm"; do
 n=$(basename "$f")
 if file -b "$f" | grep -q 'ELF 32-bit LSB.*ARM, EABI5'; then pass "$n is a 32-bit ARM program"
 else fail "$n is a 32-bit ARM program"; fi

@@ -487,8 +487,11 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
     gethostname(h, sizeof(h) - 1);
     sanitize(h, host, sizeof(host));
     int rx = port_open(O.rx_port), tx = port_open(O.tx_port);
-    char dev_name[DVBT_DEVNAME_MAX + 1];
+    char dev_name[DVBT_DEVNAME_MAX + 1], asl[160] = "";
     dvbt_device_name(dev_name, sizeof(dev_name));
+    const char* av = getenv("DVBT_ASL_VOICE_BIN");       // the tests
+    if (access(av && av[0] ? av : "/usr/sbin/asl_voice", X_OK) == 0)     // an image with the AllStarLink node
+        snprintf(asl, sizeof(asl), ",\"allstar\":{\"present\":true,\"voice\":1,\"status\":\"http://%s:%d/api/asl/status\"}", ip, O.tx_port);
     snprintf(out, sz,
              "{\"schema\":1,\"uuid\":\"%s\",\"friendly_name\":\"%s\",\"device_name\":\"%s\",\"callsign\":\"%s\","
              "\"model\":\"%s\",\"hostname\":\"%s\",\"ip\":\"%s\",\"boot_id\":%u,"
@@ -500,7 +503,7 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              "\"capabilities\":\"http://%s:%d/api/capabilities\",\"web\":\"http://%s/DVB-T/\"},"
              "\"tx\":{\"present\":%s,\"port\":%d,\"status\":\"http://%s:%d/api/tx/status\","
              "\"api_base\":\"http://%s:%d/api/tx/\",\"capabilities\":\"http://%s:%d/api/tx/capabilities\",\"auth_header\":\"Authorization\",\"web\":\"http://%s/DVB-T/tx.html\"},"
-             "\"ingest\":{\"rtmp\":\"rtmp://%s:1935/live\",\"udp\":\"udp://%s:5000\"}},"
+             "\"ingest\":{\"rtmp\":\"rtmp://%s:1935/live\",\"udp\":\"udp://%s:5000\"}%s},"
              "\"auth\":{\"type\":\"pairing\",\"enabled\":%s,\"pair\":\"http://%s:%d/api/pair\","
              "\"status\":\"http://%s:%d/api/pair/status\",\"code_page\":\"http://%s:%d/pair\","
              "\"header\":\"Authorization: Bearer\",\"cookie\":\"dvbt_auth\"}}",
@@ -508,7 +511,7 @@ static void build_device_json(char* out, size_t sz, const char* ip) {
              ip,
              rx ? "true" : "false", O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip, O.rx_port, ip,
              tx ? "true" : "false", O.tx_port, ip, O.tx_port, ip, O.tx_port, ip, O.tx_port, ip,
-             ip, ip,
+             ip, ip, asl,
              auth_enabled() ? "true" : "false", ip, O.tx_port, ip, O.tx_port, ip, O.tx_port);
 }
 

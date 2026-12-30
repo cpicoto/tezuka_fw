@@ -40,6 +40,7 @@ for good, rename the file and run `/etc/init.d/S98allstar stop`.
 | `STATS` | `yes` reports activity to stats.allstarlink.org. | `no` |
 | `DVBT_AUDIO` | `yes` sends the node's sound to the DVB-T transmitter. | `no` |
 | `DVBT_RX_AUDIO` | `list` or `api` lets received DVB-T sound of allowed callsigns go to AllStar. | `off` |
+| `APP_VOICE` | `yes` lets paired programs talk and listen through the node: `doc/allstar_voice.md`. | `no` |
 | `DVBT_RX_ALLOW` | The callsigns for `list`, with commas or spaces. | none |
 | `RADIO` | `fm` makes the board an FM voice radio on 70 cm or 2 m in place of DVB-T: `doc/allstar_fm_radio.md`, with the `FM_` settings. | `dvbt` |
 | `IAX_BIND` | Address the link port listens on. `127.0.0.1` keeps the node off the network. | `0.0.0.0` |

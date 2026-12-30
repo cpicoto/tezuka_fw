@@ -49,15 +49,16 @@ trap cleanup EXIT
 # ------------------------------------------------------------------- daemon
 mkdir -p "$W/src"
 cp -r "$TOP/app/dvbt" "$TOP/app/zynqrx" "$W/src/"
-rm -f "$W"/src/dvbt/*.o "$W/src/dvbt/dvbt_tx_daemon"
-if ! make -C "$W/src/dvbt" -j4 CFLAGS=-O1 CXXFLAGS=-O0 dvbt_tx_daemon > "$W/make.log" 2>&1 ||
+rm -f "$W"/src/dvbt/*.o "$W/src/dvbt/dvbt_tx_daemon" "$W/src/dvbt/dvbt_ssdpd"
+if ! make -C "$W/src/dvbt" -j4 CFLAGS=-O1 CXXFLAGS=-O0 dvbt_tx_daemon dvbt_ssdpd > "$W/make.log" 2>&1 ||
 	! gcc -shared -fPIC -O1 -o "$W/shim.so" "$TOP/app/dvbt/test/devmem_shim.c" -ldl; then
 	echo "ERROR the daemon does not compile, see $W/make.log" >&2; tail -5 "$W/make.log" >&2; exit 2
 fi
 if grep -q 'dvbt_asl\.h.*warning' "$W/make.log"; then fail "dvbt_asl.h compiles without a warning"; else pass "dvbt_asl.h compiles without a warning"; fi
 truncate -s 2G "$W/mem"          # sparse: stands in for /dev/mem
 export DEVMEM_FILE="$W/mem" DVBT_CLAIM_FILE="$W/claim.json" DVBT_DEVNAME_OWN_FILE="$W/devname" \
-	DVBT_ACCESS_LOG_FILE="$W/access.log" DVBT_ASL_BIN="$W/asl_node" DVBT_ASL_AUDIO_PORT=15765
+	DVBT_ACCESS_LOG_FILE="$W/access.log" DVBT_ASL_BIN="$W/asl_node" DVBT_ASL_AUDIO_PORT=15765 \
+	DVBT_ASL_VOICE_SOCK="$W/a/run/voice.sock"
 python3 - "$W/mem" <<'P'
 import struct, sys
 with open(sys.argv[1], "r+b") as f:
@@ -88,7 +89,7 @@ is() { python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(0 if eva
 
 # --------------------------------------------------------------- permissions
 daemon
-for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power" "POST test" "POST rx_gate"; do
+for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power" "POST test" "POST rx_gate" "POST voice"; do
 	t "not paired: $r is refused" 401 "j['auth_required']" "${r% *}" "/api/asl/${r#* }" '{"node":"1998","mode":"transceive","action":"start","callsign":"W1AW","seconds":9}'
 done
 TOKEN=$(req POST /api/pair '{"name":"test"}' | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
@@ -199,6 +200,56 @@ expect "and who changed the setting" "$(cat "$W/access.log")" 'ASL_CONFIG.*DVB-T
 t "it can be switched off" 200 "j['ok']" POST $C '{"rx_audio":"off"}'
 until_ok 90 is "j['ready'] and j['rx_audio']['mode']=='off'"; check "the node runs without it" $?
 
+# ------------------------------------------------------- voice of programs
+V=/api/asl/voice
+t "programs cannot talk unless it is asked for" 409 "j['reason']=='voice_off'" POST $V '{"action":"open"}'
+t "the settings and the status say so" 200 "j['voice']=={'enabled':False,'open':0,'talker':''}" GET $S
+t "it can be switched on" 200 "j['ok']" POST $C '{"app_voice":true}'
+t "it reads back" 200 "j['app_voice'] is True" GET $C
+until_ok 90 is "j['ready'] and j['voice']['enabled']"; check "the node runs with it" $?
+opened() { [ "$(req POST $V '{"action":"open"}' | cut -c1-3)" = 200 ]; }
+until_ok 30 opened; check "a program opens the voice" $?
+until_ok 5 is "j['voice']['open']==1"; check "the status counts it" $?
+out=$(req POST $V '{"action":"open"}')
+id=$(sed -n 's/.*"session":"\([0-9a-f]\{32\}\)".*/\1/p' <<< "$out")
+expect "the reply has all that a program needs" "$out" '^200 .*"session":"[0-9a-f]{32}","udp_port":15770,"codec":"ulaw","rate":8000,"frame_ms":20,"talk_limit_s":175,"idle_timeout_s":10'
+cat > "$W/say.py" <<'P'
+import socket, struct, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); fl = 0
+for n in range(1, 60):
+    s.sendto(b"ASV1" + struct.pack(">BBHI", 1, 1, 0, n) + bytes.fromhex(sys.argv[1]) + b"\xff" * 160, ("127.0.0.1", 15770)); time.sleep(0.02)
+    if n > 50: fl |= s.recv(300)[5]
+    elif n > 5: s.recv(300)
+print("flags", fl & 0x86)
+P
+python3 "$W/say.py" "$id" > "$W/said" & sleep 0.9
+is "j['voice']['talker']=='test'"; check "the status names the program that talks" $?
+wait $!; expect "it is told that it keys the node" "$(cat "$W/said")" '^flags 2$'
+t "a second change does not wait for it, nor the other way round" 200 "j['ok']" POST $V "{\"action\":\"close\",\"session\":\"$id\"}"
+python3 "$W/say.py" "$id" > "$W/said"
+expect "after that the session is worth nothing" "$(cat "$W/said")" '^flags 128$'
+opened; opened; opened
+t "a fifth program is refused" 409 "j['reason']=='busy'" POST $V '{"action":"open"}'
+t "a wrong action is refused" 400 "not j['ok']" POST $V '{"action":"talk"}'
+t "closing needs a session" 400 "not j['ok']" POST $V '{"action":"close"}'
+expect "the access log says who opened it" "$(cat "$W/access.log")" '"user":"test".*ASL_VOICE.*opened'
+if grep -q "$id" "$W/access.log" "$W/tx.log"; then fail "the session is in no log"; else pass "the session is in no log"; fi
+# what programs look for before they show anything: the board's description, in a network of its own
+printf 'import fcntl, socket, struct\nfcntl.ioctl(socket.socket(), 0x8914, struct.pack("16sH22x", b"lo", 0x49))\n' > "$W/lo.py"
+for v in "$O/target/usr/sbin/asl_voice" /none; do
+	unshare -n bash -c "python3 '$W/lo.py'; DVBT_ASL_VOICE_BIN='$v' timeout 4 '$W/src/dvbt/dvbt_ssdpd' -L -c /boot/dvbt -A '$W' -p 18087 -T 8089 > /dev/null 2>&1 & sleep 1.5; curl -s -m 2 127.0.0.1:18087/device.json"
+	echo
+done > "$W/device"
+python3 - "$W/device" <<'P'
+import json, sys
+a, b = [json.loads(x)["services"] for x in open(sys.argv[1]).read().split("\n") if x]
+sys.exit(not (a["allstar"] == {"present": True, "voice": 1, "status": "http://127.0.0.1:8089/api/asl/status"} and "allstar" not in b and a["ingest"] == b["ingest"]))
+P
+check "the board's description offers it only when the image has it" $?
+t "it can be switched off" 200 "j['ok']" POST $C '{"app_voice":false}'
+until_ok 90 is "j['ready'] and not j['voice']['enabled']"; check "the node runs without it" $?
+if pgrep -f 'asl_voice .*-p 15770 ' > /dev/null; then fail "and nothing listens for programs"; else pass "and nothing listens for programs"; fi
+
 # ---------------------------------------------------------------- FM radio
 M=/api/admin/sdr_mode; T=/api/tx/status
 t "the radio is DVB-T's unless told otherwise" 200 "j['radio']=='dvbt' and not j['fm_tx'] and j['fm_rx_mhz']==''" GET $C
@@ -206,6 +257,7 @@ t "FM needs a frequency" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm"}
 t "one outside the amateur bands is refused" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm","fm_rx_mhz":"462.5625"}'
 t "DVB-T still has the radio" 200 "not j['sdr_disarmed']" GET $T
 t "FM can be chosen" 200 "j['ok']" POST $C '{"radio":"fm","rx_audio":"off","fm_rx_mhz":"446.000","fm_tx_mhz":"441.000","fm_tx":true,"fm_rx_tone":"100.0","timezone":"XST-9XDT,M3.2.0,M11.1.0"}'
+t "with FM no program talks" 409 "j['reason']=='radio_fm'" POST $V '{"action":"open"}'
 t "FM settings read back" 200 "[j[k] for k in ('radio','fm_rx_mhz','fm_tx_mhz','fm_tx','fm_rx_tone','fm_tx_tone','fm_mode')]==['fm','446.000','441.000',True,'100.0','none','repeater']" GET $C
 B=/api/asl/test
 fm_on() { is "j['ready'] and j['radio']=='fm' and j['fm']['state']=='listening'"; }
