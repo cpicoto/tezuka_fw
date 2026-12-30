@@ -6,6 +6,8 @@ FM ATV is analog television, NTSC or PAL, on a wide FM carrier with an FM sound 
 receives FM ATV beside DVB-T and DVB-T2, without changing the FPGA file. Settings and API:
 [dvbt_api_standard.md](dvbt_api_standard.md#fm-atv).
 
+The same report with the received pictures: [fm_atv_report.pdf](fm_atv_report.pdf) (3 MB).
+
 ## Summary
 
 | Question | Answer |
