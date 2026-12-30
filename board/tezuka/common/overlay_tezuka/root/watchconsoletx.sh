@@ -92,6 +92,12 @@ do
         read_tx_count
         if [ "$COUNT" -gt "$LAST_COUNT" ]; then NEW=1; else NEW=0; fi
         LAST_COUNT=$COUNT
+        # The FM radio of the AllStar node (asl_fm) drives the line itself, to
+        # the millisecond, and names its process here. When that is gone the
+        # state of the line is unknown, so it is set again.
+        OWNER=""
+        [ -r /run/ptt_owner ] && read -r OWNER < /run/ptt_owner
+        if [ -n "$OWNER" ] && [ -d "/proc/$OWNER" ]; then PTT=held; continue; fi
         TICK=$(( TICK + 1 ))
         if [ "$NEW" != "$PTT" ]; then
                 PTT=$NEW

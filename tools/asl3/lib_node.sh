@@ -31,7 +31,7 @@ cp -a "$O/target/lib" "$W/root/"
 cp -a "$O/target/usr/lib" "$W/root/usr/"
 cp -a "$O/target/usr/share/asl3-node" "$W/root/usr/share/"
 cp -a "$O/target/usr/sbin/asterisk" "$O/target/usr/sbin/asl_node" \
-	"$O/target/usr/sbin/asl_dvbt_bridge" "$O/target/usr/sbin/asl_dvbt_rx" "$W/root/usr/sbin/"
+	"$O/target/usr/sbin/asl_dvbt_bridge" "$O/target/usr/sbin/asl_dvbt_rx" "$O/target/usr/sbin/asl_fm" "$W/root/usr/sbin/"
 # Users are added while the image is packed: take them from the packed image.
 for f in passwd group; do
 	cpio -i --quiet --to-stdout "etc/$f" < "$O/images/rootfs.cpio" > "$W/root/etc/$f" 2> /dev/null
@@ -39,3 +39,17 @@ done
 export QEMU_LD_PREFIX="$W/root" ASL_ROOT="$W/root"
 export ASL_RX="$W/qemu $W/root/usr/sbin/asl_dvbt_rx"
 export ASL_AST="$W/qemu $W/root/usr/sbin/asterisk" ASL_BRIDGE="$W/qemu $W/root/usr/sbin/asl_dvbt_bridge"
+
+# fm_chip <directory>: the files of a radio chip for iio_shim.c
+fm_chip() {
+	local C=$1 f i d
+	mkdir -p "$C"/phy "$C"/{rx,tx}/{buffer,scan_elements}
+	echo cf-ad9361-lpc > "$C/rx/name"; echo cf-ad9361-dds-core-lpc > "$C/tx/name"; echo ad9361-phy > "$C/phy/name"
+	for f in ensm_mode trx_rate_governor calib_mode {in,out}_voltage_sampling_frequency {in,out}_voltage_rf_bandwidth \
+		{in_out,in,out}_voltage_filter_fir_en {in,out}_voltage{0,1}_hardwaregain in_voltage{0,1}_gain_control_mode \
+		out_altvoltage0_RX_LO_{frequency,powerdown} out_altvoltage1_TX_LO_{frequency,powerdown}; do echo 0 > "$C/phy/$f"; done
+	for i in 0 1 2 3; do echo 0 > "$C/rx/scan_elements/in_voltage${i}_en"; echo 0 > "$C/tx/scan_elements/out_voltage${i}_en"; done
+	for d in rx tx; do for f in enable length; do echo 0 > "$C/$d/buffer/$f"; done; done
+	echo 0 > "$C/rx/in_voltage_sampling_frequency"; echo 0 > "$C/tx/out_voltage_sampling_frequency"
+	echo 0x03 > "$C/dbg_direct_reg_access"; echo 0 > "$C/led_brightness"
+}

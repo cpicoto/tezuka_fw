@@ -41,6 +41,7 @@ for good, rename the file and run `/etc/init.d/S98allstar stop`.
 | `DVBT_AUDIO` | `yes` sends the node's sound to the DVB-T transmitter. | `no` |
 | `DVBT_RX_AUDIO` | `list` or `api` lets received DVB-T sound of allowed callsigns go to AllStar. | `off` |
 | `DVBT_RX_ALLOW` | The callsigns for `list`, with commas or spaces. | none |
+| `RADIO` | `fm` makes the board an FM voice radio on 70 cm or 2 m in place of DVB-T: `doc/allstar_fm_radio.md`, with the `FM_` settings. | `dvbt` |
 | `IAX_BIND` | Address the link port listens on. `127.0.0.1` keeps the node off the network. | `0.0.0.0` |
 | `LOOKUP` | `dns` finds nodes through AllStarLink, `file` only those you list. | `dns` |
 | `REGISTRAR` | Registration server. | `register.allstarlink.org` |
@@ -157,7 +158,7 @@ program what is received:
 **AllStar node** shows whether the node runs and is registered, and its links,
 with who is talking. It connects to a node (talk and listen, or listen only),
 disconnects a link, starts, stops and restarts the node, and changes the number,
-callsign, password, port, statistics and the sound to and from DVB-T. The other settings, and the three files
+callsign, password, port, statistics, the sound to and from DVB-T, and the FM radio. The other settings, and the three files
 below, are for a text editor; saving on the page keeps them and any comments.
 
 It only works in a browser paired with the board. **Stop** lasts until the board
@@ -170,9 +171,10 @@ The page uses these requests of `dvbt_tx_daemon` (port 8089, pairing token):
 ```
 GET  /api/asl/status       running, registered, links (node, direction, mode, talking, time),
                            dvbt_audio (switched on), audio_arrives, mux_enabled,
-                           rx_audio (see above)
+                           rx_audio (see above), radio, fm
 GET  /api/asl/config       settings; of the password only password_set
-POST /api/asl/config       any of {node, callsign, password, iax_port, stats, dvbt_audio, rx_audio, rx_allow};
+POST /api/asl/config       any of {node, callsign, password, iax_port, stats, dvbt_audio, rx_audio, rx_allow,
+                           radio, fm_... (doc/allstar_fm_radio.md)};
                            restarts the node, except for rx_allow alone
 POST /api/asl/rx_gate      {callsign, seconds}   see above; the role that may transmit is enough
 POST /api/asl/connect      {node, mode}   mode: transceive or monitor

@@ -83,7 +83,7 @@ done
 
 # the node package: runner, init script, templates, sounds, its own user
 for f in usr/sbin/asl_node etc/init.d/S98allstar; do ok "$f is in the image" test -x "$T/$f"; done
-for f in "$T/usr/sbin/asl_dvbt_bridge" "$T/usr/sbin/asl_dvbt_rx"; do
+for f in "$T/usr/sbin/asl_dvbt_bridge" "$T/usr/sbin/asl_dvbt_rx" "$T/usr/sbin/asl_fm"; do
 n=$(basename "$f")
 if file -b "$f" | grep -q 'ELF 32-bit LSB.*ARM, EABI5'; then pass "$n is a 32-bit ARM program"
 else fail "$n is a 32-bit ARM program"; fi
@@ -93,6 +93,10 @@ for l in $(readelf -d "$f" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
 done
 if [ -f "$f" ] && [ -z "$missing" ]; then pass "its libraries are in the image"; else fail "its libraries are in the image:$missing"; fi
 done
+ok "asl_fm uses the CPU's vector unit" sh -c 'n=$("$1"/host/bin/arm-linux-objdump -d "$2" | grep -c "vmla.f32.*q[0-9]"); [ "$n" -gt 4 ]' - "$O" "$T/usr/sbin/asl_fm"
+ok "the DVB-T start script asks who has the radio" grep -q 'asl_node radio' "$T/etc/init.d/S99dvbt"
+ok "the PTT follower knows the FM radio" grep -q /run/ptt_owner "$T/root/watchconsoletx.sh"
+ok "the transmit daemon shares the radio" grep -q /run/radio.lock "$T/usr/bin/dvbt_tx_daemon"
 ok "the receive daemon sends it the received sound" grep -q /usr/sbin/asl_dvbt_rx "$T/usr/bin/dvbt_rx_daemon"
 ok "the dashboard shows the AllStar page" grep -Eq 'TEZUKA_FEATURES = \["dvbt", "asl"\]' "$T/root/index.html"
 ok "the dashboard asks for the node's state" grep -q '/api/asl/' "$T/root/index.html"

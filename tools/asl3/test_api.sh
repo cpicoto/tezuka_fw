@@ -17,7 +17,9 @@ set -u
 # shellcheck source=tools/asl3/lib_node.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib_node.sh"
 PORT="${PORT:-18189}"
-mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt /boot/asl || exit 2
+# /run and /tmp too: the radio's lock and the TX INHIBIT file of a daemon that runs outside are not touched.
+mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt /boot/asl /boot/w &&
+	mount --bind "$W" /boot/w && mount -t tmpfs none /run && mount -t tmpfs none /tmp && mkdir "$W" && mount --bind /boot/w "$W" || exit 2
 
 # asl_node as on the board: the image's shell, awk, sed and so on.
 mkdir "$W/bb"
@@ -29,6 +31,14 @@ cat > "$W/asl_node" <<EOF
 [ -e "$W/off" ] && exit 9
 PATH="$W/bb:\$PATH" ASL_RUN="$W/a" ASL_AUDIO_PORT=15765 exec "$W/qemu" "$O/target/bin/busybox" ash "$W/root/usr/sbin/asl_node" "\$@"
 EOF
+# The FM radio: compiled for this machine, with a simulated chip (iio_shim.c). Lock and TX INHIBIT are the real files.
+mkdir "$W/chip"; fm_chip "$W/chip"
+gcc -shared -fPIC -O1 -DSHARED_FILES -o "$W/iio.so" "$TOP/tools/asl3/iio_shim.c" -ldl &&
+	gcc -D_GNU_SOURCE -O2 -ffast-math -I "$TOP/app/dvbt/src" -I "$TOP/package/asl3-node/src" "$TOP/package/asl3-node/src/asl_fm.c" -lpthread -lm -o "$W/fm" ||
+	{ echo "ERROR asl_fm does not compile" >&2; exit 2; }
+printf '#!/bin/sh\nLD_PRELOAD="%s" FM_SIM="%s" exec "%s" "$@"\n' "$W/iio.so" "$W/chip" "$W/fm" > "$W/radio"
+chmod +x "$W/radio"
+export ASL_FM="$W/radio"
 chmod +x "$W"/bb/* "$W/asl_node"
 b() { ASL_CONF="$W/bconf" ASL_RUN="$W/b" "$W/root/usr/sbin/asl_node" "$@" 2>&1; }
 a() { "$W/asl_node" "$@" 2>&1; }
@@ -188,6 +198,40 @@ t "and ended" 200 "j['ok']" POST $G '{"callsign":"W1AW","seconds":0}'
 expect "and who changed the setting" "$(cat "$W/access.log")" 'ASL_CONFIG.*DVB-T sound to AllStar: api'
 t "it can be switched off" 200 "j['ok']" POST $C '{"rx_audio":"off"}'
 until_ok 90 is "j['ready'] and j['rx_audio']['mode']=='off'"; check "the node runs without it" $?
+
+# ---------------------------------------------------------------- FM radio
+M=/api/admin/sdr_mode; T=/api/tx/status
+t "the radio is DVB-T's unless told otherwise" 200 "j['radio']=='dvbt' and not j['fm_tx'] and j['fm_rx_mhz']==''" GET $C
+t "FM needs a frequency" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm"}'
+t "one outside the amateur bands is refused" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm","fm_rx_mhz":"462.5625"}'
+t "DVB-T still has the radio" 200 "not j['sdr_disarmed']" GET $T
+t "FM can be chosen" 200 "j['ok']" POST $C '{"radio":"fm","rx_audio":"off","fm_rx_mhz":"446.000","fm_tx_mhz":"441.000","fm_tx":true,"fm_rx_tone":"100.0"}'
+t "FM settings read back" 200 "[j[k] for k in ('radio','fm_rx_mhz','fm_tx_mhz','fm_tx','fm_rx_tone','fm_tx_tone','fm_mode')]==['fm','446.000','441.000',True,'100.0','none','repeater']" GET $C
+fm_on() { is "j['ready'] and j['radio']=='fm' and j['fm']['state']=='listening'"; }
+until_ok 90 fm_on; check "the FM radio listens" $?
+t "DVB-T has let go of the radio" 200 "j['sdr_disarmed'] and not j['armed']" GET $T
+t "DVB-T cannot take it back meanwhile" 409 "'AllStar' in j['error']" POST $M '{"armed":true}'
+t "handing it to another program does not cut the FM radio off" 200 "not j.get('armed')" POST $M '{"armed":false}'
+sleep 1; fm_on; check "it still listens" $?
+[ "$(grep -c 'out_altvoltage1_TX_LO_powerdown 0' "$W/chip/events")" = 0 ]; check "nothing of this switched a transmitter on" $?
+req POST /api/tx/inhibit '{"inhibit":true}' > /dev/null
+until_ok 5 is "j['fm']['state']=='inhibited'"; check "TX INHIBIT stops the FM transmitter too" $?
+req POST /api/tx/inhibit '{"inhibit":false}' > /dev/null
+until_ok 5 fm_on; check "and can be taken off again" $?
+kill "$DP"; wait "$DP" 2> /dev/null; daemon
+t "a transmit daemon that starts later leaves the radio alone" 200 "j['sdr_disarmed']" GET $T
+fm_on; check "the FM radio did not notice" $?
+t "the radio can be given back" 200 "j['ok']" POST $C '{"radio":"dvbt"}'
+t "DVB-T has it again" 200 "not j['sdr_disarmed']" GET $T
+until_ok 90 is "j['ready'] and j['radio']=='dvbt' and j['fm']['state']=='off'"; check "the node runs without FM" $?
+if pgrep -f "^$W/fm " > /dev/null; then fail "the FM radio has ended"; else pass "the FM radio has ended"; fi
+req POST /api/tx/inhibit '{"inhibit":true}' > /dev/null
+t "TX INHIBIT that was on before" 200 "j['ok']" POST $C '{"radio":"fm"}'
+until_ok 90 is "j['fm']['state']=='inhibited'"; check "holds for the FM radio" $?
+req POST /api/tx/inhibit '{"inhibit":false}' > /dev/null
+t "back to DVB-T" 200 "j['ok']" POST $C '{"radio":"dvbt"}'
+until_ok 90 is "j['ready']"; check "the node is ready once more" $?
+expect "the access log says who changed the radio" "$(cat "$W/access.log")" 'ASL_CONFIG.*radio: fm'
 
 # --------------------------------------------------------- start, stop, daemon
 t "stop" 200 "j['ok']" POST /api/asl/power '{"action":"stop"}'

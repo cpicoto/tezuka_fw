@@ -384,7 +384,8 @@ Design rules proposed for (b), each one yours to confirm (open question 3):
    with it; this needs either a second aux input in the mux or the bridge
    muxing both. Sized in phase 4, not before.
 
-(c) stays as an optional later phase. (d) is not planned.
+(c) stays as an optional later phase. (d) was added later as a choice in place of
+DVB-T, never next to it: `doc/allstar_fm_radio.md`.
 
 ## 6. CPU budget
 

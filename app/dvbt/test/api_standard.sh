@@ -7,7 +7,7 @@
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d); TXP=18089; RXP=18088; fail=0
 trap 'kill $TX $RX 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
-mount --make-rprivate / && mount -t tmpfs none /boot && mkdir -p /boot/dvbt || exit 1
+mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /run && mkdir -p /boot/dvbt || exit 1
 echo '{"pairing":false}' > /boot/dvbt/auth.json
 ${CC:-gcc} -shared -fPIC -O1 -o "$T/shim.so" test/devmem_shim.c -ldl || exit 1
 export DEVMEM_FILE="$T/mem" DVBT_CLAIM_FILE="$T/claim.json" DVBT_DEVNAME_OWN_FILE="$T/devname" DVBT_RX_STD_FILE=/boot/dvbt/rx_standard

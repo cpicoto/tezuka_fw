@@ -32,6 +32,12 @@ rf_defaults() {
 	echo slow_attack > "$IIO/in_voltage0_gain_control_mode" 2>/dev/null
 }
 
+# The radio is the AllStar node's FM radio (RADIO=fm in /boot/asl/node.conf), not DVB-T's: the transmit daemon
+# runs all the same, since it serves the pages, but leaves the radio alone, and there is no receiver.
+fm_radio() {
+	[ -x /usr/sbin/asl_node ] && [ "$(/usr/sbin/asl_node radio 2> /dev/null)" = fm ]
+}
+
 core_present() {
 	[ "$(devmem $(printf '0x%X' $(($1 + 4))) 2>/dev/null)" = "$2" ]
 }
@@ -135,7 +141,8 @@ start() {
 	# The RX core shares the AD9361 receive path with tezuka's IQ consumers.
 	killall -q classifier iio_readdev 2> /dev/null
 	rx_device
-	rf_defaults
+	FM=
+	if fm_radio; then FM=-X; printf "(radio: AllStar FM) "; else rf_defaults; fi
 	start_tls
 	/usr/bin/dvbt_ssdpd -c "$CONF" > /tmp/dvbt_ssdpd.log 2>&1 < /dev/null &
 	if core_present $TX_BASE $TX_MAGIC; then
@@ -143,14 +150,16 @@ start() {
 		[ -f "$CONF/test_pattern.ts" ] && TC="-t $CONF/test_pattern.ts"
 		# With network SDR access off, maia-httpd is on 127.0.0.1:8000 (S60maia-httpd).
 		/usr/sbin/net_sdr_enabled || TC="$TC -M 8000"
-		/usr/bin/dvbt_tx_daemon -p 8089 -f $TX_BASE -H /root/dvbt-web/tx_standalone.html $TC \
+		/usr/bin/dvbt_tx_daemon -p 8089 -f $TX_BASE -H /root/dvbt-web/tx_standalone.html $FM $TC \
 			> /tmp/dvbt_tx.log 2>&1 < /dev/null &
 		printf "tx "
 	fi
-	if core_present $RX_BASE $RX_MAGIC; then
+	if [ -z "$FM" ] && core_present $RX_BASE $RX_MAGIC; then
 		rm -f $RX_NOKEEP
 		rx_keep > /dev/null 2>&1 < /dev/null &
 		printf "rx "
+	fi
+	if core_present $RX_BASE $RX_MAGIC; then
 		# The spectrum as a service for the repeater: asleep until it is turned on. It must not take time from the receiver.
 		nice -n 10 /usr/bin/dvbt_spectrum > /tmp/dvbt_spectrum.log 2>&1 < /dev/null &
 	fi

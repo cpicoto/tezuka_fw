@@ -44,3 +44,43 @@ CALLSIGN=N0CALL
 
 # Registration server.
 #REGISTRAR=register.allstarlink.org
+
+# Who has the board's radio chip:
+#   dvbt  DVB-T, as always. The DVBT_ settings above say what goes to the node.
+#   fm    the node, as an FM voice radio on 2 m or 70 cm. There is no DVB-T then.
+# Read doc/allstar_fm_radio.md before the first transmission: the board has no
+# filters, and some boards have an amplifier that is always on.
+#RADIO=dvbt
+
+# Frequencies in MHz. repeater: receives on one and transmits on the other, both
+# at once. simplex: one frequency; it hears nothing while it transmits.
+#FM_RX_MHZ=
+#FM_TX_MHZ=
+#FM_MODE=repeater
+
+# wide: 5 kHz deviation, 25 kHz channels. narrow: 2.5 kHz, 12.5 kHz channels.
+#FM_WIDTH=wide
+
+# CTCSS: the tone a station must send to be heard, and the one this radio sends.
+#FM_RX_TONE=none
+#FM_TX_TONE=none
+
+# How much a signal must quiet the noise to open the squelch, in dB (4 to 40).
+#FM_SQUELCH=10
+
+# The radio transmits only with yes here. FM_TX_ATTEN is how far below the
+# strongest signal of the chip, in dB (0 to 89). FM_TX_LIMIT is the longest
+# transmission in seconds (10 to 600).
+#FM_TX=no
+#FM_TX_ATTEN=30
+#FM_TX_LIMIT=180
+
+# Sockets of the board: 1 for RX1 or TX1, 2 for RX2 or TX2.
+#FM_RX_PORT=1
+#FM_TX_PORT=1
+
+# How far the board's crystal is off, in parts per million (-100 to 100).
+#FM_PPM=0
+
+# yes: telephone tones received over the air command the node (*3 connects, ...).
+#FM_DTMF=no

@@ -31,6 +31,15 @@ const ASL_RX_STATES = {
   quiet: (r) => `${r.callsign} is allowed, nobody talks`,
   talking: (r) => `${r.callsign} is on AllStar`,
 };
+const ASL_FM_STATES = {
+  starting: 'Starting', waiting: 'Waiting: DVB-T still has the radio', no_radio: 'The radio chip did not take the settings',
+  listening: 'Listening', no_tone: 'A signal without the CTCSS tone', receiving: 'Receiving', transmitting: 'Transmitting', both: 'Receiving and transmitting',
+  time_limit: 'Transmitter off: time limit reached', inhibited: 'Listening. TX INHIBIT is on',
+};
+const ASL_TONES = ['none', '67.0', '69.3', '71.9', '74.4', '77.0', '79.7', '82.5', '85.4', '88.5', '91.5', '94.8', '97.4', '100.0', '103.5', '107.2', '110.9', '114.8', '118.8', '123.0',
+  '127.3', '131.8', '136.5', '141.3', '146.2', '151.4', '156.7', '162.2', '167.9', '173.8', '179.9', '186.2', '192.8', '203.5', '210.7', '218.1', '225.7', '233.6', '241.8', '250.3']
+  .map((v) => ({ v, l: v === 'none' ? 'None' : `${v} Hz` }));
+const ASL_FM = ['fm_rx_mhz', 'fm_tx_mhz', 'fm_mode', 'fm_width', 'fm_rx_tone', 'fm_tx_tone', 'fm_squelch', 'fm_tx', 'fm_tx_atten', 'fm_rx_port', 'fm_tx_port', 'fm_tx_limit', 'fm_ppm', 'fm_dtmf'];
 const aslPublic = (n) => /^[2-9]\d{3,5}$|^1\d{4,5}$/.test(n);
 
 function AslNode({ n }) {
@@ -39,9 +48,48 @@ function AslNode({ n }) {
     : <>{n}</>;
 }
 
+function AslFmFields({ f, setF }) {
+  const text = (k, label, hint, mode = 'decimal') => (
+    <Field label={label} hint={hint}>
+      <div className="text-input"><input className="mono" inputMode={mode} aria-label={label} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} /></div>
+    </Field>
+  );
+  const pick = (k, label, options, hint) => (
+    <Field label={label} hint={hint}><Select value={f[k]} onChange={(v) => setF({ ...f, [k]: v })} options={options} /></Field>
+  );
+  const rep = f.fm_mode === 'repeater', twoM = [f.fm_rx_mhz, f.fm_tx_mhz].some((v) => /^14\d/.test(v.trim()));
+  return (
+    <>
+      {pick('fm_mode', 'Operation', [{ v: 'repeater', l: 'Repeater: two frequencies' }, { v: 'simplex', l: 'Simplex: one frequency' }],
+        rep ? 'What is received goes to AllStar and out again on the transmit frequency.' : 'It hears nothing while it transmits.')}
+      {text('fm_rx_mhz', rep ? 'Receive frequency (MHz)' : 'Frequency (MHz)', twoM ? '2 m is untested: the radio chip of some boards is only specified from 325 MHz up.' : '420.01 to 449.99, or 144.01 to 147.99.')}
+      {rep && text('fm_tx_mhz', 'Transmit frequency (MHz)')}
+      {pick('fm_width', 'Channel', [{ v: 'wide', l: 'Wide: 5 kHz deviation' }, { v: 'narrow', l: 'Narrow: 2.5 kHz deviation' }])}
+      {pick('fm_rx_tone', 'CTCSS needed to be heard', ASL_TONES)}
+      {pick('fm_rx_port', 'Receive socket', [{ v: '1', l: 'RX1' }, { v: '2', l: 'RX2' }])}
+      {text('fm_squelch', 'Squelch (dB)', 'How much a signal must quiet the noise: 4 opens early, 40 late.', 'numeric')}
+      {text('fm_ppm', 'Frequency correction (ppm)', 'How far the crystal of the board is off, -100 to 100.', 'text')}
+      <Field label="Transmit" hint={f.fm_tx ? 'Only with an antenna or a load on the socket, and a filter behind it.' : 'The radio only listens.'}>
+        <Toggle on={f.fm_tx} onChange={(v) => setF({ ...f, fm_tx: v })} labels={['Off', 'On']} />
+      </Field>
+      {f.fm_tx && (
+        <>
+          {pick('fm_tx_port', 'Transmit socket', [{ v: '1', l: 'TX1' }, { v: '2', l: 'TX2' }])}
+          {text('fm_tx_atten', 'Transmit attenuation (dB)', '0 is the strongest signal, 89 the weakest.', 'numeric')}
+          {pick('fm_tx_tone', 'CTCSS sent', ASL_TONES)}
+          {text('fm_tx_limit', 'Longest transmission (seconds)', 'After that the transmitter stays off until the node lets go.', 'numeric')}
+        </>
+      )}
+      <Field label="Commands by telephone tones" hint="Anybody who is heard could then connect and disconnect nodes.">
+        <Toggle on={f.fm_dtmf} onChange={(v) => setF({ ...f, fm_dtmf: v })} labels={['No', 'Yes']} />
+      </Field>
+    </>
+  );
+}
+
 function AslSettings({ onSaved }) {
   const [saved, setSaved] = useAS(null);
-  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '' });
+  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '', radio: 'dvbt' });
   const [pw, setPw] = useAS('');
   const [dropPw, setDropPw] = useAS(false);
   const [busy, setBusy] = useAS(false);
@@ -49,7 +97,7 @@ function AslSettings({ onSaved }) {
   const load = async () => {
     const j = await aslApi('config');
     setSaved(j);
-    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow });
+    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow, radio: j.radio, ...Object.fromEntries(ASL_FM.map((k) => [k, j[k]])) });
     setPw(''); setDropPw(false);
   };
   useAEf(() => { load().catch((e) => setMsg({ bad: true, text: e.message })); }, []);
@@ -58,7 +106,11 @@ function AslSettings({ onSaved }) {
     e.preventDefault();
     setBusy(true); setMsg(null);
     try {
-      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase() };
+      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase(), radio: f.radio };
+      if (f.radio === 'fm') {
+        ASL_FM.forEach((k) => { body[k] = typeof f[k] === 'string' ? f[k].trim() : f[k]; });
+        if (f.fm_mode === 'simplex') body.fm_tx_mhz = '';     // the one frequency
+      }
       // The list of callsigns alone needs no restart, so it goes alone.
       const listOnly = saved.configured && !pw && !dropPw && Object.keys(body).every((k) => k === 'rx_allow' || body[k] === saved[k]);
       if (listOnly) Object.keys(body).forEach((k) => { if (k !== 'rx_allow') delete body[k]; });
@@ -97,6 +149,10 @@ function AslSettings({ onSaved }) {
         <Field label="Report activity to stats.allstarlink.org">
           <Toggle on={f.stats} onChange={(v) => setF({ ...f, stats: v })} labels={['No', 'Yes']} />
         </Field>
+        <Field label="Radio of the node" hint={f.radio === 'fm' ? 'The board is an FM voice radio for AllStar. DVB-T is off until you change this back.' : 'The board receives and transmits DVB-T, and AllStar can share its sound.'}>
+          <Select value={f.radio} onChange={(v) => setF({ ...f, radio: v })} options={[{ v: 'dvbt', l: 'DVB-T' }, { v: 'fm', l: 'FM voice, 70 cm or 2 m' }]} />
+        </Field>
+        {f.radio === 'fm' ? <AslFmFields f={f} setF={setF} /> : (<>
         <Field label="Send the node's sound on DVB-T" hint="Viewers hear the linked nodes as the AllStar sound (PID 0x645) while the transmitter is on. It never switches the transmitter on.">
           <Toggle on={f.dvbt_audio} onChange={(v) => setF({ ...f, dvbt_audio: v })} labels={['No', 'Yes']} />
         </Field>
@@ -112,6 +168,7 @@ function AslSettings({ onSaved }) {
             <div className="text-input"><input className="mono" aria-label="Callsigns that may go to AllStar" placeholder="W7ABC, K7XYZ" value={f.rx_allow} onChange={put('rx_allow')} /></div>
           </Field>
         )}
+        </>)}
         <button className="btn primary block" type="submit" disabled={busy || !saved}>{busy ? 'Saving…' : 'Save'}</button>
         <span className="field-hint" role="status" style={msg ? { color: msg.bad ? 'var(--warn)' : 'var(--ok)', fontSize: 13 } : undefined}>
           {msg ? msg.text : 'Saving restarts the node, which ends the links that are up. A change of the callsigns alone does not.'}
@@ -162,6 +219,8 @@ function AllStarPage() {
   const sound = !st.dvbt_audio ? 'Off' : !st.ready ? '–' : !st.audio_arrives ? 'Not arriving at the transmitter' : !st.mux_enabled ? 'Ready, but the multiplexer is off' : 'On while transmitting';
   const rx = st.rx_audio || { mode: 'off' };
   const toStar = rx.mode === 'off' ? 'Off' : !st.ready ? '–' : (ASL_RX_STATES[rx.state] || (() => '–'))(rx);
+  const fm = st.radio === 'fm' && (st.fm || { state: 'off' });
+  const heard = fm && ['receiving', 'both', 'no_tone'].includes(fm.state);
   const power = (action, label, text) => (
     <button className={`btn sm ${action === 'start' ? 'primary' : 'ghost'}`} disabled={!!busy} onClick={() => act(action, 'power', { action }, () => text)}>{busy === action ? 'Wait…' : label}</button>
   );
@@ -182,8 +241,18 @@ function AllStarPage() {
           <div className="rf-readouts" style={{ maxWidth: 460 }}>
             <div className="ro"><span>Registration</span><b>{reg}</b></div>
             <div className="ro"><span>Running for</span><b>{st.ready ? aslUptime(st.uptime_s) : '–'}</b></div>
-            <div className="ro"><span>Sound on DVB-T</span><b>{sound}</b></div>
-            <div className="ro"><span>DVB-T to AllStar</span><b>{toStar}</b></div>
+            {fm ? (
+              <>
+                <div className="ro"><span>FM radio</span><b>{ASL_FM_STATES[fm.state] || '–'}</b></div>
+                <div className="ro"><span>Receive</span><b>{fm.rx_mhz} MHz{heard ? `, ${fm.quieting_db} dB quieting, ${fm.offset_hz > 0 ? '+' : ''}${fm.offset_hz} Hz off` : ''}</b></div>
+                <div className="ro"><span>Transmit</span><b>{fm.transmit ? `${fm.tx_mhz} MHz` : 'Off in the settings'}</b></div>
+              </>
+            ) : (
+              <>
+                <div className="ro"><span>Sound on DVB-T</span><b>{sound}</b></div>
+                <div className="ro"><span>DVB-T to AllStar</span><b>{toStar}</b></div>
+              </>
+            )}
             <div className="ro"><span>Links</span><b>{st.ready ? `${st.links.length}${others > 0 ? `, and ${others} more nodes behind them` : ''}` : '–'}</b></div>
           </div>
           {st.configured && (

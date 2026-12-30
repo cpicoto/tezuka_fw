@@ -35,7 +35,7 @@
 typedef struct {
     int   cfd;
     char  a1[16], a2[40], a3[16];                // asl_node json a1 a2 a3
-    char  input[2560];                           // its standard input
+    char  input[8800];                           // its standard input
     int   restart_after;                         // settings saved: restart the node with them
     int   change;                                // holds g_asl_busy
     char  ip[48], user[32], role[16], event[24], detail[96];
@@ -138,11 +138,39 @@ static int asl_run(const char* a1, const char* a2, const char* a3, const char* i
     return WEXITSTATUS(st);
 }
 
+#define ASL_ON_AIR "{\"ok\":false,\"error\":\"DVB-T is on the air. Stop it before the radio is used for FM.\"}"
+
+// RADIO=fm in the node's settings: the radio chip belongs to asl_fm, not to DVB-T. Called around a start of the node.
+// before = 1: when it is to be fm, DVB-T lets go of the radio. Returns -1 with the reply in out when it is in use.
+// before = 0: when it is not fm any more, DVB-T gets it back. An external SDR program keeps it.
+static int asl_radio(int before, char* out) {
+    if (asl_run("config", "", NULL, "", out, ASL_OUT_MAX) != 0) return 0;
+    int fm = strstr(out, "\"radio\":\"fm\"") != NULL;
+    if (before && fm && !g_radio_fm) {
+        if (g_tx.on_air && !g_tx.sdr_disarmed) {
+            snprintf(out, ASL_OUT_MAX, "%s", ASL_ON_AIR);
+            return -1;
+        }
+        g_radio_fm = 1;
+        sdr_disarm_for_external(&g_tx);
+    } else if (!before && !fm && g_radio_fm && sdr_arm_dvbt(&g_tx, 8000) != 0) {
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":false,\"error\":\"The settings are saved, but the FM radio did not let go of the radio. Restart the board.\"}");
+        return -1;
+    }
+    return 0;
+}
+
 static void* asl_thread(void* arg) {
     AslReq* a = (AslReq*)arg;
     char* out = (char*)malloc(ASL_OUT_MAX);
     int rc = -1;
-    if (out) {
+    int starts = a->restart_after || strcmp(a->a1, "start") == 0 || strcmp(a->a1, "restart") == 0;
+    if (out && strstr(a->input, "RADIO=fm\n") && !g_radio_fm && g_tx.on_air && !g_tx.sdr_disarmed) {
+        snprintf(out, ASL_OUT_MAX, "%s", ASL_ON_AIR);                           // before anything is saved
+        rc = 3;
+    } else if (out && starts && !a->restart_after && asl_radio(1, out) != 0) {
+        rc = 3;
+    } else if (out) {
         rc = asl_run(a->a1, a->a2, a->a3[0] ? a->a3 : NULL, a->input, out, ASL_OUT_MAX);
         memset(a->input, 0, sizeof(a->input));
         size_t n = strlen(out);
@@ -153,7 +181,11 @@ static void* asl_thread(void* arg) {
             snprintf(out + n - 1, ASL_OUT_MAX - n + 1, ",\"audio_arrives\":%s,\"mux_enabled\":%s}",
                      mux_link_running(&g_mux.link, mux_now_ns()) ? "true" : "false", mux_on ? "true" : "false");
         }
-        if (rc == 0 && a->restart_after) rc = asl_run("restart", "", NULL, "", out, ASL_OUT_MAX);
+        if (rc == 0 && a->restart_after) rc = asl_radio(1, out) != 0 ? 3 : asl_run("restart", "", NULL, "", out, ASL_OUT_MAX);
+        if (rc == 0 && starts) {
+            if (asl_radio(0, out) != 0) rc = 4;
+            else snprintf(out, ASL_OUT_MAX, "{\"ok\":true}");
+        }
     }
     if (rc == 0 && out && strcmp(a->a1, "allow") == 0 && a->a3[0] != '0' && !strstr(out, "\"new\":true")) a->event[0] = '\0';   // renewed
     if (a->event[0] && rc == 0) dvbt_access_log(a->ip, a->user, a->role, a->event, a->detail);
@@ -247,11 +279,20 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
         if (json_get_bool(body, "dvbt_audio", &on) == 0) strcat(a->input, on ? "DVBT_AUDIO=yes\n" : "DVBT_AUDIO=no\n");
         asl_put(a, body, "rx_audio", "DVBT_RX_AUDIO");
+        static const char* const fm_keys[][2] = {
+            {"radio", "RADIO"}, {"fm_rx_mhz", "FM_RX_MHZ"}, {"fm_tx_mhz", "FM_TX_MHZ"}, {"fm_mode", "FM_MODE"},
+            {"fm_width", "FM_WIDTH"}, {"fm_rx_tone", "FM_RX_TONE"}, {"fm_tx_tone", "FM_TX_TONE"},
+            {"fm_squelch", "FM_SQUELCH"}, {"fm_tx_atten", "FM_TX_ATTEN"}, {"fm_rx_port", "FM_RX_PORT"},
+            {"fm_tx_port", "FM_TX_PORT"}, {"fm_tx_limit", "FM_TX_LIMIT"}, {"fm_ppm", "FM_PPM"}};
+        for (size_t i = 0; i < sizeof(fm_keys) / sizeof(fm_keys[0]); i++) asl_put(a, body, fm_keys[i][0], fm_keys[i][1]);
+        if (json_get_bool(body, "fm_tx", &on) == 0) strcat(a->input, on ? "FM_TX=yes\n" : "FM_TX=no\n");
+        if (json_get_bool(body, "fm_dtmf", &on) == 0) strcat(a->input, on ? "FM_DTMF=yes\n" : "FM_DTMF=no\n");
         a->restart_after = a->input[0] != 0;
         asl_put(a, body, "rx_allow", "DVBT_RX_ALLOW");
         if (!a->input[0]) bad = "Nothing to change";
         strcpy(a->event, "ASL_CONFIG");
-        if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);
+        if (json_get_str_dec(body, "radio", m, sizeof(m)) == 0 && strcmp(m, "fm") == 0) strcpy(a->detail, "Node settings saved, radio: fm");
+        else if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);
         else strcpy(a->detail, a->restart_after ? "AllStarLink node settings saved" : "Callsigns whose DVB-T sound may go to AllStar saved");
     } else {
         send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such AllStarLink request\"}");

@@ -22,6 +22,7 @@ step "DVB-T audio"      bash "$HERE/test_bridge.sh" "$@"
 step "DVB-T to AllStar: a list decides" env PART=list bash "$HERE/test_rx_audio.sh" "$@"
 step "DVB-T to AllStar: a program decides" env PART=api bash "$HERE/test_rx_audio.sh" "$@"
 step "dashboard API"    bash "$HERE/test_api.sh" "$@"
+step "FM radio"         bash "$HERE/test_fm.sh" "$@"
 rc=0
 for i in "${!names[@]}"; do
 	wait "${pids[$i]}" || rc=1

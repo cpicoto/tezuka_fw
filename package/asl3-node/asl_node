@@ -4,6 +4,7 @@
 #
 #   asl_node check          read the settings and say what is wrong with them
 #   asl_node start|stop|restart|status
+#   asl_node radio          who has the radio chip by these settings: dvbt or fm
 #   asl_node cli <command>  one Asterisk console command, e.g. rpt localnodes
 #   asl_node json ...       the same for the dashboard, see "for the dashboard" below
 #
@@ -21,7 +22,10 @@
 # takes what the node transmits to dvbt_tx_daemon. With DVBT_RX_AUDIO=list or api
 # asl_dvbt_rx takes received DVB-T sound to the node, of allowed callsigns only.
 #
-# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX and ASL_AUDIO_PORT are
+# With RADIO=fm the node's radio is the board's radio chip itself, as an FM voice
+# radio (asl_fm), and there is no DVB-T.
+#
+# ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX, ASL_FM and ASL_AUDIO_PORT are
 # for the tests (tools/asl3).
 
 ROOT="${ASL_ROOT:-}"
@@ -30,6 +34,7 @@ RUN="${ASL_RUN:-/run/asl3}"
 AST="${ASL_AST:-/usr/sbin/asterisk}"
 BRIDGE="${ASL_BRIDGE:-/usr/sbin/asl_dvbt_bridge}"
 RXPROG="${ASL_RX:-/usr/sbin/asl_dvbt_rx}"
+FMPROG="${ASL_FM:-/usr/sbin/asl_fm}"
 # On 127.0.0.1: the DVB-T daemon's port for the node's audio, the node's and the
 # bridge's port of the USRP channel, and asl_dvbt_rx's port for received sound.
 AUDIO_PORT="${ASL_AUDIO_PORT:-15645}"
@@ -45,6 +50,66 @@ err() { echo "asl_node: $1" >&2; NERR=$((NERR + 1)); }
 
 # ------------------------------------------------------------------ settings
 
+fm_defaults() {
+	FM_RX_MHZ=; FM_TX_MHZ=; FM_MODE=repeater; FM_WIDTH=wide; FM_RX_TONE=none; FM_TX_TONE=none
+	FM_SQUELCH=10; FM_TX=no; FM_TX_ATTEN=30; FM_RX_PORT=1; FM_TX_PORT=1; FM_TX_LIMIT=180; FM_PPM=0; FM_DTMF=no
+}
+
+# in_hz <MHz>: writes it in Hz, or fails when the FM radio may not use it
+in_hz() {
+	case "$1" in ''|*[!0-9.]*|*.*.*|.*|*.|???????????*) return 1 ;; esac
+	awk -v f="$1" 'BEGIN { h = int(f * 1000000 + 0.5)
+		if ((h >= 144010000 && h <= 147990000) || (h >= 420010000 && h <= 449990000)) { printf "%d", h; exit 0 }
+		exit 1 }'
+}
+
+# whole <name> <value> <lowest> <highest>
+whole() {
+	case "$2" in ''|*[!0-9]*|????*) err "$1 must be a number from $3 to $4"; return ;; esac
+	if [ "$2" -lt "$3" ] || [ "$2" -gt "$4" ]; then err "$1 must be a number from $3 to $4"; fi
+}
+
+# tone <name> <value>
+tone() {
+	case "$2" in
+	none|67.0|69.3|71.9|74.4|77.0|79.7|82.5|85.4|88.5|91.5|94.8|97.4|100.0|103.5|107.2|110.9|114.8|118.8|123.0) ;;
+	127.3|131.8|136.5|141.3|146.2|151.4|156.7|162.2|167.9|173.8|179.9|186.2|192.8|203.5|210.7|218.1|225.7) ;;
+	233.6|241.8|250.3) ;;
+	*) err "$1 must be none or a CTCSS tone such as 100.0" ;;
+	esac
+}
+
+check_fm() {
+	case "$RADIO" in dvbt|fm) ;; *) err "RADIO must be dvbt or fm" ;; esac
+	case "$FM_MODE" in repeater|simplex) ;; *) err "FM_MODE must be repeater or simplex" ;; esac
+	case "$FM_WIDTH" in wide|narrow) ;; *) err "FM_WIDTH must be wide or narrow" ;; esac
+	case "$FM_TX" in yes|no) ;; *) err "FM_TX must be yes or no" ;; esac
+	case "$FM_DTMF" in yes|no) ;; *) err "FM_DTMF must be yes or no" ;; esac
+	tone FM_RX_TONE "$FM_RX_TONE"; tone FM_TX_TONE "$FM_TX_TONE"
+	whole FM_SQUELCH "$FM_SQUELCH" 4 40
+	whole FM_TX_ATTEN "$FM_TX_ATTEN" 0 89
+	whole FM_RX_PORT "$FM_RX_PORT" 1 2
+	whole FM_TX_PORT "$FM_TX_PORT" 1 2
+	whole FM_TX_LIMIT "$FM_TX_LIMIT" 10 600
+	ppm=${FM_PPM#-}
+	case "$ppm" in ''|*[!0-9.]*|*.*.*|.*|*.|??????*) ppm=999 ;; esac
+	awk -v p="$ppm" 'BEGIN { exit !(p <= 100) }' || err "FM_PPM must be a number from -100 to 100"
+
+	RX_HZ=0; TX_HZ=0
+	if [ -n "$FM_RX_MHZ" ] || [ "$RADIO" = fm ]; then
+		RX_HZ=$(in_hz "$FM_RX_MHZ") || err "FM_RX_MHZ must be a frequency in MHz, 144.01 to 147.99 or 420.01 to 449.99"
+	fi
+	if [ -n "$FM_TX_MHZ" ]; then
+		TX_HZ=$(in_hz "$FM_TX_MHZ") || err "FM_TX_MHZ must be a frequency in MHz, 144.01 to 147.99 or 420.01 to 449.99"
+	elif [ "$FM_MODE" = simplex ]; then TX_HZ=$RX_HZ
+	elif [ "$FM_TX" = yes ] && [ "$RADIO" = fm ]; then err "FM_TX_MHZ is needed to transmit as a repeater"
+	fi
+	if [ "$FM_MODE" = repeater ] && [ "${RX_HZ:-0}" -gt 0 ] && [ "${TX_HZ:-0}" -gt 0 ]; then
+		apart=$((RX_HZ - TX_HZ))
+		[ "${apart#-}" -ge 100000 ] || err "a repeater needs 0.1 MHz or more between FM_RX_MHZ and FM_TX_MHZ, for one frequency use FM_MODE=simplex"
+	fi
+}
+
 # The file is read as text, never run as a shell script: it sits on a FAT card.
 # Windows line ends, a byte order mark and quotes around a value are accepted.
 # read_settings <file>
@@ -52,7 +117,7 @@ read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
 	STATS=no; DVBT_AUDIO=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
-	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=
+	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; fm_defaults
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line#"$BOM"}; line=${line%"$CR"}
 		line=${line#"${line%%[! 	]*}"}
@@ -74,6 +139,21 @@ read_settings() {
 		DVBT_RX_ALLOW) DVBT_RX_ALLOW=$val ;;
 		LOOKUP) LOOKUP=$val ;;
 		REGISTRAR) REGISTRAR=$val ;;
+		RADIO) RADIO=$val ;;
+		FM_RX_MHZ) FM_RX_MHZ=$val ;;
+		FM_TX_MHZ) FM_TX_MHZ=$val ;;
+		FM_MODE) FM_MODE=$val ;;
+		FM_WIDTH) FM_WIDTH=$val ;;
+		FM_RX_TONE) FM_RX_TONE=$val ;;
+		FM_TX_TONE) FM_TX_TONE=$val ;;
+		FM_SQUELCH) FM_SQUELCH=$val ;;
+		FM_TX) FM_TX=$val ;;
+		FM_TX_ATTEN) FM_TX_ATTEN=$val ;;
+		FM_RX_PORT) FM_RX_PORT=$val ;;
+		FM_TX_PORT) FM_TX_PORT=$val ;;
+		FM_TX_LIMIT) FM_TX_LIMIT=$val ;;
+		FM_PPM) FM_PPM=$val ;;
+		FM_DTMF) FM_DTMF=$val ;;
 		*) err "unknown setting in node.conf: $key" ;;
 		esac
 	done < "$1"
@@ -106,6 +186,7 @@ read_settings() {
 	esac
 	case "$LOOKUP" in dns|file) ;; *) err "LOOKUP must be dns or file" ;; esac
 	case "$REGISTRAR" in ''|*[!A-Za-z0-9.-]*) err "REGISTRAR must be a host name" ;; esac
+	check_fm
 	[ "$NERR" -eq 0 ] || return 1
 
 	REGISTER=no
@@ -143,6 +224,25 @@ write_rx_conf() {
 	} > "$ETC/dvbt_rx.$$" && share "$ETC/dvbt_rx.$$" "$ETC/dvbt_rx.conf"
 }
 
+# For asl_fm: numbers only. It runs as root, so the file must stay root's.
+write_fm_conf() {
+	{
+		echo "rx_hz $RX_HZ"
+		echo "tx_hz $TX_HZ"
+		if [ "$FM_MODE" = simplex ]; then echo "simplex 1"; else echo "simplex 0"; fi
+		if [ "$FM_WIDTH" = wide ]; then echo "wide 1"; else echo "wide 0"; fi
+		if [ "$FM_TX" = yes ]; then echo "tx 1"; else echo "tx 0"; fi
+		[ "$FM_RX_TONE" = none ] || echo "rx_tone $FM_RX_TONE"
+		[ "$FM_TX_TONE" = none ] || echo "tx_tone $FM_TX_TONE"
+		echo "squelch $FM_SQUELCH"
+		echo "atten $FM_TX_ATTEN"
+		echo "rx_port $FM_RX_PORT"
+		echo "tx_port $FM_TX_PORT"
+		echo "limit $FM_TX_LIMIT"
+		echo "ppm $FM_PPM"
+	} > "$ETC/fm.conf"
+}
+
 write_config() {
 	umask 027
 	mkdir -p "$ETC" "$RUN/db/keys" "$RUN/spool" "$RUN/run" "$RUN/log" || return 1
@@ -166,7 +266,9 @@ EOF
 	channel=Local/pseudo
 	rm -f "$ETC/dvbt_rx.lease" "$RUN/run/dvbt_rx.status"
 	write_rx_conf || return 1
-	if [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ]; then
+	rm -f "$ETC/fm.conf" "$ETC/fm.status"
+	[ "$RADIO" != fm ] || write_fm_conf || return 1
+	if [ "$RADIO" = fm ] || [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ]; then
 		# With 127.0.0.1 as its peer, chan_usrp listens there too and nowhere else.
 		channel="USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1))"
 		echo "load = chan_usrp.so" >> "$ETC/modules.conf"
@@ -186,7 +288,11 @@ EOF
 		echo "[$NODE](node-main)"
 		echo "rxchannel = $channel"
 		echo "idrecording = |i$CALLSIGN"
-		if [ "$DVBT_RX_AUDIO" != off ]; then
+		if [ "$RADIO" = fm ]; then
+			# 2: a repeater. 1: one frequency, never both ways at once.
+			if [ "$FM_MODE" = simplex ]; then echo "duplex = 1"; else echo "duplex = 2"; fi
+			[ "$FM_DTMF" = yes ] || echo "functions = functions-none"
+		elif [ "$DVBT_RX_AUDIO" != off ]; then
 			# Viewers hear the station in its own signal: not once more in the
 			# node's sound. And tones in it are not commands to the node.
 			echo "duplex = 3"
@@ -270,14 +376,21 @@ supervise() {
 	TRIMMER=$!
 	BRIDGER=
 	RXER=
+	FMER=
 	if read_settings "$CONF/node.conf" 2> /dev/null; then
-		# shellcheck disable=SC2086 # both may be a command with arguments
-		if [ "$DVBT_AUDIO" = yes ]; then
+		# shellcheck disable=SC2086 # all three may be a command with arguments
+		if [ "$RADIO" = fm ]; then
+			# As root: it sets the radio chip and holds the radio's lock.
+			helper asl_fm $FMPROG -c "$ETC/fm.conf" -s "$ETC/fm.status" -i $((AUDIO_PORT + 2)) -o $((AUDIO_PORT + 1)) &
+			FMER=$!
+		fi
+		# shellcheck disable=SC2086
+		if [ "$RADIO" = dvbt ] && [ "$DVBT_AUDIO" = yes ]; then
 			helper asl_dvbt_bridge $BRIDGE -u asterisk -i $((AUDIO_PORT + 2)) -o "$AUDIO_PORT" &
 			BRIDGER=$!
 		fi
 		# shellcheck disable=SC2086
-		if [ "$DVBT_RX_AUDIO" != off ]; then
+		if [ "$RADIO" = dvbt ] && [ "$DVBT_RX_AUDIO" != off ]; then
 			helper asl_dvbt_rx $RXPROG -u asterisk -c "$ETC" -s "$RUN/run" -i $((AUDIO_PORT + 3)) -o $((AUDIO_PORT + 1)) &
 			RXER=$!
 		fi
@@ -303,8 +416,8 @@ supervise() {
 		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
 		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
 	done
-	# shellcheck disable=SC2086 # the last two may be empty
-	kill "$TRIMMER" $BRIDGER $RXER 2> /dev/null
+	# shellcheck disable=SC2086 # the last three may be empty
+	kill "$TRIMMER" $BRIDGER $RXER $FMER 2> /dev/null
 	save_db
 	rm -f "$PIDFILE"
 }
@@ -379,7 +492,7 @@ load_settings() {
 # What asl_dvbt_rx says about the received station
 rx_status() {
 	st=off; who=; left=0; from=
-	if [ "${DVBT_RX_AUDIO:-off}" != off ]; then
+	if [ "${RADIO:-dvbt}" = dvbt ] && [ "${DVBT_RX_AUDIO:-off}" != off ]; then
 		st=no_signal
 		if [ $up = true ] && [ -f "$RUN/run/dvbt_rx.status" ]; then
 			while read -r k v; do
@@ -392,6 +505,26 @@ rx_status() {
 		"$(clean "${DVBT_RX_AUDIO:-off}")" "$(clean "$st")" "$(clean "$from")" "$(clean "$who")" "$left"
 }
 
+# What asl_fm says. level: dB, for comparing one signal with another. quieting: how much less noise than in an
+# empty channel, dB, which is what the squelch looks at. offset: how far off its frequency the station is, Hz.
+fm_status() {
+	st=off; lev=0; qui=0; ofs=0; load=0
+	if [ "${RADIO:-dvbt}" = fm ] && [ $up = true ]; then
+		st=starting
+		if [ -f "$ETC/fm.status" ]; then
+			while read -r k v; do
+				if [ "$k" = STATE ]; then st=$v; continue; fi
+				n=${v#-}
+				case "$n" in ''|*[!0-9]*) continue ;; esac
+				case "$k" in LEVEL) lev=$v ;; QUIET) qui=$v ;; OFFSET) ofs=$v ;; LOAD) load=$v ;; esac
+			done < "$ETC/fm.status"
+		fi
+	fi
+	printf '"radio":"%s","fm":{"state":"%s","level_db":%d,"quieting_db":%d,"offset_hz":%d,"cpu_pct":%d,"rx_mhz":"%s","tx_mhz":"%s","transmit":%s},' \
+		"$(clean "${RADIO:-dvbt}")" "$(clean "$st")" "$lev" "$qui" "$ofs" "$load" \
+		"$(clean "$FM_RX_MHZ")" "$(clean "${FM_TX_MHZ:-$FM_RX_MHZ}")" "$(yesno "${FM_TX:-no}")"
+}
+
 json_status() {
 	load_settings; have=$?
 	up=false; ! running || up=true
@@ -399,6 +532,7 @@ json_status() {
 	printf '{"ok":true,"configured":%s,"running":%s,"problem":"%s","node":"%s","callsign":"%s","register":%s,"dvbt_audio":%s,' \
 		$configured $up "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno "${REGISTER:-no}")" "$(yesno "${DVBT_AUDIO:-no}")"
 	rx_status
+	fm_status
 	{
 		if [ $up = true ] && [ $have = 0 ]; then
 			quick "rpt xnode $NODE"
@@ -456,13 +590,19 @@ json_config() {
 	if [ $have = 3 ]; then
 		configured=false
 		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; DVBT_AUDIO=no; IAX_BIND=0.0.0.0; LOOKUP=dns
-		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=
+		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; fm_defaults
 	fi
 	set=no; [ -z "$PASSWORD" ] || set=yes
-	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"rx_audio":"%s","rx_allow":"%s","lookup":"%s"}\n' \
+	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"rx_audio":"%s","rx_allow":"%s","lookup":"%s",' \
 		$configured "$PROBLEM" "$(clean "$NODE")" "$(clean "$CALLSIGN")" "$(yesno $set)" \
 		"$(clean "$IAX_PORT")" "$(clean "$IAX_BIND")" "$(yesno "$STATS")" "$(yesno "$DVBT_AUDIO")" \
 		"$(clean "$DVBT_RX_AUDIO")" "$(clean "$DVBT_RX_ALLOW")" "$(clean "$LOOKUP")"
+	printf '"radio":"%s","fm_rx_mhz":"%s","fm_tx_mhz":"%s","fm_mode":"%s","fm_width":"%s","fm_rx_tone":"%s","fm_tx_tone":"%s","fm_squelch":"%s",' \
+		"$(clean "$RADIO")" "$(clean "$FM_RX_MHZ")" "$(clean "$FM_TX_MHZ")" "$(clean "$FM_MODE")" "$(clean "$FM_WIDTH")" \
+		"$(clean "$FM_RX_TONE")" "$(clean "$FM_TX_TONE")" "$(clean "$FM_SQUELCH")"
+	printf '"fm_tx":%s,"fm_tx_atten":"%s","fm_rx_port":"%s","fm_tx_port":"%s","fm_tx_limit":"%s","fm_ppm":"%s","fm_dtmf":%s}\n' \
+		"$(yesno "$FM_TX")" "$(clean "$FM_TX_ATTEN")" "$(clean "$FM_RX_PORT")" "$(clean "$FM_TX_PORT")" "$(clean "$FM_TX_LIMIT")" \
+		"$(clean "$FM_PPM")" "$(yesno "$FM_DTMF")"
 }
 
 need_node() {
@@ -563,6 +703,8 @@ json_set() {
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
 		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
+		RADIO|FM_RX_MHZ|FM_TX_MHZ|FM_MODE|FM_WIDTH|FM_RX_TONE|FM_TX_TONE|FM_SQUELCH) ;;
+		FM_TX|FM_TX_ATTEN|FM_RX_PORT|FM_TX_PORT|FM_TX_LIMIT|FM_PPM|FM_DTMF) ;;
 		# In quotes, so that quotes that belong to the password are kept.
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
@@ -622,6 +764,14 @@ case "$1" in
 	check)
 		settings_or_exit
 		echo "node $NODE, $CALLSIGN, port $IAX_PORT, registration $REGISTER, statistics $STATS, lookup $LOOKUP, DVB-T audio $DVBT_AUDIO, DVB-T to AllStar $DVBT_RX_AUDIO"
+		if [ "$RADIO" = fm ]; then
+			sends=off; [ "$FM_TX" = no ] || sends="${FM_TX_MHZ:-$FM_RX_MHZ} MHz at -$FM_TX_ATTEN dB"
+			echo "FM radio: $FM_MODE, $FM_WIDTH, receive $FM_RX_MHZ MHz, transmit $sends"
+		fi
+		;;
+	radio)
+		# Wrong settings start no node, so the radio stays with DVB-T.
+		if [ -f "$CONF/node.conf" ] && read_settings "$CONF/node.conf" 2> /dev/null; then echo "$RADIO"; else echo dvbt; fi
 		;;
 	start) start ;;
 	stop) stop ;;
@@ -639,5 +789,5 @@ case "$1" in
 		running || { echo "not running" >&2; exit 3; }
 		cli "$@"
 		;;
-	*) echo "Usage: $0 {check|start|stop|restart|status|cli <command>|json <request>}"; exit 1 ;;
+	*) echo "Usage: $0 {check|start|stop|restart|status|radio|cli <command>|json <request>}"; exit 1 ;;
 esac

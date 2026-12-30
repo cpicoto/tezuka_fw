@@ -4,7 +4,7 @@
 # Needs root (unshare), python3, curl and ffmpeg with libx264. Use: make all && sudo test/fm_tx.sh
 [ -n "$FM_TX_NS" ] || exec env FM_TX_NS=1 unshare -mn bash "$0" "$@"
 cd "$(dirname "$0")/.." || exit 1
-mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /tmp || exit 1
+mount --make-rprivate / && mount -t tmpfs none /boot && mount -t tmpfs none /run && mount -t tmpfs none /tmp || exit 1
 python3 - <<'P' || exit 1
 import fcntl, socket, struct
 fcntl.ioctl(socket.socket(), 0x8914, struct.pack("16sh14x", b"lo", 1))
