@@ -588,7 +588,8 @@ While a claim is held and the board is in enforcing mode (see below), these requ
 - transmitter: `POST /api/tx/start`, `/api/tx/standard`, `/api/tx/iq_gain`, `/api/tx/atten`, `/api/mux/config`,
   `/api/repeater/config`, `/api/repeater/default_audio`, `/api/repeater/mode`
 
-`POST /api/tx/stop` and `/api/tx/inhibit` are never refused: anybody may take the station off the air.
+`POST /api/tx/stop` and `/api/tx/inhibit` are never refused because of a claim: every operator or admin may take
+the station off the air. What a stop does: `doc/dvbt_api_standard.md`, "Stopping the transmitter".
 
 Taking over is a separate, deliberate step: `POST /api/control/claim` with `"override":true`, then
 the request again. The take-over is logged as `CONTROL_OVERRIDE` and shows up as `last_change`, so the
