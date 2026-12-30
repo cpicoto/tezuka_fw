@@ -140,6 +140,22 @@ expect "the transmitter is off again" "$(tail -8 "$C/events")" 'TX_LO_powerdown 
 rm -f "$C/tx.iq"
 echo "INFO  sent: $r"
 
+# the parrot, on one frequency: what is received is played back once
+printf 'FM_MODE=simplex\nFM_TX_MHZ=\nFM_RX_TONE=none\n' | node a json set > /dev/null; check "the settings change to simplex" $?
+node a stop > /dev/null; node a start
+until_ok 90 up a; until_ok 20 st "j['ready'] and j['fm']['state']=='listening'"; check "the node is back" $?
+sleep 6; until_ok 40 idle
+node a cli "logger add channel said.log verbose(4)" > /dev/null
+node a json test parrot > /dev/null; check "the parrot is told to listen" $?
+rm -f "$C/tx.iq"
+"$W/tb" make "$W/on.iq" 3 1000 100; ln -s "$W/on.iq" "$C/rx.iq"; pkill -TERM -f "^$W/fm "
+played() { grep -q "Playing '/tmp/parrot_1985" "$W/a/run/log/said.log"; }
+until_ok 25 played; check "it plays the next transmission back" $?
+sleep 5; until_ok 20 idle; rm -f "$C/rx.iq" "$W/on.iq"
+r=$("$W/tb" look "$C/tx.iq" 2> /dev/null || echo '{}')
+if python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(not (j["seconds"] > 2.5 and j["tone_1000"] > 700))' "$r"; then pass "and that is on the air"; else fail "and that is on the air: $r"; fi
+rm -f "$C/tx.iq"
+
 # ---------------------------------------------------------------- the end
 old=$(pgrep -f "^$W/fm " | head -1)
 kill -9 "$old"

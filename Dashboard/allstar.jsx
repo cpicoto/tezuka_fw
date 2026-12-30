@@ -39,7 +39,20 @@ const ASL_FM_STATES = {
 const ASL_TONES = ['none', '67.0', '69.3', '71.9', '74.4', '77.0', '79.7', '82.5', '85.4', '88.5', '91.5', '94.8', '97.4', '100.0', '103.5', '107.2', '110.9', '114.8', '118.8', '123.0',
   '127.3', '131.8', '136.5', '141.3', '146.2', '151.4', '156.7', '162.2', '167.9', '173.8', '179.9', '186.2', '192.8', '203.5', '210.7', '218.1', '225.7', '233.6', '241.8', '250.3']
   .map((v) => ({ v, l: v === 'none' ? 'None' : `${v} Hz` }));
-const ASL_FM = ['fm_rx_mhz', 'fm_tx_mhz', 'fm_mode', 'fm_width', 'fm_rx_tone', 'fm_tx_tone', 'fm_squelch', 'fm_tx', 'fm_tx_atten', 'fm_rx_port', 'fm_tx_port', 'fm_tx_limit', 'fm_ppm', 'fm_dtmf'];
+const ASL_FM = ['fm_rx_mhz', 'fm_tx_mhz', 'fm_mode', 'fm_width', 'fm_rx_tone', 'fm_tx_tone', 'fm_tx', 'fm_rx_port', 'fm_tx_port', 'fm_tx_limit', 'fm_ppm', 'fm_dtmf'];
+// Levels: they count at once, everything else restarts the node.
+const ASL_LEVELS = ['fm_tx_atten', 'fm_tx_audio', 'fm_rx_gain', 'fm_rx_audio', 'fm_squelch'];
+const ASL_ZONES = [['UTC0', 'UTC'], ['PST8PDT,M3.2.0,M11.1.0', 'US Pacific'], ['MST7MDT,M3.2.0,M11.1.0', 'US Mountain'], ['MST7', 'Arizona'], ['CST6CDT,M3.2.0,M11.1.0', 'US Central'],
+  ['EST5EDT,M3.2.0,M11.1.0', 'US Eastern'], ['AST4ADT,M3.2.0,M11.1.0', 'Atlantic'], ['AKST9AKDT,M3.2.0,M11.1.0', 'Alaska'], ['HST10', 'Hawaii'], ['GMT0BST,M3.5.0/1,M10.5.0', 'United Kingdom, Portugal'],
+  ['CET-1CEST,M3.5.0,M10.5.0/3', 'Central Europe'], ['EET-2EEST,M3.5.0/3,M10.5.0/4', 'Eastern Europe'], ['JST-9', 'Japan'], ['AEST-10AEDT,M10.1.0,M4.1.0/3', 'Sydney']].map(([v, l]) => ({ v, l }));
+// What each button makes the node say or play
+const ASL_TESTS = [
+  ['time', 'Say the time', 'The node says the time.'],
+  ['id', 'Send the callsign', 'The node sends its callsign in Morse.'],
+  ['status', 'Say the status', 'The node says its number and its links.'],
+  ['tone', 'Test tone, 10 s', 'A 1000 Hz tone for 10 seconds.'],
+  ['parrot', 'Parrot', 'Now transmit from another radio: the node plays that back once.'],
+];
 const aslPublic = (n) => /^[2-9]\d{3,5}$|^1\d{4,5}$/.test(n);
 
 function AslNode({ n }) {
@@ -67,7 +80,6 @@ function AslFmFields({ f, setF }) {
       {pick('fm_width', 'Channel', [{ v: 'wide', l: 'Wide: 5 kHz deviation' }, { v: 'narrow', l: 'Narrow: 2.5 kHz deviation' }])}
       {pick('fm_rx_tone', 'CTCSS needed to be heard', ASL_TONES)}
       {pick('fm_rx_port', 'Receive socket', [{ v: '1', l: 'RX1' }, { v: '2', l: 'RX2' }])}
-      {text('fm_squelch', 'Squelch (dB)', 'How much a signal must quiet the noise: 4 opens early, 40 late.', 'numeric')}
       {text('fm_ppm', 'Frequency correction (ppm)', 'How far the crystal of the board is off, -100 to 100.', 'text')}
       <Field label="Transmit" hint={f.fm_tx ? 'Only with an antenna or a load on the socket, and a filter behind it.' : 'The radio only listens.'}>
         <Toggle on={f.fm_tx} onChange={(v) => setF({ ...f, fm_tx: v })} labels={['Off', 'On']} />
@@ -75,7 +87,6 @@ function AslFmFields({ f, setF }) {
       {f.fm_tx && (
         <>
           {pick('fm_tx_port', 'Transmit socket', [{ v: '1', l: 'TX1' }, { v: '2', l: 'TX2' }])}
-          {text('fm_tx_atten', 'Transmit attenuation (dB)', '0 is the strongest signal, 89 the weakest.', 'numeric')}
           {pick('fm_tx_tone', 'CTCSS sent', ASL_TONES)}
           {text('fm_tx_limit', 'Longest transmission (seconds)', 'After that the transmitter stays off until the node lets go.', 'numeric')}
         </>
@@ -87,9 +98,70 @@ function AslFmFields({ f, setF }) {
   );
 }
 
+// Announcements and other sounds of the node itself. Linked nodes do not hear them.
+function AslTests({ st, fm, busy, act }) {
+  const mute = fm && !fm.transmit ? 'Transmit is off in the settings, so nobody would hear these.' : fm && fm.state === 'inhibited' ? 'TX INHIBIT is on, so nobody would hear these.' : '';
+  return (
+    <Card title="Announcements and tests" sub="Only here, not on linked nodes">
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        {ASL_TESTS.map(([action, label, text]) => (
+          <button key={action} className="btn sm ghost" disabled={!!busy || !st.ready || !!mute} onClick={() => act('t' + action, 'test', { action }, () => text)}>{busy === 't' + action ? 'Wait…' : label}</button>
+        ))}
+      </div>
+      <span className="field-hint" style={{ display: 'block', marginTop: 12 }}>{mute || (fm ? `Each button transmits on ${fm.tx_mhz} MHz.` : 'You hear them in the AllStar sound on DVB-T.')}</span>
+    </Card>
+  );
+}
+
+function AslLevels({ fm }) {
+  const [saved, setSaved] = useAS(null);
+  const [f, setF] = useAS(null);
+  const [busy, setBusy] = useAS(false);
+  const [msg, setMsg] = useAS(null);
+  const load = async () => {
+    const j = await aslApi('config'), v = Object.fromEntries(ASL_LEVELS.map((k) => [k, j[k]]));
+    setSaved(v); setF(v);
+  };
+  useAEf(() => { load().catch((e) => setMsg({ bad: true, text: e.message })); }, []);
+  const save = async (e) => {
+    e.preventDefault();
+    setBusy(true); setMsg(null);
+    try {
+      await aslApi('config', Object.fromEntries(ASL_LEVELS.filter((k) => f[k] !== saved[k]).map((k) => [k, f[k]])));
+      await load();
+      setMsg({ text: 'Saved. The levels count from now on.' });
+    } catch (ex) { setMsg({ bad: true, text: ex.message }); }
+    setBusy(false);
+  };
+  if (!f) return <Card title="Levels">{msg ? msg.text : 'Asking the board…'}</Card>;
+  const slide = (k, label, min, max, unit, hint) => (
+    <Field label={label} hint={hint}><Slider value={Number(f[k])} min={min} max={max} unit={unit} onChange={(v) => setF({ ...f, [k]: String(v) })} /></Field>
+  );
+  const auto = f.fm_rx_gain === 'auto', same = ASL_LEVELS.every((k) => f[k] === saved[k]);
+  return (
+    <Card title="Levels" sub="Saved on the memory card, without a restart">
+      <form onSubmit={save}>
+        {slide('fm_tx_atten', 'Transmit attenuation', 0, 89, ' dB', 'RF power: 0 is the strongest signal, 89 the weakest. An amplifier needs a high value to begin with.')}
+        {slide('fm_tx_audio', 'Transmit audio gain', -20, 20, ' dB', 'How loud AllStar is on the air. Deviation stays within the channel.')}
+        <Field label="Receiver gain" hint={auto ? `Follows the signal${fm.state === 'waiting' ? '' : `, now ${fm.rx_gain_db} dB`}.` : 'Fixed. Less helps against strong signals nearby, more against noise.'}>
+          <Toggle on={!auto} onChange={(v) => setF({ ...f, fm_rx_gain: v ? String(Math.max(0, Math.min(73, fm.rx_gain_db || 50))) : 'auto' })} labels={['Automatic', 'Fixed']} />
+        </Field>
+        {!auto && slide('fm_rx_gain', 'Fixed receiver gain', 0, 73, ' dB')}
+        {slide('fm_rx_audio', 'Receive audio gain', -20, 20, ' dB', 'How loud a received station is on AllStar.')}
+        {slide('fm_squelch', 'Squelch', 4, 40, ' dB', 'How much a signal must quiet the noise: 4 opens early, 40 late.')}
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button className="btn primary" type="submit" disabled={busy || same}>{busy ? 'Saving…' : 'Save levels'}</button>
+          <button className="btn ghost" type="button" disabled={busy || same} onClick={() => setF(saved)}>Undo</button>
+        </div>
+        {msg && <span className="field-hint" role="status" style={{ color: msg.bad ? 'var(--warn)' : 'var(--ok)', fontSize: 13 }}>{msg.text}</span>}
+      </form>
+    </Card>
+  );
+}
+
 function AslSettings({ onSaved }) {
   const [saved, setSaved] = useAS(null);
-  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '', radio: 'dvbt' });
+  const [f, setF] = useAS({ node: '', callsign: '', iax_port: '4569', stats: false, dvbt_audio: false, rx_audio: 'off', rx_allow: '', radio: 'dvbt', timezone: 'UTC0' });
   const [pw, setPw] = useAS('');
   const [dropPw, setDropPw] = useAS(false);
   const [busy, setBusy] = useAS(false);
@@ -97,7 +169,7 @@ function AslSettings({ onSaved }) {
   const load = async () => {
     const j = await aslApi('config');
     setSaved(j);
-    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow, radio: j.radio, ...Object.fromEntries(ASL_FM.map((k) => [k, j[k]])) });
+    setF({ node: j.node, callsign: j.callsign, iax_port: j.iax_port, stats: j.stats, dvbt_audio: j.dvbt_audio, rx_audio: j.rx_audio, rx_allow: j.rx_allow, radio: j.radio, timezone: j.timezone, ...Object.fromEntries(ASL_FM.map((k) => [k, j[k]])) });
     setPw(''); setDropPw(false);
   };
   useAEf(() => { load().catch((e) => setMsg({ bad: true, text: e.message })); }, []);
@@ -106,7 +178,7 @@ function AslSettings({ onSaved }) {
     e.preventDefault();
     setBusy(true); setMsg(null);
     try {
-      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase(), radio: f.radio };
+      const body = { node: f.node.trim(), callsign: f.callsign.trim().toUpperCase(), iax_port: f.iax_port.trim(), stats: f.stats, dvbt_audio: f.dvbt_audio, rx_audio: f.rx_audio, rx_allow: f.rx_allow.trim().toUpperCase(), radio: f.radio, timezone: f.timezone };
       if (f.radio === 'fm') {
         ASL_FM.forEach((k) => { body[k] = typeof f[k] === 'string' ? f[k].trim() : f[k]; });
         if (f.fm_mode === 'simplex') body.fm_tx_mhz = '';     // the one frequency
@@ -125,7 +197,7 @@ function AslSettings({ onSaved }) {
   const priv = /^1\d{3}$/.test(f.node.trim());
   return (
     <Card title="Settings" sub="Saved on the board's memory card in asl/node.conf" className="span-5">
-      <form onSubmit={save}>
+      <form onSubmit={save} id="asl-settings">
         <Field label="Node number" hint={priv ? 'A private number (1000 to 1999): not registered, other nodes cannot find it.' : 'From the AllStarLink portal, or 1000 to 1999 for a private node.'}>
           <div className="text-input"><input className="mono" inputMode="numeric" aria-label="Node number" value={f.node} onChange={put('node')} /></div>
         </Field>
@@ -148,6 +220,9 @@ function AslSettings({ onSaved }) {
         </Field>
         <Field label="Report activity to stats.allstarlink.org">
           <Toggle on={f.stats} onChange={(v) => setF({ ...f, stats: v })} labels={['No', 'Yes']} />
+        </Field>
+        <Field label="Time zone" hint="For the spoken time.">
+          <Select value={f.timezone} onChange={(v) => setF({ ...f, timezone: v })} options={ASL_ZONES.some((z) => z.v === f.timezone) ? ASL_ZONES : [...ASL_ZONES, { v: f.timezone, l: f.timezone }]} />
         </Field>
         <Field label="Radio of the node" hint={f.radio === 'fm' ? 'The board is an FM voice radio for AllStar. DVB-T is off until you change this back.' : 'The board receives and transmits DVB-T, and AllStar can share its sound.'}>
           <Select value={f.radio} onChange={(v) => setF({ ...f, radio: v })} options={[{ v: 'dvbt', l: 'DVB-T' }, { v: 'fm', l: 'FM voice, 70 cm or 2 m' }]} />
@@ -257,6 +332,7 @@ function AllStarPage() {
           </div>
           {st.configured && (
             <div className="ab-btns">
+              <button className="btn sm ghost" onClick={() => document.getElementById('asl-settings').scrollIntoView({ behavior: 'smooth' })}>Settings</button>
               {st.running ? <>{power('restart', 'Restart', 'The node is starting again.')}{power('stop', 'Stop', 'Stopped. It starts again with the board, or with Start.')}</>
                 : !st.problem && power('start', 'Start', 'The node is starting.')}
             </div>
@@ -266,6 +342,8 @@ function AllStarPage() {
       </Card>
 
       <div className="span-7 tile-stack">
+        {st.running && (fm || st.dvbt_audio) && <AslTests st={st} fm={fm} busy={busy} act={act} />}
+        {fm && <AslLevels fm={fm} />}
         <Card title="Connect">
           <form onSubmit={connect} style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
             <div className="text-input" style={{ flex: '1 1 150px' }}>

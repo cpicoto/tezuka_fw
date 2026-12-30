@@ -107,7 +107,7 @@ def receive():
     n = np.arange(len(x)); f = np.exp(-2j * np.pi * 1000 * n / 8000); a = 2 * abs((x * f).mean()); r = x - 2 * ((x * f).mean() / f).real
     s.ok(abs(20 * np.log10(a / 15729)) < 0.5 and 20 * np.log10(a / np.sqrt(2) / r.std()) > 30, 'with the right level, clean', f'{a:.0f} of 15729')
     st = dict(l.split() for l in open(f'{s.d}/status'))
-    s.ok(set(st) == {'STATE', 'LEVEL', 'QUIET', 'OFFSET', 'LOAD'}, 'status file', st)
+    s.ok(set(st) == {'STATE', 'LEVEL', 'QUIET', 'OFFSET', 'LOAD', 'GAIN'}, 'status file', st)
     s.end(); s.muted('muted at the end'); s.done()
 
 def transmit():
@@ -168,6 +168,25 @@ def simplex():
     n = len([t for t, _ in s.got if a + 0.2 < t < b]); s.ok(60 <= n <= 70, 'repeater: it receives while it transmits', f'{n} packets in 1.3 s')
     s.end(); s.done()
 
+def levels():
+    s = Sim('levels', 'tx 1\nrx_gain 40\n', f'{WORK}/long.iq').start()
+    g = lambda f: open(f'{s.d}/phy/{f}').read().split()[0]
+    s.ok(g('in_voltage0_gain_control_mode') == 'manual' and g('in_voltage0_hardwaregain') == '40', 'a fixed receiver gain is set', g('in_voltage0_hardwaregain'))
+    base = 'rx_hz 446000000\ntx_hz 441000000\nwide 1\nlimit 30\ntx 1\n'
+    def new(t): open(f'{s.d}/new', 'w').write(base + t); os.replace(f'{s.d}/new', f'{s.d}/fm.conf')
+    loud = lambda t0, t1: max((max(abs(x) for x in struct.unpack('<160h', b[32:352])) for t, b in list(s.got) if t0 < t < t1), default=0)
+    s.wait(lambda: s.got, 4, 'receives'); time.sleep(0.5); a = time.monotonic(); time.sleep(0.6); one = loud(a, a + 0.6)
+    pid = s.p.pid; w = s.worker()
+    new('squelch 10\natten 30\nrx_audio -12\n'); time.sleep(0.6); a = time.monotonic(); time.sleep(0.6); two = loud(a, a + 0.6)
+    s.ok(g('in_voltage0_gain_control_mode') == 'slow_attack', 'automatic gain comes back without a restart')
+    s.ok(one and 0.22 < two / one < 0.29, 'receive audio 12 dB down is a quarter', f'{one} {two}')
+    t = threading.Thread(target=lambda: s.talk(2.5)); t0 = time.monotonic() * 1000; t.start(); time.sleep(1.2)
+    before = g('out_voltage0_hardwaregain'); new('squelch 10\natten 41\n'); time.sleep(0.6); during = g('out_voltage0_hardwaregain'); t.join(); time.sleep(0.5)
+    s.ok(float(before) == -30 and float(during) == -41, 'the attenuation changes during a transmission', f'{before} {during}')
+    new('squelch 10\natten 95\n'); time.sleep(0.4); s.talk(0.6); time.sleep(0.3)
+    s.ok(not [e for _, e in s.events() if 'hardwaregain -95' in e] and s.worker() == w, 'a wrong level is ignored, and nothing was restarted')
+    s.end(); s.muted('muted at the end'); s.done()
+
 def shared():
     import fcntl
     s = Sim('shared radio', 'tx 1\n')
@@ -194,7 +213,7 @@ def refused():
 jobs = [subprocess.Popen([TB, 'make', f'{WORK}/{n}.iq', t, '1000', '100']) for n, t in (('tone', '3'), ('long', '8'))]
 if any(j.wait() for j in jobs): sys.exit('no recordings')
 stop = lambda sig: lambda s, pid: os.kill(pid, sig)
-run = [receive, transmit, limit, simplex, shared, refused,
+run = [receive, transmit, limit, simplex, levels, shared, refused,
        lambda: fault('worker killed', 'its guard mutes the radio', stop(signal.SIGKILL), 200),
        lambda: fault('worker hangs', 'its guard mutes the radio', stop(signal.SIGSTOP), 2200),
        lambda: fault('guard killed', 'the worker mutes the radio', lambda s, pid: s.p.kill(), 300),

@@ -53,6 +53,7 @@ err() { echo "asl_node: $1" >&2; NERR=$((NERR + 1)); }
 fm_defaults() {
 	FM_RX_MHZ=; FM_TX_MHZ=; FM_MODE=repeater; FM_WIDTH=wide; FM_RX_TONE=none; FM_TX_TONE=none
 	FM_SQUELCH=10; FM_TX=no; FM_TX_ATTEN=30; FM_RX_PORT=1; FM_TX_PORT=1; FM_TX_LIMIT=180; FM_PPM=0; FM_DTMF=no
+	FM_RX_GAIN=auto; FM_RX_AUDIO=0; FM_TX_AUDIO=0
 }
 
 # in_hz <MHz>: writes it in Hz, or fails when the FM radio may not use it
@@ -67,6 +68,14 @@ in_hz() {
 whole() {
 	case "$2" in ''|*[!0-9]*|????*) err "$1 must be a number from $3 to $4"; return ;; esac
 	if [ "$2" -lt "$3" ] || [ "$2" -gt "$4" ]; then err "$1 must be a number from $3 to $4"; fi
+}
+
+# level <name> <value>: dB, -20 to 20
+level() {
+	case "${2#-}" in
+	[0-9]|1[0-9]|20) ;;
+	*) err "$1 must be a number from -20 to 20" ;;
+	esac
 }
 
 # tone <name> <value>
@@ -88,6 +97,9 @@ check_fm() {
 	tone FM_RX_TONE "$FM_RX_TONE"; tone FM_TX_TONE "$FM_TX_TONE"
 	whole FM_SQUELCH "$FM_SQUELCH" 4 40
 	whole FM_TX_ATTEN "$FM_TX_ATTEN" 0 89
+	[ "$FM_RX_GAIN" = auto ] || whole FM_RX_GAIN "$FM_RX_GAIN" 0 73
+	level FM_RX_AUDIO "$FM_RX_AUDIO"
+	level FM_TX_AUDIO "$FM_TX_AUDIO"
 	whole FM_RX_PORT "$FM_RX_PORT" 1 2
 	whole FM_TX_PORT "$FM_TX_PORT" 1 2
 	whole FM_TX_LIMIT "$FM_TX_LIMIT" 10 600
@@ -117,7 +129,7 @@ read_settings() {
 	NERR=0
 	NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; IAX_BIND=0.0.0.0
 	STATS=no; DVBT_AUDIO=no; LOOKUP=dns; REGISTRAR=register.allstarlink.org
-	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; fm_defaults
+	DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line#"$BOM"}; line=${line%"$CR"}
 		line=${line#"${line%%[! 	]*}"}
@@ -140,6 +152,7 @@ read_settings() {
 		LOOKUP) LOOKUP=$val ;;
 		REGISTRAR) REGISTRAR=$val ;;
 		RADIO) RADIO=$val ;;
+		TIMEZONE) TIMEZONE=$val ;;
 		FM_RX_MHZ) FM_RX_MHZ=$val ;;
 		FM_TX_MHZ) FM_TX_MHZ=$val ;;
 		FM_MODE) FM_MODE=$val ;;
@@ -149,6 +162,9 @@ read_settings() {
 		FM_SQUELCH) FM_SQUELCH=$val ;;
 		FM_TX) FM_TX=$val ;;
 		FM_TX_ATTEN) FM_TX_ATTEN=$val ;;
+		FM_RX_GAIN) FM_RX_GAIN=$val ;;
+		FM_RX_AUDIO) FM_RX_AUDIO=$val ;;
+		FM_TX_AUDIO) FM_TX_AUDIO=$val ;;
 		FM_RX_PORT) FM_RX_PORT=$val ;;
 		FM_TX_PORT) FM_TX_PORT=$val ;;
 		FM_TX_LIMIT) FM_TX_LIMIT=$val ;;
@@ -186,6 +202,10 @@ read_settings() {
 	esac
 	case "$LOOKUP" in dns|file) ;; *) err "LOOKUP must be dns or file" ;; esac
 	case "$REGISTRAR" in ''|*[!A-Za-z0-9.-]*) err "REGISTRAR must be a host name" ;; esac
+	case "$TIMEZONE" in
+	[!A-Za-z\<]*|*[!A-Za-z0-9,./:\<\>+-]*|*..*|'') err "TIMEZONE must be a time zone such as PST8PDT,M3.2.0,M11.1.0" ;;
+	*) [ ${#TIMEZONE} -le 60 ] || err "TIMEZONE is too long" ;;
+	esac
 	check_fm
 	[ "$NERR" -eq 0 ] || return 1
 
@@ -224,7 +244,8 @@ write_rx_conf() {
 	} > "$ETC/dvbt_rx.$$" && share "$ETC/dvbt_rx.$$" "$ETC/dvbt_rx.conf"
 }
 
-# For asl_fm: numbers only. It runs as root, so the file must stay root's.
+# For asl_fm: numbers only. It runs as root, so the file must stay root's. asl_fm
+# looks at it again and again for the levels, so it changes all at once.
 write_fm_conf() {
 	{
 		echo "rx_hz $RX_HZ"
@@ -236,11 +257,14 @@ write_fm_conf() {
 		[ "$FM_TX_TONE" = none ] || echo "tx_tone $FM_TX_TONE"
 		echo "squelch $FM_SQUELCH"
 		echo "atten $FM_TX_ATTEN"
+		[ "$FM_RX_GAIN" = auto ] || echo "rx_gain $FM_RX_GAIN"
+		echo "rx_audio $FM_RX_AUDIO"
+		echo "tx_audio $FM_TX_AUDIO"
 		echo "rx_port $FM_RX_PORT"
 		echo "tx_port $FM_TX_PORT"
 		echo "limit $FM_TX_LIMIT"
 		echo "ppm $FM_PPM"
-	} > "$ETC/fm.conf"
+	} > "$ETC/fm.$$" && share "$ETC/fm.$$" "$ETC/fm.conf"
 }
 
 write_config() {
@@ -288,6 +312,7 @@ EOF
 		echo "[$NODE](node-main)"
 		echo "rxchannel = $channel"
 		echo "idrecording = |i$CALLSIGN"
+		echo "timezone = $TIMEZONE"
 		if [ "$RADIO" = fm ]; then
 			# 2: a repeater. 1: one frequency, never both ways at once.
 			if [ "$FM_MODE" = simplex ]; then echo "duplex = 1"; else echo "duplex = 2"; fi
@@ -465,6 +490,8 @@ cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
 #   json disconnect <node>
 #   json start|stop|restart
 #   json set                 KEY=value lines on standard input, written to node.conf
+#   json test <what>         time, id, status, parrot or tone: said or played here only, never to a linked node.
+#                            With RADIO=fm and FM_TX=yes this transmits
 #   json allow <callsign> <seconds>   DVBT_RX_AUDIO=api: this callsign may go to AllStar
 #                            from now on for so long; 0 ends it
 #
@@ -508,7 +535,7 @@ rx_status() {
 # What asl_fm says. level: dB, for comparing one signal with another. quieting: how much less noise than in an
 # empty channel, dB, which is what the squelch looks at. offset: how far off its frequency the station is, Hz.
 fm_status() {
-	st=off; lev=0; qui=0; ofs=0; load=0
+	st=off; lev=0; qui=0; ofs=0; load=0; gain=0
 	if [ "${RADIO:-dvbt}" = fm ] && [ $up = true ]; then
 		st=starting
 		if [ -f "$ETC/fm.status" ]; then
@@ -516,12 +543,12 @@ fm_status() {
 				if [ "$k" = STATE ]; then st=$v; continue; fi
 				n=${v#-}
 				case "$n" in ''|*[!0-9]*) continue ;; esac
-				case "$k" in LEVEL) lev=$v ;; QUIET) qui=$v ;; OFFSET) ofs=$v ;; LOAD) load=$v ;; esac
+				case "$k" in LEVEL) lev=$v ;; QUIET) qui=$v ;; OFFSET) ofs=$v ;; LOAD) load=$v ;; GAIN) gain=$v ;; esac
 			done < "$ETC/fm.status"
 		fi
 	fi
-	printf '"radio":"%s","fm":{"state":"%s","level_db":%d,"quieting_db":%d,"offset_hz":%d,"cpu_pct":%d,"rx_mhz":"%s","tx_mhz":"%s","transmit":%s},' \
-		"$(clean "${RADIO:-dvbt}")" "$(clean "$st")" "$lev" "$qui" "$ofs" "$load" \
+	printf '"radio":"%s","fm":{"state":"%s","level_db":%d,"quieting_db":%d,"offset_hz":%d,"cpu_pct":%d,"rx_gain_db":%d,"rx_mhz":"%s","tx_mhz":"%s","transmit":%s},' \
+		"$(clean "${RADIO:-dvbt}")" "$(clean "$st")" "$lev" "$qui" "$ofs" "$load" "$gain" \
 		"$(clean "$FM_RX_MHZ")" "$(clean "${FM_TX_MHZ:-$FM_RX_MHZ}")" "$(yesno "${FM_TX:-no}")"
 }
 
@@ -590,7 +617,7 @@ json_config() {
 	if [ $have = 3 ]; then
 		configured=false
 		NODE=; CALLSIGN=; PASSWORD=; IAX_PORT=4569; STATS=no; DVBT_AUDIO=no; IAX_BIND=0.0.0.0; LOOKUP=dns
-		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; fm_defaults
+		DVBT_RX_AUDIO=off; DVBT_RX_ALLOW=; RADIO=dvbt; TIMEZONE=UTC0; fm_defaults
 	fi
 	set=no; [ -z "$PASSWORD" ] || set=yes
 	printf '{"ok":true,"configured":%s,"problem":"%s","node":"%s","callsign":"%s","password_set":%s,"iax_port":"%s","iax_bind":"%s","stats":%s,"dvbt_audio":%s,"rx_audio":"%s","rx_allow":"%s","lookup":"%s",' \
@@ -600,9 +627,11 @@ json_config() {
 	printf '"radio":"%s","fm_rx_mhz":"%s","fm_tx_mhz":"%s","fm_mode":"%s","fm_width":"%s","fm_rx_tone":"%s","fm_tx_tone":"%s","fm_squelch":"%s",' \
 		"$(clean "$RADIO")" "$(clean "$FM_RX_MHZ")" "$(clean "$FM_TX_MHZ")" "$(clean "$FM_MODE")" "$(clean "$FM_WIDTH")" \
 		"$(clean "$FM_RX_TONE")" "$(clean "$FM_TX_TONE")" "$(clean "$FM_SQUELCH")"
-	printf '"fm_tx":%s,"fm_tx_atten":"%s","fm_rx_port":"%s","fm_tx_port":"%s","fm_tx_limit":"%s","fm_ppm":"%s","fm_dtmf":%s}\n' \
+	printf '"fm_tx":%s,"fm_tx_atten":"%s","fm_rx_port":"%s","fm_tx_port":"%s","fm_tx_limit":"%s","fm_ppm":"%s","fm_dtmf":%s,' \
 		"$(yesno "$FM_TX")" "$(clean "$FM_TX_ATTEN")" "$(clean "$FM_RX_PORT")" "$(clean "$FM_TX_PORT")" "$(clean "$FM_TX_LIMIT")" \
 		"$(clean "$FM_PPM")" "$(yesno "$FM_DTMF")"
+	printf '"fm_rx_gain":"%s","fm_rx_audio":"%s","fm_tx_audio":"%s","timezone":"%s"}\n' \
+		"$(clean "$FM_RX_GAIN")" "$(clean "$FM_RX_AUDIO")" "$(clean "$FM_TX_AUDIO")" "$(clean "$TIMEZONE")"
 }
 
 need_node() {
@@ -656,6 +685,37 @@ json_disconnect() {
 	json_fail 4 "$1 is still connected."
 }
 
+# tone_file: 10 seconds of 1000 Hz, 8 samples to a turn, at half of full scale
+tone_file() {
+	[ ! -s "$RUN/tone.ulaw" ] || return 0
+	{
+		i=0
+		while [ $i -lt 100 ]; do printf '\377\231\217\231\377\031\017\031'; i=$((i + 1)); done
+	} > "$RUN/tone.1" || return 1
+	i=0
+	while [ $i -lt 100 ]; do cat "$RUN/tone.1"; i=$((i + 1)); done > "$RUN/tone.$$" &&
+		rm -f "$RUN/tone.1" && share "$RUN/tone.$$" "$RUN/tone.ulaw"
+}
+
+# Everything here stays in this node: status 12 and not 2, 11 and not 1, localplay
+# and not playback, which linked nodes would hear too.
+json_test() {
+	case "$1" in time|id|status|parrot|tone) ;; *) json_fail 1 "The test must be time, id, status, parrot or tone." ;; esac
+	need_node
+	if [ "$RADIO" = fm ]; then
+		[ "$FM_TX" = yes ] || json_fail 3 "The settings do not let the radio transmit, so nobody would hear it."
+		[ ! -e "${ASL_INHIBIT:-/tmp/dvbt_tx_inhibit}" ] || json_fail 3 "TX INHIBIT is on, so nobody would hear it."
+	fi
+	case "$1" in
+	time) quick "rpt cmd $NODE status 12" ;;
+	id) quick "rpt cmd $NODE status 11" ;;
+	status) quick "rpt cmd $NODE status 13" ;;
+	parrot) quick "rpt cmd $NODE cop 55" ;;
+	tone) tone_file && quick "rpt localplay $NODE $RUN/tone" ;;
+	esac > /dev/null || json_fail 4 "The node did not take the command."
+	printf '{"ok":true}\n'
+}
+
 # A lease: asl_dvbt_rx lets this callsign pass until it runs out, and only while
 # the received signal itself names it.
 json_allow() {
@@ -698,17 +758,19 @@ json_set() {
 	if [ -z "${ASL_CONF:-}" ] && ! mountpoint -q /boot; then
 		json_fail 4 "The memory card is not mounted, so the settings cannot be saved."
 	fi
-	KEYS=
+	KEYS=; LEVELS=yes
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
 		NODE|CALLSIGN|IAX_PORT|STATS|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
 		RADIO|FM_RX_MHZ|FM_TX_MHZ|FM_MODE|FM_WIDTH|FM_RX_TONE|FM_TX_TONE|FM_SQUELCH) ;;
+		FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|TIMEZONE) ;;
 		FM_TX|FM_TX_ATTEN|FM_RX_PORT|FM_TX_PORT|FM_TX_LIMIT|FM_PPM|FM_DTMF) ;;
 		# In quotes, so that quotes that belong to the password are kept.
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
 		esac
+		case "$key" in FM_TX_ATTEN|FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|FM_SQUELCH) ;; *) LEVELS=no ;; esac
 		KEYS="$KEYS $key"
 		export "NEW_$key=$val"
 	done
@@ -743,6 +805,10 @@ json_set() {
 	if [ "$KEYS" = " DVBT_RX_ALLOW" ] && running; then
 		write_rx_conf || json_fail 4 "The list is saved, but the node needs a restart to use it."
 	fi
+	# So do levels: asl_fm takes them from the file while it runs.
+	if [ $LEVELS = yes ] && [ "$RADIO" = fm ] && running; then
+		write_fm_conf || json_fail 4 "The levels are saved, but the node needs a restart to use them."
+	fi
 	printf '{"ok":true}\n'
 }
 
@@ -753,6 +819,7 @@ json() {
 	connect) json_connect "$2" "$3" ;;
 	disconnect) json_disconnect "$2" ;;
 	allow) json_allow "$2" "$3" ;;
+	test) json_test "$2" ;;
 	start|stop|restart) json_power "$1" ;;
 	set) json_set ;;
 	*) json_fail 1 "Unknown request." ;;

@@ -4,13 +4,17 @@
 //   GET  /api/asl/config                        its settings, without the password (administrators)
 //   POST /api/asl/config      {"node","callsign","password","iax_port","stats","dvbt_audio",
 //                             "rx_audio":"off|list|api","rx_allow":"CALL, CALL"}   only the keys to change; saves
-//                                               node.conf and restarts the node (administrators); rx_allow alone
-//                                               takes effect without a restart
+//                                               node.conf and restarts the node (administrators); rx_allow alone and
+//                                               the levels (fm_tx_atten, fm_rx_gain, fm_rx_audio,
+//                                               fm_tx_audio, fm_squelch) take effect without a restart
 //   POST /api/asl/rx_gate     {"callsign":"W7ABC","seconds":30}   rx_audio "api": the received sound of this
 //                                               callsign may go to AllStarLink for so long (0 to 300; 0 ends it).
 //                                               Repeat it to go on (whoever may transmit)
 //   POST /api/asl/connect     {"node":"2000","mode":"transceive|monitor"}         (administrators)
 //   POST /api/asl/disconnect  {"node":"2000"}                                     (administrators)
+//   POST /api/asl/test        {"action":"time|id|status|parrot|tone"}   says or plays it on this node's radio or
+//                                               DVB-T sound, not on linked nodes. With radio "fm" it
+//                                               transmits (administrators)
 //   POST /api/asl/power       {"action":"start|stop|restart"}                     (administrators)
 //
 // /usr/sbin/asl_node does the work and answers with one line of JSON (see "for the dashboard" there).
@@ -255,6 +259,11 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         if (json_get_str_dec(body, "node", a->a2, sizeof(a->a2)) != 0 || !a->a2[0]) bad = "Specify node";
         strcpy(a->event, "ASL_DISCONNECT");
         snprintf(a->detail, sizeof(a->detail), "Node %s", a->a2);
+    } else if (post && strcmp(what, "test") == 0) {
+        strcpy(a->a1, "test");
+        if (json_get_str_dec(body, "action", a->a2, sizeof(a->a2)) != 0 || !a->a2[0]) bad = "Specify action: time, id, status, parrot or tone";
+        strcpy(a->event, "ASL_TEST");
+        snprintf(a->detail, sizeof(a->detail), "AllStarLink node says: %s", a->a2);
     } else if (post && strcmp(what, "power") == 0) {
         if (json_get_str_dec(body, "action", a->a1, sizeof(a->a1)) != 0 ||
             (strcmp(a->a1, "start") != 0 && strcmp(a->a1, "stop") != 0 && strcmp(a->a1, "restart") != 0))
@@ -282,17 +291,24 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         static const char* const fm_keys[][2] = {
             {"radio", "RADIO"}, {"fm_rx_mhz", "FM_RX_MHZ"}, {"fm_tx_mhz", "FM_TX_MHZ"}, {"fm_mode", "FM_MODE"},
             {"fm_width", "FM_WIDTH"}, {"fm_rx_tone", "FM_RX_TONE"}, {"fm_tx_tone", "FM_TX_TONE"},
-            {"fm_squelch", "FM_SQUELCH"}, {"fm_tx_atten", "FM_TX_ATTEN"}, {"fm_rx_port", "FM_RX_PORT"},
+            {"timezone", "TIMEZONE"}, {"fm_rx_port", "FM_RX_PORT"},
             {"fm_tx_port", "FM_TX_PORT"}, {"fm_tx_limit", "FM_TX_LIMIT"}, {"fm_ppm", "FM_PPM"}};
         for (size_t i = 0; i < sizeof(fm_keys) / sizeof(fm_keys[0]); i++) asl_put(a, body, fm_keys[i][0], fm_keys[i][1]);
         if (json_get_bool(body, "fm_tx", &on) == 0) strcat(a->input, on ? "FM_TX=yes\n" : "FM_TX=no\n");
         if (json_get_bool(body, "fm_dtmf", &on) == 0) strcat(a->input, on ? "FM_DTMF=yes\n" : "FM_DTMF=no\n");
         a->restart_after = a->input[0] != 0;
         asl_put(a, body, "rx_allow", "DVBT_RX_ALLOW");
+        static const char* const levels[][2] = {
+            {"fm_tx_atten", "FM_TX_ATTEN"}, {"fm_rx_gain", "FM_RX_GAIN"}, {"fm_rx_audio", "FM_RX_AUDIO"},
+            {"fm_tx_audio", "FM_TX_AUDIO"}, {"fm_squelch", "FM_SQUELCH"}};
+        size_t before = strlen(a->input);
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) asl_put(a, body, levels[i][0], levels[i][1]);
+        int lev = strlen(a->input) > before;
         if (!a->input[0]) bad = "Nothing to change";
         strcpy(a->event, "ASL_CONFIG");
         if (json_get_str_dec(body, "radio", m, sizeof(m)) == 0 && strcmp(m, "fm") == 0) strcpy(a->detail, "Node settings saved, radio: fm");
         else if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);
+        else if (lev && !a->restart_after) strcpy(a->detail, "FM radio levels saved");
         else strcpy(a->detail, a->restart_after ? "AllStarLink node settings saved" : "Callsigns whose DVB-T sound may go to AllStar saved");
     } else {
         send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such AllStarLink request\"}");

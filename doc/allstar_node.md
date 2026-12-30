@@ -174,8 +174,10 @@ GET  /api/asl/status       running, registered, links (node, direction, mode, ta
                            rx_audio (see above), radio, fm
 GET  /api/asl/config       settings; of the password only password_set
 POST /api/asl/config       any of {node, callsign, password, iax_port, stats, dvbt_audio, rx_audio, rx_allow,
-                           radio, fm_... (doc/allstar_fm_radio.md)};
-                           restarts the node, except for rx_allow alone
+                           timezone, radio, fm_... (doc/allstar_fm_radio.md)};
+                           restarts the node, except for rx_allow and the FM levels
+POST /api/asl/test         {action}       time, id, status, parrot or tone: said or played here,
+                           not on linked nodes. With radio "fm" the node transmits
 POST /api/asl/rx_gate      {callsign, seconds}   see above; the role that may transmit is enough
 POST /api/asl/connect      {node, mode}   mode: transceive or monitor
 POST /api/asl/disconnect   {node}

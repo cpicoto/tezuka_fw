@@ -45,6 +45,10 @@ CALLSIGN=N0CALL
 # Registration server.
 #REGISTRAR=register.allstarlink.org
 
+# Time zone for the spoken time, as POSIX writes it. US Pacific:
+# PST8PDT,M3.2.0,M11.1.0
+#TIMEZONE=UTC0
+
 # Who has the board's radio chip:
 #   dvbt  DVB-T, as always. The DVBT_ settings above say what goes to the node.
 #   fm    the node, as an FM voice radio on 2 m or 70 cm. There is no DVB-T then.
@@ -74,6 +78,13 @@ CALLSIGN=N0CALL
 #FM_TX=no
 #FM_TX_ATTEN=30
 #FM_TX_LIMIT=180
+
+# Levels in dB. FM_RX_GAIN: gain of the receiver, auto or 0 to 73. FM_RX_AUDIO: how
+# much louder AllStar hears a received station, FM_TX_AUDIO: how much louder AllStar
+# is transmitted (-20 to 20).
+#FM_RX_GAIN=auto
+#FM_RX_AUDIO=0
+#FM_TX_AUDIO=0
 
 # Sockets of the board: 1 for RX1 or TX1, 2 for RX2 or TX2.
 #FM_RX_PORT=1

@@ -34,10 +34,23 @@ Or in `/boot/asl/node.conf`, followed by a restart of the board:
 | `FM_SQUELCH` | How many dB a signal must quiet the noise, 4 to 40. | 10 |
 | `FM_TX` | `yes` lets the radio transmit. | `no` |
 | `FM_TX_ATTEN` | Transmit level, in dB below the strongest, 0 to 89. | 30 |
+| `FM_TX_AUDIO` | How much louder AllStar is transmitted, -20 to 20 dB. The limiter keeps the deviation inside the channel. | 0 |
+| `FM_RX_GAIN` | Gain of the receiver: `auto`, or fixed at 0 to 73 dB. | `auto` |
+| `FM_RX_AUDIO` | How much louder AllStar hears a received station, -20 to 20 dB. | 0 |
 | `FM_TX_LIMIT` | Longest transmission in seconds, 10 to 600. | 180 |
 | `FM_RX_PORT`, `FM_TX_PORT` | Socket: `1` or `2`. | 1 |
 | `FM_PPM` | Error of the board's crystal, -100 to 100. | 0 |
 | `FM_DTMF` | `yes`: telephone tones received over the air command the node. Anybody who is heard can then connect and disconnect nodes. | `no` |
+
+The levels (`FM_TX_ATTEN`, `FM_TX_AUDIO`, `FM_RX_GAIN`, `FM_RX_AUDIO` and
+`FM_SQUELCH`) are on the **Levels** card of the page. Saving them does not
+restart the node: they count at once, also during a transmission.
+
+**Announcements and tests** on the page has buttons that make the node transmit:
+the time (in the zone chosen under Settings, `TIMEZONE`), the callsign in
+Morse, the node's number and links, a 1000 Hz tone for 10 seconds, and a parrot
+that plays back the next transmission it hears, once. Linked nodes do not hear
+them. They do nothing with `FM_TX=no` or under TX INHIBIT.
 
 The page shows whether the radio listens, receives or transmits, how much a
 signal quiets the noise, and how far off frequency it is. A known station on
@@ -92,7 +105,7 @@ chip.
 
 `/api/asl/config` has the settings as `radio`, `fm_rx_mhz`, `fm_tx_mhz`,
 `fm_mode`, `fm_width`, `fm_rx_tone`, `fm_tx_tone`, `fm_squelch`, `fm_tx`,
-`fm_tx_atten`, `fm_rx_port`, `fm_tx_port`, `fm_tx_limit`, `fm_ppm` and
+`fm_tx_atten`, `fm_tx_audio`, `fm_rx_gain`, `fm_rx_audio`, `fm_rx_port`, `fm_tx_port`, `fm_tx_limit`, `fm_ppm` and
 `fm_dtmf` (`fm_tx` and `fm_dtmf` are true or false, the others text).
 `/api/asl/status` has `radio` and `fm`.
 

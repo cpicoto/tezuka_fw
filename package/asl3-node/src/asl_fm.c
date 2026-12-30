@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,15 +49,19 @@
 #define QUEUE_START 3                          // 60 ms before the transmitter is keyed
 #define QUEUE_MAX   10                         // more than this: the node's clock is faster, drop one
 
-static struct {
+typedef struct {
     long rx_hz, tx_hz;
     int wide, simplex, tx, atten_db, rx_port, tx_port, limit_s;
-    float rx_tone, tx_tone, squelch, ppm;
-} cfg = {.wide = 1, .atten_db = 30, .rx_port = 1, .tx_port = 1, .limit_s = 180, .squelch = 10};
+    int rx_gain;                               // dB, -1: automatic
+    float rx_tone, tx_tone, squelch, ppm, rx_audio, tx_audio;        // the last two in dB
+} Cfg;
+static Cfg cfg = {.wide = 1, .atten_db = 30, .rx_gain = -1, .rx_port = 1, .tx_port = 1, .limit_s = 180, .squelch = 10};
 
 static volatile sig_atomic_t g_stop, g_fail;
 static int g_beat = -1;                        // pipe to the guard: W waiting, S the radio is ours, R receiver, T transmitter, K key, U unkey
 static const char* g_state_file;
+static const char* g_conf;
+static int g_atten = 89, g_tx_mult = 256;     // __atomic: the levels of the transmitter, which may change while it is on; 256: as it comes
 static int g_tx_on, g_tx_late, g_rx_mute;      // __atomic: transmitting, over the time limit, simplex: deaf
 
 static void on_stop(int s) { (void)s; g_stop = 1; }
@@ -117,8 +122,36 @@ static void dev_rate(const char* dev, const char* attr) {
 
 static long on_board(double hz) { return lrint(hz / (1 + cfg.ppm * 1e-6)); }     // what to ask of a crystal that is off
 
-static int radio_setup(void) {
+static void rx_gain(void) {
     char a[64];
+    snprintf(a, sizeof(a), "in_voltage%d_gain_control_mode", cfg.rx_port - 1);
+    (void)phy_put(a, cfg.rx_gain < 0 ? "slow_attack" : "manual");
+    snprintf(a, sizeof(a), "in_voltage%d_hardwaregain", cfg.rx_port - 1);
+    if (cfg.rx_gain >= 0) (void)phy_num(a, cfg.rx_gain);
+}
+
+static int db_mult(float db) { return (int)lrintf(256 * powf(10, db / 20)); }
+
+static void tx_levels(void) {
+    __atomic_store_n(&g_atten, cfg.atten_db, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tx_mult, db_mult(cfg.tx_audio), __ATOMIC_RELEASE);
+}
+
+static void louder(const int16_t* in, int mult, int16_t* out) {
+    for (int i = 0; i < FM_VOICE; i++) {
+        int v = in[i] * mult / 256;
+        out[i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+    }
+}
+
+static int tx_gain(int atten) {
+    char a[48], db[16];
+    snprintf(a, sizeof(a), "out_voltage%d_hardwaregain", cfg.tx_port - 1);
+    snprintf(db, sizeof(db), "-%d.00", atten);
+    return phy_put(a, db);
+}
+
+static int radio_setup(void) {
     double v = 0, w = 0;
     mute();
     (void)phy_put("ensm_mode", "fdd");
@@ -139,8 +172,7 @@ static int radio_setup(void) {
     }
     (void)phy_put("in_voltage_rf_bandwidth", "500000");
     (void)phy_put("out_voltage_rf_bandwidth", "1000000");
-    snprintf(a, sizeof(a), "in_voltage%d_gain_control_mode", cfg.rx_port - 1);
-    (void)phy_put(a, "slow_attack");
+    rx_gain();
     (void)phy_put("out_altvoltage0_RX_LO_powerdown", "0");
     if (phy_num("out_altvoltage0_RX_LO_frequency", on_board((double)cfg.rx_hz - FM_OFFSET)) != 0 ||
         (cfg.tx && phy_num("out_altvoltage1_TX_LO_frequency", on_board((double)cfg.tx_hz)) != 0)) {
@@ -164,7 +196,7 @@ static void status(const char* state, const FmRx* r, float load) {
     FILE* f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "STATE %s\n", state);
-    if (r) fprintf(f, "LEVEL %.0f\nQUIET %.0f\nOFFSET %.0f\nLOAD %.0f\n", (double)r->level_db - gain, (double)r->quiet_db, (double)r->offset_hz, (double)load);
+    if (r) fprintf(f, "LEVEL %.0f\nQUIET %.0f\nOFFSET %.0f\nLOAD %.0f\nGAIN %.0f\n", (double)r->level_db - gain, (double)r->quiet_db, (double)r->offset_hz, (double)load, gain);
     if (fclose(f) == 0) (void)rename(tmp, g_state_file);
 }
 
@@ -202,7 +234,9 @@ static int take(int s, int wait_ms) {
 static int may_transmit(void) { return !g_stop && access(INHIBIT, F_OK) != 0; }
 
 static int push(IioDma* d, FmTx* t, const int16_t* pcm) {
-    static int16_t iq[2 * FM_BLOCK];
+    static int16_t iq[2 * FM_BLOCK], loud[FM_VOICE];
+    int mult = __atomic_load_n(&g_tx_mult, __ATOMIC_ACQUIRE);
+    if (pcm && mult != 256) { louder(pcm, mult, loud); pcm = loud; }
     fm_tx_block(t, pcm, iq);
     for (int i = 0; i < 10; i++) {
         if (!may_transmit()) return -1;
@@ -216,8 +250,7 @@ static int push(IioDma* d, FmTx* t, const int16_t* pcm) {
 // One transmission, from the node's key to its unkey
 static void transmit(int s, FmTx* t) {
     IioDma d;
-    char gain[48], db[16];
-    int good = 1;
+    int good = 1, atten = 89;
     double t0 = now_s();
     beat('K');
     __atomic_store_n(&g_rx_mute, cfg.simplex, __ATOMIC_RELEASE);
@@ -238,15 +271,19 @@ static void transmit(int s, FmTx* t) {
         ms(10);
         ptt(1);
         ms(30);
-        snprintf(gain, sizeof(gain), "out_voltage%d_hardwaregain", cfg.tx_port - 1);
-        snprintf(db, sizeof(db), "-%d.00", cfg.atten_db);
-        good = may_transmit() && phy_put(gain, db) == 0;
+        atten = __atomic_load_n(&g_atten, __ATOMIC_ACQUIRE);
+        good = may_transmit() && tx_gain(atten) == 0;
     }
     if (good) __atomic_store_n(&g_tx_on, 1, __ATOMIC_RELEASE);
     while (good) {
         while (take(s, 0)) {}
         if (!q_n && (q_end || now_s() - q_last > 0.2)) break;
         if (now_s() - t0 > cfg.limit_s) { __atomic_store_n(&g_tx_late, 1, __ATOMIC_RELEASE); break; }
+        int want = __atomic_load_n(&g_atten, __ATOMIC_ACQUIRE);
+        if (want != atten) {
+            if (!may_transmit() || tx_gain(want) != 0) break;
+            atten = want;
+        }
         const int16_t* pcm = NULL;
         if (q_n) { pcm = q_pcm[q_head]; q_head = (q_head + 1) % QUEUE; q_n--; }
         good = push(&d, t, pcm) == 0;
@@ -292,9 +329,26 @@ static void say(int out, uint32_t seq, const int16_t* pcm) {
     (void)!send(out, b, sizeof(b), 0);         // fails while the node is starting
 }
 
+static int read_settings(const char* path, Cfg* c);
+
+// The levels in the settings file count at once. Everything else in it needs a restart of this program.
+static void new_levels(FmRx* r) {
+    static struct stat was;
+    struct stat now;
+    if (stat(g_conf, &now) != 0 || (now.st_ino == was.st_ino && now.st_mtim.tv_sec == was.st_mtim.tv_sec && now.st_mtim.tv_nsec == was.st_mtim.tv_nsec)) return;
+    was = now;
+    Cfg c = {.wide = 1, .atten_db = 30, .rx_gain = -1, .rx_port = 1, .tx_port = 1, .limit_s = 180, .squelch = 10};
+    if (read_settings(g_conf, &c) != 0) return;
+    int gain = c.rx_gain != cfg.rx_gain;
+    cfg.atten_db = c.atten_db; cfg.rx_gain = c.rx_gain; cfg.rx_audio = c.rx_audio; cfg.tx_audio = c.tx_audio;
+    cfg.squelch = r->open_db = c.squelch;
+    if (gain) rx_gain();
+    tx_levels();
+}
+
 static int receive(int out) {
     static FmRx r;
-    int16_t pcm[FM_VOICE];
+    int16_t pcm[FM_VOICE], loud[FM_VOICE];
     IioDma d;
     uint32_t seq = 1, id, len;
     const void* p;
@@ -317,14 +371,16 @@ static int receive(int out) {
         int open = fm_rx_block(&r, (const int16_t*)p, pcm);
         if (iio_dma_rx_release(&d, id) != 0) { rc = 1; break; }
         if (__atomic_load_n(&g_rx_mute, __ATOMIC_ACQUIRE)) { fm_rx_close(&r); open = 0; }
-        if (open) say(out, seq++, pcm);
+        if (open) { louder(pcm, db_mult(cfg.rx_audio), loud); say(out, seq++, loud); }
         load += 0.02f * ((float)(now_s() - t0) * 5000 - load);
         beat('R');
-        if (n++ % 10 == 0)
+        if (n++ % 10 == 0) {
+            new_levels(&r);
             status(__atomic_load_n(&g_tx_late, __ATOMIC_ACQUIRE) ? "time_limit"
                    : __atomic_load_n(&g_tx_on, __ATOMIC_ACQUIRE) ? (open ? "both" : "transmitting")
                    : open ? "receiving" : cfg.tx && access(INHIBIT, F_OK) == 0 ? "inhibited"
                    : r.sq && cfg.rx_tone > 0 ? "no_tone" : "listening", &r, load);
+        }
     }
     iio_dma_close(&d);
     return rc;
@@ -369,6 +425,7 @@ static int worker(int in_port, int out_port, int lock, pid_t boss) {
     FILE* f = fopen(PTT_OWNER, "w");
     if (f) { fprintf(f, "%d\n", (int)getppid()); fclose(f); }
     ptt(0);
+    tx_levels();
     pthread_t t;
     iio_dma_set_realtime(10);                  // both threads
     if (pthread_create(&t, NULL, tx_thread, &in) != 0) return 1;
@@ -431,31 +488,35 @@ static int guard(int in_port, int out_port) {
     return g_stop ? 0 : WIFEXITED(st) && !why ? WEXITSTATUS(st) : 1;
 }
 
-static int read_settings(const char* path) {
+static int read_settings(const char* path, Cfg* c) {
     char k[32], v[32];
     FILE* f = fopen(path, "r");
     if (!f) { perror(path); return -1; }
     while (fscanf(f, "%31s %31s", k, v) == 2) {
         double x = atof(v);
-        if (!strcmp(k, "rx_hz")) cfg.rx_hz = lrint(x);
-        else if (!strcmp(k, "tx_hz")) cfg.tx_hz = lrint(x);
-        else if (!strcmp(k, "wide")) cfg.wide = x != 0;
-        else if (!strcmp(k, "simplex")) cfg.simplex = x != 0;
-        else if (!strcmp(k, "tx")) cfg.tx = x == 1;
-        else if (!strcmp(k, "atten")) cfg.atten_db = (int)x;
-        else if (!strcmp(k, "rx_port")) cfg.rx_port = (int)x;
-        else if (!strcmp(k, "tx_port")) cfg.tx_port = (int)x;
-        else if (!strcmp(k, "limit")) cfg.limit_s = (int)x;
-        else if (!strcmp(k, "rx_tone")) cfg.rx_tone = (float)x;
-        else if (!strcmp(k, "tx_tone")) cfg.tx_tone = (float)x;
-        else if (!strcmp(k, "squelch")) cfg.squelch = (float)x;
-        else if (!strcmp(k, "ppm")) cfg.ppm = (float)x;
+        if (!strcmp(k, "rx_hz")) c->rx_hz = lrint(x);
+        else if (!strcmp(k, "tx_hz")) c->tx_hz = lrint(x);
+        else if (!strcmp(k, "wide")) c->wide = x != 0;
+        else if (!strcmp(k, "simplex")) c->simplex = x != 0;
+        else if (!strcmp(k, "tx")) c->tx = x == 1;
+        else if (!strcmp(k, "atten")) c->atten_db = (int)x;
+        else if (!strcmp(k, "rx_port")) c->rx_port = (int)x;
+        else if (!strcmp(k, "tx_port")) c->tx_port = (int)x;
+        else if (!strcmp(k, "limit")) c->limit_s = (int)x;
+        else if (!strcmp(k, "rx_tone")) c->rx_tone = (float)x;
+        else if (!strcmp(k, "tx_tone")) c->tx_tone = (float)x;
+        else if (!strcmp(k, "squelch")) c->squelch = (float)x;
+        else if (!strcmp(k, "rx_gain")) c->rx_gain = (int)x;
+        else if (!strcmp(k, "rx_audio")) c->rx_audio = (float)x;
+        else if (!strcmp(k, "tx_audio")) c->tx_audio = (float)x;
+        else if (!strcmp(k, "ppm")) c->ppm = (float)x;
     }
     fclose(f);
     // asl_node has checked them; a second look at what decides where and how strongly this transmits
     #define IN_BAND(f) (((f) >= 144010000 && (f) <= 147990000) || ((f) >= 420010000 && (f) <= 449990000))
-    if (!IN_BAND(cfg.rx_hz) || (cfg.tx && !IN_BAND(cfg.tx_hz)) || cfg.atten_db < 0 || cfg.atten_db > 89 || cfg.limit_s < 10 || cfg.limit_s > 600 ||
-        cfg.rx_port < 1 || cfg.rx_port > 2 || cfg.tx_port < 1 || cfg.tx_port > 2 || !(fabsf(cfg.ppm) <= 100)) {
+    if (!IN_BAND(c->rx_hz) || (c->tx && !IN_BAND(c->tx_hz)) || c->atten_db < 0 || c->atten_db > 89 || c->limit_s < 10 || c->limit_s > 600 ||
+        c->rx_port < 1 || c->rx_port > 2 || c->tx_port < 1 || c->tx_port > 2 || !(fabsf(c->ppm) <= 100) ||
+        c->rx_gain < -1 || c->rx_gain > 73 || !(fabsf(c->rx_audio) <= 20) || !(fabsf(c->tx_audio) <= 20)) {
         fprintf(stderr, "asl_fm: wrong settings in %s\n", path);
         return -1;
     }
@@ -472,7 +533,8 @@ int main(int argc, char** argv) {
         else if (o == 'o') out_port = atoi(optarg);
         else return 2;
     }
-    if (!conf || read_settings(conf) != 0) return 2;
+    if (!conf || read_settings(conf, &cfg) != 0) return 2;
+    g_conf = conf;
     struct sigaction sa = {.sa_handler = on_stop};
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);

@@ -88,7 +88,7 @@ is() { python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(0 if eva
 
 # --------------------------------------------------------------- permissions
 daemon
-for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power" "POST rx_gate"; do
+for r in "GET status" "GET config" "POST config" "POST connect" "POST disconnect" "POST power" "POST test" "POST rx_gate"; do
 	t "not paired: $r is refused" 401 "j['auth_required']" "${r% *}" "/api/asl/${r#* }" '{"node":"1998","mode":"transceive","action":"start","callsign":"W1AW","seconds":9}'
 done
 TOKEN=$(req POST /api/pair '{"name":"test"}' | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
@@ -205,10 +205,48 @@ t "the radio is DVB-T's unless told otherwise" 200 "j['radio']=='dvbt' and not j
 t "FM needs a frequency" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm"}'
 t "one outside the amateur bands is refused" 400 "'FM_RX_MHZ' in j['error']" POST $C '{"radio":"fm","fm_rx_mhz":"462.5625"}'
 t "DVB-T still has the radio" 200 "not j['sdr_disarmed']" GET $T
-t "FM can be chosen" 200 "j['ok']" POST $C '{"radio":"fm","rx_audio":"off","fm_rx_mhz":"446.000","fm_tx_mhz":"441.000","fm_tx":true,"fm_rx_tone":"100.0"}'
+t "FM can be chosen" 200 "j['ok']" POST $C '{"radio":"fm","rx_audio":"off","fm_rx_mhz":"446.000","fm_tx_mhz":"441.000","fm_tx":true,"fm_rx_tone":"100.0","timezone":"XST-9XDT,M3.2.0,M11.1.0"}'
 t "FM settings read back" 200 "[j[k] for k in ('radio','fm_rx_mhz','fm_tx_mhz','fm_tx','fm_rx_tone','fm_tx_tone','fm_mode')]==['fm','446.000','441.000',True,'100.0','none','repeater']" GET $C
+B=/api/asl/test
 fm_on() { is "j['ready'] and j['radio']=='fm' and j['fm']['state']=='listening'"; }
 until_ok 90 fm_on; check "the FM radio listens" $?
+# levels, announcements
+pid=$(cat "$W/a/run/asterisk.pid"); fmp=$(pgrep -f "^$W/fm " | head -1)
+t "levels can be saved" 200 "j['ok']" POST $C '{"fm_tx_atten":"45","fm_rx_gain":"50","fm_rx_audio":"-3","fm_tx_audio":"4","fm_squelch":"12"}'
+t "they read back" 200 "[j[k] for k in ('fm_tx_atten','fm_rx_gain','fm_rx_audio','fm_tx_audio','fm_squelch')]==['45','50','-3','4','12']" GET $C
+if grep -qx 'atten 45' "$W/a/etc/fm.conf" && grep -qx 'FM_TX_ATTEN=45' /boot/asl/node.conf; then pass "for the radio and on the card"; else fail "for the radio and on the card"; fi
+[ "$(stat -c '%u %a' "$W/a/etc/fm.conf")" = "0 640" ]; check "only root can change them" $?
+[ "$(cat "$W/a/run/asterisk.pid")" = "$pid" ] && kill -0 "$pid" && [ "$(pgrep -f "^$W/fm " | head -1)" = "$fmp" ]; check "without a restart" $?
+until_ok 5 is "j['fm']['rx_gain_db']==50"; check "the radio has the new gain" $?
+for b in '{"fm_tx_atten":"90"}' '{"fm_tx_atten":"-1"}' '{"fm_rx_gain":"74"}' '{"fm_rx_gain":"max"}' '{"fm_rx_audio":"21"}' '{"fm_tx_audio":"3.5"}' '{"timezone":"../../etc/passwd"}' '{"timezone":"UTC0;x"}'; do
+	t "a wrong value is refused: $b" 400 "'must be' in j['error']" POST $C "$b"
+done
+grep -qx 'atten 45' "$W/a/etc/fm.conf"; check "and changes nothing" $?
+t "a wrong test is refused" 400 "not j['ok']" POST $B '{"action":"time;core stop now"}'
+t "a test without a name is refused" 400 "not j['ok']" POST $B '{}'
+ups() { grep -c 'out_altvoltage1_TX_LO_powerdown 0' "$W/chip/events"; }
+sends() { [ "$(ups)" -gt "$1" ]; }
+listens() { is "not j['sending']" && fm_on; }
+until_ok 40 listens
+a cli "logger add channel said.log verbose(4)" > /dev/null
+: > "$W/chip/events"
+req POST /api/tx/inhibit '{"inhibit":true}' > /dev/null; until_ok 5 is "j['fm']['state']=='inhibited'"
+t "nothing is announced under TX INHIBIT" 409 "'INHIBIT' in j['error']" POST $B '{"action":"time"}'
+req POST /api/tx/inhibit '{"inhibit":false}' > /dev/null; until_ok 5 fm_on
+[ "$(ups)" = 0 ]; check "(and nothing was sent)" $?
+for x in time id status tone; do
+	n=$(ups)
+	t "the node can be told: $x" 200 "j['ok']" POST $B "{\"action\":\"$x\"}"
+	until_ok 20 sends "$n"; check "it transmits" $?
+	until_ok 40 listens; check "and stops again" $?
+done
+hour=$(TZ=XST-9XDT,M3.2.0,M11.1.0 date +%I); hour=${hour#0}
+said=$(sed -n "/Playing 'rpt.thetimeis/,\$s,.*Playing 'digits/\([0-9]*\).*,\1,p" "$W/a/log/said.log" | head -1)
+[ -n "$said" ] && { [ "$said" = "$hour" ] || [ "$said" = $(((hour + 10) % 12 + 1)) ]; }; check "the hour it says is that of the time zone ($said)" $?
+grep -q 'hardwaregain -45.00' "$W/chip/events"; check "at the level that was saved" $?
+t "the parrot waits for a transmission" 200 "j['ok']" POST $B '{"action":"parrot"}'
+expect "the access log says who did it" "$(cat "$W/access.log")" 'ASL_TEST.*tone'
+: > "$W/chip/events"
 t "DVB-T has let go of the radio" 200 "j['sdr_disarmed'] and not j['armed']" GET $T
 t "DVB-T cannot take it back meanwhile" 409 "'AllStar' in j['error']" POST $M '{"armed":true}'
 t "handing it to another program does not cut the FM radio off" 200 "not j.get('armed')" POST $M '{"armed":false}'
