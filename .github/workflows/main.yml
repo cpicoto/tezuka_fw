@@ -65,7 +65,9 @@ jobs:
         env:
           # The DVB-T branch and its release tags (v*-dvbt.*) build only the DVB-T boards;
           # other SemVer tags still build every board.
-          INPUT: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/feat/plutoskyr2-dvbt' || startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-dvbt')) && 'plutoskyr2_dvbt,libre_dvbt,plutoplus_dvbt,fishball7020_dvbt' || inputs.boards || 'all' }}
+          # The AllStarLink images (*_dvbt_asl) are downloads only: they are not in the
+          # signed firmware update (FW_BOARDS below).
+          INPUT: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/feat/plutoskyr2-dvbt' || startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-dvbt')) && 'plutoskyr2_dvbt,libre_dvbt,plutoplus_dvbt,fishball7020_dvbt,plutoskyr2_dvbt_asl,libre_dvbt_asl,fishball7020_dvbt_asl' || inputs.boards || 'all' }}
         run: |
           set -euo pipefail
           if [ "$INPUT" = "all" ]; then

@@ -10,9 +10,10 @@ works. Setting a node up: `doc/allstar_node.md`. The plan and the design:
 | `plutoskyr2_dvbt_asl` | PlutoSky R2 |
 | `fishball7020_dvbt_asl` | Fishball / PlutoSky with a Z7020. On some of these boards the power amplifier is always on (`doc/fishball7020_dvbt.md`) |
 
-Each is its board's `*_dvbt` image plus the node, and is a development image:
-its updater board id is its own (`libre_dvbt_asl`), so it is not offered the
-released `libre_dvbt` updates, which would remove the node.
+Each is its board's `*_dvbt` image plus the node. DVB-T releases carry it as a
+separate download, but it is not in the signed firmware update: its updater
+board id is its own (`libre_dvbt_asl`), so it is not offered the released
+`libre_dvbt` updates, which would remove the node. Install a newer one by hand.
 
 There are nine steps. The first eight need no board; the last is the only
 one that proves anything about real hardware, and it has not been run yet.
