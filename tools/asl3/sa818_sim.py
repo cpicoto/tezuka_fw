@@ -18,6 +18,7 @@ os.makedirs(f"{usb}/1-1:1.0/ttyUSB0", exist_ok=True)
 os.makedirs(f"{root}/sys/class/tty/ttyUSB0", exist_ok=True)
 os.makedirs(f"{root}/dev", exist_ok=True)
 open(f"{usb}/idVendor", "w").write("1a86\n")
+open(f"{usb}/idProduct", "w").write("7523\n")
 for path, to in ((f"{root}/sys/class/tty/ttyUSB0/device", f"{os.path.abspath(usb)}/1-1:1.0/ttyUSB0"), (f"{root}/dev/ttyUSB0", os.ttyname(slave))):
     if os.path.lexists(path):
         os.remove(path)

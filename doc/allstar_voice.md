@@ -139,7 +139,7 @@ programs, the first one talks, and the time limit.
 
 - **Talking needs https**, `https://<board>/`: browsers give a microphone to no other page. The
   board's certificate is its own, so the browser warns once. Over http the page only listens.
-- Hold the button or the space bar. Letting go, leaving the window and a lost connection end the
+- Hold the button, the space bar, or Enter on the button. Letting go, leaving the window and a lost connection end the
   transmission. "Talk without holding" goes on until it is switched off, the page is hidden or the
   time limit is reached.
 - The page is silent while it talks, so that its loudspeaker does not come back.

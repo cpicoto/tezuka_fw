@@ -70,6 +70,7 @@ static void* asl_ws_thread(void* arg) {
     setsockopt(w->cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(w->cfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
     if (!a || !out) goto end;
+    out[0] = '\0';                                // asl_voice may fail without a word
     strcpy(a->a2, "open");
     snprintf(a->user, sizeof(a->user), "%s", w->user);
     if (asl_voice(a, out) != 0 || json_get_str_dec(out, "session", id_hex, sizeof(id_hex)) != 0 || strlen(id_hex) != 32) {

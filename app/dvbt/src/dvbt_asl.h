@@ -53,6 +53,7 @@ typedef struct {
     int   cfd;
     char  a1[16], a2[40], a3[16];                // asl_node json a1 a2 a3
     char  input[8800];                           // its standard input
+    int   full;                                  // more than fits into input: nothing of it counts
     int   restart_after;                         // settings saved: restart the node with them
     int   change;                                // holds g_asl_busy
     char  ip[48], user[32], role[16], event[24], detail[96];
@@ -268,12 +269,20 @@ static void* asl_thread(void* arg) {
 
 // Appends "KEY=value\n" when the body has the key. The decoder drops control characters, so a value
 // cannot bring a line of its own; one that is too long for asl_node still arrives too long.
+static void asl_line(AslReq* a, const char* name, const char* v) {
+    size_t n = strlen(a->input), room = sizeof(a->input) - n;
+    int k = snprintf(a->input + n, room, "%s=%s\n", name, v);
+    if (k < 0 || (size_t)k >= room) { a->input[n] = '\0'; a->full = 1; }
+}
 static void asl_put(AslReq* a, const char* body, const char* key, const char* name) {
     char v[440];
     if (json_get_str_dec(body, key, v, sizeof(v)) != 0) return;
-    size_t n = strlen(a->input);
-    snprintf(a->input + n, sizeof(a->input) - n, "%s=%s\n", name, v);
+    asl_line(a, name, v);
     memset(v, 0, sizeof(v));
+}
+static void asl_put_bool(AslReq* a, const char* body, const char* key, const char* name) {
+    int on = 0;
+    if (json_get_bool(body, key, &on) == 0) asl_line(a, name, on ? "yes" : "no");
 }
 
 // Serves /api/asl/... for a request that passed the pairing check. Returns 1 when a thread now owns cfd,
@@ -281,7 +290,7 @@ static void asl_put(AslReq* a, const char* body, const char* key, const char* na
 static int asl_handle(int cfd, const char* method, const char* path, const char* body,
                       const char* ip, const char* user, int role) {
     const char* what = path + 9;                 // after "/api/asl/"
-    int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0, on = 0;
+    int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0;
     int gate = post && strcmp(what, "rx_gate") == 0, voice = post && strcmp(what, "voice") == 0;
     if (!(get && strcmp(what, "status") == 0) && !((gate || voice) && dvbt_role_can_tx(role)) && !dvbt_role_is_admin(role)) {
         dvbt_access_log(ip, user, dvbt_role_to_str(role), "FORBIDDEN", "Unauthorized /api/asl request");
@@ -315,7 +324,8 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
             {"tx_tone", "TX_TONE"}, {"squelch", "SQUELCH"}, {"volume", "VOLUME"}};
         strcpy(a->a1, "usb_radio_set");
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) asl_put(a, body, keys[i][0], keys[i][1]);
-        if (!a->input[0]) bad = "Nothing to change";
+        if (a->full) bad = "Too much in one request";
+        else if (!a->input[0]) bad = "Nothing to change";
         strcpy(a->event, "ASL_USB_RADIO");
         strcpy(a->detail, "Frequency or tones of the USB radio changed");
     } else if (post && strcmp(what, "connect") == 0) {
@@ -363,9 +373,9 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         asl_put(a, body, "callsign", "CALLSIGN");
         asl_put(a, body, "password", "PASSWORD");
         asl_put(a, body, "iax_port", "IAX_PORT");
-        if (json_get_bool(body, "stats", &on) == 0) strcat(a->input, on ? "STATS=yes\n" : "STATS=no\n");
-        if (json_get_bool(body, "dvbt_audio", &on) == 0) strcat(a->input, on ? "DVBT_AUDIO=yes\n" : "DVBT_AUDIO=no\n");
-        if (json_get_bool(body, "app_voice", &on) == 0) strcat(a->input, on ? "APP_VOICE=yes\n" : "APP_VOICE=no\n");
+        asl_put_bool(a, body, "stats", "STATS");
+        asl_put_bool(a, body, "dvbt_audio", "DVBT_AUDIO");
+        asl_put_bool(a, body, "app_voice", "APP_VOICE");
         asl_put(a, body, "rx_audio", "DVBT_RX_AUDIO");
         static const char* const fm_keys[][2] = {
             {"radio", "RADIO"}, {"fm_rx_mhz", "FM_RX_MHZ"}, {"fm_tx_mhz", "FM_TX_MHZ"}, {"fm_mode", "FM_MODE"},
@@ -374,9 +384,9 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
             {"timezone", "TIMEZONE"}, {"fm_rx_port", "FM_RX_PORT"},
             {"fm_tx_port", "FM_TX_PORT"}, {"fm_tx_limit", "FM_TX_LIMIT"}, {"fm_ppm", "FM_PPM"}};
         for (size_t i = 0; i < sizeof(fm_keys) / sizeof(fm_keys[0]); i++) asl_put(a, body, fm_keys[i][0], fm_keys[i][1]);
-        if (json_get_bool(body, "fm_tx", &on) == 0) strcat(a->input, on ? "FM_TX=yes\n" : "FM_TX=no\n");
-        if (json_get_bool(body, "fm_dtmf", &on) == 0) strcat(a->input, on ? "FM_DTMF=yes\n" : "FM_DTMF=no\n");
-        if (json_get_bool(body, "usb_dtmf", &on) == 0) strcat(a->input, on ? "USB_DTMF=yes\n" : "USB_DTMF=no\n");
+        asl_put_bool(a, body, "fm_tx", "FM_TX");
+        asl_put_bool(a, body, "fm_dtmf", "FM_DTMF");
+        asl_put_bool(a, body, "usb_dtmf", "USB_DTMF");
         a->restart_after = a->input[0] != 0;
         asl_put(a, body, "rx_allow", "DVBT_RX_ALLOW");
         static const char* const levels[][2] = {
@@ -385,9 +395,10 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
             {"usb_rx_level", "USB_RX_LEVEL"}, {"usb_tx_level", "USB_TX_LEVEL"}};
         size_t before = strlen(a->input);
         for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) asl_put(a, body, levels[i][0], levels[i][1]);
-        if (json_get_bool(body, "usb_rx_boost", &on) == 0) strcat(a->input, on ? "USB_RX_BOOST=yes\n" : "USB_RX_BOOST=no\n");
+        asl_put_bool(a, body, "usb_rx_boost", "USB_RX_BOOST");
         int lev = strlen(a->input) > before;
-        if (!a->input[0]) bad = "Nothing to change";
+        if (a->full) bad = "Too much in one request";
+        else if (!a->input[0]) bad = "Nothing to change";
         strcpy(a->event, "ASL_CONFIG");
         if (json_get_str_dec(body, "radio", m, sizeof(m)) == 0 && strcmp(m, "fm") == 0) strcpy(a->detail, "Node settings saved, radio: fm");
         else if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);

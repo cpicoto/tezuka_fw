@@ -301,10 +301,11 @@ usb_port() {
 	fi
 	role=$(ls "$ROOT"/sys/bus/platform/devices/ci_hdrc.*/role 2> /dev/null | head -n 1)
 	[ -n "$role" ] || return 0
-	# Switched off by usb_reset, for good or while it was interrupted: a start of the node tries again.
-	if [ -e "$ROOT/run/asl_usb_off" ]; then
-		grep -qs '^configured' "$ROOT"/sys/class/udc/*/state || echo host > "$role"
-		rm -f "$ROOT/run/asl_usb_off"
+	# Switched off by usb_reset, for good or while it was interrupted: a start of the node with a USB radio
+	# tries again. With another radio the port may serve as network and console, so it is left alone.
+	if [ "$RADIO" = usb ] && [ -e "$ROOT/run/asl_usb_off" ]; then
+		grep -qs '^configured' "$ROOT"/sys/class/udc/*/state || echo host 2> /dev/null > "$role"
+		[ "$(cat "$role")" != host ] || rm -f "$ROOT/run/asl_usb_off"
 	fi
 	mark=$ROOT/run/asl_usb_host
 	if [ "$RADIO" = usb ] && [ "$USB_HOST" = force ]; then
@@ -329,13 +330,18 @@ usb_reset() {
 	[ -n "$role" ] && [ "$(cat "$role")" = host ] || return 0
 	now=$(cut -d. -f1 /proc/uptime); recent=
 	for t in $RESETS; do [ $((now - t)) -ge 600 ] || recent="$recent $t"; done
-	RESETS="$recent $now"; NRESETS=$((NRESETS + 1))
 	# shellcheck disable=SC2086 # counts the words
-	set -- $RESETS
+	set -- $recent "$now"
 	if [ $# -ge 3 ]; then stay=stay; else stay=; fi
 	# Before the switch: when this is ended in the middle, the next start finds it.
 	echo "$stay" > "$ROOT/run/asl_usb_off"
-	echo gadget > "$role"
+	{ echo gadget > "$role"; } 2> /dev/null
+	if [ "$(cat "$role")" = host ]; then
+		rm -f "$ROOT/run/asl_usb_off"
+		[ -n "$STUCK" ] || echo "$(date '+%F %T') the USB port froze and cannot be switched off" >> "$RUN/log/restarts.log"
+		STUCK=yes; return 0
+	fi
+	STUCK=; RESETS="$recent $now"; NRESETS=$((NRESETS + 1))
 	echo "$NRESETS" > "$RUN/usb_resets"
 	if [ -n "$stay" ]; then
 		echo "$(date '+%F %T') the USB port froze again: switched off until the node is started again" >> "$RUN/log/restarts.log"
@@ -345,22 +351,31 @@ usb_reset() {
 	sleep 3
 	# never with a computer on the port: both would feed the cable
 	if grep -qs '^configured' "$ROOT"/sys/class/udc/*/state; then echo stay > "$ROOT/run/asl_usb_off"; return 0; fi
-	echo host > "$role"
-	rm -f "$ROOT/run/asl_usb_off"
+	{ echo host > "$role"; } 2> /dev/null
+	if [ "$(cat "$role")" = host ]; then rm -f "$ROOT/run/asl_usb_off"; return 0; fi
+	echo stay > "$ROOT/run/asl_usb_off"
+	echo "$(date '+%F %T') the USB port cannot be switched on again" >> "$RUN/log/restarts.log"
+}
+
+# usb_known <maker:product>: a sound chip that chan_simpleusb takes (known_devices in res_usbradio.c; the same
+# list is in lib/mdev/usb_radio.sh)
+usb_known() {
+	case "$1" in 0d8c:0008|0d8c:000[c-f]|0d8c:001[23]|0d8c:013[ac]|0d8c:6a??) ;; *) return 1 ;; esac
 }
 
 # Every second: does the port still interrupt, and does sound still come in, while Asterisk has the sound chip open?
 usb_watch() {
-	RESETS=; NRESETS=0; irq0=; ptr0=; still=0; deaf=0
+	RESETS=; NRESETS=0; STUCK=; irq0=; ptr0=; still=0; deaf=0
 	while sleep 1; do
-		card=
-		for c in "$ROOT"/proc/asound/card*/usbid; do
+		card=; ptr=
+		for c in "$ROOT"/proc/asound/card*/usbid; do		# of several the one that is open: the driver's
 			id=; read -r id 2> /dev/null < "$c"
-			case "$id" in 0d8c:*|0D8C:*) card=${c%/usbid}; break ;; esac
+			usb_known "$id" || continue
+			card=${c%/usbid}
+			while read -r k _ v; do [ "$k" != hw_ptr ] || ptr=$v; done 2> /dev/null < "$card/pcm0c/sub0/status"
+			[ -z "$ptr" ] || break
 		done
 		if [ -z "$card" ]; then irq0=; ptr0=; still=0; deaf=0; continue; fi
-		ptr=
-		while read -r k _ v; do [ "$k" != hw_ptr ] || ptr=$v; done 2> /dev/null < "$card/pcm0c/sub0/status"
 		[ -n "$ptr" ] || continue		# closed: says nothing, either way
 		irq=
 		while read -r _ v rest; do case "$rest" in *usb*) irq="$irq $v ${rest%% *}" ;; esac; done 2> /dev/null < "$ROOT/proc/interrupts"
@@ -763,7 +778,7 @@ fm_status() {
 }
 
 # The USB radio interface: no_host: the port is not in host mode (no OTG adapter). no_device: nothing
-# there that the driver knows. ready: a sound card with the maker's number of C-Media, as they all have.
+# there that the driver knows. ready: a sound chip that the driver takes.
 # frozen: the port froze again and again and is switched off (usb_reset). resets: how often that was done.
 # serial: the serial port that sets the radio is there. mhz: the receive frequency it had when last asked.
 usb_status() {
@@ -771,12 +786,12 @@ usb_status() {
 	if [ "${RADIO:-dvbt}" = usb ]; then
 		st=no_device
 		if grep -qs stay "$ROOT/run/asl_usb_off"; then st=frozen
-		elif cat "$ROOT"/proc/asound/card*/usbid 2> /dev/null | grep -qi '^0d8c:'; then st=ready
+		elif for c in "$ROOT"/proc/asound/card*/usbid; do usb_known "$(cat "$c" 2> /dev/null)" && break; done; then st=ready
 		elif [ "$(cat "$ROOT"/sys/bus/platform/devices/ci_hdrc.*/role 2> /dev/null)" = gadget ]; then st=no_host
 		fi
 	fi
 	ser=no; SA_NOW=
-	[ $st = off ] || { sa_port > /dev/null && ser=yes; sa_last; }
+	[ $st = off ] || { sa_port > /dev/null; [ $? -eq 1 ] || ser=yes; sa_last; }
 	mhz=${SA_NOW#* }; mhz=${mhz#* }
 	n=$(grep -sxE '[0-9]{1,6}' "$RUN/usb_resets" | head -n 1)
 	printf '"usb":{"state":"%s","serial":%s,"mhz":"%s","resets":%d},' $st "$(yesno $ser)" "${mhz%% *}" "${n:-0}"
@@ -1032,7 +1047,7 @@ json_set() {
 	if [ -z "${ASL_CONF:-}" ] && ! mountpoint -q /boot; then
 		json_fail 4 "The memory card is not mounted, so the settings cannot be saved."
 	fi
-	KEYS=; LEVELS=yes; USBLEVELS=yes
+	KEYS=; LEVELS=no; USBLEVELS=no; RXLIST=no; LIVE=yes
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
@@ -1044,8 +1059,12 @@ json_set() {
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
 		esac
-		case "$key" in FM_TX_ATTEN|FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|FM_SQUELCH) ;; *) LEVELS=no ;; esac
-		case "$key" in USB_RX_LEVEL|USB_TX_LEVEL|USB_RX_BOOST) ;; *) USBLEVELS=no ;; esac
+		case "$key" in
+		FM_TX_ATTEN|FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|FM_SQUELCH) LEVELS=yes ;;
+		USB_RX_LEVEL|USB_TX_LEVEL|USB_RX_BOOST) USBLEVELS=yes ;;
+		DVBT_RX_ALLOW) RXLIST=yes ;;
+		*) LIVE=no ;;
+		esac
 		KEYS="$KEYS $key"
 		export "NEW_$key=$val"
 	done
@@ -1076,15 +1095,16 @@ json_set() {
 		json_fail 1 "Not saved: ${PROBLEM%; }"
 	fi
 	sync && mv "$CONF/node.new" "$CONF/node.conf" && sync || json_fail 4 "The settings could not be saved."
-	# The list alone takes effect at once, without a restart that ends the links.
-	if [ "$KEYS" = " DVBT_RX_ALLOW" ] && running; then
+	# The rest counts after a restart. Without any of that, the list and levels take effect at once and the links stay.
+	if [ $LIVE = no ] || ! running; then echo '{"ok":true}'; return; fi
+	if [ $RXLIST = yes ]; then
 		write_rx_conf || json_fail 4 "The list is saved, but the node needs a restart to use it."
 	fi
-	# So do levels: asl_fm takes them from the file while it runs.
-	if [ $LEVELS = yes ] && [ "$RADIO" = fm ] && running; then
+	# asl_fm takes its levels from the file while it runs.
+	if [ $LEVELS = yes ] && [ "$RADIO" = fm ]; then
 		write_fm_conf || json_fail 4 "The levels are saved, but the node needs a restart to use them."
 	fi
-	if [ $USBLEVELS = yes ] && [ "$RADIO" = usb ] && running && ! usb_levels; then
+	if [ $USBLEVELS = yes ] && [ "$RADIO" = usb ] && ! usb_levels; then
 		json_fail 4 "The levels are saved. They count after a restart of the node, as the USB radio does not answer now."
 	fi
 	printf '{"ok":true}\n'
@@ -1097,13 +1117,22 @@ json_set() {
 SA_TONES="67.0 71.9 74.4 77.0 79.7 82.5 85.4 88.5 91.5 94.8 97.4 100.0 103.5 107.2 110.9 114.8 118.8 123.0 127.3 131.8 \
 136.5 141.3 146.2 151.4 156.7 162.2 167.9 173.8 179.9 186.2 192.8 203.5 210.7 218.1 225.7 233.6 241.8 250.3"
 
-# sa_port: writes the serial port of the interface, or fails when there is none
+# sa_port: writes the serial port of the interface, or fails when there is none, or more than one: a CH340 is in
+# many other things, and those are not to get commands of a radio
 sa_port() {
+	p=
 	for t in "$ROOT"/sys/class/tty/ttyUSB*; do
-		[ "$(cat "$t/device/../../idVendor" 2> /dev/null)" = 1a86 ] || continue
-		[ -c "$ROOT/dev/${t##*/}" ] && echo "$ROOT/dev/${t##*/}" && return 0
+		case "$(cat "$t/device/../../idVendor" "$t/device/../../idProduct" 2> /dev/null)" in
+		"1a86
+7523"|"1a86
+5523") ;;
+		*) continue ;;
+		esac
+		[ -c "$ROOT/dev/${t##*/}" ] || continue
+		[ -z "$p" ] || return 2
+		p=$ROOT/dev/${t##*/}
 	done
-	return 1
+	[ -n "$p" ] && echo "$p"
 }
 
 # The module's code of a tone, and back. DCS codes are D and the module's own form, such as D023N.
@@ -1142,7 +1171,9 @@ sa_ask() {
 
 # sa_open: the serial port as descriptor 3
 sa_open() {
-	port=$(sa_port) || json_fail 3 "The radio's serial port is not there. On an interface with a USB-C plug, turn the plug over."
+	port=$(sa_port); rc=$?
+	[ $rc -ne 2 ] || json_fail 3 "There is more than one USB serial adapter. Unplug those that do not belong to the radio."
+	[ $rc -eq 0 ] || json_fail 3 "The radio's serial port is not there. On an interface with a USB-C plug, turn the plug over."
 	[ -r "$port" ] && [ -w "$port" ] || json_fail 4 "The radio's serial port cannot be opened."
 	exec 3<> "$port"
 	stty 9600 raw -echo cs8 -cstopb -parenb -crtscts -hupcl min 0 time 15 <&3 2> /dev/null || json_fail 4 "The radio's serial port cannot be set up."
@@ -1186,7 +1217,7 @@ need_usb() {
 
 json_radio() {
 	need_usb
-	if ! sa_port > /dev/null; then sa_last; sa_json false; return; fi
+	sa_port > /dev/null; [ $? -ne 1 ] || { sa_last; sa_json false; return; }
 	sa_open
 	sa_read || json_fail 4 "The radio answers, but does not say its settings."
 	sa_keep
@@ -1203,8 +1234,8 @@ json_radio_set() {
 		WIDTH=*) n_w=$val; case "$val" in wide|narrow) ;; *) json_fail 1 "The channel must be wide or narrow." ;; esac ;;
 		TX_MHZ=*) n_tx=$val; in_hz "$val" > /dev/null || json_fail 1 "The transmit frequency must be in MHz, 420.01 to 449.99 or 144.01 to 147.99." ;;
 		RX_MHZ=*) n_rx=$val; in_hz "$val" > /dev/null || json_fail 1 "The receive frequency must be in MHz, 420.01 to 449.99 or 144.01 to 147.99." ;;
-		TX_TONE=*) n_tt=$val; sa_code "$val" > /dev/null || json_fail 1 "The radio does not have this transmit tone." ;;
-		RX_TONE=*) n_rt=$val; sa_code "$val" > /dev/null || json_fail 1 "The radio does not have this receive tone." ;;
+		TX_TONE=*) n_tt=$(c=$(sa_code "$val") && sa_tone "$c") || json_fail 1 "The radio does not have this transmit tone." ;;
+		RX_TONE=*) n_rt=$(c=$(sa_code "$val") && sa_tone "$c") || json_fail 1 "The radio does not have this receive tone." ;;
 		SQUELCH=*) n_sq=$val; case "$val" in [0-8]) ;; *) json_fail 1 "The squelch must be a number from 0 to 8." ;; esac ;;
 		VOLUME=*) n_vol=$val; case "$val" in [1-8]) ;; *) json_fail 1 "The volume must be a number from 1 to 8." ;; esac ;;
 		*) json_fail 1 "Unknown setting." ;;

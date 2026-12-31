@@ -20,7 +20,7 @@ node() { ASL_CONF="$W/a/conf" ASL_RUN="$W/a/run" "$R/usr/sbin/asl_node" "$@" 2>&
 SIM=; trap '[ -z "$SIM" ] || kill "$SIM"; node stop > /dev/null' EXIT
 
 # --------------------------------------------------------------- the settings
-base='NODE=1986\nIAX_PORT=14606\nCALLSIGN=N0CALL\nIAX_BIND=127.0.0.1\nLOOKUP=file\nRADIO=usb\n'
+base='NODE=1986\nIAX_PORT=14607\nCALLSIGN=N0CALL\nIAX_BIND=127.0.0.1\nLOOKUP=file\nRADIO=usb\n'
 try() { printf "$base$2" > "$A"; expect "$1" "$(node check)" "$3"; }
 try "a USB radio needs no other setting" "" 'node 1986'
 expect "DVB-T keeps the radio chip" "$(node radio)" '^dvbt$'
@@ -43,8 +43,17 @@ until_ok 10 grep -q ready "$Q.out"
 expect "the radio's settings are read" "$(node json usb_radio)" '^\{"ok":true,"connected":true,"known":true,"width":"narrow","tx_mhz":"435.0000","rx_mhz":"435.0000","tx_tone":"none","squelch":"1","rx_tone":"none"\}$'
 if grep -q DMOSET "$Q.log"; then fail "reading changes nothing"; else pass "reading changes nothing"; fi
 expect "the status has the port and the frequency" "$(usb)" '"serial":true,"mhz":"435.0000"'
+T="$B/sys/class/tty/ttyUSB1"; mkdir -p "$T" "$B/sys/usbsim/1-2/1-2:1.0/ttyUSB1"; ln -s "$B/sys/usbsim/1-2/1-2:1.0/ttyUSB1" "$T/device"; ln -s /dev/null "$B/dev/ttyUSB1"
+echo 1a86 > "$B/sys/usbsim/1-2/idVendor"; echo 55d4 > "$B/sys/usbsim/1-2/idProduct"
+expect "another adapter of the same maker does not matter" "$(node json usb_radio)" '"connected":true,"known":true'
+echo 7523 > "$B/sys/usbsim/1-2/idProduct"; : > "$Q.log"
+expect "with two of the same kind none is asked" "$(node json usb_radio)" '"ok":false.*more than one USB serial adapter'
+if [ -s "$Q.log" ]; then fail "and none gets a command"; else pass "and none gets a command"; fi
+rm -r "$T" "$B/sys/usbsim/1-2" "$B/dev/ttyUSB1"
 expect "frequency, tones, width and squelch are set" "$(rset 'RX_MHZ=446.05\nTX_MHZ=441.05\nWIDTH=wide\nRX_TONE=100.0\nTX_TONE=D023N\nSQUELCH=4\n')" '"width":"wide","tx_mhz":"441.0500","rx_mhz":"446.0500","tx_tone":"D023N","squelch":"4","rx_tone":"100.0"'
 expect "in the module's own form" "$(cat "$Q")" '^1,441.0500,446.0500,023N,4,0012$'
+expect "a tone may be written shorter" "$(rset 'RX_TONE=100\nTX_TONE=67\n')" '"ok":true.*"tx_tone":"67.0".*"rx_tone":"100.0"'
+rset 'TX_TONE=D023N\n' > /dev/null
 expect "one setting alone leaves the others" "$(rset 'SQUELCH=2\n'; cat "$Q")" '^1,441.0500,446.0500,023N,2,0012$'
 expect "the last tone of the list is right" "$(rset 'TX_TONE=250.3\n'; cat "$Q")" '^1,441.0500,446.0500,0038,2,0012$'
 expect "and the first" "$(rset 'TX_TONE=67.0\nRX_TONE=none\n'; cat "$Q")" '^1,441.0500,446.0500,0001,2,0000$'
@@ -78,7 +87,8 @@ expect "the page says that the port is not a host" "$(usb)" 'no_host'
 echo host > "$ROLE"; expect "then that nothing is found" "$(usb)" 'no_device'
 mkdir "$B/proc/asound/card2"; echo 1234:5678 > "$B/proc/asound/card2/usbid"
 expect "another sound card is not a radio interface" "$(usb)" 'no_device'
-echo 0d8c:013a > "$B/proc/asound/card2/usbid"; expect "a C-Media one is" "$(usb)" 'ready'
+echo 0d8c:0014 > "$B/proc/asound/card2/usbid"; expect "nor is one of C-Media that the driver does not take" "$(usb)" 'no_device'
+for x in 000d 0012 6a01 013a; do echo 0d8c:$x > "$B/proc/asound/card2/usbid"; expect "0d8c:$x is" "$(usb)" 'ready'; done
 expect "both drivers are loaded" "$(node cli module show like usb)" 'chan_simpleusb.so .*Running'
 expect "and the one they share" "$(node cli module show like usb)" 'res_usbradio.so .*Running'
 expect "the node's radio is the USB interface" "$(node cli rpt show channels 1986)" '^rxchannel *: *SimpleUSB/1986'
@@ -90,6 +100,8 @@ expect "telephone tones do not command the node" "$(tones)" '^functions = functi
 expect "without an interface new levels are saved, and it says when they count" "$(printf 'USB_RX_LEVEL=400\nUSB_RX_BOOST=no\n' | node json set)" '"ok":false.*are saved'
 expect "they are in the driver's settings" "$(cat "$W/a/run/etc/simpleusb.conf")" 'rxmixerset = 400'
 expect "and in node.conf" "$(cat "$A")" '^USB_RX_LEVEL=400'
+expect "nor are levels lost that come with the list of callsigns" "$(printf 'DVBT_RX_ALLOW=W1AW\nUSB_RX_LEVEL=410\n' | node json set)" '"ok":false.*levels are saved'
+expect "they are in the driver's settings too" "$(cat "$W/a/run/etc/simpleusb.conf")" 'rxmixerset = 410'
 expect "the meter says that nothing is connected" "$(node json meter)" '^\{"ok":true,"connected":false,"rx":\{"on":false,"peak":-96.0,"average":-96,"clip":0\},"tx":\{"on":false'
 expect "the driver says that it finds no interface" "$(cat "$W"/a/run/log/*)" 'Channel 1986: .*(USB|device)'
 pid=$(cat "$W/a/run/run/asterisk.pid")
@@ -99,6 +111,9 @@ sleep 10; up && [ "$(cat "$W/a/run/run/asterisk.pid")" = "$pid" ]; check "it goe
 
 # ------------------------------------------------------- a USB port that freezes
 C="$B/proc/asound/card2/pcm0c/sub0"; mkdir -p "$C"; echo run > "$W/usbmode"; echo host > "$ROLE"
+# before it another chip of the same maker, and an interface that nobody has open
+mkdir -p "$B/proc/asound/card0" "$B/proc/asound/card1/pcm0c/sub0"; echo 0d8c:0014 > "$B/proc/asound/card0/usbid"
+echo 0d8c:000c > "$B/proc/asound/card1/usbid"; echo closed > "$B/proc/asound/card1/pcm0c/sub0/status"
 port() { # what the kernel says of a port that works, is frozen, gives no sound, or whose sound chip nobody has open
 	local n=1000 p=48000 m; while m=$(cat "$W/usbmode" 2> /dev/null) && [ "$m" != end ]; do
 		case $m in run|closed) n=$((n + 200)); p=$((p + 9600)) ;; deaf) n=$((n + 200)); p=0 ;; esac
@@ -110,6 +125,14 @@ port() { # what the kernel says of a port that works, is frozen, gives no sound,
 is_role() { [ "$(cat "$ROLE")" = "$1" ]; }
 port & PORT=$!; sleep 6; expect "a port that works is not reset" "$(cat "$ROLE") $(usb)" '^host .*"state":"ready".*"resets":0'
 echo idle > "$W/usbmode"; sleep 5; expect "nor one whose sound chip nobody has open" "$(cat "$ROLE") $(usb)" '^host .*"resets":0'
+if chattr +i "$ROLE" 2> /dev/null; then
+	echo run > "$W/usbmode"; sleep 2; echo frozen > "$W/usbmode"; sleep 6; x=$(usb); echo run > "$W/usbmode"; chattr -i "$ROLE"
+	expect "a port that cannot be switched off is not said to be off" "$x" '"state":"ready".*"resets":0'
+	expect "the log has it once" "$(grep -c 'cannot be switched off' "$W/a/run/log/restarts.log")" '^1$'
+	[ ! -e "$B/run/asl_usb_off" ]; check "and nothing waits to be switched on" $?
+else
+	echo "      | skipped: a port that cannot be switched (chattr does not work here)"
+fi
 echo run > "$W/usbmode"; sleep 2; echo frozen > "$W/usbmode"
 until_ok 6 is_role gadget; check "a frozen port is switched off within seconds" $?
 echo run > "$W/usbmode"; until_ok 6 is_role host; check "and on again" $?
@@ -120,8 +143,12 @@ echo run > "$W/usbmode"; until_ok 6 is_role host; check "and works again" $?
 sleep 2; echo frozen > "$W/usbmode"; until_ok 6 is_role gadget; echo run > "$W/usbmode"; sleep 6
 expect "at the third time it stays off" "$(cat "$ROLE")" '^gadget$'
 expect "and the page says so" "$(usb)" '"state":"frozen".*"resets":3'
-node stop > /dev/null; node start; expect "a start of the node switches it on again" "$(cat "$ROLE") $(usb)" '^host .*"state":"ready".*"resets":0'
-echo end > "$W/usbmode"; wait "$PORT"; rm -rf "$B/proc/asound/card2/pcm0c" "$B/proc/interrupts"
+node stop > /dev/null; sed -i 's/^RADIO=.*/RADIO=dvbt/' "$A"; node start
+expect "without the USB radio a start leaves the port alone" "$(cat "$ROLE")" '^gadget$'; node stop > /dev/null
+sed -i 's/^RADIO=.*/RADIO=usb/' "$A"; echo configured > "$UDC"; node start
+expect "with a computer on it too, and the page goes on saying it" "$(cat "$ROLE") $(usb)" '^gadget .*"state":"frozen"'
+node stop > /dev/null; echo powered > "$UDC"; node start; expect "a start of the node switches it on again" "$(cat "$ROLE") $(usb)" '^host .*"state":"ready".*"resets":0'
+echo end > "$W/usbmode"; wait "$PORT"; rm -rf "$B/proc/asound/card2/pcm0c" "$B"/proc/asound/card[01] "$B/proc/interrupts"
 t0=$SECONDS; node stop > /dev/null; check "a stop just after a start ends the node" $?
 sleep 1; if [ $((SECONDS - t0)) -gt 25 ] || pgrep -f "$W/root/usr/sbin/(asterisk|asl_node)" > /dev/null; then fail "in good time, and leaves nothing behind"; else pass "in good time, and leaves nothing behind"; fi
 
@@ -136,18 +163,29 @@ expect "nor may Asterisk use the devices" "$(grep ^Groups "/proc/$(cat "$W/a/run
 node stop > /dev/null
 
 # ------------------------------------------- the rights, by the image's own mdev
-mkdir -p "$R"/bin "$R/dev" "$R"/sys/devices/{u,s} "$R"/sys/dev/char "$R/sys/dev/block"
+mkdir -p "$R"/bin "$R/dev" "$R"/sys/devices/{u,s,v} "$R"/sys/dev/char "$R/sys/dev/block"
 cp "$W/qemu" "$R/qemu"; cp -a "$O/target/bin/busybox" "$R/bin/"; cp "$O/target/etc/mdev.conf" "$R/etc/"
 echo 189:1 > "$R/sys/devices/u/dev"; printf 'MAJOR=189\nMINOR=1\nDEVNAME=bus/usb/001/002\n' > "$R/sys/devices/u/uevent"
 echo 116:9 > "$R/sys/devices/s/dev"; printf 'MAJOR=116\nMINOR=9\nDEVNAME=snd/pcmC2D0p\n' > "$R/sys/devices/s/uevent"
+echo 189:10 > "$R/sys/devices/v/dev"; printf 'MAJOR=189\nMINOR=10\nDEVNAME=bus/usb/001/011\n' > "$R/sys/devices/v/uevent"
+echo 0d8c > "$R/sys/devices/u/idVendor"; echo 0012 > "$R/sys/devices/u/idProduct"; echo 0bda > "$R/sys/devices/v/idVendor"; echo 2838 > "$R/sys/devices/v/idProduct"
+# the script of the rule runs in the image's busybox too: each program it needs is a small one that starts that
+printf '#include <unistd.h>\n#include <string.h>\nint main(int c, char** v) { char* a[32] = {"/qemu", "/bin/busybox"}; char* b = strrchr(v[0], 47); a[2] = b ? b + 1 : v[0];\nfor (int i = 1; i < c && i < 28; i++) a[i + 2] = v[i]; execv(a[0], a); return 127; }\n' > "$W/bb.c"
+gcc -static -O1 "$W/bb.c" -o "$R/bin/sh" || { echo "ERROR no static program can be built" >&2; exit 2; }
+cp "$R/bin/sh" "$R/bin/chgrp"; mkdir -p "$R/lib/mdev"; cp "$O/target/lib/mdev/usb_radio.sh" "$R/lib/mdev/"
+ln -s ../../devices/v "$R/sys/dev/char/189:10"
 ln -s ../../devices/u "$R/sys/dev/char/189:1"; ln -s ../../devices/s "$R/sys/dev/char/116:9"
+other() { stat -c '%g %a' "$R/dev/bus/usb/001/011" 2>&1; }
 gid=$(awk -F: '$1 == "audio" {print $3}' "$R/etc/group")
 rights() { stat -c '%g %a' "$R/dev/bus/usb/001/002" "$R/dev/snd/pcmC2D0p" 2>&1 | tr '\n' ' '; }
 chroot "$R" /qemu /bin/busybox mdev -s; expect "at start the devices belong to the group audio" "$(rights)" "^$gid 660 $gid 660 \$"
+expect "but not a USB device that is no radio interface" "$(other)" "^0 660\$"
 rm -rf "$R/dev/bus" "$R/dev/snd"
 ACTION=add DEVPATH=/devices/u DEVNAME=bus/usb/001/002 SUBSYSTEM=usb MAJOR=189 MINOR=1 chroot "$R" /qemu /bin/busybox mdev
 ACTION=add DEVPATH=/devices/s DEVNAME=snd/pcmC2D0p SUBSYSTEM=sound MAJOR=116 MINOR=9 chroot "$R" /qemu /bin/busybox mdev
 expect "and when one is plugged in" "$(rights)" "^$gid 660 $gid 660 \$"
+ACTION=add DEVPATH=/devices/v DEVNAME=bus/usb/001/011 SUBSYSTEM=usb MAJOR=189 MINOR=10 chroot "$R" /qemu /bin/busybox mdev
+expect "and that not either" "$(other)" "^0 660\$"
 
 echo
 echo "$NPASS passed, $NFAIL failed. Logs: $W"

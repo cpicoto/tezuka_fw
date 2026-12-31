@@ -97,6 +97,8 @@ TOKEN=$(req POST /api/pair '{"name":"test"}' | sed -n 's/.*"token":"\([0-9a-f]*\
 
 # ------------------------------------------------------------------ settings
 S=/api/asl/status; C=/api/asl/config
+big=$(python3 -c 'import json; print(json.dumps({**{k: "1" * 430 for k in "node callsign iax_port rx_audio radio fm_rx_mhz fm_tx_mhz fm_mode fm_width fm_rx_tone fm_tx_tone usb_host usb_cos timezone fm_rx_port fm_tx_port fm_tx_limit fm_ppm rx_allow fm_tx_atten fm_rx_gain".split()}, "usb_rx_boost": True}))')
+t "more than fits into one request is refused, and nothing of it counts" 400 "'Too much' in j['error']" POST $C "$big"
 t "no settings: the node is off" 200 "not j['configured'] and not j['running'] and j['links']==[]" GET $S
 t "no settings: the form has the defaults" 200 "not j['configured'] and j['iax_port']=='4569' and not j['password_set'] and not j['stats']" GET $C
 t "no settings: connecting is refused" 409 "not j['ok']" POST /api/asl/connect '{"node":"1998","mode":"transceive"}'
@@ -241,8 +243,8 @@ until_ok 15 is "j['voice']['open']==0"; check "sessions without packets end" $?
 expect "a browser that is not paired is refused" "$(ws - open)" '^401$'
 expect "a page of another site too" "$(ws "$TOKEN" open https://example.com)" '^403$'
 expect "the board's own page is not" "$(ws "$TOKEN" open https://127.0.0.1:443)" '^101 \{"ok":true,"talk_limit_s":175\}$'
-out=$(ws "$TOKEN" talk 15766)
-python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(not (j["sent"] >= 70 and j["sound"] >= j["sent"] - 5 and j["last"] < 1.9 and j["flags"] & 2 and not j["flags"] & 0x84))' "$out"
+out=$(ws "$TOKEN" talk 15766 15770)
+python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(not (j["sent"] >= 70 and j["sound"] >= j["sent"] - 5 and j["last"] < 1.9 and j["released"] and j["flags"] & 2 and not j["flags"] & 0x84))' "$out"
 check "what a browser says goes into the node, and ends with the button" $?; echo "      | $out"
 expect "rubbish ends the connection" "$(ws "$TOKEN" bad)" '^closed$'
 until_ok 5 is "j['voice']['open']==0"; check "a browser that went leaves no session" $?
