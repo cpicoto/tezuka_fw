@@ -230,10 +230,24 @@ python3 "$W/say.py" "$id" > "$W/said"
 expect "after that the session is worth nothing" "$(cat "$W/said")" '^flags 128$'
 opened; opened; opened
 t "a fifth program is refused" 409 "j['reason']=='busy'" POST $V '{"action":"open"}'
+ws() { python3 "$TOP/tools/asl3/ws_test.py" "$PORT" "$@" 2>&1; }
+expect "and a fifth browser, with the reason" "$(ws "$TOKEN" open)" '^101 .*"reason":"busy"'
 t "a wrong action is refused" 400 "not j['ok']" POST $V '{"action":"talk"}'
 t "closing needs a session" 400 "not j['ok']" POST $V '{"action":"close"}'
 expect "the access log says who opened it" "$(cat "$W/access.log")" '"user":"test".*ASL_VOICE.*opened'
 if grep -q "$id" "$W/access.log" "$W/tx.log"; then fail "the session is in no log"; else pass "the session is in no log"; fi
+# a browser: its own way in, the same voice
+until_ok 15 is "j['voice']['open']==0"; check "sessions without packets end" $?
+expect "a browser that is not paired is refused" "$(ws - open)" '^401$'
+expect "a page of another site too" "$(ws "$TOKEN" open https://example.com)" '^403$'
+expect "the board's own page is not" "$(ws "$TOKEN" open https://127.0.0.1:443)" '^101 \{"ok":true,"talk_limit_s":175\}$'
+out=$(ws "$TOKEN" talk 15766)
+python3 -c 'import json,sys; j=json.loads(sys.argv[1]); sys.exit(not (j["sent"] >= 70 and j["sound"] >= j["sent"] - 5 and j["last"] < 1.9 and j["flags"] & 2 and not j["flags"] & 0x84))' "$out"
+check "what a browser says goes into the node, and ends with the button" $?; echo "      | $out"
+expect "rubbish ends the connection" "$(ws "$TOKEN" bad)" '^closed$'
+until_ok 5 is "j['voice']['open']==0"; check "a browser that went leaves no session" $?
+expect "the access log says who talked in a browser" "$(cat "$W/access.log")" '"user":"test".*ASL_VOICE.*in a browser'
+t "without a USB radio there is nothing to measure" 409 "not j['ok']" GET /api/asl/meter
 # what programs look for before they show anything: the board's description, in a network of its own
 printf 'import fcntl, socket, struct\nfcntl.ioctl(socket.socket(), 0x8914, struct.pack("16sH22x", b"lo", 0x49))\n' > "$W/lo.py"
 for v in "$O/target/usr/sbin/asl_voice" /none; do
@@ -328,6 +342,27 @@ t "stop" 200 "j['ok']" POST /api/asl/power '{"action":"stop"}'
 t "it is stopped" 200 "j['configured'] and not j['running'] and not j['ready']" GET $S
 t "start" 200 "j['ok']" POST /api/asl/power '{"action":"start"}'
 until_ok 90 is "j['ready']"; check "it is ready again" $?
+t "telephone tones over a USB radio are off unless told otherwise" 200 "j['usb_dtmf'] is False" GET $C
+pid=$(cat "$W/a/run/asterisk.pid"); t "they can be allowed" 200 "j['ok']" POST $C '{"usb_dtmf":true}'
+t "that reads back" 200 "j['usb_dtmf'] is True" GET $C
+until_ok 90 is "j['ready']" && [ "$(cat "$W/a/run/asterisk.pid")" != "$pid" ]; check "and restarts the node, to count" $?
+U=/api/asl/usb_radio
+t "the radio module is asked for only with a USB radio" 409 "'USB radio' in j['error']" GET $U
+t "a USB radio is chosen" 200 "j['ok']" POST $C '{"radio":"usb"}'
+until_ok 90 is "j['ready'] and j['radio']=='usb'"; check "the node runs with it" $?
+t "without its serial port the radio cannot be set" 409 "'plug' in j['error']" POST $U '{"squelch":"3"}'
+python3 "$TOP/tools/asl3/sa818_sim.py" "$W/root" "$W/sa818" > "$W/sa818.out" & SIM=$!
+until_ok 10 grep -q ready "$W/sa818.out"
+t "the radio's settings are read" 200 "j['connected'] and j['rx_mhz']=='435.0000' and j['width']=='narrow'" GET $U
+pid=$(cat "$W/a/run/asterisk.pid"); t "they are set" 200 "j['rx_mhz']=='446.1000' and j['tx_mhz']=='435.0000' and j['tx_tone']=='88.5'" POST $U '{"rx_mhz":"446.1","tx_tone":"88.5"}'
+is "j['ready'] and j['usb']['mhz']=='446.1000'" && [ "$(cat "$W/a/run/asterisk.pid")" = "$pid" ]; check "without a restart of the node" $?
+t "a wrong frequency is refused" 400 "'MHz' in j['error']" POST $U '{"rx_mhz":"500"}'
+t "nothing to change" 400 "not j['ok']" POST $U '{}'
+expect "the access log says who changed it" "$(cat "$W/access.log")" 'ASL_USB_RADIO'
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$U"); expect "not for a caller that is not paired" "$code" '^401$'
+kill "$SIM"; wait "$SIM" 2> /dev/null; rm -rf "$W/root/sys" "$W/root/dev"
+t "back to DVB-T again" 200 "j['ok']" POST $C '{"radio":"dvbt"}'
+until_ok 90 is "j['ready'] and j['radio']=='dvbt'"; check "the node runs as before" $?
 pid=$(cat "$W/a/asl_node.pid")
 kill -9 "$DP"; wait "$DP" 2> /dev/null; daemon
 kill -0 "$pid" && is "j['ready']"; check "the node outlives the transmit daemon" $?

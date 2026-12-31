@@ -2,7 +2,7 @@
 # tree (AST_SRC). Run from the app_rpt source directory. The flags follow
 # Asterisk's own Makefile.moddir_rules.
 
-MODULES = app_rpt chan_usrp chan_echolink res_rpt_http_registrations
+MODULES = app_rpt chan_usrp chan_echolink res_rpt_http_registrations res_usbradio chan_simpleusb
 MODDIR  = /usr/lib/asterisk/modules
 
 MODCFLAGS = $(CFLAGS) -fPIC -DPIC -pthread -D_REENTRANT -D_GNU_SOURCE \
@@ -30,6 +30,7 @@ res_%.o: res/res_%.c
 
 chan_echolink.so: LIBS = -lz
 res_rpt_http_registrations.so: LIBS = -lcurl
+res_usbradio.so chan_simpleusb.so: LIBS = -lusb-1.0 -lasound -lportaudio
 
 %.so: %.o
 	$(CC) -shared $(LDFLAGS) -pthread -o $@ $^ $(LIBS) -lm

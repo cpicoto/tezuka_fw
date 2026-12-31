@@ -6,15 +6,20 @@ config BR2_PACKAGE_ASL3_APP_RPT
 	depends on BR2_TOOLCHAIN_HAS_THREADS # asterisk
 	depends on BR2_USE_MMU # asterisk
 	depends on BR2_USE_WCHAR # asterisk
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_ALSA_LIB_MIXER
 	select BR2_PACKAGE_ASTERISK
 	select BR2_PACKAGE_LIBCURL
 	select BR2_PACKAGE_LIBGSM
+	select BR2_PACKAGE_LIBUSB
 	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_PORTAUDIO
+	select BR2_PACKAGE_PORTAUDIO_ALSA
 	select BR2_PACKAGE_ZLIB
 	help
 	  AllStarLink (ASL3) repeater and linking modules for Asterisk:
-	  app_rpt, chan_usrp, chan_echolink and
-	  res_rpt_http_registrations, built out of tree against
+	  app_rpt, chan_usrp, chan_echolink, chan_simpleusb (USB radio
+	  interfaces) and res_rpt_http_registrations, built out of tree against
 	  Buildroot's asterisk package.
 
 	  ASL3 does not support 32-bit ARM upstream; the patches in this

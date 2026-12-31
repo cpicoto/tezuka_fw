@@ -6,7 +6,14 @@
 //                             "rx_audio":"off|list|api","rx_allow":"CALL, CALL","app_voice"}   only the keys to change; saves
 //                                               node.conf and restarts the node (administrators); rx_allow alone and
 //                                               the levels (fm_tx_atten, fm_rx_gain, fm_rx_audio,
-//                                               fm_tx_audio, fm_squelch) take effect without a restart
+//                                               fm_tx_audio, fm_squelch, usb_rx_level, usb_tx_level, usb_rx_boost)
+//                                               take effect without a restart
+//   GET  /api/asl/meter                         radio "usb": the sound of the last second, from and to the
+//                                               interface: peak and average in dB, clipped samples (administrators)
+//   GET  /api/asl/usb_radio                     radio "usb": frequency, tones and squelch of the interface's radio module, from the
+//                                               module when its serial port is there ("connected"), else as last seen (administrators)
+//   POST /api/asl/usb_radio   {"rx_mhz","tx_mhz","width":"wide|narrow","rx_tone","tx_tone","squelch","volume"}   only the keys to
+//                                               change; written to the module, which keeps them (administrators)
 //   POST /api/asl/rx_gate     {"callsign":"W7ABC","seconds":30}   rx_audio "api": the received sound of this
 //                                               callsign may go to AllStarLink for so long (0 to 300; 0 ends it).
 //                                               Repeat it to go on (whoever may transmit)
@@ -18,6 +25,7 @@
 //   POST /api/asl/voice       {"action":"open"} or {"action":"close","session":"..."}   the caller's program becomes
 //                                               a microphone and loudspeaker of the node, over UDP: doc/allstar_voice.md
 //                                               (whoever may transmit)
+//   GET  /ws/asl                                the same for a browser, over a WebSocket: dvbt_asl_ws.h
 //   POST /api/asl/power       {"action":"start|stop|restart"}                     (administrators)
 //
 // /usr/sbin/asl_node does the work and answers with one line of JSON (see "for the dashboard" there).
@@ -291,13 +299,25 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         return 0;
     }
     a->cfd = cfd;
-    a->change = post && !gate && !voice;         // these two also while a link is being made
+    int module = strcmp(what, "usb_radio") == 0;  // one at a time on its serial port, reading too
+    a->change = (post && !gate && !voice) || module;   // these two also while a link is being made
     snprintf(a->ip, sizeof(a->ip), "%s", ip);
     snprintf(a->user, sizeof(a->user), "%s", user);
     snprintf(a->role, sizeof(a->role), "%s", dvbt_role_to_str(role));
     const char* bad = NULL;
-    if (get && (strcmp(what, "status") == 0 || strcmp(what, "config") == 0)) {
+    if (get && (strcmp(what, "status") == 0 || strcmp(what, "config") == 0 || strcmp(what, "meter") == 0)) {
         snprintf(a->a1, sizeof(a->a1), "%s", what);
+    } else if (module && get) {
+        strcpy(a->a1, "usb_radio");
+    } else if (module && post) {
+        static const char* const keys[][2] = {
+            {"rx_mhz", "RX_MHZ"}, {"tx_mhz", "TX_MHZ"}, {"width", "WIDTH"}, {"rx_tone", "RX_TONE"},
+            {"tx_tone", "TX_TONE"}, {"squelch", "SQUELCH"}, {"volume", "VOLUME"}};
+        strcpy(a->a1, "usb_radio_set");
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) asl_put(a, body, keys[i][0], keys[i][1]);
+        if (!a->input[0]) bad = "Nothing to change";
+        strcpy(a->event, "ASL_USB_RADIO");
+        strcpy(a->detail, "Frequency or tones of the USB radio changed");
     } else if (post && strcmp(what, "connect") == 0) {
         strcpy(a->a1, "connect");
         if (json_get_str_dec(body, "node", a->a2, sizeof(a->a2)) != 0 || !a->a2[0] ||
@@ -350,24 +370,28 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
         static const char* const fm_keys[][2] = {
             {"radio", "RADIO"}, {"fm_rx_mhz", "FM_RX_MHZ"}, {"fm_tx_mhz", "FM_TX_MHZ"}, {"fm_mode", "FM_MODE"},
             {"fm_width", "FM_WIDTH"}, {"fm_rx_tone", "FM_RX_TONE"}, {"fm_tx_tone", "FM_TX_TONE"},
+            {"usb_host", "USB_HOST"}, {"usb_cos", "USB_COS"},
             {"timezone", "TIMEZONE"}, {"fm_rx_port", "FM_RX_PORT"},
             {"fm_tx_port", "FM_TX_PORT"}, {"fm_tx_limit", "FM_TX_LIMIT"}, {"fm_ppm", "FM_PPM"}};
         for (size_t i = 0; i < sizeof(fm_keys) / sizeof(fm_keys[0]); i++) asl_put(a, body, fm_keys[i][0], fm_keys[i][1]);
         if (json_get_bool(body, "fm_tx", &on) == 0) strcat(a->input, on ? "FM_TX=yes\n" : "FM_TX=no\n");
         if (json_get_bool(body, "fm_dtmf", &on) == 0) strcat(a->input, on ? "FM_DTMF=yes\n" : "FM_DTMF=no\n");
+        if (json_get_bool(body, "usb_dtmf", &on) == 0) strcat(a->input, on ? "USB_DTMF=yes\n" : "USB_DTMF=no\n");
         a->restart_after = a->input[0] != 0;
         asl_put(a, body, "rx_allow", "DVBT_RX_ALLOW");
         static const char* const levels[][2] = {
             {"fm_tx_atten", "FM_TX_ATTEN"}, {"fm_rx_gain", "FM_RX_GAIN"}, {"fm_rx_audio", "FM_RX_AUDIO"},
-            {"fm_tx_audio", "FM_TX_AUDIO"}, {"fm_squelch", "FM_SQUELCH"}};
+            {"fm_tx_audio", "FM_TX_AUDIO"}, {"fm_squelch", "FM_SQUELCH"},
+            {"usb_rx_level", "USB_RX_LEVEL"}, {"usb_tx_level", "USB_TX_LEVEL"}};
         size_t before = strlen(a->input);
         for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) asl_put(a, body, levels[i][0], levels[i][1]);
+        if (json_get_bool(body, "usb_rx_boost", &on) == 0) strcat(a->input, on ? "USB_RX_BOOST=yes\n" : "USB_RX_BOOST=no\n");
         int lev = strlen(a->input) > before;
         if (!a->input[0]) bad = "Nothing to change";
         strcpy(a->event, "ASL_CONFIG");
         if (json_get_str_dec(body, "radio", m, sizeof(m)) == 0 && strcmp(m, "fm") == 0) strcpy(a->detail, "Node settings saved, radio: fm");
         else if (json_get_str_dec(body, "rx_audio", m, sizeof(m)) == 0) snprintf(a->detail, sizeof(a->detail), "Node settings saved, DVB-T sound to AllStar: %s", m);
-        else if (lev && !a->restart_after) strcpy(a->detail, "FM radio levels saved");
+        else if (lev && !a->restart_after) strcpy(a->detail, "Radio levels saved");
         else strcpy(a->detail, a->restart_after ? "AllStarLink node settings saved" : "Callsigns whose DVB-T sound may go to AllStar saved");
     } else {
         send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"No such AllStarLink request\"}");

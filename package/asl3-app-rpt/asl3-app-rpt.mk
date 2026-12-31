@@ -10,7 +10,7 @@ ASL3_APP_RPT_VERSION = 3.10.9
 ASL3_APP_RPT_SITE = $(call github,AllStarLink,app_rpt,$(ASL3_APP_RPT_VERSION))
 ASL3_APP_RPT_LICENSE = GPL-2.0
 ASL3_APP_RPT_LICENSE_FILES = LICENSE.md
-ASL3_APP_RPT_DEPENDENCIES = asterisk libcurl openssl zlib
+ASL3_APP_RPT_DEPENDENCIES = alsa-lib asterisk libcurl libusb openssl portaudio zlib
 
 # app_rpt still includes <dahdi/user.h> for ioctl numbers that only DAHDI
 # channels use. Take that header (LGPL-2.1) from the dahdi-linux release; the

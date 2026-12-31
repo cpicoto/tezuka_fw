@@ -1,11 +1,13 @@
-# Talking on AllStar from an app
+# Talking on AllStar from an app or a browser
 
 A paired program, such as WW7ATS on Windows, can be the microphone and the
 loudspeaker of the board's AllStarLink node. The sound travels over the network,
-so the board's radio stays with DVB-T.
+so the board's radio stays with DVB-T. The AllStar page itself can do the same in a
+browser: section "In a browser" at the end.
 
-The node needs `APP_VOICE=yes` (AllStar page, Settings, **Talk from a paired
-app**) and `RADIO=dvbt`. With `RADIO=fm` the FM radio is the node's voice.
+The node needs `APP_VOICE=yes` (AllStar page, Settings, **Talk from a browser
+or a paired app**) and `RADIO=dvbt` or `RADIO=usb`. With `RADIO=usb` what a program says also goes
+out on the USB radio. With `RADIO=fm` the FM radio is the node's voice, and programs have none.
 
 ## 0. Does the board have it
 
@@ -127,3 +129,18 @@ its own), and telephone tones in the voice do not command the node.
 
 The session is a secret like the pairing token, and the sound is not encrypted: this
 is meant for the local network.
+
+## In a browser
+
+"Talk and listen in this browser" on the AllStar page. A browser cannot send UDP, so it uses a
+WebSocket of the board, `/ws/asl` (`app/dvbt/src/dvbt_asl_ws.h`), and the board opens a session of its
+own for it. The rules are the same: who may transmit, four sessions together with the
+programs, the first one talks, and the time limit.
+
+- **Talking needs https**, `https://<board>/`: browsers give a microphone to no other page. The
+  board's certificate is its own, so the browser warns once. Over http the page only listens.
+- Hold the button or the space bar. Letting go, leaving the window and a lost connection end the
+  transmission. "Talk without holding" goes on until it is switched off, the page is hidden or the
+  time limit is reached.
+- The page is silent while it talks, so that its loudspeaker does not come back.
+- A page of another site is refused, even with this board's cookie.

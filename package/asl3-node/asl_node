@@ -22,11 +22,15 @@
 # takes what the node transmits to dvbt_tx_daemon. With DVBT_RX_AUDIO=list or api
 # asl_dvbt_rx takes received DVB-T sound to the node, of allowed callsigns only.
 #
-# With APP_VOICE=yes paired programs talk and listen through asl_voice
-# (doc/allstar_voice.md), which then stands between the node and those two.
+# With APP_VOICE=yes paired programs and browsers talk and listen through asl_voice
+# (doc/allstar_voice.md), which then stands between the node and those two. With
+# RADIO=usb asl_voice is a client of the node next to its radio (voice_client).
 #
 # With RADIO=fm the node's radio is the board's radio chip itself, as an FM voice
 # radio (asl_fm), and there is no DVB-T.
+#
+# With RADIO=usb it is a USB radio interface with a radio of its own, such as a
+# SHARI (doc/allstar_usb_radio.md). DVB-T goes on as with RADIO=dvbt.
 #
 # ASL_ROOT, ASL_CONF, ASL_RUN, ASL_AST, ASL_BRIDGE, ASL_RX, ASL_VOICE, ASL_FM and ASL_AUDIO_PORT are
 # for the tests (tools/asl3).
@@ -58,6 +62,7 @@ fm_defaults() {
 	FM_RX_MHZ=; FM_TX_MHZ=; FM_MODE=repeater; FM_WIDTH=wide; FM_RX_TONE=none; FM_TX_TONE=none
 	FM_SQUELCH=10; FM_TX=no; FM_TX_ATTEN=30; FM_RX_PORT=1; FM_TX_PORT=1; FM_TX_LIMIT=180; FM_PPM=0; FM_DTMF=no
 	FM_RX_GAIN=auto; FM_RX_AUDIO=0; FM_TX_AUDIO=0
+	USB_HOST=auto; USB_COS=usbinvert; USB_RX_LEVEL=500; USB_TX_LEVEL=500; USB_RX_BOOST=no; USB_DTMF=no
 }
 
 # in_hz <MHz>: writes it in Hz, or fails when the FM radio may not use it
@@ -93,7 +98,13 @@ tone() {
 }
 
 check_fm() {
-	case "$RADIO" in dvbt|fm) ;; *) err "RADIO must be dvbt or fm" ;; esac
+	case "$RADIO" in dvbt|fm|usb) ;; *) err "RADIO must be dvbt, fm or usb" ;; esac
+	case "$USB_COS" in usb|usbinvert) ;; *) err "USB_COS must be usb or usbinvert" ;; esac
+	case "$USB_HOST" in auto|force) ;; *) err "USB_HOST must be auto or force" ;; esac
+	case "$USB_RX_BOOST" in yes|no) ;; *) err "USB_RX_BOOST must be yes or no" ;; esac
+	case "$USB_DTMF" in yes|no) ;; *) err "USB_DTMF must be yes or no" ;; esac
+	whole USB_RX_LEVEL "$USB_RX_LEVEL" 0 999
+	whole USB_TX_LEVEL "$USB_TX_LEVEL" 0 999
 	case "$FM_MODE" in repeater|simplex) ;; *) err "FM_MODE must be repeater or simplex" ;; esac
 	case "$FM_WIDTH" in wide|narrow) ;; *) err "FM_WIDTH must be wide or narrow" ;; esac
 	case "$FM_TX" in yes|no) ;; *) err "FM_TX must be yes or no" ;; esac
@@ -158,6 +169,12 @@ read_settings() {
 		REGISTRAR) REGISTRAR=$val ;;
 		RADIO) RADIO=$val ;;
 		TIMEZONE) TIMEZONE=$val ;;
+		USB_HOST) USB_HOST=$val ;;
+		USB_COS) USB_COS=$val ;;
+		USB_RX_LEVEL) USB_RX_LEVEL=$val ;;
+		USB_TX_LEVEL) USB_TX_LEVEL=$val ;;
+		USB_RX_BOOST) USB_RX_BOOST=$val ;;
+		USB_DTMF) USB_DTMF=$val ;;
 		FM_RX_MHZ) FM_RX_MHZ=$val ;;
 		FM_TX_MHZ) FM_TX_MHZ=$val ;;
 		FM_MODE) FM_MODE=$val ;;
@@ -273,6 +290,121 @@ write_fm_conf() {
 	} > "$ETC/fm.$$" && share "$ETC/fm.$$" "$ETC/fm.conf"
 }
 
+# The USB port as host. An OTG adapter does that by itself. USB_HOST=force is for one that does not:
+# never with a PC on the port, as then both would feed the cable. Given back when no longer wanted.
+usb_port() {
+	# A board with a saved password brings its older /etc/group back at every start (S21misc), without
+	# the node in the group that owns the interface.
+	g=$ROOT/etc/group
+	if [ "$RADIO" = usb ] && ! grep -qE '^audio:.*[:,]asterisk(,|$)' "$g"; then
+		sed -i -e '/^audio:.*:$/s/$/asterisk/' -e t -e '/^audio:/s/$/,asterisk/' "$g"
+	fi
+	role=$(ls "$ROOT"/sys/bus/platform/devices/ci_hdrc.*/role 2> /dev/null | head -n 1)
+	[ -n "$role" ] || return 0
+	# Switched off by usb_reset, for good or while it was interrupted: a start of the node tries again.
+	if [ -e "$ROOT/run/asl_usb_off" ]; then
+		grep -qs '^configured' "$ROOT"/sys/class/udc/*/state || echo host > "$role"
+		rm -f "$ROOT/run/asl_usb_off"
+	fi
+	mark=$ROOT/run/asl_usb_host
+	if [ "$RADIO" = usb ] && [ "$USB_HOST" = force ]; then
+		[ "$(cat "$role")" = gadget ] || return 0
+		if grep -qs '^configured' "$ROOT"/sys/class/udc/*/state; then
+			echo "asl_node: a computer is connected to the USB port: it does not become a host" >&2
+			return 0
+		fi
+		echo host > "$role" && : > "$mark"
+	elif [ -e "$mark" ]; then
+		echo gadget > "$role"
+		rm -f "$mark"
+	fi
+}
+
+# The port can freeze: seen on a PlutoSky R2 while the interface was transmitting. Then no transfer ends any more, the
+# node is deaf without knowing it, and push to talk cannot be released either. Switching the port
+# to the other role and back removes the host driver and its 5 V, so an interface fed by the port is off for that time.
+# At the third time within ten minutes the port stays off until the node is started again.
+usb_reset() {
+	role=$(ls "$ROOT"/sys/bus/platform/devices/ci_hdrc.*/role 2> /dev/null | head -n 1)
+	[ -n "$role" ] && [ "$(cat "$role")" = host ] || return 0
+	now=$(cut -d. -f1 /proc/uptime); recent=
+	for t in $RESETS; do [ $((now - t)) -ge 600 ] || recent="$recent $t"; done
+	RESETS="$recent $now"; NRESETS=$((NRESETS + 1))
+	# shellcheck disable=SC2086 # counts the words
+	set -- $RESETS
+	if [ $# -ge 3 ]; then stay=stay; else stay=; fi
+	# Before the switch: when this is ended in the middle, the next start finds it.
+	echo "$stay" > "$ROOT/run/asl_usb_off"
+	echo gadget > "$role"
+	echo "$NRESETS" > "$RUN/usb_resets"
+	if [ -n "$stay" ]; then
+		echo "$(date '+%F %T') the USB port froze again: switched off until the node is started again" >> "$RUN/log/restarts.log"
+		return 0
+	fi
+	echo "$(date '+%F %T') the USB port froze: reset" >> "$RUN/log/restarts.log"
+	sleep 3
+	# never with a computer on the port: both would feed the cable
+	if grep -qs '^configured' "$ROOT"/sys/class/udc/*/state; then echo stay > "$ROOT/run/asl_usb_off"; return 0; fi
+	echo host > "$role"
+	rm -f "$ROOT/run/asl_usb_off"
+}
+
+# Every second: does the port still interrupt, and does sound still come in, while Asterisk has the sound chip open?
+usb_watch() {
+	RESETS=; NRESETS=0; irq0=; ptr0=; still=0; deaf=0
+	while sleep 1; do
+		card=
+		for c in "$ROOT"/proc/asound/card*/usbid; do
+			id=; read -r id 2> /dev/null < "$c"
+			case "$id" in 0d8c:*|0D8C:*) card=${c%/usbid}; break ;; esac
+		done
+		if [ -z "$card" ]; then irq0=; ptr0=; still=0; deaf=0; continue; fi
+		ptr=
+		while read -r k _ v; do [ "$k" != hw_ptr ] || ptr=$v; done 2> /dev/null < "$card/pcm0c/sub0/status"
+		[ -n "$ptr" ] || continue		# closed: says nothing, either way
+		irq=
+		while read -r _ v rest; do case "$rest" in *usb*) irq="$irq $v ${rest%% *}" ;; esac; done 2> /dev/null < "$ROOT/proc/interrupts"
+		if [ -n "$irq" ] && [ "$irq" = "$irq0" ]; then still=$((still + 1)); else still=0; fi
+		if [ "$ptr" = 0 ] || [ "$ptr" = "$ptr0" ]; then deaf=$((deaf + 1)); else deaf=0; fi
+		irq0=$irq; ptr0=$ptr
+		if [ $still -ge 2 ] || [ $deaf -ge 5 ]; then usb_reset; irq0=; ptr0=; still=0; deaf=0; fi
+	done
+}
+
+# For chan_simpleusb. The first USB radio interface that is there is taken.
+write_usb_conf() {
+	cat > "$ETC/simpleusb.$$" <<EOF
+[general]
+[$NODE]
+eeprom = 0
+hdwtype = 0
+rxboost = $USB_RX_BOOST
+carrierfrom = $USB_COS
+ctcssfrom = no
+deemphasis = no
+preemphasis = no
+plfilter = yes
+invertptt = no
+legacyaudioscaling = no
+devstr =
+serial =
+rxmixerset = $USB_RX_LEVEL
+txmixaset = $USB_TX_LEVEL
+txmixbset = $USB_TX_LEVEL
+EOF
+	share "$ETC/simpleusb.$$" "$ETC/simpleusb.conf"
+}
+
+# The levels while the node runs. The driver takes them only while the interface is there.
+usb_levels() {
+	write_usb_conf || return 1
+	if [ "$USB_RX_BOOST" = yes ]; then b=1; else b=0; fi
+	quick "susb tune menu-support m$b" > /dev/null       # counts with the next line
+	quick "susb tune rx $USB_RX_LEVEL" | grep -q Changed &&
+		quick "susb tune txa $USB_TX_LEVEL" | grep -q Changed &&
+		quick "susb tune txb $USB_TX_LEVEL" | grep -q Changed
+}
+
 write_config() {
 	umask 027
 	mkdir -p "$ETC" "$RUN/db/keys" "$RUN/spool" "$RUN/run" "$RUN/log" || return 1
@@ -298,7 +430,13 @@ EOF
 	write_rx_conf || return 1
 	rm -f "$ETC/fm.conf" "$ETC/fm.status"
 	[ "$RADIO" != fm ] || write_fm_conf || return 1
-	if [ "$RADIO" = fm ] || [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ] || [ "$APP_VOICE" = yes ]; then
+	if [ "$RADIO" = usb ]; then
+		channel="SimpleUSB/$NODE"
+		write_usb_conf || return 1
+		printf '[general]\n' > "$ETC/res_usbradio.conf"
+		printf 'load = res_usbradio.so\nload = chan_simpleusb.so\n' >> "$ETC/modules.conf"
+		[ "$APP_VOICE" = no ] || printf 'load = chan_usrp.so\nload = res_clioriginate.so\n' >> "$ETC/modules.conf"
+	elif [ "$RADIO" = fm ] || [ "$DVBT_AUDIO" = yes ] || [ "$DVBT_RX_AUDIO" != off ] || [ "$APP_VOICE" = yes ]; then
 		# With 127.0.0.1 as its peer, chan_usrp listens there too and nowhere else.
 		channel="USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1))"
 		echo "load = chan_usrp.so" >> "$ETC/modules.conf"
@@ -323,6 +461,9 @@ EOF
 			# 2: a repeater. 1: one frequency, never both ways at once.
 			if [ "$FM_MODE" = simplex ]; then echo "duplex = 1"; else echo "duplex = 2"; fi
 			[ "$FM_DTMF" = yes ] || echo "functions = functions-none"
+		elif [ "$RADIO" = usb ]; then
+			echo "duplex = 1"             # one radio module: never both ways at once
+			[ "$USB_DTMF" = yes ] || echo "functions = functions-none"
 		elif [ "$DVBT_RX_AUDIO" != off ] || [ "$APP_VOICE" = yes ]; then
 			# Viewers hear the station in its own signal: not once more in the
 			# node's sound. A program does not get its own voice back. And tones
@@ -342,7 +483,14 @@ EOF
 		local_part iax.local.conf
 	} > "$ETC/iax.conf" || return 1
 
-	{ cat "$SHARE/extensions.conf"; local_part ext.local.conf; } > "$ETC/extensions.conf" || return 1
+	{
+		cat "$SHARE/extensions.conf"
+		if [ "$RADIO" = usb ] && [ "$APP_VOICE" = yes ]; then
+			# 0: a client without a name. app_rpt neither announces it nor tells other nodes of it.
+			printf '\n[asl-voice]\nexten => s,1,Set(CALLERID(all)=<0>)\n\tsame => n,Rpt(%s,X)\n\tsame => n,Hangup\n' "$NODE"
+		fi
+		local_part ext.local.conf
+	} > "$ETC/extensions.conf" || return 1
 
 	{
 		echo "[general]"
@@ -393,6 +541,17 @@ helper() {
 	done
 }
 
+# RADIO=usb: the node's one radio is the interface, so asl_voice joins the node as a client.
+# Its sound channel is there as long as its port is open. A node that starts refuses it at first.
+voice_client() {
+	port=$(printf '%04X' $((AUDIO_PORT + 1)))
+	while sleep 3; do
+		[ -S "$RUN/run/asterisk.ctl" ] || continue
+		awk -v p=":$port\$" '$2 ~ p { f = 1 } END { exit !f }' /proc/net/udp ||
+			quick "channel originate USRP/127.0.0.1:$((AUDIO_PORT + 2)):$((AUDIO_PORT + 1)) extension s@asl-voice" > /dev/null
+	done
+}
+
 # Starts Asterisk again when it dies, more slowly each time it dies early.
 supervise() {
 	CHILD=; STOPPING=0
@@ -410,6 +569,8 @@ supervise() {
 	RXER=
 	FMER=
 	VOICER=
+	CLIENT=
+	WATCHER=
 	if read_settings "$CONF/node.conf" 2> /dev/null; then
 		# shellcheck disable=SC2086 # all of these may be a command with arguments
 		if [ "$RADIO" = fm ]; then
@@ -417,10 +578,13 @@ supervise() {
 			helper asl_fm $FMPROG -c "$ETC/fm.conf" -s "$ETC/fm.status" -i $((AUDIO_PORT + 2)) -o $((AUDIO_PORT + 1)) &
 			FMER=$!
 		fi
+		rm -f "$RUN/usb_resets"
+		if [ "$RADIO" = usb ]; then usb_watch & WATCHER=$!; fi
 		# The ports of the two below: with asl_voice between them and the node others.
 		from=$((AUDIO_PORT + 2)); to=$((AUDIO_PORT + 1))
-		if [ "$RADIO" = dvbt ] && [ "$APP_VOICE" = yes ]; then
+		if [ "$RADIO" != fm ] && [ "$APP_VOICE" = yes ]; then
 			more=
+			if [ "$RADIO" = usb ]; then voice_client & CLIENT=$!; DVBT_AUDIO=no; DVBT_RX_AUDIO=off; fi
 			if [ "$DVBT_AUDIO" = yes ]; then from=$((AUDIO_PORT + 4)); more="-b $from"; fi
 			if [ "$DVBT_RX_AUDIO" != off ]; then to=$((AUDIO_PORT + 6)); more="$more -r $to"; fi
 			# shellcheck disable=SC2086
@@ -439,11 +603,15 @@ supervise() {
 			RXER=$!
 		fi
 	fi
+	# With -G Asterisk drops the user's other groups. Sound cards and USB devices
+	# belong to audio, and the user's own group is asterisk either way.
+	GROUP="-G asterisk"
+	[ "$RADIO" != usb ] || GROUP=
 	delay=5
 	while [ $STOPPING = 0 ]; do
 		t0=$(date +%s)
 		# shellcheck disable=SC2086 # ASL_AST may be a command with arguments
-		$AST -f -U asterisk -G asterisk -C "$ETC/asterisk.conf" >> "$RUN/log/console.log" 2>&1 &
+		$AST -f -U asterisk $GROUP -C "$ETC/asterisk.conf" >> "$RUN/log/console.log" 2>&1 &
 		CHILD=$!
 		[ $STOPPING = 0 ] || kill "$CHILD" 2> /dev/null
 		# A signal ends wait early: wait again until Asterisk is really gone.
@@ -460,8 +628,8 @@ supervise() {
 		while [ $i -lt $delay ] && [ $STOPPING = 0 ]; do sleep 1; i=$((i + 1)); done
 		delay=$((delay * 2)); [ $delay -le 300 ] || delay=300
 	done
-	# shellcheck disable=SC2086 # the last four may be empty
-	kill "$TRIMMER" $BRIDGER $RXER $VOICER $FMER 2> /dev/null
+	# shellcheck disable=SC2086 # the last six may be empty
+	kill "$TRIMMER" $BRIDGER $RXER $VOICER $CLIENT $FMER $WATCHER 2> /dev/null
 	save_db
 	rm -f "$PIDFILE"
 }
@@ -475,6 +643,7 @@ start() {
 	settings_or_exit
 	if running; then echo "asl_node: already running" >&2; return 0; fi
 	write_config || { echo "asl_node: cannot write $RUN" >&2; return 1; }
+	usb_port
 	"$0" supervise > /dev/null 2>&1 < /dev/null &
 	echo $! > "$PIDFILE"
 }
@@ -485,13 +654,21 @@ stop() {
 	i=0
 	while running; do
 		if [ $i -ge 30 ]; then
-			# It hangs: end the supervisor first, or it would start another.
+			# It hangs: end the supervisor first, or it would start another. Then what it had started.
+			kids=$(grep -lE "^PPid:[[:space:]]*$pid\$" /proc/[0-9]*/status 2> /dev/null | tr -dc '0-9\n')
 			kill -9 "$pid"
+			# shellcheck disable=SC2086 # a list
+			kill $kids 2> /dev/null
+			sleep 1
+			# shellcheck disable=SC2086
+			kill -9 $kids 2> /dev/null
 			killall -9 -q asterisk
 			rm -f "$PIDFILE"
 			return 1
 		fi
 		sleep 1; i=$((i + 1))
+		# Asterisk loses a signal that comes while it is starting.
+		[ $((i % 4)) != 0 ] || kill "$pid" 2> /dev/null
 	done
 }
 
@@ -511,6 +688,7 @@ cli() { $AST -C "$ETC/asterisk.conf" -rx "$*"; }
 #   json set                 KEY=value lines on standard input, written to node.conf
 #   json test <what>         time, id, status, parrot or tone: said or played here only, never to a linked node.
 #                            With RADIO=fm and FM_TX=yes this transmits
+#   json meter               RADIO=usb: how loud the sound from and to the interface was in the last second
 #   json voice               why a program cannot talk: asked when asl_voice does not answer
 #   json allow <callsign> <seconds>   DVBT_RX_AUDIO=api: this callsign may go to AllStar
 #                            from now on for so long; 0 ends it
@@ -555,7 +733,7 @@ rx_status() {
 # What asl_voice says about the programs that talk through this node
 voice_status() {
 	n=0; who=
-	if [ "${RADIO:-dvbt}" = dvbt ] && [ "${APP_VOICE:-no}" = yes ] && [ $up = true ] && [ -f "$RUN/run/voice.status" ]; then
+	if [ "${RADIO:-dvbt}" != fm ] && [ "${APP_VOICE:-no}" = yes ] && [ $up = true ] && [ -f "$RUN/run/voice.status" ]; then
 		while read -r k v; do
 			case "$k" in OPEN) n=$v ;; TALKER) who=$v ;; esac
 		done < "$RUN/run/voice.status"
@@ -584,6 +762,26 @@ fm_status() {
 		"$(clean "$FM_RX_MHZ")" "$(clean "${FM_TX_MHZ:-$FM_RX_MHZ}")" "$(yesno "${FM_TX:-no}")"
 }
 
+# The USB radio interface: no_host: the port is not in host mode (no OTG adapter). no_device: nothing
+# there that the driver knows. ready: a sound card with the maker's number of C-Media, as they all have.
+# frozen: the port froze again and again and is switched off (usb_reset). resets: how often that was done.
+# serial: the serial port that sets the radio is there. mhz: the receive frequency it had when last asked.
+usb_status() {
+	st=off
+	if [ "${RADIO:-dvbt}" = usb ]; then
+		st=no_device
+		if grep -qs stay "$ROOT/run/asl_usb_off"; then st=frozen
+		elif cat "$ROOT"/proc/asound/card*/usbid 2> /dev/null | grep -qi '^0d8c:'; then st=ready
+		elif [ "$(cat "$ROOT"/sys/bus/platform/devices/ci_hdrc.*/role 2> /dev/null)" = gadget ]; then st=no_host
+		fi
+	fi
+	ser=no; SA_NOW=
+	[ $st = off ] || { sa_port > /dev/null && ser=yes; sa_last; }
+	mhz=${SA_NOW#* }; mhz=${mhz#* }
+	n=$(grep -sxE '[0-9]{1,6}' "$RUN/usb_resets" | head -n 1)
+	printf '"usb":{"state":"%s","serial":%s,"mhz":"%s","resets":%d},' $st "$(yesno $ser)" "${mhz%% *}" "${n:-0}"
+}
+
 json_status() {
 	load_settings; have=$?
 	up=false; ! running || up=true
@@ -593,6 +791,7 @@ json_status() {
 	rx_status
 	voice_status
 	fm_status
+	usb_status
 	{
 		if [ $up = true ] && [ $have = 0 ]; then
 			quick "rpt xnode $NODE"
@@ -664,6 +863,8 @@ json_config() {
 	printf '"fm_tx":%s,"fm_tx_atten":"%s","fm_rx_port":"%s","fm_tx_port":"%s","fm_tx_limit":"%s","fm_ppm":"%s","fm_dtmf":%s,' \
 		"$(yesno "$FM_TX")" "$(clean "$FM_TX_ATTEN")" "$(clean "$FM_RX_PORT")" "$(clean "$FM_TX_PORT")" "$(clean "$FM_TX_LIMIT")" \
 		"$(clean "$FM_PPM")" "$(yesno "$FM_DTMF")"
+	printf '"usb_host":"%s","usb_cos":"%s","usb_rx_level":"%s","usb_tx_level":"%s","usb_rx_boost":%s,"usb_dtmf":%s,' \
+		"$(clean "$USB_HOST")" "$(clean "$USB_COS")" "$(clean "$USB_RX_LEVEL")" "$(clean "$USB_TX_LEVEL")" "$(yesno "$USB_RX_BOOST")" "$(yesno "$USB_DTMF")"
 	printf '"fm_rx_gain":"%s","fm_rx_audio":"%s","fm_tx_audio":"%s","timezone":"%s"}\n' \
 		"$(clean "$FM_RX_GAIN")" "$(clean "$FM_RX_AUDIO")" "$(clean "$FM_TX_AUDIO")" "$(clean "$TIMEZONE")"
 }
@@ -776,10 +977,39 @@ json_voice() {
 	load_settings; have=$?
 	no() { printf '{"ok":false,"error":"%s","reason":"%s"}\n' "$2" "$1"; exit 3; }
 	[ $have = 0 ] || no node_off "The node has no valid settings yet."
-	[ "$RADIO" = dvbt ] || no radio_fm "The node uses the radio for FM: its voice is on the air, not in programs."
+	[ "$RADIO" != fm ] || no radio_fm "The node uses the radio for FM: its voice is on the air, not in programs."
 	[ "$APP_VOICE" = yes ] || no voice_off "The node's settings do not let programs talk (APP_VOICE)."
 	running || no node_off "The node is not running."
 	no starting "The node is still starting. Try again in a moment."
+}
+
+# The last second of the sound. dB of full scale: -96 is nothing, 0 the most there is. clip: samples at the limit.
+json_meter() {
+	need_node
+	[ "$RADIO" = usb ] || json_fail 3 "The node does not use a USB radio."
+	{
+		quick "susb tune menu-support Y"
+		quick "susb tune menu-support Z"
+		quick "rpt xnode $NODE" | grep '^RPT_RXKEYED='
+	} | awk '
+		/AudioStats:/ {
+			w = /^Rx/ ? "rx" : "tx"
+			for (i = 1; i < NF; i++) {
+				if ($i == "Pk") pk[w] = $(i + 1) + 0
+				if ($i == "Pwr") av[w] = $(i + 1) + 0
+				if ($i == "ClipCnt") cl[w] = $(i + 1) + 0
+			}
+			seen[w] = 1
+		}
+		/^RPT_RXKEYED=1/ { key = 1 }
+		function one(w, k) {
+			printf "\"%s\":{\"on\":%s,\"peak\":%.1f,\"average\":%.0f,\"clip\":%d}", w, k ? "true" : "false",
+				seen[w] ? pk[w] : -96, seen[w] ? av[w] : -96, cl[w]
+		}
+		END {
+			printf "{\"ok\":true,\"connected\":%s,", seen["rx"] ? "true" : "false"
+			one("rx", key); printf ","; one("tx", seen["tx"]); print "}"
+		}'
 }
 
 json_power() {
@@ -802,19 +1032,20 @@ json_set() {
 	if [ -z "${ASL_CONF:-}" ] && ! mountpoint -q /boot; then
 		json_fail 4 "The memory card is not mounted, so the settings cannot be saved."
 	fi
-	KEYS=; LEVELS=yes
+	KEYS=; LEVELS=yes; USBLEVELS=yes
 	while IFS= read -r line; do
 		key=${line%%=*}; val=${line#*=}
 		case "$key" in
 		NODE|CALLSIGN|IAX_PORT|STATS|APP_VOICE|DVBT_AUDIO|DVBT_RX_AUDIO|DVBT_RX_ALLOW) ;;
 		RADIO|FM_RX_MHZ|FM_TX_MHZ|FM_MODE|FM_WIDTH|FM_RX_TONE|FM_TX_TONE|FM_SQUELCH) ;;
-		FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|TIMEZONE) ;;
+		FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|TIMEZONE|USB_HOST|USB_COS|USB_RX_LEVEL|USB_TX_LEVEL|USB_RX_BOOST|USB_DTMF) ;;
 		FM_TX|FM_TX_ATTEN|FM_RX_PORT|FM_TX_PORT|FM_TX_LIMIT|FM_PPM|FM_DTMF) ;;
 		# In quotes, so that quotes that belong to the password are kept.
 		PASSWORD) [ -z "$val" ] || val="\"$val\"" ;;
 		*) json_fail 1 "Unknown setting." ;;
 		esac
 		case "$key" in FM_TX_ATTEN|FM_RX_GAIN|FM_RX_AUDIO|FM_TX_AUDIO|FM_SQUELCH) ;; *) LEVELS=no ;; esac
+		case "$key" in USB_RX_LEVEL|USB_TX_LEVEL|USB_RX_BOOST) ;; *) USBLEVELS=no ;; esac
 		KEYS="$KEYS $key"
 		export "NEW_$key=$val"
 	done
@@ -853,7 +1084,153 @@ json_set() {
 	if [ $LEVELS = yes ] && [ "$RADIO" = fm ] && running; then
 		write_fm_conf || json_fail 4 "The levels are saved, but the node needs a restart to use them."
 	fi
+	if [ $USBLEVELS = yes ] && [ "$RADIO" = usb ] && running && ! usb_levels; then
+		json_fail 4 "The levels are saved. They count after a restart of the node, as the USB radio does not answer now."
+	fi
 	printf '{"ok":true}\n'
+}
+
+# ------------------------------------------------ the radio module of a USB interface
+# An SA818 or SA868 module is set over a serial port. On many interfaces that is a CH340 chip next to the sound chip;
+# on some a USB-C plug reaches one or the other, by which way up it is. The module keeps its settings without power.
+# What was last read or written is in $CONF/usb_radio, to be shown while only the sound chip is there.
+SA_TONES="67.0 71.9 74.4 77.0 79.7 82.5 85.4 88.5 91.5 94.8 97.4 100.0 103.5 107.2 110.9 114.8 118.8 123.0 127.3 131.8 \
+136.5 141.3 146.2 151.4 156.7 162.2 167.9 173.8 179.9 186.2 192.8 203.5 210.7 218.1 225.7 233.6 241.8 250.3"
+
+# sa_port: writes the serial port of the interface, or fails when there is none
+sa_port() {
+	for t in "$ROOT"/sys/class/tty/ttyUSB*; do
+		[ "$(cat "$t/device/../../idVendor" 2> /dev/null)" = 1a86 ] || continue
+		[ -c "$ROOT/dev/${t##*/}" ] && echo "$ROOT/dev/${t##*/}" && return 0
+	done
+	return 1
+}
+
+# The module's code of a tone, and back. DCS codes are D and the module's own form, such as D023N.
+sa_code() {
+	case "$1" in
+	none) echo 0000 ;;
+	D[0-7][0-7][0-7][NI]) echo "${1#D}" ;;
+	*) echo "$SA_TONES" | awk -v t="$1" '{ for (i = 1; i <= NF; i++) if ($i == t) { printf "%04d\n", i; f = 1 } } END { exit !f }' ;;
+	esac
+}
+sa_tone() {
+	case "$1" in
+	0000) echo none ;;
+	[0-7][0-7][0-7][NI]) echo "D$1" ;;
+	*) echo "$SA_TONES" | awk -v n="$1" '{ if (n + 0 >= 1 && n + 0 <= NF) { print $(n + 0); f = 1 } } END { exit !f }' ;;
+	esac
+}
+
+# sa_ask <command> <start of the answer>: writes the rest of the answer. A line that belongs to something
+# earlier is passed over; no answer at all is asked for once more.
+sa_ask() {
+	cr=$(printf '\r')
+	for n in 1 2 3; do
+		printf '%s\r\n' "$1" >&3
+		for m in 1 2 3; do
+			IFS= read -r line <&3		# ends by itself: sa_open gives the port a time limit
+			line=${line%"$cr"}
+			case "$line" in
+			"$2"*) printf '%s\n' "${line#"$2"}"; return 0 ;;
+			'') break ;;
+			esac
+		done
+	done
+	return 1
+}
+
+# sa_open: the serial port as descriptor 3
+sa_open() {
+	port=$(sa_port) || json_fail 3 "The radio's serial port is not there. On an interface with a USB-C plug, turn the plug over."
+	[ -r "$port" ] && [ -w "$port" ] || json_fail 4 "The radio's serial port cannot be opened."
+	exec 3<> "$port"
+	stty 9600 raw -echo cs8 -cstopb -parenb -crtscts -hupcl min 0 time 15 <&3 2> /dev/null || json_fail 4 "The radio's serial port cannot be set up."
+	[ "$(sa_ask AT+DMOCONNECT +DMOCONNECT:)" = 0 ] || json_fail 4 "The radio does not answer on its serial port."
+}
+
+# sa_read: SA_NOW is what the module has: width transmit receive transmit-tone squelch receive-tone, in this program's words
+sa_read() {
+	SA_NOW=
+	got=$(sa_ask AT+DMOREADGROUP +DMOREADGROUP:) || return 1
+	echo "$got" | grep -qE '^[01],[0-9]{3}\.[0-9]{4},[0-9]{3}\.[0-9]{4},[0-9]{3}[0-9NI],[0-8],[0-9]{3}[0-9NI]$' || return 1
+	IFS=, read -r w tx rx tt sq rt <<EOF
+$got
+EOF
+	tt=$(sa_tone "$tt") && rt=$(sa_tone "$rt") || return 1
+	if [ "$w" = 1 ]; then w=wide; else w=narrow; fi
+	SA_NOW="$w $tx $rx $tt $sq $rt"
+}
+
+sa_keep() {
+	[ "$(cat "$CONF/usb_radio" 2> /dev/null)" != "$SA_NOW" ] || return 0
+	echo "$SA_NOW" > "$CONF/usb_radio.new" && mv "$CONF/usb_radio.new" "$CONF/usb_radio" && sync
+}
+
+# sa_json <true or false: the serial port is there>
+sa_json() {
+	printf '{"ok":true,"connected":%s,"known":' "$1"
+	if [ -z "$SA_NOW" ]; then echo 'false}'; return; fi
+	# shellcheck disable=SC2086 # six words
+	set -- $SA_NOW
+	printf 'true,"width":"%s","tx_mhz":"%s","rx_mhz":"%s","tx_tone":"%s","squelch":"%s","rx_tone":"%s"}\n' "$1" "$2" "$3" "$4" "$5" "$6"
+}
+
+# What was read last, if the file is in order
+sa_last() { SA_NOW=$(grep -sE '^(wide|narrow) [0-9.]+ [0-9.]+ [A-Z0-9.a-z]+ [0-8] [A-Z0-9.a-z]+$' "$CONF/usb_radio" | head -n 1); }
+
+need_usb() {
+	load_settings || json_fail 3 "The node has no usable settings."
+	[ "$RADIO" = usb ] || json_fail 3 "The node does not use a USB radio."
+}
+
+json_radio() {
+	need_usb
+	if ! sa_port > /dev/null; then sa_last; sa_json false; return; fi
+	sa_open
+	sa_read || json_fail 4 "The radio answers, but does not say its settings."
+	sa_keep
+	sa_json true
+}
+
+# json_radio_set: KEY=value lines on standard input, only those to change. Nothing is transmitted by this.
+json_radio_set() {
+	need_usb
+	n_w=; n_tx=; n_rx=; n_tt=; n_sq=; n_rt=; n_vol=
+	while IFS= read -r line; do
+		val=${line#*=}
+		case "$line" in
+		WIDTH=*) n_w=$val; case "$val" in wide|narrow) ;; *) json_fail 1 "The channel must be wide or narrow." ;; esac ;;
+		TX_MHZ=*) n_tx=$val; in_hz "$val" > /dev/null || json_fail 1 "The transmit frequency must be in MHz, 420.01 to 449.99 or 144.01 to 147.99." ;;
+		RX_MHZ=*) n_rx=$val; in_hz "$val" > /dev/null || json_fail 1 "The receive frequency must be in MHz, 420.01 to 449.99 or 144.01 to 147.99." ;;
+		TX_TONE=*) n_tt=$val; sa_code "$val" > /dev/null || json_fail 1 "The radio does not have this transmit tone." ;;
+		RX_TONE=*) n_rt=$val; sa_code "$val" > /dev/null || json_fail 1 "The radio does not have this receive tone." ;;
+		SQUELCH=*) n_sq=$val; case "$val" in [0-8]) ;; *) json_fail 1 "The squelch must be a number from 0 to 8." ;; esac ;;
+		VOLUME=*) n_vol=$val; case "$val" in [1-8]) ;; *) json_fail 1 "The volume must be a number from 1 to 8." ;; esac ;;
+		*) json_fail 1 "Unknown setting." ;;
+		esac
+	done
+	[ -n "$n_w$n_tx$n_rx$n_tt$n_sq$n_rt$n_vol" ] || json_fail 1 "Nothing to change."
+	sa_open
+	sa_read || json_fail 4 "The radio answers, but does not say its settings."
+	was=$SA_NOW
+	# shellcheck disable=SC2086 # six words
+	set -- $SA_NOW
+	w=${n_w:-$1}; sq=${n_sq:-$5}; tt=${n_tt:-$4}; rt=${n_rt:-$6}
+	tx=$(printf '%.4f' "${n_tx:-$2}"); rx=$(printf '%.4f' "${n_rx:-$3}")
+	want="$w $tx $rx $tt $sq $rt"
+	if [ "$want" != "$was" ]; then
+		if [ "$w" = wide ]; then g=1; else g=0; fi
+		[ "$(sa_ask "AT+DMOSETGROUP=$g,$tx,$rx,$(sa_code "$tt"),$sq,$(sa_code "$rt")" +DMOSETGROUP:)" = 0 ] ||
+			json_fail 4 "The radio refused these settings. It may be made for another band, or not have this frequency step."
+		sa_read || json_fail 4 "The settings were sent, but the radio does not say what it has now."
+		sa_keep
+		[ "$SA_NOW" = "$want" ] || json_fail 4 "The radio took other settings than those sent. Look at what it has now."
+	fi
+	if [ -n "$n_vol" ]; then
+		[ "$(sa_ask "AT+DMOSETVOLUME=$n_vol" +DMOSETVOLUME:)" = 0 ] || json_fail 4 "The radio refused the volume."
+	fi
+	sa_json true
 }
 
 json() {
@@ -865,6 +1242,9 @@ json() {
 	allow) json_allow "$2" "$3" ;;
 	test) json_test "$2" ;;
 	voice) json_voice ;;
+	meter) json_meter ;;
+	usb_radio) json_radio ;;
+	usb_radio_set) json_radio_set ;;
 	start|stop|restart) json_power "$1" ;;
 	set) json_set ;;
 	*) json_fail 1 "Unknown request." ;;
@@ -883,7 +1263,7 @@ case "$1" in
 		;;
 	radio)
 		# Wrong settings start no node, so the radio stays with DVB-T.
-		if [ -f "$CONF/node.conf" ] && read_settings "$CONF/node.conf" 2> /dev/null; then echo "$RADIO"; else echo dvbt; fi
+		if [ -f "$CONF/node.conf" ] && read_settings "$CONF/node.conf" 2> /dev/null && [ "$RADIO" = fm ]; then echo fm; else echo dvbt; fi
 		;;
 	start) start ;;
 	stop) stop ;;
