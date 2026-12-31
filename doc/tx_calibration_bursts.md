@@ -33,8 +33,33 @@ switch the transmitter off that goes around them.
 A restart of the chip driver loses the other settings of the boot as well, such as the manual control of the output pins
 (register 0x26, for PTT and the LNB supply). Code that restarts the driver has to set these again.
 
-Nothing calibrates the transmitter at key-up now. That was already so on every board after a normal start. If a
-calibration is ever wanted, write `tx_quad` to `calib_mode` (it runs once, the mode stays) while the board is on the air.
+## The calibration at key-up
+
+The driver calibrates once at its start, with the TX LO on 2450 MHz. Those values do not fit other frequencies. Measured on
+a PlutoSky R2 at 437.75 MHz (TX2, 2 MHz channel, -18 dB with +10 dB drive, two rounds each):
+
+| | Values of the start | Calibrated at 437.75 MHz |
+|---|---|---|
+| Mirror image, against the signal | -33 dB | -53 dB |
+| DVB-T2 16-QAM 5/6, SNR at a B210 | 28.3 and 28.4 dB | 29.8 and 29.9 dB |
+| DVB-T2 256-QAM 5/6, SNR at a HackRF Pro | 23.9 dB | 25.2 and 25.3 dB |
+| DVB-T 64-QAM 7/8, SNR at a HackRF Pro | 25.1 and 25.1 dB | 25.7 and 25.8 dB |
+
+At 1262.5 MHz the image was at -37 dB with the values of the start and at -52 dB after a calibration there.
+
+So `rf_tx_calibrate()` in `app/dvbt/src/dvbt_tx_daemon.c` writes `tx_quad` to `calib_mode` at a key-up and at a hop on the
+air, after the LO is on and before the output is opened. It takes about 25 ms, in which the receiver of the board stands
+still too, so it runs only
+
+- at the first key-up, and at the first one after an SDR program had the radio;
+- when the frequency is more than 0.5 % away from the last calibration, or the filter width is another one;
+- when the chip is 15 degrees warmer or colder than at the last one.
+
+A calibration can fail: once in about 40 on the bench, at 435.25 MHz and 6 MHz, for a reason not found. The values it leaves
+are far off (carrier leak above all). The chip reports it in bits 0 and 1 of registers 0x0A7 and 0x0A8; the program then
+tries once more and, if that fails too, goes back to the values from before with the force bits of register 0x09F.
+
+This is no burst "while the transmitter is off": both outputs are at -89 dB, and the signal follows at once.
 
 ## Tests
 
