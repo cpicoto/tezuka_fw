@@ -6264,7 +6264,8 @@ static void* ws_tx_ingest_thread(void* arg) {
     return NULL;
 }
 
-static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
+// Answers a WebSocket request. Returns 0 when it is not one.
+static int ws_handshake(int cfd, const char* req) {
     const char* k = strcasestr(req, "Sec-WebSocket-Key:");
     if (!k) return 0;
     k += 18;
@@ -6292,6 +6293,11 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
                         "Sec-WebSocket-Accept: %s\r\n\r\n",
                         accept_b64);
     send_all(cfd, resp, (size_t)rlen);
+    return 1;
+}
+
+static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
+    if (!ws_handshake(cfd, req)) return 0;
 
     // Clear short HTTP receive timeout for long-lived WebSocket stream
     struct timeval tv0 = {0, 0};
@@ -6309,6 +6315,8 @@ static int try_handle_ws_upgrade(int cfd, const char* req, TxDaemon* d) {
     pthread_detach(tid);
     return 1;
 }
+
+#include "dvbt_asl_ws.h"
 
 // /api/perf sampler callback: the same JSON /api/tx/status serves (gain fields included, read-only here)
 static void perf_tx_status_cb(char* out, size_t sz) {
@@ -7059,6 +7067,8 @@ int main(int argc, char** argv) {
                     continue; // cfd now owned by rx_proxy_thread
                 }
                 send_json_ex(cfd, 502, "Bad Gateway", NULL, "{\"ok\":false,\"error\":\"RX proxy busy or offline\"}");
+            } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ws/asl") == 0) {
+                if (asl_ws_open(cfd, req, client_ip, req_user, req_role)) continue;   // its thread owns cfd now
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/ws/tx") == 0) {
                 if (req_role < DVBT_ROLE_OPERATOR) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Operator or Admin role required to transmit\"}");

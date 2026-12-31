@@ -10,8 +10,8 @@ touched. Branch `claude/allstar-arm-node-0c79fe`, cut from
 - **AllStar and DVB-T run at the same time** on the same board. Read as: one
   firmware image carries both; the separate `*_dvbt_asl` defconfig is a
   development convenience only (question 4, wording to be confirmed).
-- **No USB radio interface** (question 5 closed): `chan_simpleusb` and
-  `chan_usbradio` are not built, so alsa-lib and PortAudio are not needed.
+- **USB radio interface** (question 5): first left out, added later as `RADIO=usb`
+  with `chan_simpleusb`: `doc/allstar_usb_radio.md`. `chan_usbradio` is not built.
 - **Extras wanted** (question 8): EchoLink, autopatch and TTS. See section 7a.
 - Still open: questions 2, 3, 6, 7 and 9, each with a recommended answer in
   section 10.
@@ -229,7 +229,7 @@ House style follows `package/dvbt/` (`Config.in`, `.mk`, init script).
 | Package | What it is |
 |---|---|
 | Buildroot `asterisk` (unchanged package) | Asterisk 22.x. Selects jansson, libcurl, libedit, libilbc, libpjsip, libxml2, openssl, sqlite, libuuid (upstream `Config.in`). Requires glibc or uClibc: fine here. |
-| `package/asl3-app-rpt/` (new, in this tree, **built in phase 1**) | Fetches `app_rpt` at a pinned tag with a hash and builds the modules out of tree against the Asterisk build directory's headers (`Makefile.modules`). Installs `app_rpt.so`, `chan_usrp.so`, `chan_echolink.so`, `res_rpt_http_registrations.so`. The `rpt` sounds come in phase 3, `chan_simpleusb.so` only if a USB radio is ever wanted. Licence GPL-2.0. |
+| `package/asl3-app-rpt/` (new, in this tree, **built in phase 1**) | Fetches `app_rpt` at a pinned tag with a hash and builds the modules out of tree against the Asterisk build directory's headers (`Makefile.modules`). Installs `app_rpt.so`, `chan_usrp.so`, `chan_echolink.so`, `res_rpt_http_registrations.so`. The `rpt` sounds come in phase 3, `res_usbradio.so` and `chan_simpleusb.so` came later, for `RADIO=usb`. Licence GPL-2.0. |
 | `package/asl3-node/` (new, phase 3) | `S98allstar` init script, `asl_node` runner, config templates, ASL3's announcement sounds. Later: the status/control helper (section 7) and the DVB-T audio bridge (section 5). |
 
 Two Buildroot details, as settled in phase 1:
@@ -244,8 +244,7 @@ Two Buildroot details, as settled in phase 1:
   apply only when `BR2_PACKAGE_ASL3_APP_RPT=y`. One consequence: no helper
   file in a package directory may be named `*.mk`, or Buildroot includes it.
 - `chan_simpleusb` / `chan_usbradio` moved to libusb-1.0 and PortAudio in
-  3.10.x (they need alsa-lib and portaudio added). Not built until a USB
-  radio is actually wanted.
+  3.10.x, so `chan_simpleusb` brings alsa-lib and portaudio into the image.
 
 ### Where it is enabled
 

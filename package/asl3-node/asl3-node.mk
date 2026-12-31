@@ -44,7 +44,7 @@ endef
 
 # Asterisk is reachable from the Internet on the IAX2 port: it does not run as root.
 define ASL3_NODE_USERS
-	asterisk -1 asterisk -1 * - - - AllStarLink node
+	asterisk -1 asterisk -1 * - - audio AllStarLink node
 endef
 
 $(eval $(generic-package))

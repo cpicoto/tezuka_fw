@@ -35,8 +35,8 @@ CALLSIGN=N0CALL
 #DVBT_RX_AUDIO=off
 #DVBT_RX_ALLOW=N0CALL, N1CALL
 
-# yes: paired programs such as WW7ATS may talk and listen through this node, over
-# the network (UDP port 15650), while RADIO is dvbt. See doc/allstar_voice.md.
+# yes: paired programs such as WW7ATS (UDP port 15650) and paired browsers may talk and
+# listen through this node, while RADIO is dvbt or usb. See doc/allstar_voice.md.
 #APP_VOICE=no
 
 # Address the link port listens on: 127.0.0.1 keeps the node off the network.
@@ -56,9 +56,25 @@ CALLSIGN=N0CALL
 # Who has the board's radio chip:
 #   dvbt  DVB-T, as always. The DVBT_ settings above say what goes to the node.
 #   fm    the node, as an FM voice radio on 2 m or 70 cm. There is no DVB-T then.
+#   usb   DVB-T. The node has a radio of its own on the USB port, such as a SHARI:
+#         doc/allstar_usb_radio.md. It transmits as soon as somebody talks.
 # Read doc/allstar_fm_radio.md before the first transmission: the board has no
 # filters, and some boards have an amplifier that is always on.
 #RADIO=dvbt
+
+# RADIO=usb: the port becomes a USB host with an OTG adapter. If the adapter does
+# not do that, force does. Never use force with a PC on that port.
+#USB_HOST=auto
+# How the interface says that it hears a station (usbinvert or usb),
+# and its levels, 0 to 999.
+#USB_COS=usbinvert
+#USB_RX_LEVEL=500
+#USB_TX_LEVEL=500
+# yes: the sound chip sets the receive level itself (AGC)
+#USB_RX_BOOST=no
+# yes: telephone tones received over the air command the node. Anybody who is
+# heard can then connect and disconnect nodes.
+#USB_DTMF=no
 
 # Frequencies in MHz. repeater: receives on one and transmits on the other, both
 # at once. simplex: one frequency; it hears nothing while it transmits.

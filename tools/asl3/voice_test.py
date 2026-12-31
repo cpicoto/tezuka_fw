@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Helper of test_voice.sh: programs that talk through asl_voice, and what comes out of it.
 
-voice_test.py <first port of node a> <first port of node b> <voice.sock> <limit in s>
+voice_test.py <first port of node a> <first port of node b> <voice.sock> <limit in s> [usb]
+
+usb: node a has a USB radio, so asl_voice is its client and there is no DVB-T sound.
 
 Speaks the protocol of doc/allstar_voice.md as an app does. Every UDP packet on the loopback interface that
 goes into node a's sound channel is counted, and the radio of the linked node b is listened to. Prints
@@ -20,6 +22,7 @@ import time
 from usrp_audio import FRAME, analyse, packet
 
 A, B, SOCK, LIMIT = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+USB = sys.argv[5:] == ["usb"]
 SOUND, KEYED, TAKEN, OVER, UNKNOWN = 1, 2, 4, 8, 0x80
 VOICE = ("127.0.0.1", A + 5)
 
@@ -191,7 +194,8 @@ check("the linked node hears it", secs(since(B + 2, t), 1000) > 2.6, {f: heard.c
 check("the program is told that it is on the air", flags(a, t) & KEYED and not flags(a, t) & (TAKEN | OVER | UNKNOWN), flags(a, t))
 check("letting go releases the node within 0.2 s", r and r[-1][0] < u - t + 0.2, (r and r[-1][0], u - t))
 check("the program does not get its own voice back", secs(tones(a, t), 1000) < 0.1, secs(tones(a, t), 1000))
-check("nor do the DVB-T viewers", secs(since(A + 4, t), 1000) < 0.1, secs(since(A + 4, t), 1000))
+if not USB:
+    check("nor do the DVB-T viewers", secs(since(A + 4, t), 1000) < 0.1, secs(since(A + 4, t), 1000))
 
 t = time.monotonic()
 a.press(1000)
@@ -300,7 +304,8 @@ t = run(5, far)
 for who in (a, b):
     check("a program hears the linked node", 2.4 < secs(tones(who, t), 700) < 3.2, secs(tones(who, t), 700))
 check("and is told that there is sound", flags(a, t) & SOUND and not flags(a, t) & (KEYED | TAKEN), flags(a, t))
-check("the DVB-T viewers hear it too", secs(since(A + 4, t), 700) > 2.4, secs(since(A + 4, t), 700))
+if not USB:
+    check("the DVB-T viewers hear it too", secs(since(A + 4, t), 700) > 2.4, secs(since(A + 4, t), 700))
 check("and nothing goes back into the node", not since(A + 1, t), len(since(A + 1, t)))
 
 t = time.monotonic()

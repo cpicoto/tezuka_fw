@@ -1,0 +1,33 @@
+From: tezuka_fw <noreply@invalid>
+Subject: [PATCH] app_rpt: accept a client on a USRP channel
+
+A program on the node's own machine that talks chan_usrp can then be a
+client of a node whose radio is something else, as an IAX2 client is.
+The dialplan decides who may: Rpt(<node>,X). For that chan_usrp has to
+say that a call was answered, as chan_echolink does; otherwise the call
+never reaches the dialplan.
+
+Upstream: not submitted
+---
+--- a/apps/app_rpt.c
++++ b/apps/app_rpt.c
+@@ -7368,7 +7368,8 @@
+ 	} else {
+ #ifdef ALLOW_LOCAL_CHANNELS
+ 		/* Check to ensure the connection is IAX2 or Local */
+-		if (!CHAN_TECH(chan, "IAX2") && !CHAN_TECH(chan, "echolink") && !CHAN_TECH(chan, "tlb") && !CHAN_TECH(chan, "Local")) {
++		if (!CHAN_TECH(chan, "IAX2") && !CHAN_TECH(chan, "echolink") && !CHAN_TECH(chan, "tlb") && !CHAN_TECH(chan, "Local") &&
++			!(CHAN_TECH(chan, "USRP") && options && *options == 'X')) {
+ 			ast_log(LOG_WARNING, "We only accept links via IAX2, EchoLink, TheLinkBox or Local!!\n");
+ 			return -1;
+ 		}
+--- a/channels/chan_usrp.c
++++ b/channels/chan_usrp.c
+@@ -231,6 +231,7 @@
+ 	ast_debug(1, "Calling %s on %s\n", dest, ast_channel_name(ast));
+ 
+ 	ast_setstate(ast, AST_STATE_UP);
++	ast_queue_control(ast, AST_CONTROL_ANSWER);
+ 	return 0;
+ }
+ 

@@ -18,7 +18,7 @@ BOOT_PART_MB="${BOOT_PART_MB:-118}"
 T="$O/target"
 MODDIR="$T/usr/lib/asterisk/modules"
 KEEP="$TOP/package/asl3-app-rpt/modules.keep"
-ASL_MODULES="app_rpt chan_usrp chan_echolink res_rpt_http_registrations"
+ASL_MODULES="app_rpt chan_usrp chan_echolink res_rpt_http_registrations res_usbradio chan_simpleusb"
 
 for tool in file readelf; do
 	command -v $tool > /dev/null || { echo "ERROR $tool is needed" >&2; exit 2; }
@@ -147,6 +147,7 @@ findlib() { for d in "$T/lib" "$T/usr/lib"; do [ -e "$d/$1" ] && { echo "$d/$1";
 for m in $ASL_MODULES; do
 	f="$MODDIR/$m.so"; [ -f "$f" ] || continue
 	providers="$T/usr/sbin/asterisk"
+	[ "$m" != chan_simpleusb ] || providers="$providers $MODDIR/res_usbradio.so"     # loaded before it
 	for l in $(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
 		p=$(findlib "$l")
 		if [ -n "$p" ]; then providers="$providers $p"; else fail "$m.so needs $l, which is not in the image"; fi

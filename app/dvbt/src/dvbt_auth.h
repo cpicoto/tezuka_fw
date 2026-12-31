@@ -387,12 +387,13 @@ static int dvbt_auth_extract_token(const char* req, const char* raw_path, char o
     // 3. Query string: ?token=<64-hex> or &token=<64-hex>. A token in a URL ends up
     //    in browser history, Referer headers and proxy logs, so it is accepted only
     //    where the browser cannot send a header: the MPEG-TS player (.../stream.ts)
-    //    and the WebSocket ingest (/ws/tx).
+    //    and the WebSockets (/ws/tx, /ws/asl).
     if (raw_path) {
         const char* q = strchr(raw_path, '?');
         size_t plen = q ? (size_t)(q - raw_path) : 0;
         int url_tok_ok = (plen >= 10 && strncmp(q - 10, "/stream.ts", 10) == 0) ||
-                         (plen >= 6 && strncmp(q - 6, "/ws/tx", 6) == 0);
+                         (plen >= 6 && strncmp(q - 6, "/ws/tx", 6) == 0) ||
+                         (plen >= 7 && strncmp(q - 7, "/ws/asl", 7) == 0);
         if (q && url_tok_ok) {
             const char* p = strstr(q, "token=");
             if (p && (p == q + 1 || *(p - 1) == '&')) {
