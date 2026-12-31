@@ -711,6 +711,74 @@ static void rf_tx_restore_duplex_clock(void) {
     }
 }
 
+// The chip corrects the amplitude and phase between I and Q and its carrier leak with values found by a calibration. The
+// driver makes one at its start, on 2450 MHz, and those values are wrong elsewhere: at 437.75 MHz the mirror image of the
+// signal was 33 dB below it, and 53 dB below it after a calibration there. So: one calibration (about 25 ms) at a key-up
+// or a hop to another frequency or filter width, or when the chip is 15 degrees warmer or colder than at the last one.
+// Only with the TX LO on and both outputs at -89 dB, on the way to the air: it is a burst on the transmit frequency
+// (doc/tx_calibration_bursts.md). "tx_quad" runs once and leaves calib_mode as it is.
+// The receiver of the board stands still for that time too, so it is not done at every key-up.
+//
+// A calibration can fail (once in about 40 on the bench) and leaves values that are much worse than those of the start. The
+// chip says so: bits 0 and 1 of registers 0x0A7 and 0x0A8, carrier leak and quadrature converged. Then once more, and if
+// that fails too, back to the values from before, which the chip takes with the force bits (0x09F).
+#define AD9361_REG_FILE "/sys/kernel/debug/iio/iio:device0/direct_reg_access"
+static int rf_reg_write(unsigned reg, unsigned val) {
+    char b[32];
+    snprintf(b, sizeof(b), "0x%03X 0x%02X", reg, val);
+    FILE* f = fopen(AD9361_REG_FILE, "w");
+    if (!f) return -1;
+    int rc = fputs(b, f) == EOF ? -1 : 0;
+    return fclose(f) != 0 ? -1 : rc;
+}
+
+static int rf_reg_read(unsigned reg) {
+    unsigned v = 0;
+    char b[16];
+    snprintf(b, sizeof(b), "0x%03X", reg);
+    FILE* f = fopen(AD9361_REG_FILE, "w");
+    if (!f) return -1;
+    int rc = fputs(b, f) == EOF ? -1 : 0;
+    if (fclose(f) != 0 || rc != 0 || !(f = fopen(AD9361_REG_FILE, "r"))) return -1;
+    rc = fscanf(f, "%x", &v) == 1 ? (int)(v & 0xFF) : -1;
+    fclose(f);
+    return rc;
+}
+
+static int rf_tx_cal_good(void) {
+    int a = rf_reg_read(0x0A7), b = rf_reg_read(0x0A8);
+    return a < 0 || b < 0 || ((a & 3) == 3 && (b & 3) == 3);     // no access to the registers: the driver's word for it
+}
+
+static volatile int g_tx_uncal = 1;    // 1 = another program had the radio: the values in the chip may not be ours
+static long g_tx_filter_hz = 0;
+static void rf_tx_calibrate(double freq_mhz, long bw_hz) {
+    static double cal_freq = 0.0;
+    static long cal_bw = 0;
+    static long long cal_temp = 0;
+    long long temp = 0;
+    (void)sysfs_read_ll("in_temp0_input", &temp);        // 1/1000 degree
+    if (fabs(freq_mhz - cal_freq) < 0.005 * freq_mhz && bw_hz == cal_bw && llabs(temp - cal_temp) < 15000 &&
+        !__atomic_exchange_n(&g_tx_uncal, 0, __ATOMIC_ACQ_REL)) return;
+    double t0 = now_sec();
+    int old[8], good = 0;
+    for (int i = 0; i < 8; i++) old[i] = rf_reg_read(0x08E + i);
+    (void)rf_reg_write(0x09F, 0);
+    for (int n = 0; n < 2 && !good; n++) good = sysfs_write_str("calib_mode", "tx_quad") == 0 && rf_tx_cal_good();
+    cal_freq = freq_mhz; cal_bw = bw_hz; cal_temp = temp;
+    g_tx_uncal = !good;                  // a failed one is tried again at the next key-up
+    if (!good) {
+        int known = 1;
+        for (int i = 0; i < 8; i++) known &= old[i] >= 0;
+        if (known) {
+            (void)rf_reg_write(0x09F, 0x0F);
+            for (int i = 0; i < 8; i++) (void)rf_reg_write(0x08E + i, (unsigned)old[i]);
+        }
+    }
+    fprintf(stderr, "[tx_rf] transmitter calibration at %.3f MHz, filter %.1f MHz: %s, %.0f ms\n", freq_mhz, bw_hz / 1e6,
+            good ? "good" : "failed, the values from before are used", (now_sec() - t0) * 1e3);
+}
+
 static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     // 1. Stay muted while tuning TX LO, TX RF bandwidth, and (for non-duplex BWs) sampling_frequency!
     rf_tx_mute();
@@ -739,6 +807,8 @@ static int rf_tx_prepare_muted(double freq_mhz, double bw_mhz) {
     if (rc != 0) return -1;
     struct timespec ts = {0, 80000000L}; // 80 ms
     nanosleep(&ts, NULL);
+    g_tx_filter_hz = bw_hz;
+    rf_tx_calibrate(freq_mhz, bw_hz);
     return 0;
 }
 
@@ -2380,6 +2450,7 @@ static void* tx_mod_thread(void* arg) {
             char fbuf[48];
             snprintf(fbuf, sizeof(fbuf), "%lld", (long long)(freq * 1e6 + 0.5));
             (void)sysfs_write_str("out_altvoltage1_TX_LO_frequency", fbuf);
+            rf_tx_calibrate(freq, g_tx_filter_hz);
             retune_mute_batches = 3; // ~45 ms PLL lock settle while muted
             pthread_mutex_lock(&d->lock);
             if (fm_on) snprintf(d->status_msg, sizeof(d->status_msg), "ON AIR %.3f MHz (%s %s, %s)",
@@ -4728,6 +4799,7 @@ static int sdr_arm_dvbt(TxDaemon* d, int wait_ms) {
 
     pthread_mutex_lock(&d->lock);
     d->sdr_disarmed = 0;
+    g_tx_uncal = 1;                      // the other program may have calibrated for its own frequency
     if (d->fpga && d->fpga->regs) d->fpga->regs[TX_REG_TX_GAIN] = d->tx_gain_q12;
     if (!d->inhibit) {
         strcpy(d->source, "udp");
