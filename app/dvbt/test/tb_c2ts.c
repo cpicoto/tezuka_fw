@@ -2,8 +2,8 @@
 //
 // The codec frames are made up (numbered bits), so this needs no libcodec2; test/codec2.sh checks the program with it.
 // 1. Every mode: each byte of the units against doc/dvbt_codec2_voice.md, read back here with code of its own.
-// 2. The multiplexer at the rate of the slowest 12.5 kHz mode that carries 3200 bit/s (DVB-T2 QPSK 1/2), taking
-//    the packets of a T2 frame at once, 3.7 s apart: every unit must come out, unchanged and in order, in a service
+// 2. The multiplexer at the rate of the slowest 12.5 kHz mode that carries 3200 bit/s (DVB-T2 QPSK 1/2, GI 1/8),
+//    taking the packets of a T2 frame at once, 5 s apart: every unit must come out, unchanged and in order, in a service
 //    whose PMT names Codec 2, and with its PTS ahead of the PCR.
 // Build and run: make -C app/dvbt test
 //
@@ -11,8 +11,8 @@
 #include "../src/dvbt_mux.h"
 #include "../src/dvbt_c2ts.h"
 
-#define RATE_12K5  5650.0                // bit/s, and packets in the shortest T2 frame
-#define BURST_12K5 14
+#define RATE_12K5  5582.0                // bit/s, and packets in a T2 frame (18.5)
+#define BURST_12K5 19
 
 static int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -161,7 +161,7 @@ static void through_mux(int services, int over_s, int overs) {
         next += r;
         if (last) { CHECK(next == talk, "the over ends at %d", next); next = 0; over++; }
     }
-    printf("12.5 kHz, DVB-T2 QPSK 1/2, 3200 bit/s, %d services: %d units of %d overs of %d s, tables and PCR %.0f %%, PTS %.2f s ahead at least, PMT %d times\n",
+    printf("12.5 kHz, DVB-T2 QPSK 1/2 GI 1/8, 3200 bit/s, %d services: %d units of %d overs of %d s, tables and PCR %.0f %%, PTS %.2f s ahead at least, PMT %d times\n",
            services, units, overs, over_s, 100.0 * psi / n, lead, pmt);
     CHECK(units == overs * ((talk + 18) / 19) && over == overs && !drops, "%d units, %d overs, %llu dropped", units, over, (unsigned long long)drops);
     CHECK(pmt > 5, "the PMT names Codec 2 %d times", pmt);

@@ -1,6 +1,6 @@
 # Codec 2 voice for the narrow channels
 
-A DVB-T2 channel of 12.5 kHz carries 5.6 kbit/s with QPSK 1/2: too little for MPEG or AAC sound. With this a paired
+A DVB-T2 channel of 12.5 kHz carries 4.3 to 7.4 kbit/s with QPSK 1/2: too little for MPEG or AAC sound. With this a paired
 program talks over such a channel at 700 to 3200 bit/s. The board does the coding, the program sends the same packets
 as for the AllStarLink voice (`doc/allstar_voice.md`). The receivers of datvtools decode it.
 
@@ -53,14 +53,22 @@ datvtools decodes by this table (`crates/datv-codec2/README.md` there): change b
 
 ## In the multiplexer
 
-3200 bit/s takes 70 % of the 5.6 kbit/s, so the tables must be small. `dvbt_mux.h`:
+3200 bit/s takes 4.0 kbit/s of the channel with its headers, so the tables must be small. `dvbt_mux.h`:
 
 - The stream has its clock in packets of its own, 25 a second. In a narrow channel they are used for the clock but not
   passed on; the output makes its own.
 - Below 10 kbit/s the output sends a PCR packet in 20 packets instead of 10.
 
-On a PC, 3 x 174 s of talking at 3200 bit/s in 5,650 bit/s lost nothing, also with the tables of a second service. There
-is little left: switch extra services off.
+Talking for 3 x 174 s through the multiplexer on a PC, at the rates and frame lengths of the 12.5 kHz modes with QPSK 1/2,
+with the tables of one and of two services:
+
+| Mode | bit/s | 3200 | 2400, 1600, 1300 |
+|---|---|---|---|
+| DVB-T2, GI 1/32 | 7131 | nothing lost | nothing lost |
+| DVB-T2, GI 1/16 | 7375 | nothing lost | nothing lost |
+| DVB-T2, GI 1/8 | 5582 | nothing lost | nothing lost |
+| DVB-T2, GI 1/4 | 4343 | **9 to 17 % lost** | nothing lost |
+| DVB-T, GI 1/32 | 9425 | nothing lost | nothing lost |
 
 ## Parts and tests
 
