@@ -296,6 +296,7 @@ function AslVoice({ st, usb, busy, turnOn }) {
       const url = URL.createObjectURL(new Blob([ASL_MIC], { type: 'text/javascript' }));
       await ctx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
+      if (R.ctx !== ctx) return;            // stopped meanwhile, with its microphone
       const node = new AudioWorkletNode(ctx, 'asl-mic', { numberOfOutputs: 1 });
       node.port.onmessage = (e) => {
         R.micDb = Math.max(R.micDb, aslPeak(e.data));
@@ -310,6 +311,9 @@ function AslVoice({ st, usb, busy, turnOn }) {
       stream.getTracks()[0].onended = () => { press(false); R.mic = false; setMic('The microphone was unplugged.'); };
       R.mic = true; setMic('ready');
     } catch (e) {
+      if (R.ctx !== ctx) return;
+      if (R.stream) R.stream.getTracks().forEach((t) => t.stop());      // no open microphone that nothing uses
+      R.stream = null;
       setMic(e.name === 'NotAllowedError' ? 'The browser does not let this page use the microphone. Allow it next to the address, then start again.'
         : e.name === 'NotFoundError' ? 'No microphone was found.' : `The microphone does not start: ${e.message}`);
     }
@@ -353,7 +357,7 @@ function AslVoice({ st, usb, busy, turnOn }) {
     const hidden = () => { if (document.hidden) { setKeep(false); press(false); } };
     const typing = (e) => /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(e.target.tagName);
     const down = (e) => { if (e.code === 'Space' && !typing(e) && R.up) { e.preventDefault(); if (!e.repeat && !R.keep) press(true); } };
-    const upk = (e) => { if (e.code === 'Space') off(); };
+    const upk = (e) => { if (e.code === 'Space' || e.code === 'Enter') off(); };
     window.addEventListener('blur', off); window.addEventListener('pointerup', off); window.addEventListener('pointercancel', off);
     window.addEventListener('keydown', down); window.addEventListener('keyup', upk);
     document.addEventListener('visibilitychange', hidden);
@@ -375,7 +379,7 @@ function AslVoice({ st, usb, busy, turnOn }) {
       </Card>
     );
   }
-  const state = !on ? ['neutral', 'Off'] : !up ? ['warn', 'Connecting'] : fl & ASL_KEYED ? ['bad', 'On the air'] : talk && fl & ASL_TAKEN ? ['warn', `${v.talker || 'Somebody'} talks: you are not heard`]
+  const state = !on ? ['neutral', 'Off'] : !up ? ['warn', 'Connecting'] : fl & ASL_KEYED ? ['bad', usb && (st.usb || {}).state === 'ready' ? 'On the air' : 'Sending to the node'] : talk && fl & ASL_TAKEN ? ['warn', `${v.talker || 'Somebody'} talks: you are not heard`]
     : talk ? ['warn', 'Waiting for the node'] : fl & ASL_SOUND ? ['ok', 'Somebody talks'] : ['ok', 'Listening'];
   const can = up && mic === 'ready';
   return (

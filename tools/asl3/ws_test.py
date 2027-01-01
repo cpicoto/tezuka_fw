@@ -3,7 +3,9 @@
 
 ws_test.py <port> <token or -> <what>
   open [origin]          prints the HTTP status, and the first message when there is one
-  talk <usrp port>       holds the button for 1.5 s, prints as JSON what came to that UDP port on this machine and the flags
+  talk <usrp port> <voice port>
+                         holds the button for 1.5 s, prints as JSON what came to the first UDP port on this machine, whether
+                         the end of the button came to the second, and the flags
   bad                    sends rubbish, prints "closed" when the daemon ends the connection
 """
 import base64
@@ -84,7 +86,7 @@ if what == "bad":
 raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
 raw.bind(("lo", 0))
 raw.setblocking(False)
-sound, keys, flags = 0, 0, 0
+sound, released, flags = 0, False, 0
 t0 = time.monotonic()
 k = 0
 last = 0
@@ -104,7 +106,9 @@ while time.monotonic() - t0 < 2.5:
         except BlockingIOError:
             break
         u = 14 + 4 * (d[14] & 15)
+        if k >= 75 and a[2] != socket.PACKET_OUTGOING and d[23] == 17 and struct.unpack(">H", d[u + 2:u + 4])[0] == int(sys.argv[5]) and d[u + 8:u + 12] == b"ASV1" and not d[u + 13] & 1:
+            released = True
         if a[2] != socket.PACKET_OUTGOING and d[23] == 17 and struct.unpack(">H", d[u + 2:u + 4])[0] == int(sys.argv[4]) and d[u + 8:u + 12] == b"USRP" and d[u + 8 + 15] == 1:
             sound += 1
             last = round(time.monotonic() - t0, 2)
-print(json.dumps({"sent": k, "sound": sound, "last": last, "flags": flags, "hello": json.loads(first[1])}))
+print(json.dumps({"sent": k, "sound": sound, "last": last, "released": released, "flags": flags, "hello": json.loads(first[1])}))

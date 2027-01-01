@@ -34,6 +34,7 @@ An SA818 or SA868 module on a CH340 serial chip can be set from the AllStar page
    pin header. Judging by its tracks, any of its three USB connectors feeds all of it, so plug in only one.
    Its USB-C is reported to give the sound chip with the plug one way up and the
    serial chip the other way up. The node needs the sound chip (USB ID `0d8c`).
+   Only the chips that the driver takes count as a radio, and only their USB devices are open to the node.
 4. While the port is a host, the board's USB network and serial console are gone. Use Ethernet.
 
 Never use `USB_HOST=force` with a PC on that port: both sides would then feed the cable.
@@ -89,6 +90,9 @@ either that or the sound chip:
 2. The page shows the card with the module's settings. Change them and press "Write to the radio".
 3. Turn the plug back. The node finds the sound chip again.
 
+A CH340 is in many other things too, and the board cannot tell them apart: opening the page asks the one that is there
+for a radio's settings. So connect no other CH340 adapter. With two of them none is asked, and the page says so.
+
 With only the sound chip there, the card shows what was last read or written (kept in
 `/boot/asl/usb_radio`). It does not notice when the radio was set elsewhere in the meantime.
 
@@ -118,7 +122,7 @@ use a short shielded cable with a ferrite, and a supply that is strong enough.
 While the node runs with `RADIO=usb`, `asl_node` looks once a second whether the port still interrupts and sound still
 comes in. When nothing moves for about 2 seconds (sound alone: 5), it switches the port off for 3 seconds and on again.
 The page counts these resets. At the third time within ten minutes the port stays off, and the page says so;
-starting the node again switches it on. The log is `/run/asl3/log/restarts.log`.
+starting the node again switches it on, unless a computer is on the port or the node no longer uses a USB radio. The log is `/run/asl3/log/restarts.log`.
 
 Switching the port off also cuts the power of an interface that is fed by it alone, and so ends a transmission.
 Tried on a PlutoSky R2 by hand: with the port off for 10 seconds the interface's lights went out, and the node
