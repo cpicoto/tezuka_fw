@@ -23,6 +23,16 @@ config BR2_PACKAGE_DVBT
 
 	  https://github.com/ne0phaze/tezuka_fw/tree/dvbt-fork
 
+config BR2_PACKAGE_DVBT_CODEC2
+	bool "Codec 2 voice for narrow channels"
+	depends on BR2_PACKAGE_DVBT
+	depends on !BR2_STATIC_LIBS # libcodec2
+	select BR2_PACKAGE_LIBCODEC2
+	help
+	  Installs dvbt_c2enc: paired programs talk over DVB-T2 channels
+	  that are too slow for MPEG or AAC sound, at 700 to 3200 bit/s
+	  (doc/dvbt_codec2_voice.md). Off in the board configurations.
+
 comment "dvbt needs a toolchain w/ threads, C++"
 	depends on BR2_PACKAGE_FFMPEG_ARCH_SUPPORTS
 	depends on !BR2_TOOLCHAIN_HAS_THREADS || !BR2_INSTALL_LIBSTDCPP

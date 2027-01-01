@@ -4207,6 +4207,8 @@ static int tx_modes_json(TxDaemon* d, const char* raw_path, char* out, size_t sz
     return n;
 }
 
+static int c2v_present(void);           // dvbt_c2voice.h
+
 // GET /api/tx/capabilities (doc/dvbt_api_capabilities.md): what this board and bitstream can transmit, for a
 // program that fills its lists from the board. Nothing here changes while the daemon runs, except that a
 // list follows the bitstream found at start. Each entry comes from the test that refuses a request.
@@ -4240,14 +4242,14 @@ static int tx_caps_json(TxDaemon* d, char* out, size_t sz) {
         "\"pilot_patterns\":[0,1,2,3,4,5,7],\"frame_ms\":{\"min\":10,\"max\":250},\"time_interleaving\":true},"
         "\"duplex\":{\"shared_clock\":true,\"free_bandwidths_mhz\":%s},"
         "\"inputs\":{\"rtmp_port\":%d,\"udp_port\":%d,\"tcp_port\":%d,\"websocket\":\"/ws/tx\",\"cards\":\"/api/tx/cards\"},"
-        "\"mux\":{\"services\":%d,\"feed_slots\":[1,2,3],\"feeds\":\"/api/repeater/feeds\"},"
+        "\"mux\":{\"services\":%d,\"feed_slots\":[1,2,3],\"feeds\":\"/api/repeater/feeds\",\"codec2_voice\":%s},"
         "\"output_stream\":{\"path\":\"/stream.ts\",\"max_clients\":%d,\"needs_on_air\":true},"
         "\"modes\":\"/api/tx/modes\",\"standard\":\"/api/tx/standard\"}",
         dev_name, have_fpga ? "true" : "false", (unsigned)cap, hw_fec ? "true" : "false",
         have_t2 ? ",\"dvbt2\"" : "", have_fm ? ",\"fmatv\"" : "", have_am ? ",\"amatv\"" : "", port2 ? ",2" : "", bws,
         bws, have_v5 ? ",\"16QAM\",\"64QAM\"" : "",
         have_t2 ? "true" : "false", have_t2 ? bws : "[]", duplex_bw_json(),
-        rtmp, udp, tcp, MUX_MAX_SRC, TAP_MAX_CLIENTS);
+        rtmp, udp, tcp, MUX_MAX_SRC, c2v_present() ? "true" : "false", TAP_MAX_CLIENTS);
 }
 
 // GET /api/repeater/status and the reply of POST /api/repeater/mode
@@ -5350,6 +5352,7 @@ static void send_json(int fd, const char* j) {
     send_json_ex(fd, 200, "OK", NULL, j);
 }
 
+#include "dvbt_c2voice.h"
 #include "dvbt_asl.h"
 
 // The automatic control claim of whoever started the transmitter lives as long as the transmission.
@@ -6515,7 +6518,8 @@ int main(int argc, char** argv) {
     {
         pthread_t at;
         if (pthread_create(&at, NULL, mux_aux_ingest_thread, NULL) == 0) pthread_detach(at);
-        // audio of the board's AllStarLink node, on images that have one
+        // Codec 2 voice of paired programs, and the audio of the board's AllStarLink node, on images that have them
+        if (c2v_present() && pthread_create(&at, NULL, c2v_thread, NULL) == 0) pthread_detach(at);
         if (access(asl_bin(), X_OK) == 0 && pthread_create(&at, NULL, asl_audio_thread, NULL) == 0) pthread_detach(at);
     }
     pthread_t net_tid, mod_tid, rtmp_tid, ntp_tid;
@@ -6809,7 +6813,7 @@ int main(int argc, char** argv) {
                                                    dvbt_role_to_str(req_role), ctl_j, sizeof(ctl_j))) != 0) {
                 // control claim: /api/control/status, /claim, /release (dvbt_auth.h)
                 send_json_ex(cfd, ctl_code, ctl_code == 200 ? "OK" : ctl_code == 423 ? "Locked" : ctl_code == 403 ? "Forbidden" : "Internal Server Error", NULL, ctl_j);
-            } else if (strcmp(method, "POST") == 0 && tx_path_needs_control(path) &&
+            } else if (strcmp(method, "POST") == 0 && (tx_path_needs_control(path) || c2v_is_open(path, body)) &&
                        dvbt_claim_check(req_key, client_ip, req_user, dvbt_role_to_str(req_role), ctl_what, ctl_j, sizeof(ctl_j))) {
                 send_json_ex(cfd, 423, "Locked", NULL, ctl_j);   // another controller holds the board
             } else if (strncmp(path, "/api/asl/", 9) == 0) {

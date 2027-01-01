@@ -153,6 +153,8 @@ start() {
 		/usr/bin/dvbt_tx_daemon -p 8089 -f $TX_BASE -H /root/dvbt-web/tx_standalone.html $FM $TC \
 			> /tmp/dvbt_tx.log 2>&1 < /dev/null &
 		printf "tx "
+		# Voice for the narrow channels, on images that have it. It never keys the transmitter.
+		[ -x /usr/bin/dvbt_c2enc ] && /usr/bin/dvbt_c2enc -u nobody > /tmp/dvbt_c2enc.log 2>&1 < /dev/null &
 	fi
 	if [ -z "$FM" ] && core_present $RX_BASE $RX_MAGIC; then
 		rm -f $RX_NOKEEP
@@ -174,11 +176,11 @@ start() {
 stop() {
 	printf "Stopping DVB-T: "
 	: > $RX_NOKEEP
-	killall -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum ffmpeg_remux 2> /dev/null
+	killall -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum dvbt_c2enc ffmpeg_remux 2> /dev/null
 	pkill -f "OPENSSL-LISTEN:8488" 2> /dev/null
 	pkill -f "OPENSSL-LISTEN:8489" 2> /dev/null
 	sleep 1
-	killall -9 -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum ffmpeg_remux 2> /dev/null
+	killall -9 -q dvbt_rx_daemon dvbt_tx_daemon dvbt_ssdpd dvbt_spectrum dvbt_c2enc ffmpeg_remux 2> /dev/null
 	tx_mute
 	echo "OK"
 }

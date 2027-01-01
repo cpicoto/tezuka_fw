@@ -65,21 +65,29 @@ dvbt_rx_daemon: src/dvbt_rx_daemon.c src/dvbt_rxfm.h src/dvbt_rxfm_run.h src/dvb
 	$(CC) $(CFLAGS) -c $< -o dvbt_rx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_rx_daemon.o dvbt2_rx.o t2fec.o t2fec_tables.o ldpc.o $(LDLIBS) -o $@
 
-dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_asl.h src/dvbt_asl_ws.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h src/dvbt_fm.h src/dvbt_fmtx.h $(T2_HDRS) $(T2_OBJS)
+dvbt_tx_daemon: src/dvbt_tx_daemon.c src/dvbt_clock.h src/dvbt_tx_fec.h src/dvbt_auth.h src/iio_dma.h src/dvbt_perf.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_aux.h src/dvbt_si.h src/dvbt_stream_key.h src/dvbt_feed.h src/dvbt_asl.h src/dvbt_c2voice.h src/dvbt_c2ts.h src/dvbt_asl_ws.h src/dvbt_codec.h src/dvbt_rtmp_front.h src/dvbt_tx_wd.h src/dvbt_fm.h src/dvbt_fmtx.h $(T2_HDRS) $(T2_OBJS)
 	$(CC) $(CFLAGS) -c $< -o dvbt_tx_daemon.o
 	$(CXX) $(LDFLAGS) dvbt_tx_daemon.o $(T2_OBJS) $(LDLIBS) -o $@
 
 dvbt_ssdpd: src/dvbt_ssdpd.c
 	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@
 
+# Codec 2 voice for the narrow channels (doc/dvbt_codec2_voice.md). Needs libcodec2, so it is not in "all": make dvbt_c2enc
+dvbt_c2enc: src/dvbt_c2enc.c src/dvbt_c2ts.h src/dvbt_si.h
+	$(CC) -D_GNU_SOURCE $(CFLAGS) $(LDFLAGS) $< -lcodec2 -lm -o $@
+
 # Host checks (no hardware): make test
-TESTS := tb_mux_overload tb_mux_narrow tb_gi_search tb_gain_hold tb_auto tb_afc tb_t2_search tb_t2_offset tb_mux_feeds tb_mux_link tb_asl_rx tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
+TESTS := tb_mux_overload tb_mux_narrow tb_c2ts tb_gi_search tb_gain_hold tb_auto tb_afc tb_t2_search tb_t2_offset tb_mux_feeds tb_mux_link tb_asl_rx tb_feed tb_codec tb_mux_hevc tb_si_t2 tb_tx_card tb_control_claim tb_rtmp_front tb_t2_l1 dvbt2_fast_check dvbt2_rx_load
 
 tb_mux_overload: test/tb_mux_overload.c src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 # The multiplexer in the narrow channels, where the packets are taken in bursts seconds apart
 tb_mux_narrow: test/tb_mux_narrow.c src/dvbt_mux.h src/dvbt_narrow.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
+
+# The Codec 2 stream, and its way through the multiplexer at 12.5 kHz. With libcodec2 installed: test/codec2.sh
+tb_c2ts: test/tb_c2ts.c src/dvbt_c2ts.h src/dvbt_mux.h src/dvbt_rtmutex.h src/dvbt_si.h src/dvbt_codec.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 tb_gi_search: test/tb_gi_search.c src/dvbt_gi_search.h
@@ -158,6 +166,7 @@ tb_m2v: test/tb_m2v.c src/dvbt_m2v.h
 test: $(TESTS) dvbt_tx_daemon
 	./tb_mux_overload
 	./tb_mux_narrow
+	./tb_c2ts
 	./tb_gi_search
 	./tb_gain_hold
 	./tb_auto
@@ -186,6 +195,6 @@ test: $(TESTS) dvbt_tx_daemon
 	python3 test/tx_off_bursts.py --self-test
 
 clean:
-	rm -f $(BINS) $(TESTS) tb_fm_src tb_fmrx tb_m2v fmtx_gen am_front dvbt2_demod_check dvbt2_demod_be_check *.o
+	rm -f $(BINS) $(TESTS) dvbt_c2enc tb_fm_src tb_fmrx tb_m2v fmtx_gen am_front dvbt2_demod_check dvbt2_demod_be_check *.o
 
 .PHONY: all clean test

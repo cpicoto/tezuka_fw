@@ -40,7 +40,7 @@ missing means "not stated", not "nothing".
   "pilot_patterns":[0,1,2,3,4,5,7],"frame_ms":{"min":10,"max":250},"time_interleaving":true},
  "duplex":{"shared_clock":true,"free_bandwidths_mhz":[2,6]},
  "inputs":{"rtmp_port":1935,"udp_port":5000,"tcp_port":5000,"websocket":"/ws/tx","cards":"/api/tx/cards"},
- "mux":{"services":4,"feed_slots":[1,2,3],"feeds":"/api/repeater/feeds"},
+ "mux":{"services":4,"feed_slots":[1,2,3],"feeds":"/api/repeater/feeds","codec2_voice":false},
  "output_stream":{"path":"/stream.ts","max_clients":4,"needs_on_air":true},
  "modes":"/api/tx/modes","standard":"/api/tx/standard"}
 ```
@@ -56,7 +56,7 @@ missing means "not stated", not "nothing".
 | `dvbt2` | the values of `t2_modulation`, `t2_rate`, `t2_pp`, `t2_frame_ms` and `t2_ti`. `lite_code_rates` send a T2-Lite signal. Pilot pattern 0 follows the guard interval. With `supported` false the width list is empty |
 | `duplex` | receiver and transmitter share one sample clock: both run at the same time when each is at one of `free_bandwidths_mhz`, or both have the same width (`doc/dvbt_api_standard.md`, "Limits") |
 | `inputs` | where a stream goes in. `cards` lists the test cards |
-| `mux` | services the multiplexer can carry, and the slots a remote receiver can feed (`doc/dvbt_repeater_dev.md`) |
+| `mux` | services the multiplexer can carry, and the slots a remote receiver can feed (`doc/dvbt_repeater_dev.md`); `codec2_voice`: the image can send voice in the narrow channels (`doc/dvbt_codec2_voice.md`) |
 | `output_stream` | the transmitted transport stream for a PC, while on the air |
 | `modes` | not every combination makes a valid DVB-T2 frame, and the rate depends on the frame: ask this call for the modes of a width and guard interval, with their exact rates |
 

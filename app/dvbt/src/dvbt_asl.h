@@ -178,21 +178,28 @@ static int asl_radio(int before, char* out) {
 }
 
 // Opens or closes a session of asl_voice, the program between paired programs and the node. a2: open or close,
-// a3 of a close: nothing, the session is in input. Exit status as from asl_node.
+// a3: empty, or dvbt for dvbt_c2enc, which makes the voice the sound of the transmission (dvbt_c2voice.h). input: the
+// session of a close, the Codec 2 mode of such an open. Exit status as from asl_node.
 static int asl_voice(AslReq* a, char* out) {
     const char* e = getenv("DVBT_ASL_VOICE_SOCK");      // the tests
     struct sockaddr_un u;
     struct timeval tv = {2, 0};
     char msg[128], r[64] = "", id[33];
-    int open_it = strcmp(a->a2, "open") == 0, port = 0, limit = 0;
+    int open_it = strcmp(a->a2, "open") == 0, port = 0, limit = 0, c2 = a->a3[0] != 0;
+    if (c2 && open_it) {
+        const char* no = c2v_refusal();
+        if (no) { snprintf(out, ASL_OUT_MAX, "%s", no); return 3; }
+    }
     memset(&u, 0, sizeof(u));
     u.sun_family = AF_UNIX;
-    snprintf(u.sun_path, sizeof(u.sun_path), "%s", e && e[0] ? e : "/run/asl3/run/voice.sock");
+    snprintf(u.sun_path, sizeof(u.sun_path), "%s", c2 ? c2v_env("DVBT_C2_SOCK", "/run/dvbt_c2/codec2.sock") : e && e[0] ? e : "/run/asl3/run/voice.sock");
     if (open_it) {
         uint8_t k[16];
         if (getrandom(k, sizeof(k), 0) != sizeof(k)) return -1;
         for (int i = 0; i < 16; i++) snprintf(id + 2 * i, 3, "%02x", k[i]);
-        snprintf(msg, sizeof(msg), "OPEN %s %s", id, a->user);
+        char call[32];
+        if (c2) { c2v_callsign(call); snprintf(msg, sizeof(msg), "OPEN %s %.7s %s", id, a->input, call); }
+        else snprintf(msg, sizeof(msg), "OPEN %s %s", id, a->user);
     } else snprintf(msg, sizeof(msg), "CLOSE %.32s", a->input);
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (fd >= 0) {
@@ -210,11 +217,18 @@ static int asl_voice(AslReq* a, char* out) {
     }
     if (sscanf(r, "OK %d %d", &port, &limit) == 2) {
         snprintf(out, ASL_OUT_MAX, "{\"ok\":true,\"session\":\"%s\",\"udp_port\":%d,\"codec\":\"ulaw\",\"rate\":8000,"
-                 "\"frame_ms\":20,\"talk_limit_s\":%d,\"idle_timeout_s\":10}", id, port, limit);
+                 "\"frame_ms\":20,\"talk_limit_s\":%d,\"idle_timeout_s\":10", id, port, limit);
+        size_t n = strlen(out);
+        if (c2) snprintf(out + n, ASL_OUT_MAX - n, ",\"target\":\"dvbt\",\"codec2_mode\":\"%.7s\"}", a->input);
+        else snprintf(out + n, ASL_OUT_MAX - n, "}");
         return 0;
     }
     if (strcmp(r, "BUSY") == 0) {
-        snprintf(out, ASL_OUT_MAX, "{\"ok\":false,\"error\":\"Too many programs use the node's voice\",\"reason\":\"busy\"}");
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":false,\"error\":\"Too many programs use %s\",\"reason\":\"busy\"}", c2 ? "this voice" : "the node's voice");
+        return 3;
+    }
+    if (c2) {
+        snprintf(out, ASL_OUT_MAX, "{\"ok\":false,\"error\":\"The voice encoder is not running\",\"reason\":\"starting\"}");
         return 3;
     }
     return asl_run("voice", "", NULL, "", out, ASL_OUT_MAX);
@@ -289,8 +303,11 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
                                                       : "{\"ok\":false,\"error\":\"Admin role required\"}");
         return 0;
     }
-    if (access(asl_bin(), X_OK) != 0) {
-        send_json_ex(cfd, 404, "Not Found", NULL, "{\"ok\":false,\"error\":\"This image has no AllStarLink node\"}");
+    char target[8] = "";                          // of a voice: the node, or "dvbt", the sound of the transmission
+    int has_target = voice && json_get_str_dec(body, "target", target, sizeof(target)) == 0, c2 = strcmp(target, "dvbt") == 0;
+    if (c2 ? !c2v_present() : access(asl_bin(), X_OK) != 0) {
+        send_json_ex(cfd, 404, "Not Found", NULL, c2 ? "{\"ok\":false,\"error\":\"This image has no Codec 2 voice\"}"
+                                                     : "{\"ok\":false,\"error\":\"This image has no AllStarLink node\"}");
         return 0;
     }
     AslReq* a = (AslReq*)calloc(1, sizeof(*a));
@@ -354,8 +371,14 @@ static int asl_handle(int cfd, const char* method, const char* path, const char*
             bad = "Specify action: open or close";
         else if (strcmp(a->a2, "close") == 0 && (json_get_str_dec(body, "session", a->input, sizeof(a->input)) != 0 || strlen(a->input) != 32))
             bad = "Specify the session";
-        strcpy(a->event, "ASL_VOICE");
-        snprintf(a->detail, sizeof(a->detail), "AllStarLink voice %s", strcmp(a->a2, "open") == 0 ? "opened" : "closed");
+        else if (has_target && !c2 && strcmp(target, "allstar") != 0) bad = "target is allstar or dvbt";
+        else if (c2 && strcmp(a->a2, "open") == 0) {
+            if (json_get_str_dec(body, "codec2_mode", a->input, sizeof(a->input)) != 0) strcpy(a->input, "3200");
+            if (!c2_mode(a->input)) bad = "codec2_mode is 3200, 2400, 1600, 1400, 1300, 1200 or 700C";
+        }
+        if (c2) strcpy(a->a3, "dvbt");
+        strcpy(a->event, c2 ? "DVBT_VOICE" : "ASL_VOICE");
+        snprintf(a->detail, sizeof(a->detail), "%s voice %s", c2 ? "Codec 2" : "AllStarLink", strcmp(a->a2, "open") == 0 ? "opened" : "closed");
     } else if (post && strcmp(what, "config") == 0) {
         char m[16];
         strcpy(a->a1, "set");

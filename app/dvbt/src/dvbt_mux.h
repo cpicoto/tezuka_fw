@@ -70,6 +70,7 @@
 #define MUX_NB_TDT_SLOTS 400
 #define MUX_NB_DIR_SLOTS 200         // WW7T directory
 #define MUX_NB_PCR_SLOTS 10          // PCR-only packets
+#define MUX_NB_SLOW_BPS  10000       // ... half as many in a channel slower than this, where Codec 2 voice takes 70 %
 #define MUX_NB_SI_SLOTS  12          // mux_set_hold() callers add this: all the tables at once, ahead of the media
 #define MUX_DATA_PID    0x0643
 #define MUX_CS_N        64           // recent PCR samples for the offset envelope
@@ -299,9 +300,10 @@ static inline void mux_init(Mux* m) {
 static inline int mux_is_video(uint8_t t) { return t == 0x01 || t == 0x02 || t == 0x10 || t == 0x1B || t == 0x24; }
 static inline int mux_is_audio(uint8_t t, const uint8_t* d, int dl) {
     if (t == 0x03 || t == 0x04 || t == 0x0F || t == 0x11 || t == 0x81 || t == 0x87) return 1;
-    if (t == 0x06) {   // PES private data: AC-3 / E-AC-3 / AAC descriptors mark audio
+    if (t == 0x06) {   // PES private data: AC-3 / E-AC-3 / AAC descriptors mark audio, and the registration of Codec 2 voice
         for (int i = 0; i + 1 < dl; i += 2 + d[i + 1])
-            if (d[i] == 0x6A || d[i] == 0x7A || d[i] == 0x7C) return 1;
+            if (d[i] == 0x6A || d[i] == 0x7A || d[i] == 0x7C ||
+                (d[i] == 0x05 && d[i + 1] >= 4 && i + 6 <= dl && memcmp(&d[i + 2], "WC2A", 4) == 0)) return 1;
     }
     return 0;
 }
@@ -636,6 +638,12 @@ static inline void mux_src_push(MuxSource* s, int first_service, const uint8_t* 
         if (pid < 0x20) continue;                    // the source's own SI is replaced by ours
         uint64_t pcr_in;
         if (pid == s->in_pcr_pid && mux_pcr_get(p, &pcr_in)) mux_cs_sample(s, pcr_in, t_ns);
+        // Narrow channels: a clock with packets of its own (25 a second from dvbt_c2enc) would fill the channel.
+        // The output makes its own PCR packets from the clock model, as many as the channel can spare.
+        if (s->hold_ns && !s->is_aux && pid == s->in_pcr_pid && !(p[3] & 0x10) && s->out_pcr_pid == s->pid_base + 0xF) {
+            if (!s->last_pcr_slot_ns) s->last_pcr_slot_ns = 1;
+            continue;
+        }
         if (s->q_count >= MUX_Q_PKTS) {              // full: drop the oldest
             mux_drop_ovf(s, s->q[s->q_head].pkt, t_ns);
             s->q_head = (s->q_head + 1) % MUX_Q_PKTS; s->q_count--;
@@ -1278,7 +1286,7 @@ static inline void mux_next(Mux* m, uint8_t out[188], int64_t t_slot_ns, time_t 
         if (iv_sdt < MUX_NB_SDT_SLOTS) iv_sdt = MUX_NB_SDT_SLOTS;
         if (iv_tdt < MUX_NB_TDT_SLOTS) iv_tdt = MUX_NB_TDT_SLOTS;
         if (iv_dir < MUX_NB_DIR_SLOTS) iv_dir = MUX_NB_DIR_SLOTS;
-        int64_t g = (int64_t)MUX_NB_PCR_SLOTS * 1504000000000LL / (m->muxrate_bps > 0 ? m->muxrate_bps : 1504);
+        int64_t g = (int64_t)(m->muxrate_bps < MUX_NB_SLOW_BPS ? 2 * MUX_NB_PCR_SLOTS : MUX_NB_PCR_SLOTS) * 1504000000000LL / (m->muxrate_bps > 0 ? m->muxrate_bps : 1504);
         if (pcr_gap_ns < g) pcr_gap_ns = g;
     }
     int64_t sl = m->slot++;

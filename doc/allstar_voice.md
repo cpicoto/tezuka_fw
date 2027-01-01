@@ -52,6 +52,9 @@ POST /api/asl/voice {"action":"close","session":"..."}
 - `busy`: four programs have the voice open.
 - A new session must send its first UDP packet within 10 seconds.
 
+- `"target":"dvbt"` in both requests: not the node, but the sound of the DVB-T2 transmission, by Codec 2
+  (`doc/dvbt_codec2_voice.md`).
+
 ## 3. UDP packets
 
 Both directions, to `udp_port` of the board and back to the address the program
