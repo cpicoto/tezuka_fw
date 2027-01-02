@@ -644,48 +644,49 @@ function t2FormKey() {
           document.getElementById('f-t2-pp').value, document.getElementById('f-t2-frame').value,
           document.getElementById('f-t2-ti').value].join('|');
 }
-// Pilot pattern, frame length and time interleaving. The choices come from the board (GET /api/tx/capabilities) and so do the values
-// (GET /api/tx/standard; the status has the pattern in use, not the setting). Other programs set them too, so this
-// browser does not remember them, and a start sends them only after they were changed here.
-let t2Limits = null, t2Saved = null, t2FrameDirty = false, t2FrameBusy = false, t2Seen = '';
+// Pilot pattern, frame length and time interleaving. The choices come from the board (GET /api/tx/capabilities) and so
+// do the values (each status). Other programs set them too, so this browser does not remember them: a field follows
+// the board until it is changed here, and a start sends only the changed ones.
+const T2_FRAME_IDS = { 'f-t2-pp': 't2_pp', 'f-t2-frame': 't2_frame_ms', 'f-t2-ti': 't2_ti' };
+const t2Edited = new Set();
+let t2Limits = null, t2CapsAsked = false, t2Saved = null, t2Starting = false;
 function syncT2FrameRow() { document.getElementById('t2-frame-row').style.display = isT2() && t2Limits && t2Saved ? 'grid' : 'none'; }
-async function loadT2Frame(seen) {
-  if (t2FrameBusy) return;
-  t2FrameBusy = true;
+async function loadT2Limits() {
+  if (t2CapsAsked) return;
+  t2CapsAsked = true;
   try {
-    const get = async (path) => {
-      const r = await fetch(TX_BASE + path, { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
-      if (r.status === 404) return {};   // older firmware: the three fields stay hidden
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    };
-    const ppSel = document.getElementById('f-t2-pp'), frEl = document.getElementById('f-t2-frame');
-    if (!t2Limits) {
-      const c = (await get('/api/tx/capabilities')).dvbt2 || {}, f = c.frame_ms || {};
-      if (Array.isArray(c.pilot_patterns) && f.min > 0 && f.max >= f.min) {
-        ppSel.replaceChildren(...c.pilot_patterns.map(n => new Option(n ? `PP${n}` : 'Automatic', String(n))));
-        frEl.min = f.min;
-        frEl.max = f.max;
-        document.getElementById('lbl-t2-frame').textContent = `Frame, ${f.min}-${f.max} ms`;
-        t2Limits = f;
-      }
-    }
-    if (t2Limits) {
-      const j = await get('/api/tx/standard');
-      if (j.t2_pp != null && j.t2_frame_ms != null) {
-        t2Saved = { pp: String(j.t2_pp), frame: String(j.t2_frame_ms), ti: j.t2_ti ? '1' : '0' };
-        if (!t2FrameDirty) { ppSel.value = t2Saved.pp; frEl.value = t2Saved.frame; document.getElementById('f-t2-ti').value = t2Saved.ti; }
-      }
-    }
-    t2Seen = seen;
-    syncT2FrameRow();
-    updateMuxLabel();
-  } catch (e) {} finally { t2FrameBusy = false; }   // tried again with the next status
+    const r = await fetch(TX_BASE + '/api/tx/capabilities', { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    if (r.status === 404) return;   // older firmware: the three fields stay hidden
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const c = (await r.json()).dvbt2 || {}, f = c.frame_ms || {}, frEl = document.getElementById('f-t2-frame');
+    if (!Array.isArray(c.pilot_patterns) || !(f.min > 0 && f.max >= f.min)) return;
+    document.getElementById('f-t2-pp').replaceChildren(...c.pilot_patterns.map(n => new Option(n ? `PP${n}` : 'Automatic', String(n))));
+    frEl.min = f.min;
+    frEl.max = f.max;
+    document.getElementById('lbl-t2-frame').textContent = `Frame, ${f.min}-${f.max} ms`;
+    t2Limits = f;
+  } catch (e) { t2CapsAsked = false; }   // tried again with the next status
 }
-['f-t2-pp', 'f-t2-frame', 'f-t2-ti'].forEach(id => document.getElementById(id).addEventListener('change', () => {
-  const el = document.getElementById('f-t2-frame'), n = Math.round(parseFloat(el.value));
-  el.value = isFinite(n) ? String(Math.min(t2Limits.max, Math.max(t2Limits.min, n))) : t2Saved.frame;
-  t2FrameDirty = document.getElementById('f-t2-pp').value !== t2Saved.pp || el.value !== t2Saved.frame || document.getElementById('f-t2-ti').value !== t2Saved.ti;
+function syncT2Frame(t2) {
+  loadT2Limits();
+  if (!t2Limits || t2.pp_setting == null) return;
+  t2Saved = { 'f-t2-pp': String(t2.pp_setting), 'f-t2-frame': String(t2.frame_ms), 'f-t2-ti': t2.ti ? '1' : '0' };
+  const before = t2FormKey();
+  Object.keys(T2_FRAME_IDS).forEach(id => {
+    const el = document.getElementById(id);
+    if (!t2Edited.has(id) && !(id === 'f-t2-frame' && document.activeElement === el)) el.value = t2Saved[id];
+  });
+  syncT2FrameRow();
+  if (isT2() && t2FormKey() !== before) updateMuxLabel();
+}
+Object.keys(T2_FRAME_IDS).forEach(id => document.getElementById(id).addEventListener('change', (e) => {
+  const el = e.target;
+  if (id === 'f-t2-frame') {
+    const n = Math.round(parseFloat(el.value));
+    el.value = isFinite(n) ? String(Math.min(t2Limits.max, Math.max(t2Limits.min, n))) : t2Saved[id];
+  }
+  // while a start is on its way, the board is about to have other values than t2Saved
+  if (el.value === t2Saved[id] && !t2Starting) t2Edited.delete(id); else t2Edited.add(id);
   updateMuxLabel();
 }));
 // EN 302 755, 2K: the patterns that go with guard interval 1/32, 1/16, 1/8, 1/4. The board sends any pair.
@@ -696,9 +697,9 @@ function t2PairText() {
   return ` · PP${pp} is not in the DVB-T2 standard with ${gi.selectedOptions[0].textContent} (${ok.map(n => 'PP' + n).join(' or ')} is): receivers may not decode it`;
 }
 function t2FrameFields() {
-  if (!isT2() || !t2FrameDirty) return {};
-  return { t2_pp: parseInt(document.getElementById('f-t2-pp').value, 10), t2_frame_ms: parseInt(document.getElementById('f-t2-frame').value, 10),
-           t2_ti: parseInt(document.getElementById('f-t2-ti').value, 10) };
+  const o = {};
+  if (isT2()) t2Edited.forEach(id => { o[T2_FRAME_IDS[id]] = parseInt(document.getElementById(id).value, 10); });
+  return o;
 }
 const FM_IDS = { 'f-fm-line': 'line_standard', 'f-fm-dev': 'deviation_mhz', 'f-fm-sound': 'sound_mhz', 'f-fm-pol': 'polarity' };
 const atvApplied = {};
@@ -766,11 +767,9 @@ function syncT2Status(s) {
     syncStd();
     updateMuxLabel();
   }
-  // read the three settings again when something in the status says that they may have changed
-  const seen = sup ? [s.t2.pp, s.t2.frame_ms, s.t2.ti, s.gi_sel].join('|') : '';
-  if (sup && seen !== t2Seen) loadT2Frame(seen);
-  else if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
-    const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate, t2Saved ? t2Saved.pp : '', t2Saved ? t2Saved.frame : '', t2Saved ? t2Saved.ti : '0'].join('|');
+  if (sup) syncT2Frame(s.t2);
+  if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
+    const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate, ...(t2Saved ? Object.values(t2Saved) : ['', '', '0'])].join('|');
     if (key !== t2Rate.key || s.muxrate_bps !== t2Rate.bps) { t2Rate = { key, bps: s.muxrate_bps }; if (isT2()) updateMuxLabel(); }
   }
 }
@@ -1167,6 +1166,7 @@ startBtn.addEventListener('click', async () => {
   saveTxPrefs();
   const isNet = !srcEl.value.startsWith('file');
   const t2Sent = t2FrameFields();
+  t2Starting = true;
   const r = await fetch(TX_BASE + '/api/tx/start', {
     method: 'POST',
     credentials: 'same-origin',
@@ -1189,13 +1189,14 @@ startBtn.addEventListener('click', async () => {
       source: srcEl.value,
       auto_key: isNet && autoKeyEl.checked
     })
-  });
+  }).finally(() => { t2Starting = false; });
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
     document.getElementById('status-banner').textContent = j.error || ('TX start rejected (HTTP ' + r.status + ')');
     return;
   }
-  if ('t2_pp' in t2Sent) { t2FrameDirty = false; t2Seen = ''; }   // saved on the board now: read them back
+  // these are on the board now; a field that was changed again in the meantime stays as it is
+  for (const [id, k] of Object.entries(T2_FRAME_IDS)) if (k in t2Sent && document.getElementById(id).value === String(t2Sent[k])) t2Edited.delete(id);
   poll();
 });
 

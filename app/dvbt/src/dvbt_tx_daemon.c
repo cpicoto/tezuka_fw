@@ -4604,7 +4604,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"freq_mhz\":%.3f,\"bw_mhz\":%.3g,\"fec_rate\":\"%s\",\"gi_sel\":%d,\"gi_str\":\"%s\","
              "\"modulation\":\"%s\",\"mod_code\":%d,\"muxrate_bps\":%d,\"duplex_clock\":%s,"
              "\"atten_db\":%.1f,\"iq_gain_db\":%.1f,\"rf_port\":%d,\"rf_port_select\":%s,\"mux_enabled\":%s,"
-             "\"standard\":\"%s\",\"fm\":%s,\"am\":%s,\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d},"
+             "\"standard\":\"%s\",\"fm\":%s,\"am\":%s,\"t2\":{\"supported\":%s,\"modulation\":\"%s\",\"rate\":\"%s\",\"pp\":%d,\"pp_setting\":%d,\"frame_ms\":%d,\"data_symbols\":%d,\"fec_blocks\":%d,\"ti\":%d},"
              "\"safety\":{\"deadman_sec\":%d,\"deadman_active\":%s,\"deadman_rem_s\":%.1f,\"max_tx_sec\":%d,\"tot_rem_s\":%.1f,\"on_air_sec\":%.1f,\"tripped\":%d,\"op_mode\":\"%s\",\"netmode_rem_s\":%.0f},"
              "\"callsign\":\"%s\",\"source\":\"%s\",\"ts_file\":\"%s\","
              "\"udp_port\":%d,\"tcp_port\":%d,\"rtmp_port\":%d,\"rtmp_ready\":%s,"
@@ -4630,7 +4630,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              mod_code_to_str(d->mod_code), d->mod_code, cur_mux, dvbt_bw_is_duplex(d->bw_mhz) ? "true" : "false",
              d->atten_db, d->iq_gain_db, st_port, st_port_sel ? "true" : "false", g_mux.enabled ? "true" : "false",
              tx_std_str(g_tx_standard), fm_json(d, fmj, sizeof(fmj)), am_json(d, amj, sizeof(amj)), tx_fpga_has_t2(d->fpga) ? "true" : "false", t2_mod_str(g_t2_mod), t2_cod_str(g_t2_cod),
-             t2_ok ? t2s.pp : g_t2_pp, g_t2_frame_ms, t2_ok ? t2s.data_symbols : 0, t2_ok ? t2s.fec_blocks : 0, t2_ok ? t2s.ti_blocks : g_t2_ti,
+             t2_ok ? t2s.pp : g_t2_pp, g_t2_pp, g_t2_frame_ms, t2_ok ? t2s.data_symbols : 0, t2_ok ? t2s.fec_blocks : 0, t2_ok ? t2s.ti_blocks : g_t2_ti,
              eff_dm, dm_armed ? "true" : "false", dm_rem, eff_tot, tot_rem, on_air_s, d->safety_tripped,
              d->netmode ? "net" : "repeater", nm_rem,
              d->active_tx_callsign[0] ? d->active_tx_callsign : d->callsign, d->source, d->ts_file,

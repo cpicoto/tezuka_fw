@@ -112,7 +112,8 @@ board was left in DVB-T2. Always send it.
 Unlike `/api/tx/standard`, an invalid `t2_modulation` or `t2_rate` here is ignored and the saved value stays.
 
 `/api/tx/status` has `standard`, `muxrate_bps` and
-`"t2":{"supported","modulation","rate","pp","frame_ms","data_symbols","fec_blocks","ti"}`; `ti` is 1 with time
+`"t2":{"supported","modulation","rate","pp","pp_setting","frame_ms","data_symbols","fec_blocks","ti"}`; `pp` is the pilot pattern in
+use and `pp_setting` the setting (0 = automatic); `ti` is 1 with time
 interleaving, 0 without. The receiver reports `t2.ti` in the same way.
 
 ## FM ATV
