@@ -209,6 +209,20 @@
           <option value="5/6">LDPC 5/6</option>
         </select>
       </div>
+      <div id="t2-frame-row" style="display:none;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;align-items:end;">
+        <label style="margin:0;display:block;"><span style="display:block;margin-bottom:3px;">Pilot pattern</span>
+          <select id="f-t2-pp" title="DVB-T2 pilot pattern. Automatic follows the guard interval. Fewer pilots give more bit rate and a less robust signal."></select>
+        </label>
+        <label style="margin:0;display:block;"><span id="lbl-t2-frame" style="display:block;margin-bottom:3px;">Frame length (ms)</span>
+          <input type="number" id="f-t2-frame" step="1" title="DVB-T2 frame length for a channel of 1 MHz or more; the board makes it longer in narrow channels. Longer frames give more bit rate and more delay.">
+        </label>
+        <label style="margin:0;display:block;"><span style="display:block;margin-bottom:3px;">Interleaving</span>
+          <select id="f-t2-ti" title="DVB-T2 time interleaving: a short burst of interference is spread over the whole frame and can be repaired. Helps long frames with few pilots.">
+            <option value="0">Off</option>
+            <option value="1">On</option>
+          </select>
+        </label>
+      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
         <select id="f-bw" title="Channel Bandwidth">
           <option value="0.0625">62.5 kHz</option>
@@ -626,7 +640,65 @@ let t2Supported = false, savedStdApplied = false, t2Rate = { key: '', bps: 0 };
 function isT2() { return document.getElementById('f-std').value === 'dvbt2'; }
 function t2FormKey() {
   return [document.getElementById('f-bw').value, document.getElementById('f-gi').value,
-          document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value].join('|');
+          document.getElementById('f-t2-mod').value, document.getElementById('f-t2-rate').value,
+          document.getElementById('f-t2-pp').value, document.getElementById('f-t2-frame').value,
+          document.getElementById('f-t2-ti').value].join('|');
+}
+// Pilot pattern, frame length and time interleaving. The choices come from the board (GET /api/tx/capabilities) and so do the values
+// (GET /api/tx/standard; the status has the pattern in use, not the setting). Other programs set them too, so this
+// browser does not remember them, and a start sends them only after they were changed here.
+let t2Limits = null, t2Saved = null, t2FrameDirty = false, t2FrameBusy = false, t2Seen = '';
+function syncT2FrameRow() { document.getElementById('t2-frame-row').style.display = isT2() && t2Limits && t2Saved ? 'grid' : 'none'; }
+async function loadT2Frame(seen) {
+  if (t2FrameBusy) return;
+  t2FrameBusy = true;
+  try {
+    const get = async (path) => {
+      const r = await fetch(TX_BASE + path, { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+      if (r.status === 404) return {};   // older firmware: the three fields stay hidden
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    };
+    const ppSel = document.getElementById('f-t2-pp'), frEl = document.getElementById('f-t2-frame');
+    if (!t2Limits) {
+      const c = (await get('/api/tx/capabilities')).dvbt2 || {}, f = c.frame_ms || {};
+      if (Array.isArray(c.pilot_patterns) && f.min > 0 && f.max >= f.min) {
+        ppSel.replaceChildren(...c.pilot_patterns.map(n => new Option(n ? `PP${n}` : 'Automatic', String(n))));
+        frEl.min = f.min;
+        frEl.max = f.max;
+        document.getElementById('lbl-t2-frame').textContent = `Frame, ${f.min}-${f.max} ms`;
+        t2Limits = f;
+      }
+    }
+    if (t2Limits) {
+      const j = await get('/api/tx/standard');
+      if (j.t2_pp != null && j.t2_frame_ms != null) {
+        t2Saved = { pp: String(j.t2_pp), frame: String(j.t2_frame_ms), ti: j.t2_ti ? '1' : '0' };
+        if (!t2FrameDirty) { ppSel.value = t2Saved.pp; frEl.value = t2Saved.frame; document.getElementById('f-t2-ti').value = t2Saved.ti; }
+      }
+    }
+    t2Seen = seen;
+    syncT2FrameRow();
+    updateMuxLabel();
+  } catch (e) {} finally { t2FrameBusy = false; }   // tried again with the next status
+}
+['f-t2-pp', 'f-t2-frame', 'f-t2-ti'].forEach(id => document.getElementById(id).addEventListener('change', () => {
+  const el = document.getElementById('f-t2-frame'), n = Math.round(parseFloat(el.value));
+  el.value = isFinite(n) ? String(Math.min(t2Limits.max, Math.max(t2Limits.min, n))) : t2Saved.frame;
+  t2FrameDirty = document.getElementById('f-t2-pp').value !== t2Saved.pp || el.value !== t2Saved.frame || document.getElementById('f-t2-ti').value !== t2Saved.ti;
+  updateMuxLabel();
+}));
+// EN 302 755, 2K: the patterns that go with guard interval 1/32, 1/16, 1/8, 1/4. The board sends any pair.
+const T2_GI_PP = [[4, 7], [4, 5], [2, 3], [1]];
+function t2PairText() {
+  const pp = Number(document.getElementById('f-t2-pp').value), gi = document.getElementById('f-gi'), ok = T2_GI_PP[Number(gi.value)] || [];
+  if (!isT2() || !pp || ok.includes(pp)) return '';
+  return ` · PP${pp} is not in the DVB-T2 standard with ${gi.selectedOptions[0].textContent} (${ok.map(n => 'PP' + n).join(' or ')} is): receivers may not decode it`;
+}
+function t2FrameFields() {
+  if (!isT2() || !t2FrameDirty) return {};
+  return { t2_pp: parseInt(document.getElementById('f-t2-pp').value, 10), t2_frame_ms: parseInt(document.getElementById('f-t2-frame').value, 10),
+           t2_ti: parseInt(document.getElementById('f-t2-ti').value, 10) };
 }
 const FM_IDS = { 'f-fm-line': 'line_standard', 'f-fm-dev': 'deviation_mhz', 'f-fm-sound': 'sound_mhz', 'f-fm-pol': 'polarity' };
 const atvApplied = {};
@@ -667,6 +739,7 @@ function syncStd() {
   ['f-bw', 'f-gi'].forEach(id => { document.getElementById(id).disabled = fm; });
   document.getElementById('f-t2-mod').style.display = t2 ? '' : 'none';
   document.getElementById('f-t2-rate').style.display = t2 ? '' : 'none';
+  syncT2FrameRow();
   document.getElementById('f-mod').disabled = t2 || fm;
   document.getElementById('f-fec').disabled = t2 || fm;
   limitNarrow(document.getElementById('f-bw'), duplexList || []);
@@ -693,8 +766,11 @@ function syncT2Status(s) {
     syncStd();
     updateMuxLabel();
   }
-  if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
-    const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate].join('|');
+  // read the three settings again when something in the status says that they may have changed
+  const seen = sup ? [s.t2.pp, s.t2.frame_ms, s.t2.ti, s.gi_sel].join('|') : '';
+  if (sup && seen !== t2Seen) loadT2Frame(seen);
+  else if (s.standard === 'dvbt2' && s.t2 && s.muxrate_bps) {
+    const key = [String(s.bw_mhz), String(s.gi_sel), s.t2.modulation, s.t2.rate, t2Saved ? t2Saved.pp : '', t2Saved ? t2Saved.frame : '', t2Saved ? t2Saved.ti : '0'].join('|');
     if (key !== t2Rate.key || s.muxrate_bps !== t2Rate.bps) { t2Rate = { key, bps: s.muxrate_bps }; if (isT2()) updateMuxLabel(); }
   }
 }
@@ -708,10 +784,11 @@ async function loadT2Rate() {
   if (t2RateAsked === key) return;
   t2RateAsked = key;
   try {
-    const [bw, gi, m, r] = key.split('|');
-    const resp = await fetch(TX_BASE + `/api/tx/modes?standard=dvbt2&bw_mhz=${bw}&gi_sel=${gi}`, { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
+    const [bw, gi, m, r, pp, frame, ti] = key.split('|');
+    const resp = await fetch(TX_BASE + `/api/tx/modes?standard=dvbt2&bw_mhz=${bw}&gi_sel=${gi}` + (pp ? `&t2_pp=${pp}&t2_frame_ms=${frame}&t2_ti=${ti}` : ''), { cache: 'no-store', credentials: 'same-origin', headers: authHeaders() });
     if (!resp.ok) return;
     const j = await resp.json();
+    if (pp && (String(j.pp_setting) !== pp || String(j.frame_ms) !== frame || String(j.ti) !== ti)) return;   // a daemon that answers for its saved settings
     const o = (j.modes || []).find(x => x.modulation === m && x.rate === r);
     if (o && o.muxrate_bps > 0) { t2Looked[key] = o.muxrate_bps; updateMuxLabel(); }
   } catch (e) {}
@@ -755,7 +832,9 @@ function updateMuxLabel() {
     // one sample clock for both directions
     const stopsRx = duplexList && duplexList.length && !duplexList.includes(bw);
     if (stopsRx) hint.textContent += ' · this board cannot receive 6 MHz while it transmits this width';
-    hint.style.color = stopsRx ? 'var(--red)' : 'var(--muted)';
+    const pair = t2PairText();
+    hint.textContent += pair;
+    hint.style.color = stopsRx || pair ? 'var(--red)' : 'var(--muted)';
   }
 }
 function saveTxPrefs() {
@@ -1087,6 +1166,7 @@ startBtn.addEventListener('click', async () => {
   }
   saveTxPrefs();
   const isNet = !srcEl.value.startsWith('file');
+  const t2Sent = t2FrameFields();
   const r = await fetch(TX_BASE + '/api/tx/start', {
     method: 'POST',
     credentials: 'same-origin',
@@ -1100,6 +1180,7 @@ startBtn.addEventListener('click', async () => {
       standard: document.getElementById('f-std').value,
       t2_modulation: document.getElementById('f-t2-mod').value,
       t2_rate: document.getElementById('f-t2-rate').value,
+      ...t2Sent,
       ...fmFields(),
       rf_port: parseInt(document.getElementById('f-tx-port')?.value, 10) || 1,
       atten_db: parseFloat(attEl.value),
@@ -1114,6 +1195,7 @@ startBtn.addEventListener('click', async () => {
     document.getElementById('status-banner').textContent = j.error || ('TX start rejected (HTTP ' + r.status + ')');
     return;
   }
+  if ('t2_pp' in t2Sent) { t2FrameDirty = false; t2Seen = ''; }   // saved on the board now: read them back
   poll();
 });
 

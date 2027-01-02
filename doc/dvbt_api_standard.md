@@ -85,11 +85,13 @@ If the transmitter is armed, the new standard is used the next time a stream key
 ### `GET /api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0`
 
 The modes of a standard and their exact net rates. `gi_sel` is 0 to 3 for 1/32, 1/16, 1/8, 1/4.
+`t2_pp`, `t2_frame_ms` and `t2_ti` ask for another pilot pattern, frame length and time interleaving than the
+saved ones, without saving them; `pp_setting`, `frame_ms` and `ti` in the reply say which ones the list is for. An older firmware answers for the saved ones.
 Parameters that are left out take the current settings.
 
 ```json
 {"ok":true,"standard":"dvbt2","bw_mhz":2,"gi_sel":0,"gi_str":"1/32","supported":true,
- "pp_setting":0,"frame_ms":64,"bandwidths_mhz":[1,1.7,2,3,4,5,6,7,8],"live":true,
+ "pp_setting":0,"frame_ms":64,"ti":0,"bandwidths_mhz":[1,1.7,2,3,4,5,6,7,8],"live":true,
  "modes":[
   {"modulation":"QPSK","rate":"2/3","muxrate_bps":1986945,"pp":4,"data_symbols":60,"fec_blocks":12},
   {"modulation":"16QAM","rate":"2/3","muxrate_bps":4139468,"pp":4,"data_symbols":60,"fec_blocks":25}

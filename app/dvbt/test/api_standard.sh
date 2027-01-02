@@ -64,6 +64,8 @@ t "tx: DVB-T2 at 8 MHz" 200 "j['bw_mhz']==8" $TXP /api/tx/standard '{"standard":
 t "tx: and back to 2 MHz" 200 "j['bw_mhz']==2" $TXP /api/tx/standard '{"standard":"dvbt2","bw_mhz":2}'
 for b in 1 1.7 2; do t "tx: DVB-T2 at $b MHz" 200 "j['bw_mhz']==$b and j['standard']=='dvbt2'" $TXP /api/tx/standard "{\"standard\":\"dvbt2\",\"bw_mhz\":$b}"; done
 t "tx: modes listed" 200 "j['supported'] and len(j['modes'])==32" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0"
+t "tx: modes for another pilot pattern, frame length and interleaving" 200 "j['pp_setting']==7 and j['frame_ms']==200 and j['ti']==1 and len(j['modes'])==32 and all(m['pp']==7 for m in j['modes'])" $TXP "/api/tx/modes?standard=dvbt2&bw_mhz=2&gi_sel=0&t2_pp=7&t2_frame_ms=200&t2_ti=1"
+t "tx: asking changed no setting" 200 "j['t2_pp']==0 and j['t2_frame_ms']==64 and j['t2_ti']==0" $TXP /api/tx/standard
 t "tx: capabilities" 200 "j['schema']==1 and j['role']=='tx' and j['standards']==['dvbt','dvbt2'] and j['dvbt2']['supported'] and j['dvbt2']['bandwidths_mhz']==[1,1.7,2,3,4,5,6,7,8] and j['dvbt']['modulations']==['QPSK','16QAM','64QAM'] and j['fpga']=={'present':True,'cap_ver':'0x0006007F','hw_fec':True} and j['mux']['services']==4 and j['output_stream']['max_clients']==4 and j['inputs']['udp_port']==5000" $TXP /api/tx/capabilities
 curl -s localhost:$TXP/api/tx/capabilities > "$T/caps"
 t "tx: capabilities and /api/tx/standard agree" 200 "j['t2_bandwidths_mhz']==json.load(open('$T/caps'))['dvbt2']['bandwidths_mhz'] and j['standards']==json.load(open('$T/caps'))['standards']" $TXP /api/tx/standard
