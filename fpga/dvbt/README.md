@@ -17,7 +17,7 @@ Since the copy, this tree adds the RX MER telemetry (see below).
 | `scripts/build_bitstream.sh` | Builds the bitstream with Vivado 2023.2 on a maia-sdr checkout |
 | `scripts/fpga_util_json.py`, `fpga_util_hier.tcl` | Utilisation report to `/boot/dvbt/fpga_util.json` (the daemon's `/api/perf`) |
 | `sim/` | Verilator benches; `run_checks.sh` runs the self-contained ones |
-| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `t2_rx_front_end.md` (DVB-T2 mode of the RX core and its registers), `t2_ldpc_decoder.md` and `t2_rx_back_end.md` (DVB-T2 hardware LDPC decoder and receive back end, registers `0x60`..`0x78`), `tezuka_hdl_map.md` |
+| `docs/` | `vivado_integration.md` (block-design changes, timing, TX register map in its section 4), `amp_ptt.md` (amplifier keying pin of the PlutoSky R2), `t2_symbol_mode.md` (DVB-T2 symbol mode of the TX core), `t2_rx_front_end.md` (DVB-T2 mode of the RX core and its registers), `t2_ldpc_decoder.md` and `t2_rx_back_end.md` (DVB-T2 hardware LDPC decoder and receive back end, registers `0x60`..`0x78`), `tezuka_hdl_map.md` |
 
 ## Checks (no Vivado needed)
 

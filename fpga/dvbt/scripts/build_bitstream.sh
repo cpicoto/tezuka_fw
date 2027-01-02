@@ -180,6 +180,12 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
             source "$dvbt_repo/vivado/integrate_fmatv_tx.tcl"
             add_fmatv_tx_to_tezuka_bd "$dvbt_repo/rtl"
         }
+        if {$project_name eq "plutoskyr2"} {
+            # Amplifier keying on header JP5 pin 3 (ball K19): register 0x28 of dvbt_tx_0, docs/amp_ptt.md
+            set_property CONFIG.HAS_PTT {1} [get_bd_cells dvbt_tx_0]
+            create_bd_port -dir O amp_ptt
+            connect_bd_net [get_bd_pins dvbt_tx_0/amp_ptt] [get_bd_ports amp_ptt]
+        }
     } elseif {$project_name eq "plutoplus"} {
         # xc7z010 has 80 DSP48: the DVB-T TX (59) + maia (18) leave no room for
         # the ADI core's FPGA IQ-correction / DC-filter multipliers (20 DSP in
@@ -199,6 +205,26 @@ if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name e
 open(path, "w", encoding="utf-8", newline="\n").write(txt.rstrip() + "\n" + hook)
 PY
 export LIBRESDR_DVBT_REPO="$REPO_TCL"
+
+# PlutoSky R2: the amplifier keying output goes to header JP5 pin 3, EXT_IO1_P. The pin's place and level
+# are in the board's constraints already; only the port is missing. Idempotent.
+if [ "$BOARD" = plutoskyr2 ]; then
+    python3 - "$(native_path "$MAIA_DIR")/maia-hdl/projects/boards/plutoskyr2" <<'PY'
+import re, sys
+top, xdc = sys.argv[1] + "/system_top.v", sys.argv[1] + "/system_constr.xdc"
+txt = open(top, "r", encoding="utf-8").read()
+if "amp_ptt" not in txt:
+    if "ext_io1_p" in txt:
+        sys.exit("ERROR: this maia-sdr uses ext_io1_p for something else")
+    txt, n = re.subn(r"(module system_top \(\n)", r"\1  output          ext_io1_p,   // amplifier keying (amp_ptt)\n", txt)
+    txt, k = re.subn(r"(system_wrapper i_system_wrapper \(\n)", r"\1    .amp_ptt (ext_io1_p),\n", txt)
+    if n != 1 or k != 1:
+        sys.exit("ERROR: failed to add the amplifier keying port to system_top.v")
+    open(top, "w", encoding="utf-8", newline="\n").write(txt)
+if not re.search(r"(?m)^set_property .*PACKAGE_PIN\s+K19\s+IOSTANDARD LVCMOS25\}.*ext_io1_p", open(xdc, "r", encoding="utf-8").read()):
+    sys.exit("ERROR: ext_io1_p (ball K19) is not in system_constr.xdc")
+PY
+fi
 
 # Per-run synth options for the DVB-T cores (runs exist only after adi_project).
 PRJ_TCL="$PROJ/system_project.tcl"

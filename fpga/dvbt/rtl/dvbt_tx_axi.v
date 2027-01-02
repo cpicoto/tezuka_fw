@@ -51,7 +51,13 @@
 //                          bit7=CIC interpolator for narrow channels, CTRL[27:17],
 //                          bit8=its shifts for the ratios 2 and 3 (1 MHz and 667 kHz): 32'h000601FF);
 //                          bit9=FM ATV transmitter at 0x43C60000 (fmatv_tx_axi.v), only with ENABLE_FM=1;
+//                          bit10=amplifier keying output amp_ptt, only with HAS_PTT=1 (PlutoSky R2);
 //                          bit 4 is 0 (32'h0005....) with ENABLE_HW_FEC=0, bit 6 with ENABLE_T2=0
+//   0x28 PTT        (R/W): amplifier keying, pin amp_ptt (CAP_VER bit 10), docs/amp_ptt.md
+//                          write 3 = on, write 1 = keep on (nothing if it is off), write 0 = off at once.
+//                          Without a write for PTT_TIMEOUT clocks (0.5 s) it goes off by itself and stays off
+//                          until the next 3, so a program that dies or hangs lets go of the amplifier.
+//                          read: [0] the pin
 // ============================================================================
 
 module dvbt_tx_axi #(
@@ -61,6 +67,8 @@ module dvbt_tx_axi #(
     parameter integer ENABLE_HW_FEC      = 1,
     parameter integer ENABLE_T2          = 1,  // DVB-T2 symbol mode (CTRL[14], CAP_VER bit 6)
     parameter integer ENABLE_FM          = 0,  // 1 = the FM ATV transmitter fmatv_tx_0 is in front of this core (CAP_VER bit 9)
+    parameter integer HAS_PTT            = 0,  // 1 = the board has a pin for amp_ptt (register 0x28, CAP_VER bit 10)
+    parameter integer PTT_TIMEOUT        = 50000000,  // s_axi_aclk cycles without a write until amp_ptt goes off: 0.5 s
     parameter integer CIC_DSP            = 0   // 1 = the narrow channels' integrators in 8 DSP blocks, not in LUTs
 ) (
     // AXI4-Lite Slave Interface (100 MHz FCLK_CLK0 domain)
@@ -85,6 +93,9 @@ module dvbt_tx_axi #(
     output reg  [1:0]                    s_axi_rresp,
     output reg                           s_axi_rvalid,
     input  wire                          s_axi_rready,
+
+    // Amplifier keying, 1 = transmit. Low after configuration and in reset
+    output wire                          amp_ptt,
 
     // Baseband TX IQ Stream Interface (iq_clk = util_ad9361_divclk_clk_out)
     input  wire                          iq_clk,
@@ -130,7 +141,8 @@ module dvbt_tx_axi #(
     // bit6 = DVB-T2 symbol mode (CTRL[14])
     localparam [31:0] CAP_VER    = ((ENABLE_HW_FEC != 0) ? 32'h0006_001F : 32'h0005_000F) | 32'h0000_0020 |
                                    ((ENABLE_T2 != 0) ? 32'h0000_0040 : 32'h0000_0000) | 32'h0000_0180 |   // bit 7: CIC interpolator, CTRL[27:17]
-                                   ((ENABLE_FM != 0) ? 32'h0000_0200 : 32'h0000_0000);
+                                   ((ENABLE_FM != 0) ? 32'h0000_0200 : 32'h0000_0000) |
+                                   ((HAS_PTT != 0) ? 32'h0000_0400 : 32'h0000_0000);
 
     // ------------------------------------------------------------------------
     // AXI4-Lite Control Registers (s_axi_aclk domain)
@@ -149,6 +161,9 @@ module dvbt_tx_axi #(
     reg [4:0]  reg_cic_shift;       // CTRL[27:23]: its output shift
     reg [15:0] reg_tx_gain;
     reg [15:0] reg_fft_cfg;
+    reg [25:0] ptt_left = 26'd0;    // cycles until the amplifier keying ends by itself, 0 = off
+    reg        ptt_pin  = 1'b0;     // from a register: no glitch on the pin
+    assign amp_ptt = ptt_pin;
 
     // CDC Control Shadow Registers (s_axi_aclk -> iq_clk req/ack handshake)
     reg [25:0] cdc_ctrl_shadow;
@@ -222,6 +237,8 @@ module dvbt_tx_axi #(
             reg_cic_ratio        <= 6'd0;
             reg_cic_shift        <= 5'd0;
             reg_tx_gain          <= 16'd4096;   // 1.0x Q12
+            ptt_left             <= 26'd0;
+            ptt_pin              <= 1'b0;
             reg_fft_cfg          <= 16'h0AB4;   // FWD_INV=0 (IFFT), SCALE_SCH=/256
 
             cdc_ctrl_shadow      <= 26'h0000030;   // sym_mode=0, hw_fec=0, chan2=0, mod=QPSK, win=00, fec=001, interp3=1, enable=0
@@ -243,6 +260,9 @@ module dvbt_tx_axi #(
             axi_clip_snap        <= 32'd0;
             axi_err_snap         <= 32'd0;
         end else begin
+            if (ptt_left != 26'd0) ptt_left <= ptt_left - 26'd1;    // a write below comes after this and wins
+            ptt_pin <= (ptt_left != 26'd0);
+
             // 2-FF sync handshake acks from iq_clk
             cdc_ctrl_ack_s1 <= cdc_ctrl_ack_iq;
             cdc_ctrl_ack_s2 <= cdc_ctrl_ack_s1;
@@ -326,6 +346,10 @@ module dvbt_tx_axi #(
                             cdc_fft_dirty  <= 1'b1;
                         end
                     end
+                    4'hA: if (HAS_PTT != 0 && wr_strb_eff[0]) begin
+                        if (!wr_data_eff[0]) ptt_left <= 26'd0;
+                        else if (wr_data_eff[1] || ptt_left != 26'd0) ptt_left <= PTT_TIMEOUT[25:0];
+                    end
                     default: ;
                 endcase
             end
@@ -351,6 +375,7 @@ module dvbt_tx_axi #(
                     4'h7: s_axi_rdata <= axi_clip_snap;
                     4'h8: s_axi_rdata <= axi_err_snap;
                     4'h9: s_axi_rdata <= CAP_VER;
+                    4'hA: s_axi_rdata <= {31'd0, ptt_left != 26'd0};
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin

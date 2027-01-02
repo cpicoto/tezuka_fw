@@ -334,6 +334,16 @@
           </div>
         </div>
       </div>
+      <div id="ptt-cfg" style="display:none;margin-top:10px;">
+        <label style="font-size:0.72rem;margin-bottom:3px;"><span>Amplifier Keying (PTT, header JP5 pin 3)</span></label>
+        <select id="f-ptt-sel">
+          <option value="0" selected>Off</option>
+          <option value="50">On, 50 ms before the signal</option>
+          <option value="100">On, 100 ms before the signal</option>
+          <option value="200">On, 200 ms before the signal</option>
+          <option value="500">On, 500 ms before the signal</option>
+        </select>
+      </div>
     </div>
 
     <div class="btns" style="margin-top:14px;">
@@ -350,6 +360,7 @@
       <div class="stat"><div class="k">TX LO Power</div><div class="v" id="s-lo">--</div></div>
       <div class="stat"><div class="k">Shared AD9363 Fs</div><div class="v" id="s-fs">-- MSPS</div></div>
       <div class="stat"><div class="k">10 MHz Reference</div><div class="v" id="s-clkref">--</div></div>
+      <div class="stat" id="stat-ptt" style="display:none;"><div class="k">Amplifier Keying (PTT)</div><div class="v" id="s-ptt">--</div></div>
       <div class="stat" style="grid-column: 1 / -1;"><div class="k">Safety Timers (Deadman / Max TX)</div><div class="v" id="s-safety">--</div></div>
       <div class="stat" style="grid-column: 1 / -1;"><div class="k">Last Transmission</div><div class="v" id="s-session">--</div></div>
       <div class="stat"><div class="k">FPGA TX Core</div><div class="v" id="s-fpga">--</div></div>
@@ -1304,6 +1315,12 @@ async function poll() {
     else if (ck.ref_present) { ckEl.textContent = '10 MHz present, acquiring...'; ckEl.style.color = 'var(--accent)'; }
     else { ckEl.textContent = 'no reference (free-running)'; ckEl.style.color = ''; }
 
+    const ptt = s.ptt || {};
+    document.getElementById('stat-ptt').style.display = ptt.supported ? '' : 'none';
+    const pttEl = document.getElementById('s-ptt');
+    pttEl.textContent = !ptt.enabled ? 'not used' : ptt.on ? 'ON (transmit)' : 'off (standby)';
+    pttEl.style.color = ptt.on ? 'var(--red)' : '';
+
     txRunningNow = !!(s.running || s.on_air || s.armed);
     const sf = s.safety || {};
     const sfEl = document.getElementById('s-safety');
@@ -1376,6 +1393,7 @@ async function loadSafetyAdmin() {
     if (row) row.style.display = '';
     const totSel = document.getElementById('f-tot-sel');
     const dmSel = document.getElementById('f-dm-sel');
+    showPttCfg(j);
     if (totSel && j.max_tx_sec != null) {
       const sv = String(j.max_tx_sec);
       if ([...totSel.options].some(o => o.value === sv)) {
@@ -1400,6 +1418,22 @@ async function loadSafetyAdmin() {
     }
   } catch (e) {}
 }
+function showPttCfg(j) {
+  document.getElementById('ptt-cfg').style.display = j.ptt_supported ? '' : 'none';
+  const sel = document.getElementById('f-ptt-sel');
+  const v = j.ptt ? String(j.ptt_lead_ms) : '0';
+  if (![...sel.options].some(o => o.value === v)) {
+    const o = document.createElement('option');
+    o.value = v; o.textContent = `On, ${v} ms before the signal`;
+    sel.appendChild(o);
+  }
+  sel.value = v;
+}
+document.getElementById('f-ptt-sel').addEventListener('change', async (e) => {
+  const ms = parseInt(e.target.value, 10) || 0;
+  await saveSafetyAdmin(ms ? { ptt: true, ptt_lead_ms: ms } : { ptt: false });
+  loadSafetyAdmin();   // shows what the board took
+});
 async function saveSafetyAdmin(patch) {
   const lbl = document.getElementById('lbl-safety-saved');
   try {

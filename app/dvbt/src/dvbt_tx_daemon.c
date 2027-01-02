@@ -164,6 +164,7 @@ static void iio_dev_set_rate(const char* dev_name, const char* attr, long rate_h
 #define TX_REG_CLIP_COUNT (0x1C / 4)
 #define TX_REG_ERR_COUNT  (0x20 / 4)
 #define TX_REG_CAP_VER    (0x24 / 4)
+#define TX_REG_PTT        (0x28 / 4)
 #define DVBT_TX_MAGIC     0x44565458U // "DVTX"
 
 typedef struct {
@@ -191,6 +192,33 @@ static int tx_fpga_has_t2(const TxFpga* f) { return (f && f->regs && (f->cap_ver
 static int g_tx_narrow = 0;
 static int g_tx_cic_low = 0;   // CAP_VER bit 8: 667 kHz, and 1 MHz on the clock of 6 MHz
 static int tx_fpga_has_narrow(const TxFpga* f) { return (f && f->regs && (f->cap_ver & 0x80U)) ? 1 : 0; }
+
+// Amplifier keying (fpga/dvbt/docs/amp_ptt.md): CAP_VER bit 10, a pin of the PlutoSky R2. The amplifier is on before
+// there is RF and goes off after it. The FPGA lets go 0.5 s after the last write, and only ptt_arm() gets it back.
+#define PTT_TAIL_MS 20
+static volatile uint32_t* g_ptt_reg = NULL;      // NULL = this board or bitstream has none
+static volatile int g_ptt_use = 0;               // setting, off by default
+static volatile int g_ptt_lead_ms = 100;         // setting: from PTT to RF
+static volatile int g_ptt_wait = 0;              // the amplifier is not ready: rf_tx_set_atten stays at -89 dB
+static int  ptt_used(void)  { return g_ptt_use && g_ptt_reg; }
+static int  ptt_is_on(void) { volatile uint32_t* r = g_ptt_reg; return r && (*r & 1U); }
+static double g_ptt_t = 0.0;                     // last write that keeps it on, modulator thread only
+static void ptt_arm(void)   { volatile uint32_t* r = g_ptt_reg; if (r) { *r = 3U; g_ptt_t = now_sec(); } }
+static void ptt_keep(void) {                     // from the transmit loop, every 50 ms; the FPGA ignores it when it is off
+    volatile uint32_t* r = g_ptt_reg;
+    if (!r || !g_ptt_use) return;
+    double t = now_sec();
+    if (t - g_ptt_t < 0.05) return;
+    *r = 1U;
+    g_ptt_t = t;
+}
+static void ptt_off_now(void) { volatile uint32_t* r = g_ptt_reg; if (r) *r = 0U; }
+static void ptt_off_after_rf(void) {             // the RF is off already
+    if (!ptt_is_on()) return;
+    struct timespec ts = {0, PTT_TAIL_MS * 1000000L};
+    nanosleep(&ts, NULL);
+    ptt_off_now();
+}
 
 // Transmission standard and the DVB-T2 settings (POST /api/tx/start, saved in the RF prefs).
 // In T2 the bandwidth and the guard interval are the DVB-T settings; modulation and code
@@ -326,6 +354,8 @@ static int tx_fpga_open(TxFpga* f, uint32_t base) {
             }
         }
     }
+    g_ptt_reg = (f->cap_ver & 0x400U) ? &f->regs[TX_REG_PTT] : NULL;
+    ptt_off_now();
     g_tx_narrow = tx_fpga_has_narrow(f);
     g_tx_cic_low = (g_tx_narrow && (f->cap_ver & 0x100U)) ? 1 : 0;
     fprintf(stderr, "[tx_fpga] Found DVB-T TX core at 0x%08X (MAGIC=DVTX, cap=0x%08X%s%s%s)\n",
@@ -446,6 +476,8 @@ static void tx_fpga_disable(TxFpga* f) {
 
 static void tx_fpga_close(TxFpga* f) {
     if (f->regs) {
+        ptt_off_now();
+        g_ptt_reg = NULL;
         f->regs[TX_REG_CTRL] = 0U;
         if (f->fm) {
             f->fm[FMTX_REG_CTRL / 4] = 0U;
@@ -471,13 +503,14 @@ static void rf_tx_mute(void) {
     // and switches the LO on for that: a burst on the transmit frequency each time a receiver that searches changes its
     // clock. A start of the chip driver and other radio programs leave it so.
     (void)sysfs_write_str("calib_mode", "manual_tx_quad");
+    ptt_off_after_rf();
 }
 
 static void rf_tx_set_atten(double atten_db) {
     if (atten_db > 0.0) atten_db = -atten_db;
     if (g_tx_fm_live) atten_db += g_fm_att_off + (g_tx_fm_live == 2 ? FM_ABOVE_AM_DB : 0.0);
     if (atten_db > 0.0) atten_db = 0.0;
-    if (atten_db < -89.0) atten_db = -89.0;
+    if (atten_db < -89.0 || g_ptt_wait) atten_db = -89.0;
     char buf[32];
     snprintf(buf, sizeof(buf), "%.2f", atten_db);
     if (g_tx_port_live == 2) {
@@ -1695,6 +1728,7 @@ static int write_all_checked(int fd, const void* buf, size_t len, TxDaemon* d) {
         if (trip == 1) return -3; // deadman
         if (trip == 2) return -4; // TOT
         if (tx_stalled(d)) return -5;
+        ptt_keep();
 
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
         int pr = poll(&pfd, 1, 50);
@@ -1734,6 +1768,7 @@ static int tx_dma_push_checked(IioDma* dma, const void* buf, uint32_t len, TxDae
         if (trip == 1) return -3; // deadman
         if (trip == 2) return -4; // TOT
 
+        ptt_keep();
         int rc = iio_dma_tx_push(dma, buf, len, 50);
         if (rc >= 0 && tx_stalled(d)) return -5;
         if (rc == 0) return 0;
@@ -1847,6 +1882,7 @@ static void* tx_mod_thread(void* arg) {
     char     last_sdt_call[32] = "";
     int      pkts_since_sdt = 400;
     int      rf_unmuted = 0;
+    double   ptt_t0 = 0.0;        // the amplifier was keyed then, 0 = not yet in this transmission
     int      retune_mute_batches = 0;
     int      mux_on = 0;          // mux mode latched at key-up
     int64_t  mux_t0 = 0, mux_k = 0;  // CBR slot clock: slot k leaves at mux_t0 + k * 1504 / muxrate
@@ -2340,6 +2376,9 @@ static void* tx_mod_thread(void* arg) {
             mux_t0 = 0; mux_k = 0;
             if (mux_on) fprintf(stderr, "[mux] key-up in mux mode (%d services)\n", mux_enabled_count(&g_mux));
 
+            g_ptt_wait = ptt_used();     // nobody sets the level before the amplifier is ready
+            ptt_t0 = 0.0;
+
             // 1. Tune clock/LO while muted BEFORE enabling FPGA so divclk is stable
             g_tx_fm_live = fm_on;
             rf_tx_prepare_muted(freq, bw);
@@ -2495,6 +2534,7 @@ static void* tx_mod_thread(void* arg) {
         int frame_done = 0;
         while (!frame_done && !g_stop) {
             int got_pkt = 0;
+            ptt_keep();
             if (fm_on) {
                 // the packets go to the picture decoder, below
             } else if (mux_on) {
@@ -2695,14 +2735,30 @@ static void* tx_mod_thread(void* arg) {
                     } else {
                         d->syms_pushed += (uint64_t)batch_target;
                     }
-                    int still_ok = d->want_run && !d->inhibit && !d->sdr_disarmed;
+                    int still_ok = d->want_run && !d->inhibit && !d->sdr_disarmed && !d->restart_req;   // a stop sets restart_req
                     double cur_att = d->atten_db;
                     pthread_mutex_unlock(&d->lock);
+
+                    // The FPGA let go of the amplifier (this loop was held up for 0.5 s): no RF into it, key it again
+                    if (still_ok && ptt_used() && ptt_t0 > 0.0 && !ptt_is_on()) {
+                        g_ptt_wait = 1;
+                        rf_tx_set_atten(-89.0);
+                        rf_unmuted = 0;
+                        ptt_t0 = 0.0;
+                        fprintf(stderr, "[tx] amplifier keying lost, muted\n");
+                        dvbt_access_log("local", "system", "system", "PTT_LOST", "The transmit loop was held up: amplifier keying ended, RF muted, keyed again");
+                    }
 
                     // Unmute RF only after FPGA confirms modulated symbols are active (no bare carrier!)
                     if (!rf_unmuted && still_ok) {
                         int fpga_mod = (!d->fpga || !d->fpga->regs) || tx_fpga_modulating(d->fpga);
-                        if (fpga_mod) {
+                        if (fpga_mod && ptt_used() && ptt_t0 <= 0.0) {
+                            ptt_arm();
+                            ptt_t0 = now_sec();
+                        }
+                        // the modulator runs on, muted, until the amplifier is ready
+                        if (fpga_mod && (ptt_t0 <= 0.0 || now_sec() - ptt_t0 >= g_ptt_lead_ms / 1000.0)) {
+                            g_ptt_wait = 0;
                             rf_tx_set_atten(cur_att);
                             rf_unmuted = 1;
                             pthread_mutex_lock(&d->lock);
@@ -2711,6 +2767,7 @@ static void* tx_mod_thread(void* arg) {
                             fprintf(stderr, "[tx] key-up at t=%.3f: RF unmuted %.0f ms after %s (input so far: %llu pkts)\n",
                                     now_sec(), d->keyup_ms, d->keyup_prekey ? "pre-key start" : "first input",
                                     (unsigned long long)(d->ring.total_in_pkts - prekey_in0));
+                            if (ptt_t0 > 0.0) fprintf(stderr, "[tx] amplifier keyed %.1f ms before the RF\n", (now_sec() - ptt_t0) * 1000.0);
                             retune_mute_batches = 0;
                             und_win_base = (d->fpga && d->fpga->regs) ? tx_fpga_underruns(d->fpga) : 0;
                             und_win_t0 = now_sec();
@@ -2901,13 +2958,13 @@ static void tx_rf_prefs_save(const TxDaemon* d) {
     int n = snprintf(buf, sizeof(buf),
                      "{\"atten_db\":%.2f,\"iq_gain_db\":%.2f,\"rtmp_key\":\"%s\",\"rf_port\":%d,\"freq_mhz\":%.3f,\"deadman_sec\":%d,\"max_tx_sec\":%d,"
                      "\"standard\":\"%s\",\"t2_mod\":%d,\"t2_cod\":%d,\"t2_pp\":%d,\"t2_frame_ms\":%d,\"t2_ti\":%d,\"bw_mhz\":%.3g,"
-                     "\"fm_pal\":%d,\"fm_emphasis\":%d,\"fm_inverted\":%d,\"fm_dev\":%.3f,\"fm_sound\":%.3f,\"fm_sound_dev\":%.1f,\"am_pal\":%d,\"am_dsb\":%d,\"am_sound\":%d}\n",
+                     "\"fm_pal\":%d,\"fm_emphasis\":%d,\"fm_inverted\":%d,\"fm_dev\":%.3f,\"fm_sound\":%.3f,\"fm_sound_dev\":%.1f,\"am_pal\":%d,\"am_dsb\":%d,\"am_sound\":%d,\"ptt\":%d,\"ptt_lead_ms\":%d}\n",
                      d->atten_db, d->iq_gain_saved, rk,
                      g_tx_rf_port == 2 ? 2 : 1,
                      (d->freq_mhz >= 70.0 && d->freq_mhz <= 6000.0) ? d->freq_mhz : 0.0,
                      d->deadman_sec, d->max_tx_sec,
                      tx_std_str(g_tx_standard), g_t2_mod, g_t2_cod, g_t2_pp, g_t2_frame_ms, g_t2_ti, d->bw_mhz,
-                     g_fm.pal, g_fm.emphasis, g_fm.inverted, g_fm.dev_mhz, g_fm.sound_mhz, g_fm.sound_dev_khz, g_am.pal, g_am.dsb, g_am.sound);
+                     g_fm.pal, g_fm.emphasis, g_fm.inverted, g_fm.dev_mhz, g_fm.sound_mhz, g_fm.sound_dev_khz, g_am.pal, g_am.dsb, g_am.sound, g_ptt_use, g_ptt_lead_ms);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)dvbt_atomic_write_file(tx_rf_prefs_path(), 0600, buf, (size_t)n);
     }
@@ -2951,6 +3008,8 @@ static void tx_rf_prefs_load(TxDaemon* d) {
         if (json_get_double(buf, "t2_pp", &v) == 0 && v >= 0.0 && v <= 7.0 && v != 6.0) g_t2_pp = (int)v;
         if (json_get_double(buf, "t2_frame_ms", &v) == 0 && v >= 10.0 && v <= 250.0) g_t2_frame_ms = (int)v;
         if (json_get_double(buf, "t2_ti", &v) == 0) g_t2_ti = v == 1.0;
+        if (json_get_double(buf, "ptt", &v) == 0) g_ptt_use = v == 1.0;
+        if (json_get_double(buf, "ptt_lead_ms", &v) == 0 && v >= 10.0 && v <= 1000.0) g_ptt_lead_ms = (int)v;
     }
     double att = d->atten_db, iqg = d->iq_gain_db;
     char rk[48] = "";
@@ -4615,7 +4674,7 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              "\"latency\":{\"ingest_backlog_ms\":%.1f,\"tcp_queued_bytes\":%d,\"tcp_client\":%s,\"tcp_live\":%s,"
              "\"catchup_drops\":%llu,\"payload_pct\":%d,\"keyup_ms\":%.0f,\"last_unkey_ms\":%.0f,"
              "\"unkey_reason\":\"%s\",\"unkey_idle_ms\":%d,\"catchup_ms\":%d},"
-             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"duplex_mhz\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"clkref\":%s,\"session\":%s,"
+             "\"fpga\":{\"present\":%s,\"v4\":%s,\"v5\":%s,\"narrow\":%s,\"duplex_mhz\":%s,\"full_rate\":%s,\"hw_fec\":%s,\"tx_active\":%s,\"sym_count\":%u,\"underruns\":%u,\"stalls\":%u,\"fifo_level\":%d,\"clip_count\":%u,\"hdr_errors\":%u,\"seq_errors\":%u},\"ptt\":{\"supported\":%s,\"enabled\":%s,\"on\":%s,\"lead_ms\":%d},\"clkref\":%s,\"session\":%s,"
              "\"mux_overload\":%s,\"mux_overload_s\":%.1f,\"mux_overflow_drops\":%llu,"
              "\"video_codec\":\"%s\",\"video_stream_type\":%d,\"video_pid\":%d,\"hevc_on_air\":%s,\"rtmp_codec\":\"%s\",\"last_change\":%s,\"control\":%s}",
              dev_name,
@@ -4658,7 +4717,8 @@ static void build_tx_status_json_ex(TxDaemon* d, char* out, size_t sz) {
              fpga_full ? "true" : "false",
              fpga_hwfec ? "true" : "false",
              tx_act ? "true" : "false",
-             sym_cnt, und_cnt, d->tx_stalls, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs, clkref, sessj,
+             sym_cnt, und_cnt, d->tx_stalls, fifo_lvl, clip_cnt, (unsigned)hdr_errs, (unsigned)seq_errs,
+             g_ptt_reg ? "true" : "false", g_ptt_use ? "true" : "false", ptt_is_on() ? "true" : "false", g_ptt_lead_ms, clkref, sessj,
              (g_mux.enabled && mux_ovl) ? "true" : "false", mux_ovl_s, (unsigned long long)mux_ovf,
              codec_name(vid_codec), vid_st, vid_pid, (d->on_air && codec_sniff_any_hevc(&g_tx_codec)) ? "true" : "false",
              codec_name(__atomic_load_n(&g_rtmp_codec, __ATOMIC_RELAXED)), chg_json, ctl_json);
@@ -7215,7 +7275,7 @@ int main(int argc, char** argv) {
                 if (!dvbt_role_is_admin(req_role)) {
                     send_json_ex(cfd, 403, "Forbidden", NULL, "{\"ok\":false,\"error\":\"Admin role required\"}");
                 } else {
-                    char j[768];
+                    char j[1024];
                     DvbtKeyAssessment ka;
                     pthread_mutex_lock(&g_tx.lock);
                     dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
@@ -7223,11 +7283,12 @@ int main(int argc, char** argv) {
                              "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,"
                              "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
                              "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
-                             "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
+                             "\"deadman_sec\":%d,\"max_tx_sec\":%d,\"ptt_supported\":%s,\"ptt\":%s,\"ptt_lead_ms\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db,
                              g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
                              g_tx.rtmp_key_generated ? "true" : "false",
-                             g_tx.deadman_sec, g_tx.max_tx_sec);
+                             g_tx.deadman_sec, g_tx.max_tx_sec,
+                             g_ptt_reg ? "true" : "false", g_ptt_use ? "true" : "false", g_ptt_lead_ms);
                     pthread_mutex_unlock(&g_tx.lock);
                     send_json(cfd, j);
                 }
@@ -7247,6 +7308,23 @@ int main(int argc, char** argv) {
                     int got_rk  = (!got_gen && json_get_str(body, "rtmp_key", rk_in, sizeof(rk_in)) == 0);
                     int got_dm  = (json_get_double(body, "deadman_sec", &dm_d) == 0);
                     int got_tot = (json_get_double(body, "max_tx_sec", &tot_d) == 0);
+                    int ptt_i = g_ptt_use;
+                    double lead_d = (double)g_ptt_lead_ms;
+                    int got_ptt = (json_get_bool(body, "ptt", &ptt_i) == 0);
+                    int got_lead = (json_get_double(body, "ptt_lead_ms", &lead_d) == 0);
+                    const char* ptt_err = (got_lead && !(lead_d >= 10.0 && lead_d <= 1000.0)) ? "ptt_lead_ms must be 10 to 1000" :
+                                          (got_ptt && ptt_i && !g_ptt_reg) ? "This board or its FPGA bitstream has no amplifier keying output" : NULL;
+                    pthread_mutex_lock(&g_tx.lock);
+                    int ptt_busy = (got_ptt || got_lead) && (g_tx.on_air || g_tx.keying);
+                    pthread_mutex_unlock(&g_tx.lock);
+                    if (!ptt_err && ptt_busy) ptt_err = "Stop the transmission before changing the amplifier keying";
+                    if (ptt_err) {
+                        char errj[160];
+                        snprintf(errj, sizeof(errj), "{\"ok\":false,\"error\":\"%s\"}", ptt_err);
+                        send_json_ex(cfd, ptt_busy ? 409 : 400, ptt_busy ? "Conflict" : "Bad Request", NULL, errj);
+                        close(cfd);
+                        continue;
+                    }
                     if (got_rk) {
                         sanitize_rtmp_key(rk_in, rk_clean, sizeof(rk_clean));
                         if (!rk_clean[0]) {
@@ -7298,19 +7376,22 @@ int main(int argc, char** argv) {
                     }
                     if (got_dm) g_tx.deadman_sec = dm_i;
                     if (got_tot) g_tx.max_tx_sec = tot_i;
+                    if (got_ptt) g_ptt_use = ptt_i ? 1 : 0;
+                    if (got_lead) g_ptt_lead_ms = (int)(lead_d + 0.5);
                     int live = g_tx.on_air && !g_tx.inhibit && !g_tx.sdr_disarmed;
                     tx_rf_prefs_save(&g_tx);
                     dvbt_stream_key_assess(g_tx.rtmp_key, g_tx.callsign, &ka);
-                    char j[768];
+                    char j[1024];
                     snprintf(j, sizeof(j),
                              "{\"ok\":true,\"atten_db\":%.1f,\"iq_gain_db\":%.1f,"
                              "\"rtmp_key\":\"%s\",\"rtmp_key_weak\":%s,\"rtmp_key_code\":\"%s\","
                              "\"rtmp_key_reason\":\"%s\",\"rtmp_key_generated\":%s,"
-                             "\"deadman_sec\":%d,\"max_tx_sec\":%d}",
+                             "\"deadman_sec\":%d,\"max_tx_sec\":%d,\"ptt_supported\":%s,\"ptt\":%s,\"ptt_lead_ms\":%d}",
                              g_tx.atten_db, g_tx.iq_gain_db,
                              g_tx.rtmp_key, ka.weak ? "true" : "false", ka.code, ka.reason,
                              g_tx.rtmp_key_generated ? "true" : "false",
-                             g_tx.deadman_sec, g_tx.max_tx_sec);
+                             g_tx.deadman_sec, g_tx.max_tx_sec,
+                             g_ptt_reg ? "true" : "false", g_ptt_use ? "true" : "false", g_ptt_lead_ms);
                     pthread_mutex_unlock(&g_tx.lock);
                     if ((got_att || (got_iqg && g_tx_fm_live)) && live) rf_tx_set_atten(g_tx.atten_db);
                     if (got_gen) {
@@ -7318,6 +7399,11 @@ int main(int argc, char** argv) {
                     } else if (got_rk) {
                         dvbt_access_log(client_ip, req_user, "admin", ka.weak ? "TX_RTMP_KEY_WEAK" : "TX_RTMP_KEY",
                                         ka.weak ? "Admin saved weak OBS RTMP stream key (override)" : "Updated OBS RTMP stream key");
+                    }
+                    if (got_ptt || got_lead) {
+                        char dt[96];
+                        snprintf(dt, sizeof(dt), "Amplifier keying %s, %d ms before the RF", g_ptt_use ? "on" : "off", g_ptt_lead_ms);
+                        dvbt_access_log(client_ip, req_user, "admin", "TX_PTT", dt);
                     }
                     if (got_dm || got_tot) {
                         char dt[128];
